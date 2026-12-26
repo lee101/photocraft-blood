@@ -1,0 +1,457 @@
+namespace openshopblood
+
+pub const WET_PAINT_MAX_PIXELS: u64 = 480_000u64
+pub const WET_PAINT_STEP_PASSES: i32 = 2
+pub const WET_PAINT_DRY_STEPS: i32 = 400
+
+pub struct WetLayer {
+    pub width: i32,
+    pub height: i32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub active: bool,
+    pub moisture: Vec<f32>,
+    pub pigment0: Vec<f32>,
+    pub pigment1: Vec<f32>,
+    pub pigment2: Vec<f32>,
+    pub paper: Vec<f32>,
+    pub scratch_m: Vec<f32>,
+    pub scratch_p0: Vec<f32>,
+    pub scratch_p1: Vec<f32>,
+    pub scratch_p2: Vec<f32>,
+    pub base: Vec<u32>,
+}
+
+@overflow(wrap)
+priv fn wet_hash(i: u32, seed: u32) -> u32 {
+    let h = i ^ seed
+    h = h ^ (h >> 16)
+    h = h * 0x7FEB352Du32
+    h = h ^ (h >> 15)
+    h = h * 0x846CA68Bu32
+    h = h ^ (h >> 16)
+    h
+}
+
+priv fn wet_clamp(v: f32, hi: f32) -> f32 {
+    let lo = if v > 0.0f32 { v } else { 0.0f32 }
+    if lo < hi { lo } else { hi }
+}
+
+pub fn WetLayer.empty() -> WetLayer {
+    WetLayer {
+        width: 0,
+        height: 0,
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        active: false,
+        moisture: [],
+        pigment0: [],
+        pigment1: [],
+        pigment2: [],
+        paper: [],
+        scratch_m: [],
+        scratch_p0: [],
+        scratch_p1: [],
+        scratch_p2: [],
+        base: [],
+    }
+}
+
+pub fn WetLayer.new(width: i32, height: i32, seed: u32) -> Option<WetLayer> {
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    if wu > WET_PAINT_MAX_PIXELS / hu {
+        return .None
+    }
+    let n = wu * hu
+    let paper = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let h = wet_hash(i.to_u32(), seed)
+        paper[i] = (h & 65535u32).to_f32() / 65535.0f32
+    }
+    let row2 = wu * 2u64
+    .Some(WetLayer {
+        width,
+        height,
+        left: width,
+        top: height,
+        right: 0,
+        bottom: 0,
+        active: false,
+        moisture: Vec.filled(n, 0.0f32),
+        pigment0: Vec.filled(n, 0.0f32),
+        pigment1: Vec.filled(n, 0.0f32),
+        pigment2: Vec.filled(n, 0.0f32),
+        paper,
+        scratch_m: Vec.filled(row2, 0.0f32),
+        scratch_p0: Vec.filled(row2, 0.0f32),
+        scratch_p1: Vec.filled(row2, 0.0f32),
+        scratch_p2: Vec.filled(row2, 0.0f32),
+        base: Vec.filled(n, 0u32),
+    })
+}
+
+pub fn WetLayer.is_valid(w: WetLayer) -> bool {
+    w.width > 0 && w.height > 0 && w.moisture.len() == w.width.to_u64() * w.height.to_u64()
+}
+
+pub fn WetLayer.resize(mut w: WetLayer, width: i32, height: i32, seed: u32) -> bool {
+    let .Some(next) = WetLayer.new(width, height, seed) else { return false }
+    w = next
+    true
+}
+
+pub fn WetLayer.begin(mut w: WetLayer, c: Canvas) -> bool {
+    if !w.is_valid() || !c.is_valid() || c.width != w.width || c.height != w.height {
+        return false
+    }
+    let n = w.moisture.len()
+    for i in 0..n {
+        w.moisture[i] = 0.0f32
+        w.pigment0[i] = 0.0f32
+        w.pigment1[i] = 0.0f32
+        w.pigment2[i] = 0.0f32
+        w.base[i] = c.pixels[i]
+    }
+    w.active = true
+    w.left = w.width
+    w.top = w.height
+    w.right = 0
+    w.bottom = 0
+    true
+}
+
+priv fn wet_include(mut w: WetLayer, x: i32, y: i32) {
+    if x < w.left { w.left = x }
+    if y < w.top { w.top = y }
+    if x + 1 > w.right { w.right = x + 1 }
+    if y + 1 > w.bottom { w.bottom = y + 1 }
+}
+
+pub fn WetLayer.stroke(mut w: WetLayer, xy: [i32], radius: i32, flow_percent: i32, wet_edge_percent: i32, argb: u32) {
+    if !w.active || xy.len() < 4u64 || radius <= 0 || (argb >> 24) == 0u32 {
+        return
+    }
+    let count = (xy.len() / 2u64).to_i32()
+    if count < 2 {
+        return
+    }
+    let left = w.width.to_f64()
+    let right = 0.0
+    let top = w.height.to_f64()
+    let bottom = 0.0
+    let rf = radius.to_f64()
+    for p in 0..count {
+        let px = xy[p.to_u64() * 2u64].to_f64()
+        let py = xy[p.to_u64() * 2u64 + 1u64].to_f64()
+        if px - rf - 2.0 < left { left = px - rf - 2.0 }
+        if px + rf + 2.0 > right { right = px + rf + 2.0 }
+        if py - rf - 2.0 < top { top = py - rf - 2.0 }
+        if py + rf + 2.0 > bottom { bottom = py + rf + 2.0 }
+    }
+    let y0 = if top > 0.0 { top.to_i32() } else { 0 }
+    let y1 = if bottom < w.height.to_f64() { bottom.to_i32() } else { w.height }
+    let x0 = if left > 0.0 { left.to_i32() } else { 0 }
+    let x1 = if right < w.width.to_f64() { right.to_i32() } else { w.width }
+    let ab0 = -std.f32.ln((((argb >> 16) & 255u32).to_f32() + 16.0f32) / 271.0f32)
+    let ab1 = -std.f32.ln((((argb >> 8) & 255u32).to_f32() + 16.0f32) / 271.0f32)
+    let ab2 = -std.f32.ln(((argb & 255u32).to_f32() + 16.0f32) / 271.0f32)
+    let flow = wet_clamp(flow_percent.to_f32() / 100.0f32, 1.0f32) * (argb >> 24).to_f32() / 255.0f32
+    let moist_add = 0.7f32 + wet_edge_percent.to_f32() / 100.0f32
+    let wu = w.width.to_u64()
+    for y in y0..y1 {
+        let rbase = y.to_u64() * wu
+        let yf = y.to_f64()
+        for x in x0..x1 {
+            let xf = x.to_f64()
+            let nearest = 1e30
+            for p in 1..count {
+                let j = p.to_u64() * 2u64
+                let ax = xy[j - 2u64].to_f64()
+                let ay = xy[j - 1u64].to_f64()
+                let dx = xy[j].to_f64() - ax
+                let dy = xy[j + 1u64].to_f64() - ay
+                let px = xf - ax
+                let py = yf - ay
+                let len = dx * dx + dy * dy
+                let t = if len != 0.0 {
+                    let raw = (px * dx + py * dy) / len
+                    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                } else {
+                    0.0
+                }
+                let d = std.f64.hypot(px - t * dx, py - t * dy)
+                if d < nearest { nearest = d }
+            }
+            let coverage = wet_clamp((rf + 0.5 - nearest).to_f32(), 1.0f32)
+            if coverage == 0.0f32 {
+                continue
+            }
+            let idx = rbase + x.to_u64()
+            let load = coverage * flow
+            w.moisture[idx] = wet_clamp(w.moisture[idx] + coverage * moist_add, 4.0f32)
+            w.pigment0[idx] += ab0 * load
+            w.pigment1[idx] += ab1 * load
+            w.pigment2[idx] += ab2 * load
+            wet_include(mut w, x, y)
+        }
+    }
+}
+
+priv fn wet_commit_row(mut w: WetLayer, y: i32, l: i32, r: i32) {
+    let wu = w.width.to_u64()
+    let rbase = y.to_u64() * wu
+    let lbase = (y % 2).to_u64() * wu
+    for x in l..r {
+        let xu = x.to_u64()
+        let i = rbase + xu
+        let line = lbase + xu
+        let m = w.scratch_m[line]
+        let p0 = w.scratch_p0[line]
+        let p1 = w.scratch_p1[line]
+        let p2 = w.scratch_p2[line]
+        w.moisture[i] = m
+        w.pigment0[i] = p0
+        w.pigment1[i] = p1
+        w.pigment2[i] = p2
+        if m > 0.0f32 || p0 + p1 + p2 > 0.0f32 {
+            wet_include(mut w, x, y)
+        }
+    }
+}
+
+pub fn WetLayer.step(mut w: WetLayer) {
+    if !w.active || w.left >= w.right {
+        return
+    }
+    let l = if w.left > 0 { w.left - 1 } else { 0 }
+    let t = if w.top > 0 { w.top - 1 } else { 0 }
+    let r = if w.right < w.width { w.right + 1 } else { w.width }
+    let b = if w.bottom < w.height { w.bottom + 1 } else { w.height }
+    let wu = w.width.to_u64()
+    let wm1 = w.width - 1
+    let hm1 = w.height - 1
+
+    for y in t..b {
+        let rbase = y.to_u64() * wu
+        let lbase = (y % 2).to_u64() * wu
+        let has_up = y > 0
+        let has_dn = y < hm1
+        for x in l..r {
+            let xu = x.to_u64()
+            let i = rbase + xu
+            let line = lbase + xu
+            let j0 = if x > 0 { i - 1u64 } else { i }
+            let j1 = if x < wm1 { i + 1u64 } else { i }
+            let j2 = if has_up { i - wu } else { i }
+            let j3 = if has_dn { i + wu } else { i }
+
+            let water = w.moisture[i]
+            let o0 = w.moisture[j0]
+            let o1 = w.moisture[j1]
+            let o2 = w.moisture[j2]
+            let o3 = w.moisture[j3]
+            let delta = (o0 - water) + (o1 - water) + (o2 - water) + (o3 - water)
+            let nm = water + 0.16f32 * delta - 0.012f32
+            w.scratch_m[line] = if nm > 0.0f32 { nm } else { 0.0f32 }
+
+            if water == 0.0f32 && o0 == 0.0f32 && o1 == 0.0f32 && o2 == 0.0f32 && o3 == 0.0f32 {
+                w.scratch_p0[line] = w.pigment0[i]
+                w.scratch_p1[line] = w.pigment1[i]
+                w.scratch_p2[line] = w.pigment2[i]
+                continue
+            }
+
+            let pi = w.paper[i]
+            let mobile = 0.25f32 + 0.75f32 * pi
+            let wp = water >= 0.95f32
+            let wgt = water > 0.95f32
+            let whi = water > 2.0f32
+
+            let pj0 = w.paper[j0]
+            let out0 = if wp { wet_clamp((water - o0) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            let in0 = if o0 >= 0.95f32 { wet_clamp((o0 - water) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            if wgt && o0 > 0.95f32 {
+                let d = pi - pj0
+                if d > 0.0f32 { out0 += 0.006f32 * d } else { in0 += 0.006f32 * (-d) }
+            }
+            let nm0 = 0.25f32 + 0.75f32 * pj0
+            if whi { out0 = wet_clamp(out0 * 2.5f32, 0.24f32) }
+            if o0 > 2.0f32 { in0 = wet_clamp(in0 * 2.5f32, 0.24f32) }
+
+            let pj1 = w.paper[j1]
+            let out1 = if wp { wet_clamp((water - o1) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            let in1 = if o1 >= 0.95f32 { wet_clamp((o1 - water) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            if wgt && o1 > 0.95f32 {
+                let d = pi - pj1
+                if d > 0.0f32 { out1 += 0.006f32 * d } else { in1 += 0.006f32 * (-d) }
+            }
+            let nm1 = 0.25f32 + 0.75f32 * pj1
+            if whi { out1 = wet_clamp(out1 * 2.5f32, 0.24f32) }
+            if o1 > 2.0f32 { in1 = wet_clamp(in1 * 2.5f32, 0.24f32) }
+
+            let pj2 = w.paper[j2]
+            let out2 = if wp { wet_clamp((water - o2) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            let in2 = if o2 >= 0.95f32 { wet_clamp((o2 - water) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            if wgt && o2 > 0.95f32 {
+                let d = pi - pj2
+                if d > 0.0f32 { out2 += 0.006f32 * d } else { in2 += 0.006f32 * (-d) }
+            }
+            let nm2 = 0.25f32 + 0.75f32 * pj2
+            if whi { out2 = wet_clamp(out2 * 2.5f32, 0.24f32) }
+            if o2 > 2.0f32 { in2 = wet_clamp(in2 * 2.5f32, 0.24f32) }
+
+            let pj3 = w.paper[j3]
+            let out3 = if wp { wet_clamp((water - o3) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            let in3 = if o3 >= 0.95f32 { wet_clamp((o3 - water) * 0.60f32, 0.20f32) } else { 0.0f32 }
+            if wgt && o3 > 0.95f32 {
+                let d = pi - pj3
+                if d > 0.0f32 { out3 += 0.006f32 * d } else { in3 += 0.006f32 * (-d) }
+            }
+            let nm3 = 0.25f32 + 0.75f32 * pj3
+            if whi { out3 = wet_clamp(out3 * 2.5f32, 0.24f32) }
+            if o3 > 2.0f32 { in3 = wet_clamp(in3 * 2.5f32, 0.24f32) }
+
+            let g0 = w.pigment0[i]
+            let chg0 = (w.pigment0[j0] * in0 * nm0 - g0 * out0 * mobile)
+                + (w.pigment0[j1] * in1 * nm1 - g0 * out1 * mobile)
+                + (w.pigment0[j2] * in2 * nm2 - g0 * out2 * mobile)
+                + (w.pigment0[j3] * in3 * nm3 - g0 * out3 * mobile)
+            let np0 = g0 + chg0
+            w.scratch_p0[line] = if np0 > 0.0f32 { np0 } else { 0.0f32 }
+
+            let g1 = w.pigment1[i]
+            let chg1 = (w.pigment1[j0] * in0 * nm0 - g1 * out0 * mobile)
+                + (w.pigment1[j1] * in1 * nm1 - g1 * out1 * mobile)
+                + (w.pigment1[j2] * in2 * nm2 - g1 * out2 * mobile)
+                + (w.pigment1[j3] * in3 * nm3 - g1 * out3 * mobile)
+            let np1 = g1 + chg1
+            w.scratch_p1[line] = if np1 > 0.0f32 { np1 } else { 0.0f32 }
+
+            let g2 = w.pigment2[i]
+            let chg2 = (w.pigment2[j0] * in0 * nm0 - g2 * out0 * mobile)
+                + (w.pigment2[j1] * in1 * nm1 - g2 * out1 * mobile)
+                + (w.pigment2[j2] * in2 * nm2 - g2 * out2 * mobile)
+                + (w.pigment2[j3] * in3 * nm3 - g2 * out3 * mobile)
+            let np2 = g2 + chg2
+            w.scratch_p2[line] = if np2 > 0.0f32 { np2 } else { 0.0f32 }
+        }
+        if y > t {
+            wet_commit_row(mut w, y - 1, l, r)
+        }
+    }
+    wet_commit_row(mut w, b - 1, l, r)
+}
+
+pub fn WetLayer.dry(mut w: WetLayer) {
+    if !w.is_valid() {
+        return
+    }
+    let wu = w.width.to_u64()
+    for y in w.top..w.bottom {
+        let rbase = y.to_u64() * wu
+        for x in w.left..w.right {
+            w.moisture[rbase + x.to_u64()] = 0.0f32
+        }
+    }
+}
+
+pub fn WetLayer.rewet(mut w: WetLayer, cx: i32, cy: i32, radius: i32, water: f32) {
+    if !w.active || radius <= 0 || !std.f32.is_finite(water) || water <= 0.0f32 {
+        return
+    }
+    let y0 = if cy - radius > 0 { cy - radius } else { 0 }
+    let y1 = if cy + radius + 1 < w.height { cy + radius + 1 } else { w.height }
+    let x0 = if cx - radius > 0 { cx - radius } else { 0 }
+    let x1 = if cx + radius + 1 < w.width { cx + radius + 1 } else { w.width }
+    let wu = w.width.to_u64()
+    for y in y0..y1 {
+        let rbase = y.to_u64() * wu
+        for x in x0..x1 {
+            let cover = wet_clamp((radius.to_f64() - std.f64.hypot((x - cx).to_f64(), (y - cy).to_f64())).to_f32(), 1.0f32)
+            if cover == 0.0f32 {
+                continue
+            }
+            let i = rbase + x.to_u64()
+            w.moisture[i] = wet_clamp(w.moisture[i] + water * cover, 4.0f32)
+            wet_include(mut w, x, y)
+        }
+    }
+}
+
+pub fn WetLayer.moisture_at(w: WetLayer, x: i32, y: i32) -> f32 {
+    if !w.is_valid() || x < 0 || y < 0 || x >= w.width || y >= w.height {
+        return 0.0f32
+    }
+    w.moisture[y.to_u64() * w.width.to_u64() + x.to_u64()]
+}
+
+pub fn WetLayer.composite(w: WetLayer, mut c: Canvas, sel: Option<view Selection>) {
+    if !w.active || !c.is_valid() || w.width != c.width || w.height != c.height {
+        return
+    }
+    let wu = w.width.to_u64()
+    for y in w.top..w.bottom {
+        let rbase = y.to_u64() * wu
+        for x in w.left..w.right {
+            let cov: u32 = match sel {
+                .Some(s) => s.coverage(x, y).to_u32(),
+                .None => 255u32,
+            }
+            if cov == 0u32 {
+                continue
+            }
+            let i = rbase + x.to_u64()
+            let p0 = w.pigment0[i]
+            let p1 = w.pigment1[i]
+            let p2 = w.pigment2[i]
+            let m01 = if p0 > p1 { p0 } else { p1 }
+            let density = if m01 > p2 { m01 } else { p2 }
+            if density <= 0.0f32 {
+                continue
+            }
+            let a = 1.0f32 - std.f32.exp(-density)
+            let bp = w.base[i]
+            let da = (bp >> 24).to_f32() / 255.0f32
+            let oa = a + da * (1.0f32 - a)
+            let px: u32 = (oa * 255.0f32 + 0.5f32).to_u32() << 24
+
+            let t0 = std.f32.exp(-p0)
+            let s0 = (t0 - (1.0f32 - a)) / a
+            let d0 = ((bp >> 16) & 255u32).to_f32() / 255.0f32
+            let v0 = wet_clamp((s0 * a + d0 * da * (1.0f32 - a)) / oa, 1.0f32)
+            px = px | ((v0 * 255.0f32 + 0.5f32).to_u32() << 16)
+
+            let t1 = std.f32.exp(-p1)
+            let s1 = (t1 - (1.0f32 - a)) / a
+            let d1 = ((bp >> 8) & 255u32).to_f32() / 255.0f32
+            let v1 = wet_clamp((s1 * a + d1 * da * (1.0f32 - a)) / oa, 1.0f32)
+            px = px | ((v1 * 255.0f32 + 0.5f32).to_u32() << 8)
+
+            let t2 = std.f32.exp(-p2)
+            let s2 = (t2 - (1.0f32 - a)) / a
+            let d2 = (bp & 255u32).to_f32() / 255.0f32
+            let v2 = wet_clamp((s2 * a + d2 * da * (1.0f32 - a)) / oa, 1.0f32)
+            px = px | (v2 * 255.0f32 + 0.5f32).to_u32()
+
+            if cov < 255u32 {
+                let dst = c.pixels[i]
+                let inv = 255u32 - cov
+                let ba = (((px >> 24) & 255u32) * cov + ((dst >> 24) & 255u32) * inv + 127u32) / 255u32
+                let br = (((px >> 16) & 255u32) * cov + ((dst >> 16) & 255u32) * inv + 127u32) / 255u32
+                let bg = (((px >> 8) & 255u32) * cov + ((dst >> 8) & 255u32) * inv + 127u32) / 255u32
+                let bb = ((px & 255u32) * cov + (dst & 255u32) * inv + 127u32) / 255u32
+                px = (ba << 24) | (br << 16) | (bg << 8) | bb
+            }
+            c.pixels[i] = px
+        }
+    }
+}

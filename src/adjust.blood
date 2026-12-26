@@ -1,0 +1,775 @@
+namespace openshopblood
+
+pub const ADJUSTMENT_COUNT: i32 = 13
+
+@derive(Copy, Eq, Show)
+pub enum AdjustmentId {
+    Curves,
+    Exposure,
+    Vibrance,
+    BlackWhite,
+    ChannelMixer,
+    ColourBalance,
+    SelectiveColour,
+    GradientMap,
+    PhotoFilter,
+    AutoContrast,
+    AutoLevels,
+    ShadowsHighlights,
+    Invert,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdjustmentRange {
+    Reds,
+    Yellows,
+    Greens,
+    Cyans,
+    Blues,
+    Magentas,
+    Whites,
+    Neutrals,
+    Blacks,
+}
+
+@derive(Copy)
+pub struct AdjustmentPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct AdjustmentCurve {
+    pub points: Vec<AdjustmentPoint>,
+}
+
+pub fn AdjustmentCurve.identity() -> AdjustmentCurve {
+    AdjustmentCurve { points: [] }
+}
+
+pub struct AdjustmentParams {
+    pub mask: Option<Vec<u8>>,
+    pub curves: Vec<AdjustmentCurve>,
+    pub exposure: f64,
+    pub vibrance: f64,
+    pub weights: [f64; 3],
+    pub mixer: [[f64; 3]; 3],
+    pub monochrome: bool,
+    pub balance: [[f64; 3]; 3],
+    pub preserve_luminosity: bool,
+    pub range: AdjustmentRange,
+    pub cmyk: [f64; 4],
+    pub relative: bool,
+    pub colours: [u32; 2],
+    pub density: f64,
+    pub clip_percent: f64,
+    pub shadows: f64,
+    pub highlights: f64,
+    pub channels: u32,
+}
+
+pub fn adjustment_valid(id: i32) -> bool {
+    id >= 0 && id < ADJUSTMENT_COUNT
+}
+
+pub fn adjustment_from_i32(id: i32) -> Option<AdjustmentId> {
+    match id {
+        0 => .Some(.Curves),
+        1 => .Some(.Exposure),
+        2 => .Some(.Vibrance),
+        3 => .Some(.BlackWhite),
+        4 => .Some(.ChannelMixer),
+        5 => .Some(.ColourBalance),
+        6 => .Some(.SelectiveColour),
+        7 => .Some(.GradientMap),
+        8 => .Some(.PhotoFilter),
+        9 => .Some(.AutoContrast),
+        10 => .Some(.AutoLevels),
+        11 => .Some(.ShadowsHighlights),
+        12 => .Some(.Invert),
+        _ => .None,
+    }
+}
+
+pub fn adjustment_name(id: AdjustmentId) -> str {
+    match id {
+        .Curves => "Curves",
+        .Exposure => "Exposure",
+        .Vibrance => "Vibrance",
+        .BlackWhite => "Black & White",
+        .ChannelMixer => "Channel Mixer",
+        .ColourBalance => "Colour Balance",
+        .SelectiveColour => "Selective Colour",
+        .GradientMap => "Gradient Map",
+        .PhotoFilter => "Photo Filter",
+        .AutoContrast => "Auto Contrast",
+        .AutoLevels => "Auto Levels",
+        .ShadowsHighlights => "Shadows/Highlights",
+        .Invert => "Invert",
+    }
+}
+
+pub fn adjustment_default_params(_id: AdjustmentId) -> AdjustmentParams {
+    let curves: Vec<AdjustmentCurve> = [
+        AdjustmentCurve.identity(),
+        AdjustmentCurve.identity(),
+        AdjustmentCurve.identity(),
+        AdjustmentCurve.identity(),
+    ]
+    AdjustmentParams {
+        mask: .None,
+        curves,
+        exposure: 0.0,
+        vibrance: 0.0,
+        weights: [1.0, 1.0, 1.0],
+        mixer: [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        monochrome: false,
+        balance: [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+        preserve_luminosity: true,
+        range: .Reds,
+        cmyk: [0.0, 0.0, 0.0, 0.0],
+        relative: true,
+        colours: [0xFF000000u32, 0xFFFFFFFFu32],
+        density: 0.0,
+        clip_percent: 0.0,
+        shadows: 0.0,
+        highlights: 0.0,
+        channels: 7u32,
+    }
+}
+
+priv fn adj_clamp_u8(v: i32) -> u8 {
+    if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+priv fn adj_clamp_d(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn adj_fmod(a: f64, b: f64) -> f64 {
+    let q = std.f64.trunc(a / b)
+    a - q * b
+}
+
+priv fn apply_lut(mut c: Canvas, lut: [u8]) {
+    for p in mut c.pixels {
+        let r = lut[((p >> 16) & 0xFFu32).to_u64()].to_u32()
+        let g = lut[((p >> 8) & 0xFFu32).to_u64()].to_u32()
+        let b = lut[(p & 0xFFu32).to_u64()].to_u32()
+        p = (p & 0xFF000000u32) | (r << 16) | (g << 8) | b
+    }
+}
+
+pub fn Canvas.adjust_brightness_contrast(mut c: Canvas, brightness_in: i32, contrast_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let brightness = if brightness_in < -100 { -100 } else if brightness_in > 100 { 100 } else { brightness_in }
+    let contrast = if contrast_in < -100 { -100 } else if contrast_in > 100 { 100 } else { contrast_in }
+    let slope = std.f64.tan((contrast.to_f64() + 99.9) / 200.0 * 3.14159265358979 / 2.0)
+    let lut = Vec.filled(256u64, 0u8)
+    for i in 0u64..256u64 {
+        let v = i.to_f64() + brightness.to_f64() * 1.275
+        let v2 = (v - 127.5) * slope + 127.5
+        lut[i] = adj_clamp_u8((adj_clamp_d(v2, -1.0, 256.0) + 0.5).to_i32())
+    }
+    apply_lut(mut c, lut)
+}
+
+priv fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let rd = r.to_f64() / 255.0
+    let gd = g.to_f64() / 255.0
+    let bd = b.to_f64() / 255.0
+    let max_c = if rd > gd { if rd > bd { rd } else { bd } } else { if gd > bd { gd } else { bd } }
+    let min_c = if rd < gd { if rd < bd { rd } else { bd } } else { if gd < bd { gd } else { bd } }
+    let delta = max_c - min_c
+    let l = (max_c + min_c) / 2.0
+    if delta <= 0.0 {
+        return (0.0, 0.0, l)
+    }
+    let s = if l > 0.5 { delta / (2.0 - max_c - min_c) } else { delta / (max_c + min_c) }
+    let h = if max_c == rd {
+        adj_fmod((gd - bd) / delta + 6.0, 6.0)
+    } else if max_c == gd {
+        (bd - rd) / delta + 2.0
+    } else {
+        (rd - gd) / delta + 4.0
+    }
+    (h * 60.0, s, l)
+}
+
+priv fn hue_to_ch(p: f64, q: f64, t_in: f64) -> f64 {
+    let t = t_in
+    if t < 0.0 { t += 1.0 }
+    if t > 1.0 { t -= 1.0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    if s <= 0.0 {
+        let v = adj_clamp_u8((l * 255.0 + 0.5).to_i32())
+        return (v, v, v)
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    let hn = h / 360.0
+    (
+        adj_clamp_u8((hue_to_ch(p, q, hn + 1.0 / 3.0) * 255.0 + 0.5).to_i32()),
+        adj_clamp_u8((hue_to_ch(p, q, hn) * 255.0 + 0.5).to_i32()),
+        adj_clamp_u8((hue_to_ch(p, q, hn - 1.0 / 3.0) * 255.0 + 0.5).to_i32()),
+    )
+}
+
+pub fn Canvas.adjust_hue_saturation(mut c: Canvas, hue_in: i32, sat_in: i32, light_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let hue_degrees = if hue_in < -180 { -180 } else if hue_in > 180 { 180 } else { hue_in }
+    let saturation = if sat_in < -100 { -100 } else if sat_in > 100 { 100 } else { sat_in }
+    let lightness = if light_in < -100 { -100 } else if light_in > 100 { 100 } else { light_in }
+    for p in mut c.pixels {
+        let hsl = rgb_to_hsl(
+            ((p >> 16) & 0xFFu32).to_u8(),
+            ((p >> 8) & 0xFFu32).to_u8(),
+            (p & 0xFFu32).to_u8(),
+        )
+        let h = adj_fmod(hsl.0 + hue_degrees.to_f64() + 360.0, 360.0)
+        let s = if saturation >= 0 {
+            adj_clamp_d(hsl.1 * (1.0 + saturation.to_f64() / 100.0), 0.0, 1.0)
+        } else {
+            hsl.1 * (1.0 + saturation.to_f64() / 100.0)
+        }
+        let l = if lightness >= 0 {
+            hsl.2 + (1.0 - hsl.2) * (lightness.to_f64() / 100.0)
+        } else {
+            hsl.2 * (1.0 + lightness.to_f64() / 100.0)
+        }
+        let rgb = hsl_to_rgb(h, s, l)
+        p = (p & 0xFF000000u32) | (rgb.0.to_u32() << 16) | (rgb.1.to_u32() << 8) | rgb.2.to_u32()
+    }
+}
+
+pub fn Canvas.adjust_levels(
+    mut c: Canvas,
+    in_black_in: i32,
+    in_white_in: i32,
+    gamma_in: f64,
+    out_black_in: i32,
+    out_white_in: i32,
+) {
+    if !c.is_valid() {
+        return
+    }
+    let in_black = if in_black_in < 0 { 0 } else { in_black_in }
+    let in_white = if in_white_in > 255 { 255 } else { in_white_in }
+    if in_white <= in_black {
+        in_white = in_black + 1
+    }
+    let out_black = if out_black_in < 0 { 0 } else { out_black_in }
+    let out_white = if out_white_in > 255 { 255 } else { out_white_in }
+    let gamma = adj_clamp_d(gamma_in, 0.01, 9.99)
+    let lut = Vec.filled(256u64, 0u8)
+    for i in 0i32..256i32 {
+        let v = adj_clamp_d((i - in_black).to_f64() / (in_white - in_black).to_f64(), 0.0, 1.0)
+        let vp = std.f64.pow(v, 1.0 / gamma)
+        lut[i.to_u64()] = adj_clamp_u8((out_black.to_f64() + vp * (out_white - out_black).to_f64() + 0.5).to_i32())
+    }
+    apply_lut(mut c, lut)
+}
+
+pub fn Canvas.desaturate(mut c: Canvas) {
+    c.filter_grayscale()
+}
+
+pub fn Canvas.posterize(mut c: Canvas, levels_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let levels = if levels_in < 2 { 2 } else if levels_in > 255 { 255 } else { levels_in }
+    let lut = Vec.filled(256u64, 0u8)
+    for i in 0i32..256i32 {
+        let bucket = i * levels / 256
+        lut[i.to_u64()] = adj_clamp_u8(bucket * 255 / (levels - 1))
+    }
+    apply_lut(mut c, lut)
+}
+
+pub fn Canvas.threshold(mut c: Canvas, level_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let level = if level_in < 1 { 1 } else if level_in > 255 { 255 } else { level_in }
+    for p in mut c.pixels {
+        let r = ((p >> 16) & 0xFFu32).to_i32()
+        let g = ((p >> 8) & 0xFFu32).to_i32()
+        let b = (p & 0xFFu32).to_i32()
+        let luma = (r * 77 + g * 151 + b * 28) >> 8
+        let val = if luma >= level { 0x00FFFFFFu32 } else { 0x00000000u32 }
+        p = (p & 0xFF000000u32) | val
+    }
+}
+
+priv fn adj_box_pass(src: [u32], mut dst: [u32], width: i32, height: i32, radius: i32) {
+    let window = radius * 2 + 1
+    let wu = width.to_u64()
+    for y in 0..height {
+        let rbase = y.to_u64() * wu
+        let sa = 0
+        let sr = 0
+        let sg = 0
+        let sb = 0
+        for x in -radius..=radius {
+            let cx = if x < 0 { 0 } else if x >= width { width - 1 } else { x }
+            let p = src[rbase + cx.to_u64()]
+            sa += ((p >> 24) & 0xFFu32).to_i32()
+            sr += ((p >> 16) & 0xFFu32).to_i32()
+            sg += ((p >> 8) & 0xFFu32).to_i32()
+            sb += (p & 0xFFu32).to_i32()
+        }
+        for x in 0..width {
+            dst[rbase + x.to_u64()] = ((sa / window).to_u32() << 24)
+                | ((sr / window).to_u32() << 16)
+                | ((sg / window).to_u32() << 8)
+                | (sb / window).to_u32()
+            let add = if x + radius + 1 >= width { width - 1 } else { x + radius + 1 }
+            let sub = if x - radius < 0 { 0 } else { x - radius }
+            let pa = src[rbase + add.to_u64()]
+            let ps = src[rbase + sub.to_u64()]
+            sa += ((pa >> 24) & 0xFFu32).to_i32() - ((ps >> 24) & 0xFFu32).to_i32()
+            sr += ((pa >> 16) & 0xFFu32).to_i32() - ((ps >> 16) & 0xFFu32).to_i32()
+            sg += ((pa >> 8) & 0xFFu32).to_i32() - ((ps >> 8) & 0xFFu32).to_i32()
+            sb += (pa & 0xFFu32).to_i32() - (ps & 0xFFu32).to_i32()
+        }
+    }
+}
+
+priv fn adj_transpose(src: [u32], mut dst: [u32], width: i32, height: i32) {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    for y in 0..hu {
+        let rbase = y * wu
+        for x in 0..wu {
+            dst[x * hu + y] = src[rbase + x]
+        }
+    }
+}
+
+pub fn Canvas.gaussian_blur(mut c: Canvas, radius_in: i32) {
+    if !c.is_valid() || radius_in <= 0 {
+        return
+    }
+    let radius = if radius_in > 64 { 64 } else { radius_in }
+    let count = c.pixel_count()
+    let a = Vec.filled(count, 0u32)
+    let b = Vec.filled(count, 0u32)
+    adj_box_pass(c.pixels, mut a, c.width, c.height, radius)
+    adj_box_pass(a, mut b, c.width, c.height, radius)
+    adj_box_pass(b, mut a, c.width, c.height, radius)
+    adj_transpose(a, mut b, c.width, c.height)
+    adj_box_pass(b, mut a, c.height, c.width, radius)
+    adj_box_pass(a, mut b, c.height, c.width, radius)
+    adj_box_pass(b, mut a, c.height, c.width, radius)
+    adj_transpose(a, mut c.pixels, c.height, c.width)
+}
+
+pub fn Canvas.sharpen(mut c: Canvas, amount_in: i32) {
+    if !c.is_valid() || amount_in <= 0 {
+        return
+    }
+    let amount = if amount_in > 500 { 500 } else { amount_in }
+    let blurred = Canvas { width: c.width, height: c.height, pixels: c.pixels.clone() }
+    blurred.gaussian_blur(1)
+    let count = c.pixel_count()
+    for i in 0..count {
+        let p = c.pixels[i]
+        let q = blurred.pixels[i]
+        let r = ((p >> 16) & 0xFFu32).to_i32()
+        let g = ((p >> 8) & 0xFFu32).to_i32()
+        let b = (p & 0xFFu32).to_i32()
+        r += (r - ((q >> 16) & 0xFFu32).to_i32()) * amount / 100
+        g += (g - ((q >> 8) & 0xFFu32).to_i32()) * amount / 100
+        b += (b - (q & 0xFFu32).to_i32()) * amount / 100
+        c.pixels[i] = (p & 0xFF000000u32)
+            | (adj_clamp_u8(r).to_u32() << 16)
+            | (adj_clamp_u8(g).to_u32() << 8)
+            | adj_clamp_u8(b).to_u32()
+    }
+}
+
+priv fn curve_lut(curve: AdjustmentCurve, mut lut: [u8]) -> bool {
+    let n = curve.points.len()
+    if n == 0u64 {
+        for i in 0u64..256u64 {
+            lut[i] = i.to_u8()
+        }
+        return true
+    }
+    if n < 2u64 || n > 16u64 {
+        return false
+    }
+    let d: Vec<f64> = Vec.filled(n - 1u64, 0.0)
+    let m: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let x = curve.points[i].x
+        let y = curve.points[i].y
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x < 0.0 || x > 255.0 || y < 0.0 || y > 255.0 {
+            return false
+        }
+        if i > 0u64 {
+            if x - curve.points[i - 1u64].x < 1.0 {
+                return false
+            }
+            d[i - 1u64] = (y - curve.points[i - 1u64].y) / (x - curve.points[i - 1u64].x)
+        }
+    }
+    m[0u64] = d[0u64]
+    m[n - 1u64] = d[n - 2u64]
+    for i in 1u64..(n - 1u64) {
+        let a = curve.points[i].x - curve.points[i - 1u64].x
+        let b = curve.points[i + 1u64].x - curve.points[i].x
+        if d[i - 1u64] * d[i] <= 0.0 {
+            m[i] = 0.0
+        } else {
+            m[i] = 3.0 * (a + b) / ((2.0 * b + a) / d[i - 1u64] + (b + 2.0 * a) / d[i])
+        }
+    }
+    let j: u64 = 0u64
+    for v in 0u64..256u64 {
+        let vf = v.to_f64()
+        let y = if vf <= curve.points[0u64].x {
+            curve.points[0u64].y
+        } else if vf >= curve.points[n - 1u64].x {
+            curve.points[n - 1u64].y
+        } else {
+            while j < n - 2u64 && vf > curve.points[j + 1u64].x {
+                j += 1u64
+            }
+            let h = curve.points[j + 1u64].x - curve.points[j].x
+            let t = (vf - curve.points[j].x) / h
+            let t2 = t * t
+            let t3 = t2 * t
+            (2.0 * t3 - 3.0 * t2 + 1.0) * curve.points[j].y
+                + (t3 - 2.0 * t2 + t) * h * m[j]
+                + (-2.0 * t3 + 3.0 * t2) * curve.points[j + 1u64].y
+                + (t3 - t2) * h * m[j + 1u64]
+        }
+        lut[v] = (adj_clamp_d(y, 0.0, 255.0) + 0.5).to_u8()
+    }
+    true
+}
+
+priv fn adj_luma(r: f64, g: f64, b: f64) -> f64 {
+    (299.0 * r + 587.0 * g + 114.0 * b) / 1000.0
+}
+
+priv fn preserve_luma(r_in: f64, g_in: f64, b_in: f64, lum: f64) -> (f64, f64, f64) {
+    let delta = lum - adj_luma(r_in, g_in, b_in)
+    let r = r_in + delta
+    let g = g_in + delta
+    let b = b_in + delta
+    let scale = 1.0
+    let dr = r - lum
+    if dr > 0.0 {
+        let s = (255.0 - lum) / dr
+        if s < scale { scale = s }
+    } else if dr < 0.0 {
+        let s = -lum / dr
+        if s < scale { scale = s }
+    }
+    let dg = g - lum
+    if dg > 0.0 {
+        let s = (255.0 - lum) / dg
+        if s < scale { scale = s }
+    } else if dg < 0.0 {
+        let s = -lum / dg
+        if s < scale { scale = s }
+    }
+    let db = b - lum
+    if db > 0.0 {
+        let s = (255.0 - lum) / db
+        if s < scale { scale = s }
+    } else if db < 0.0 {
+        let s = -lum / db
+        if s < scale { scale = s }
+    }
+    (lum + scale * (r - lum), lum + scale * (g - lum), lum + scale * (b - lum))
+}
+
+priv fn adj_params_valid(p: AdjustmentParams) -> bool {
+    if !std.f64.is_finite(p.exposure)
+        || !std.f64.is_finite(p.vibrance)
+        || !std.f64.is_finite(p.density)
+        || !std.f64.is_finite(p.clip_percent)
+        || !std.f64.is_finite(p.shadows)
+        || !std.f64.is_finite(p.highlights)
+    {
+        return false
+    }
+    for k in 0..3 {
+        if !std.f64.is_finite(p.weights[k]) {
+            return false
+        }
+        for j in 0..3 {
+            if !std.f64.is_finite(p.mixer[k][j]) || !std.f64.is_finite(p.balance[k][j]) {
+                return false
+            }
+        }
+    }
+    for k in 0..4 {
+        if !std.f64.is_finite(p.cmyk[k]) {
+            return false
+        }
+    }
+    p.channels <= 7u32 && p.curves.len() >= 4u64
+}
+
+priv fn max2(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn min2(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn selective_weight(r0: f64, g0: f64, b0: f64, range: AdjustmentRange) -> f64 {
+    let r = r0 / 255.0
+    let g = g0 / 255.0
+    let b = b0 / 255.0
+    let hi = max2(r, max2(g, b))
+    let lo = min2(r, min2(g, b))
+    match range {
+        .Reds => max2(0.0, r - max2(g, b)),
+        .Yellows => max2(0.0, min2(r, g) - b),
+        .Greens => max2(0.0, g - max2(r, b)),
+        .Cyans => max2(0.0, min2(g, b) - r),
+        .Blues => max2(0.0, b - max2(r, g)),
+        .Magentas => max2(0.0, min2(r, b) - g),
+        .Whites => max2(0.0, 2.0 * lo - 1.0),
+        .Blacks => max2(0.0, 1.0 - 2.0 * hi),
+        .Neutrals => (1.0 - (hi - lo)) * (1.0 - std.f64.abs(hi + lo - 1.0)),
+    }
+}
+
+pub fn Canvas.apply_adjustment(mut c: Canvas, id: AdjustmentId, p: AdjustmentParams) -> bool {
+    if c.width < 0 || c.height < 0 || !adj_params_valid(p) {
+        return false
+    }
+    let lut0 = Vec.filled(256u64, 0u8)
+    let lut1 = Vec.filled(256u64, 0u8)
+    let lut2 = Vec.filled(256u64, 0u8)
+    let lut3 = Vec.filled(256u64, 0u8)
+    if id == .Curves {
+        if !curve_lut(p.curves[0u64], mut lut0)
+            || !curve_lut(p.curves[1u64], mut lut1)
+            || !curve_lut(p.curves[2u64], mut lut2)
+            || !curve_lut(p.curves[3u64], mut lut3)
+        {
+            return false
+        }
+    }
+    if c.width == 0 || c.height == 0 {
+        return true
+    }
+    if !c.is_valid() {
+        return false
+    }
+    let count = c.pixel_count()
+    if p.mask is .Some(m) {
+        if m.len() < count {
+            return false
+        }
+    }
+    let low = [0i32, 0i32, 0i32]
+    let high = [255i32, 255i32, 255i32]
+    if id == .AutoContrast || id == .AutoLevels {
+        let hist = Vec.filled(768u64, 0u64)
+        for i in 0..count {
+            let v = c.pixels[i]
+            if id == .AutoContrast {
+                let l = os_luminance_rgb(((v >> 16) & 255u32).to_u8(), ((v >> 8) & 255u32).to_u8(), (v & 255u32).to_u8())
+                hist[l.to_u64()] += 1u64
+            } else {
+                hist[((v >> 16) & 255u32).to_u64()] += 1u64
+                hist[256u64 + ((v >> 8) & 255u32).to_u64()] += 1u64
+                hist[512u64 + (v & 255u32).to_u64()] += 1u64
+            }
+        }
+        let clip = (count.to_f64() * (adj_clamp_d(p.clip_percent, 0.0, 49.0) / 100.0)).to_u64()
+        let chans: u64 = if id == .AutoContrast { 1u64 } else { 3u64 }
+        for k in 0u64..chans {
+            let hbase = k * 256u64
+            let sum: u64 = 0u64
+            while low[k] < 255 && sum + hist[hbase + low[k].to_u64()] <= clip {
+                sum += hist[hbase + low[k].to_u64()]
+                low[k] += 1
+            }
+            let sum2: u64 = 0u64
+            while high[k] > 0 && sum2 + hist[hbase + high[k].to_u64()] <= clip {
+                sum2 += hist[hbase + high[k].to_u64()]
+                high[k] -= 1
+            }
+        }
+        if id == .AutoContrast {
+            low[1] = low[0]
+            low[2] = low[0]
+            high[1] = high[0]
+            high[2] = high[0]
+        }
+    }
+    let exp_mult = std.f64.exp2(adj_clamp_d(p.exposure, -20.0, 20.0))
+    for i in 0..count {
+        let cov: i32 = match p.mask {
+            .Some(m) => m[i].to_i32(),
+            .None => 255,
+        }
+        if cov == 0 {
+            continue
+        }
+        let pixel = c.pixels[i]
+        let ir = ((pixel >> 16) & 255u32).to_f64()
+        let ig = ((pixel >> 8) & 255u32).to_f64()
+        let ib = (pixel & 255u32).to_f64()
+        let or_ = ir
+        let og = ig
+        let ob = ib
+        let lum = adj_luma(ir, ig, ib)
+        match id {
+            .Curves => {
+                or_ = lut1[lut0[ir.to_u64()].to_u64()].to_f64()
+                og = lut2[lut0[ig.to_u64()].to_u64()].to_f64()
+                ob = lut3[lut0[ib.to_u64()].to_u64()].to_f64()
+            },
+            .Exposure => {
+                or_ = ir * exp_mult
+                og = ig * exp_mult
+                ob = ib * exp_mult
+            },
+            .Vibrance => {
+                let hsl = rgb_to_hsl(ir.to_u8(), ig.to_u8(), ib.to_u8())
+                let s = adj_clamp_d(hsl.1 + adj_clamp_d(p.vibrance, -100.0, 100.0) / 100.0 * hsl.1 * (1.0 - hsl.1), 0.0, 1.0)
+                let rgb = hsl_to_rgb(hsl.0, s, hsl.2)
+                or_ = rgb.0.to_f64()
+                og = rgb.1.to_f64()
+                ob = rgb.2.to_f64()
+            },
+            .BlackWhite => {
+                let gray = (299.0 * ir * adj_clamp_d(p.weights[0], -10.0, 10.0)
+                    + 587.0 * ig * adj_clamp_d(p.weights[1], -10.0, 10.0)
+                    + 114.0 * ib * adj_clamp_d(p.weights[2], -10.0, 10.0)) / 1000.0
+                or_ = gray
+                og = gray
+                ob = gray
+            },
+            .ChannelMixer => {
+                let r0 = if p.monochrome { 0 } else { 0 }
+                let r1 = if p.monochrome { 0 } else { 1 }
+                let r2 = if p.monochrome { 0 } else { 2 }
+                or_ = ir * adj_clamp_d(p.mixer[r0][0], -10.0, 10.0)
+                    + ig * adj_clamp_d(p.mixer[r0][1], -10.0, 10.0)
+                    + ib * adj_clamp_d(p.mixer[r0][2], -10.0, 10.0)
+                og = ir * adj_clamp_d(p.mixer[r1][0], -10.0, 10.0)
+                    + ig * adj_clamp_d(p.mixer[r1][1], -10.0, 10.0)
+                    + ib * adj_clamp_d(p.mixer[r1][2], -10.0, 10.0)
+                ob = ir * adj_clamp_d(p.mixer[r2][0], -10.0, 10.0)
+                    + ig * adj_clamp_d(p.mixer[r2][1], -10.0, 10.0)
+                    + ib * adj_clamp_d(p.mixer[r2][2], -10.0, 10.0)
+            },
+            .ColourBalance => {
+                let t = lum / 255.0
+                let w0 = (1.0 - t) * (1.0 - t)
+                let w1 = 2.0 * t * (1.0 - t)
+                let w2 = t * t
+                or_ += 2.55 * (w0 * adj_clamp_d(p.balance[0][0], -100.0, 100.0)
+                    + w1 * adj_clamp_d(p.balance[1][0], -100.0, 100.0)
+                    + w2 * adj_clamp_d(p.balance[2][0], -100.0, 100.0))
+                og += 2.55 * (w0 * adj_clamp_d(p.balance[0][1], -100.0, 100.0)
+                    + w1 * adj_clamp_d(p.balance[1][1], -100.0, 100.0)
+                    + w2 * adj_clamp_d(p.balance[2][1], -100.0, 100.0))
+                ob += 2.55 * (w0 * adj_clamp_d(p.balance[0][2], -100.0, 100.0)
+                    + w1 * adj_clamp_d(p.balance[1][2], -100.0, 100.0)
+                    + w2 * adj_clamp_d(p.balance[2][2], -100.0, 100.0))
+                if p.preserve_luminosity {
+                    let pl = preserve_luma(or_, og, ob, lum)
+                    or_ = pl.0
+                    og = pl.1
+                    ob = pl.2
+                }
+            },
+            .SelectiveColour => {
+                let w = selective_weight(ir, ig, ib, p.range)
+                let k_chg = adj_clamp_d(p.cmyk[3], -100.0, 100.0) / 100.0
+                let ch0 = adj_clamp_d(p.cmyk[0], -100.0, 100.0) / 100.0 + k_chg
+                let ch1 = adj_clamp_d(p.cmyk[1], -100.0, 100.0) / 100.0 + k_chg
+                let ch2 = adj_clamp_d(p.cmyk[2], -100.0, 100.0) / 100.0 + k_chg
+                or_ -= 255.0 * w * ch0 * (if p.relative { 1.0 - ir / 255.0 } else { 1.0 })
+                og -= 255.0 * w * ch1 * (if p.relative { 1.0 - ig / 255.0 } else { 1.0 })
+                ob -= 255.0 * w * ch2 * (if p.relative { 1.0 - ib / 255.0 } else { 1.0 })
+            },
+            .GradientMap => {
+                let t = lum / 255.0
+                let ar = ((p.colours[0] >> 16) & 255u32).to_f64()
+                let ag = ((p.colours[0] >> 8) & 255u32).to_f64()
+                let ab = (p.colours[0] & 255u32).to_f64()
+                let br = ((p.colours[1] >> 16) & 255u32).to_f64()
+                let bg = ((p.colours[1] >> 8) & 255u32).to_f64()
+                let bb = (p.colours[1] & 255u32).to_f64()
+                or_ = ar + (br - ar) * t
+                og = ag + (bg - ag) * t
+                ob = ab + (bb - ab) * t
+            },
+            .PhotoFilter => {
+                let dens = adj_clamp_d(p.density, 0.0, 100.0) / 100.0
+                let fr = ((p.colours[0] >> 16) & 255u32).to_f64() / 255.0
+                let fg = ((p.colours[0] >> 8) & 255u32).to_f64() / 255.0
+                let fb = (p.colours[0] & 255u32).to_f64() / 255.0
+                or_ = ir * (1.0 - dens * (1.0 - fr))
+                og = ig * (1.0 - dens * (1.0 - fg))
+                ob = ib * (1.0 - dens * (1.0 - fb))
+                if p.preserve_luminosity {
+                    let pl = preserve_luma(or_, og, ob, lum)
+                    or_ = pl.0
+                    og = pl.1
+                    ob = pl.2
+                }
+            },
+            .AutoContrast | .AutoLevels => {
+                if high[0] > low[0] {
+                    or_ = (ir - low[0].to_f64()) * 255.0 / (high[0] - low[0]).to_f64()
+                }
+                if high[1] > low[1] {
+                    og = (ig - low[1].to_f64()) * 255.0 / (high[1] - low[1]).to_f64()
+                }
+                if high[2] > low[2] {
+                    ob = (ib - low[2].to_f64()) * 255.0 / (high[2] - low[2]).to_f64()
+                }
+            },
+            .ShadowsHighlights => {
+                let s = max2(0.0, 1.0 - lum / 127.5)
+                let h = max2(0.0, (lum - 127.5) / 127.5)
+                let sh_amt = adj_clamp_d(p.shadows, 0.0, 100.0) / 100.0
+                let hi_amt = adj_clamp_d(p.highlights, 0.0, 100.0) / 100.0
+                or_ += (255.0 - ir) * s * s * sh_amt - ir * h * h * hi_amt
+                og += (255.0 - ig) * s * s * sh_amt - ig * h * h * hi_amt
+                ob += (255.0 - ib) * s * s * sh_amt - ib * h * h * hi_amt
+            },
+            .Invert => {
+                if (p.channels & 1u32) != 0u32 { or_ = 255.0 - ir }
+                if (p.channels & 2u32) != 0u32 { og = 255.0 - ig }
+                if (p.channels & 4u32) != 0u32 { ob = 255.0 - ib }
+            },
+        }
+        let vr = (adj_clamp_d(or_, 0.0, 255.0) + 0.5).to_i32()
+        let vg = (adj_clamp_d(og, 0.0, 255.0) + 0.5).to_i32()
+        let vb = (adj_clamp_d(ob, 0.0, 255.0) + 0.5).to_i32()
+        let rr = ((vr * cov + ir.to_i32() * (255 - cov) + 127) / 255).to_u32()
+        let rg = ((vg * cov + ig.to_i32() * (255 - cov) + 127) / 255).to_u32()
+        let rb = ((vb * cov + ib.to_i32() * (255 - cov) + 127) / 255).to_u32()
+        c.pixels[i] = (pixel & 0xFF000000u32) | (rr << 16) | (rg << 8) | rb
+    }
+    true
+}

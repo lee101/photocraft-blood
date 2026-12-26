@@ -1,0 +1,173 @@
+namespace openshopblood
+
+@derive(Copy, Eq, Show)
+pub enum PaintShortcutAction {
+    None,
+    ToolBrush,
+    ToolEraser,
+    ToolLine,
+    ToolRect,
+    ToolFilledRect,
+    ToolEllipse,
+    ToolFilledEllipse,
+    ColorBrush,
+    ColorRed,
+    ColorGreen,
+    ColorBlue,
+    ColorYellow,
+    ColorPurple,
+}
+
+pub fn paint_shortcut_action(key: i32) -> PaintShortcutAction {
+    match key {
+        98 => .ToolBrush,
+        101 => .ToolEraser,
+        108 => .ToolLine,
+        109 | 114 | 117 => .ToolRect,
+        116 => .ToolFilledRect,
+        111 => .ToolEllipse,
+        112 => .ToolFilledEllipse,
+        49 => .ColorBrush,
+        50 => .ColorRed,
+        51 => .ColorGreen,
+        52 => .ColorBlue,
+        53 => .ColorYellow,
+        54 => .ColorPurple,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BrushShortcutAction {
+    None,
+    RadiusDown,
+    RadiusUp,
+    ShapePrev,
+    ShapeNext,
+    OpacityDown,
+    OpacityUp,
+}
+
+pub fn brush_shortcut_action(key: i32) -> BrushShortcutAction {
+    match key {
+        91 => .RadiusDown,
+        93 => .RadiusUp,
+        44 => .ShapePrev,
+        46 => .ShapeNext,
+        45 => .OpacityDown,
+        61 | 43 => .OpacityUp,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CanvasShortcutAction {
+    None,
+    Clear,
+    FlipHorizontal,
+    FlipVertical,
+    Rotate180,
+    InvertRgb,
+    Fill,
+    Eyedropper,
+}
+
+pub fn canvas_shortcut_action(key: i32) -> CanvasShortcutAction {
+    match key {
+        99 => .Clear,
+        104 => .FlipHorizontal,
+        118 => .FlipVertical,
+        106 => .Rotate180,
+        120 => .InvertRgb,
+        102 | 103 => .Fill,
+        105 => .Eyedropper,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileShortcutAction {
+    None,
+    Save,
+    Load,
+}
+
+pub fn file_shortcut_action(ctrl: bool, key: i32) -> FileShortcutAction {
+    if !ctrl { return .None }
+    match key {
+        115 => .Save,
+        111 => .Load,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HistoryShortcutAction {
+    None,
+    Undo,
+    Redo,
+}
+
+pub fn history_shortcut_action(ctrl: bool, key: i32) -> HistoryShortcutAction {
+    if !ctrl { return .None }
+    match key {
+        122 => .Undo,
+        121 => .Redo,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MergeShortcutAction {
+    None,
+    Down,
+    Up,
+}
+
+pub fn merge_shortcut_action(ctrl: bool, key: i32) -> MergeShortcutAction {
+    if !ctrl { return .None }
+    match key {
+        109 => .Down,
+        117 => .Up,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewShortcutKey {
+    None,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewShortcutAction {
+    None,
+    Cycle,
+    Translate,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewShortcutResult {
+    pub action: ViewShortcutAction,
+    pub cycle_direction: i32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+pub fn view_shortcut_result(key: ViewShortcutKey, shift: bool) -> ViewShortcutResult {
+    let step = if shift { 10 } else { 1 }
+    match key {
+        .PageUp => ViewShortcutResult { action: .Cycle, cycle_direction: 1, dx: 0, dy: 0 },
+        .PageDown => ViewShortcutResult { action: .Cycle, cycle_direction: -1, dx: 0, dy: 0 },
+        .Up => ViewShortcutResult { action: .Translate, cycle_direction: 0, dx: 0, dy: -step },
+        .Down => ViewShortcutResult { action: .Translate, cycle_direction: 0, dx: 0, dy: step },
+        .Left => ViewShortcutResult { action: .Translate, cycle_direction: 0, dx: -step, dy: 0 },
+        .Right => ViewShortcutResult { action: .Translate, cycle_direction: 0, dx: step, dy: 0 },
+        .None => ViewShortcutResult { action: .None, cycle_direction: 0, dx: 0, dy: 0 },
+    }
+}

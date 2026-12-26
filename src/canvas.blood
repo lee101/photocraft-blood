@@ -1,0 +1,684 @@
+namespace openshopblood
+
+pub struct Canvas {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u32>,
+}
+
+pub fn Canvas.empty() -> Canvas {
+    Canvas { width: 0, height: 0, pixels: [] }
+}
+
+pub fn Canvas.new(width: i32, height: i32) -> Option<Canvas> {
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 67_108_864u64 / h {
+        return .None
+    }
+    let count = w * h
+    .Some(Canvas { width, height, pixels: Vec.filled(count, 0u32) })
+}
+
+pub fn Canvas.is_valid(c: Canvas) -> bool {
+    c.width > 0 && c.height > 0 && c.pixels.len() == c.width.to_u64() * c.height.to_u64()
+}
+
+pub fn Canvas.pixel_count(c: Canvas) -> u64 {
+    if c.width <= 0 || c.height <= 0 {
+        0u64
+    } else {
+        c.width.to_u64() * c.height.to_u64()
+    }
+}
+
+pub fn Canvas.clear(mut c: Canvas, color: u32) {
+    for p in mut c.pixels {
+        p = color
+    }
+}
+
+pub fn Canvas.copy_from(mut c: Canvas, src: Canvas) {
+    if c.pixels.len() != src.pixels.len() {
+        return
+    }
+    let n = c.pixels.len()
+    for i in 0..n {
+        c.pixels[i] = src.pixels[i]
+    }
+}
+
+@overflow(wrap)
+pub fn Canvas.checksum_fnv1a(c: Canvas) -> u32 {
+    let h: u32 = 2166136261u32
+    for p in c.pixels {
+        h = (h ^ p) * 16777619u32
+    }
+    h
+}
+
+priv fn blend_channel_u8(src: u32, dst: u32, sa: u32) -> u32 {
+    let inv = 255u32 - sa
+    (src * sa + dst * inv + 127u32) / 255u32
+}
+
+pub fn Canvas.set_pixel_raw(mut c: Canvas, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height {
+        return
+    }
+    let idx = y.to_u64() * c.width.to_u64() + x.to_u64()
+    c.pixels[idx] = color
+}
+
+pub fn Canvas.set_pixel(mut c: Canvas, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height {
+        return
+    }
+    let sa = (color >> 24) & 0xFFu32
+    if sa == 0u32 {
+        return
+    }
+    let idx = y.to_u64() * c.width.to_u64() + x.to_u64()
+    if sa == 255u32 {
+        c.pixels[idx] = color
+        return
+    }
+    let dst = c.pixels[idx]
+    let sr = (color >> 16) & 0xFFu32
+    let sg = (color >> 8) & 0xFFu32
+    let sb = color & 0xFFu32
+    let dr = (dst >> 16) & 0xFFu32
+    let dg = (dst >> 8) & 0xFFu32
+    let db = dst & 0xFFu32
+    let da = (dst >> 24) & 0xFFu32
+    let out_r = blend_channel_u8(sr, dr, sa)
+    let out_g = blend_channel_u8(sg, dg, sa)
+    let out_b = blend_channel_u8(sb, db, sa)
+    let out_a = sa + ((da * (255u32 - sa) + 127u32) / 255u32)
+    c.pixels[idx] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+}
+
+pub fn Canvas.get_pixel(c: Canvas, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height {
+        return 0u32
+    }
+    c.pixels[y.to_u64() * c.width.to_u64() + x.to_u64()]
+}
+
+priv fn draw_span(mut c: Canvas, y: i32, left_in: i32, right_in: i32, color: u32) {
+    if y < 0 || y >= c.height || right_in < 0 || left_in >= c.width {
+        return
+    }
+    let left = if left_in < 0 { 0 } else { left_in }
+    let right = if right_in >= c.width { c.width - 1 } else { right_in }
+    let alpha = color >> 24
+    if alpha == 0u32 {
+        return
+    }
+    let base = y.to_u64() * c.width.to_u64()
+    if alpha == 255u32 {
+        for x in left..=right {
+            c.pixels[base + x.to_u64()] = color
+        }
+        return
+    }
+    let inv = 255u32 - alpha
+    let r = ((color >> 16) & 255u32) * alpha + 127u32
+    let g = ((color >> 8) & 255u32) * alpha + 127u32
+    let b = (color & 255u32) * alpha + 127u32
+    for x in left..=right {
+        let idx = base + x.to_u64()
+        let p = c.pixels[idx]
+        let oa = alpha + ((p >> 24) * inv + 127u32) / 255u32
+        let or_ = (r + ((p >> 16) & 255u32) * inv) / 255u32
+        let og = (g + ((p >> 8) & 255u32) * inv) / 255u32
+        let ob = (b + (p & 255u32) * inv) / 255u32
+        c.pixels[idx] = (oa << 24) | (or_ << 16) | (og << 8) | ob
+    }
+}
+
+priv fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let e = std.f64.sqrt(n.to_f64()).to_i64()
+    loop (x: i64 = e) {
+        if x * x > n {
+            continue(x - 1)
+        }
+        if (x + 1) * (x + 1) <= n {
+            continue(x + 1)
+        }
+        break x
+    }
+}
+
+pub fn Canvas.draw_circle(mut c: Canvas, cx: i32, cy: i32, radius: i32, color: u32) {
+    if !c.is_valid() || radius <= 0 || (color >> 24) == 0u32 {
+        return
+    }
+    let cxi = cx.to_i64()
+    let cyi = cy.to_i64()
+    let ri = radius.to_i64()
+    let wi = c.width.to_i64()
+    let hi = c.height.to_i64()
+    if cxi + ri < 0 || cxi - ri >= wi || cyi + ri < 0 || cyi - ri >= hi {
+        return
+    }
+    let r2 = ri * ri
+    let top = if cyi - ri < 0 { 0i64 } else { cyi - ri }
+    let bottom = if cyi + ri >= hi { hi - 1 } else { cyi + ri }
+    for y in top..=bottom {
+        let dy = y - cyi
+        let remaining = r2 - dy * dy
+        let extent = isqrt_i64(remaining)
+        let left = cxi - extent
+        let right = cxi + extent
+        if right < 0 || left >= wi {
+            continue
+        }
+        let cl = if left < 0 { 0 } else { left.to_i32() }
+        let cr = if right >= wi { c.width - 1 } else { right.to_i32() }
+        draw_span(mut c, y.to_i32(), cl, cr, color)
+    }
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+pub fn Canvas.draw_line(mut c: Canvas, x0_in: i32, y0_in: i32, x1: i32, y1: i32, radius: i32, color: u32) {
+    if !c.is_valid() {
+        return
+    }
+    let dx = abs_i32(x1 - x0_in)
+    let sx = if x0_in < x1 { 1 } else { -1 }
+    let dy = -abs_i32(y1 - y0_in)
+    let sy = if y0_in < y1 { 1 } else { -1 }
+    loop (x0: i32 = x0_in, y0: i32 = y0_in, err: i32 = dx + dy) {
+        c.draw_circle(x0, y0, radius, color)
+        if x0 == x1 && y0 == y1 {
+            break
+        }
+        let e2 = 2 * err
+        let nx = x0
+        let ny = y0
+        let ne = err
+        if e2 >= dy {
+            ne += dy
+            nx += sx
+        }
+        if e2 <= dx {
+            ne += dx
+            ny += sy
+        }
+        continue(nx, ny, ne)
+    }
+}
+
+pub fn Canvas.draw_rect_outline(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, color: u32) {
+    if !c.is_valid() {
+        return
+    }
+    let left = if x0 < x1 { x0 } else { x1 }
+    let right = if x0 < x1 { x1 } else { x0 }
+    let top = if y0 < y1 { y0 } else { y1 }
+    let bottom = if y0 < y1 { y1 } else { y0 }
+    c.draw_line(left, top, right, top, radius, color)
+    c.draw_line(right, top, right, bottom, radius, color)
+    c.draw_line(right, bottom, left, bottom, radius, color)
+    c.draw_line(left, bottom, left, top, radius, color)
+}
+
+pub fn Canvas.draw_rect_filled(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    if !c.is_valid() {
+        return
+    }
+    let left = if x0 < x1 { x0 } else { x1 }
+    let right = if x0 < x1 { x1 } else { x0 }
+    let top_raw = if y0 < y1 { y0 } else { y1 }
+    let bottom_raw = if y0 < y1 { y1 } else { y0 }
+    let top = if top_raw < 0 { 0 } else { top_raw }
+    let bottom = if bottom_raw >= c.height { c.height - 1 } else { bottom_raw }
+    if top > bottom {
+        return
+    }
+    for y in top..=bottom {
+        draw_span(mut c, y, left, right, color)
+    }
+}
+
+pub fn Canvas.draw_ellipse_outline(mut c: Canvas, cx: i32, cy: i32, rx: i32, ry: i32, radius: i32, color: u32) {
+    if !c.is_valid() || rx <= 0 || ry <= 0 {
+        return
+    }
+    let ry2 = (ry.to_i64() * ry.to_i64()).to_f64()
+    for y in -ry..=ry {
+        let norm = 1.0 - (y.to_i64() * y.to_i64()).to_f64() / ry2
+        if norm < 0.0 {
+            continue
+        }
+        let x = (rx.to_f64() * std.f64.sqrt(norm) + 0.5).to_i32()
+        c.draw_circle(cx + x, cy + y, radius, color)
+        c.draw_circle(cx - x, cy + y, radius, color)
+    }
+    let rx2 = (rx.to_i64() * rx.to_i64()).to_f64()
+    for x in -rx..=rx {
+        let norm = 1.0 - (x.to_i64() * x.to_i64()).to_f64() / rx2
+        if norm < 0.0 {
+            continue
+        }
+        let y = (ry.to_f64() * std.f64.sqrt(norm) + 0.5).to_i32()
+        c.draw_circle(cx + x, cy + y, radius, color)
+        c.draw_circle(cx + x, cy - y, radius, color)
+    }
+}
+
+pub fn Canvas.draw_ellipse_filled(mut c: Canvas, cx: i32, cy: i32, rx: i32, ry: i32, color: u32) {
+    if !c.is_valid() || rx <= 0 || ry <= 0 {
+        return
+    }
+    let ry2 = (ry.to_i64() * ry.to_i64()).to_f64()
+    for y in -ry..=ry {
+        let norm = 1.0 - (y.to_i64() * y.to_i64()).to_f64() / ry2
+        if norm < 0.0 {
+            continue
+        }
+        let x = (rx.to_f64() * std.f64.sqrt(norm) + 0.5).to_i32()
+        draw_span(mut c, cy + y, cx - x, cx + x, color)
+    }
+}
+
+@derive(Copy)
+priv struct FillPt {
+    x: i32,
+    y: i32,
+}
+
+pub fn Canvas.flood_fill(mut c: Canvas, x: i32, y: i32, new_color: u32) -> bool {
+    if !c.is_valid() || x < 0 || y < 0 || x >= c.width || y >= c.height {
+        return false
+    }
+    let target = c.get_pixel(x, y)
+    if target == new_color {
+        return true
+    }
+    let stack: Vec<FillPt> = Vec.with_capacity(1024u64)
+    stack.push(FillPt { x, y })
+    let w = c.width
+    let h = c.height
+    let wu = w.to_u64()
+    let opaque = (new_color >> 24) == 255u32
+
+    while stack.len() > 0u64 {
+        let p = stack.pop() catch { _ => break }
+        if p.x < 0 || p.y < 0 || p.x >= w || p.y >= h {
+            continue
+        }
+        let row_base = p.y.to_u64() * wu
+        if c.pixels[row_base + p.x.to_u64()] != target {
+            continue
+        }
+        if opaque {
+            let left = loop (lx: i32 = p.x) {
+                if lx > 0 && c.pixels[row_base + (lx - 1).to_u64()] == target {
+                    continue(lx - 1)
+                }
+                break lx
+            }
+            let right = loop (rx: i32 = p.x) {
+                if rx + 1 < w && c.pixels[row_base + (rx + 1).to_u64()] == target {
+                    continue(rx + 1)
+                }
+                break rx
+            }
+            for xx in left..=right {
+                c.pixels[row_base + xx.to_u64()] = new_color
+            }
+            let step_rows: [i32; 2] = [p.y - 1, p.y + 1]
+            for yy in step_rows {
+                if yy < 0 || yy >= h {
+                    continue
+                }
+                let nbase = yy.to_u64() * wu
+                loop (xx: i32 = left) {
+                    if xx > right {
+                        break
+                    }
+                    if c.pixels[nbase + xx.to_u64()] != target {
+                        continue(xx + 1)
+                    }
+                    stack.push(FillPt { x: xx, y: yy })
+                    let next_xx = loop (nx: i32 = xx) {
+                        if nx < right && c.pixels[nbase + (nx + 1).to_u64()] == target {
+                            continue(nx + 1)
+                        }
+                        break nx + 1
+                    }
+                    continue(next_xx)
+                }
+            }
+            continue
+        }
+        c.set_pixel(p.x, p.y, new_color)
+        stack.push(FillPt { x: p.x + 1, y: p.y })
+        stack.push(FillPt { x: p.x - 1, y: p.y })
+        stack.push(FillPt { x: p.x, y: p.y + 1 })
+        stack.push(FillPt { x: p.x, y: p.y - 1 })
+    }
+    true
+}
+
+pub fn Canvas.flip_horizontal(mut c: Canvas) {
+    if !c.is_valid() || c.width <= 1 {
+        return
+    }
+    let w = c.width.to_u64()
+    for y in 0..c.height.to_u64() {
+        let base = y * w
+        loop (l: u64 = 0u64, r: u64 = w - 1u64) {
+            if l >= r {
+                break
+            }
+            let tmp = c.pixels[base + l]
+            c.pixels[base + l] = c.pixels[base + r]
+            c.pixels[base + r] = tmp
+            continue(l + 1u64, r - 1u64)
+        }
+    }
+}
+
+pub fn Canvas.flip_vertical(mut c: Canvas) {
+    if !c.is_valid() || c.height <= 1 {
+        return
+    }
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    loop (t: u64 = 0u64, b: u64 = h - 1u64) {
+        if t >= b {
+            break
+        }
+        let tb = t * w
+        let bb = b * w
+        for x in 0..w {
+            let tmp = c.pixels[tb + x]
+            c.pixels[tb + x] = c.pixels[bb + x]
+            c.pixels[bb + x] = tmp
+        }
+        continue(t + 1u64, b - 1u64)
+    }
+}
+
+pub fn Canvas.rotate_180(mut c: Canvas) {
+    if !c.is_valid() {
+        return
+    }
+    let count = c.pixels.len()
+    let half = count / 2u64
+    for i in 0..half {
+        let opp = count - 1u64 - i
+        let tmp = c.pixels[i]
+        c.pixels[i] = c.pixels[opp]
+        c.pixels[opp] = tmp
+    }
+}
+
+pub fn Canvas.invert_rgb(mut c: Canvas) {
+    if !c.is_valid() {
+        return
+    }
+    for p in mut c.pixels {
+        p = p ^ 0x00FFFFFFu32
+    }
+}
+
+pub fn Canvas.translate(mut c: Canvas, dx: i32, dy: i32, fill_color: u32) {
+    if !c.is_valid() || (dx == 0 && dy == 0) {
+        return
+    }
+    let w = c.width
+    let h = c.height
+    let wu = w.to_u64()
+    let copy = Vec.filled(c.pixels.len(), fill_color)
+    for y in 0..h {
+        let sy = y - dy
+        if sy < 0 || sy >= h {
+            continue
+        }
+        let dbase = y.to_u64() * wu
+        let sbase = sy.to_u64() * wu
+        for x in 0..w {
+            let sx = x - dx
+            if sx < 0 || sx >= w {
+                continue
+            }
+            copy[dbase + x.to_u64()] = c.pixels[sbase + sx.to_u64()]
+        }
+    }
+    c.pixels = copy
+}
+
+pub fn Canvas.resize_bilinear(mut c: Canvas, new_width: i32, new_height: i32) -> bool {
+    if !c.is_valid() || new_width <= 0 || new_height <= 0 {
+        return false
+    }
+    if new_width == c.width && new_height == c.height {
+        return true
+    }
+    let nw = new_width.to_u64()
+    let nh = new_height.to_u64()
+    if nw > 67_108_864u64 / nh {
+        return false
+    }
+    let out = Vec.filled(nw * nh, 0u32)
+    let sw = c.width
+    let sh = c.height
+    let swu = sw.to_u64()
+    let xscale = if new_width > 1 { (sw - 1).to_f64() / (new_width - 1).to_f64() } else { 0.0 }
+    let yscale = if new_height > 1 { (sh - 1).to_f64() / (new_height - 1).to_f64() } else { 0.0 }
+
+    for y in 0..new_height {
+        let sy = y.to_f64() * yscale
+        let y0 = sy.to_i32()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 }
+        let ty = sy - y0.to_f64()
+        let ity = 1.0 - ty
+        let row0 = y0.to_u64() * swu
+        let row1 = y1.to_u64() * swu
+        let out_row = y.to_u64() * nw
+        for x in 0..new_width {
+            let sx = x.to_f64() * xscale
+            let x0 = sx.to_i32()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 }
+            let tx = sx - x0.to_f64()
+            let itx = 1.0 - tx
+
+            let p00 = c.pixels[row0 + x0.to_u64()]
+            let p10 = c.pixels[row0 + x1.to_u64()]
+            let p01 = c.pixels[row1 + x0.to_u64()]
+            let p11 = c.pixels[row1 + x1.to_u64()]
+
+            let a0 = (itx * ity) * (p00 >> 24).to_f64()
+            let a1 = (tx * ity) * (p10 >> 24).to_f64()
+            let a2 = (itx * ty) * (p01 >> 24).to_f64()
+            let a3 = (tx * ty) * (p11 >> 24).to_f64()
+            let alpha = a0 + a1 + a2 + a3
+            let oa = (alpha + 0.5).to_u32()
+            let result = oa << 24
+            if result != 0u32 && alpha > 0.0 {
+                let b_ch = a0 * (p00 & 255u32).to_f64()
+                    + a1 * (p10 & 255u32).to_f64()
+                    + a2 * (p01 & 255u32).to_f64()
+                    + a3 * (p11 & 255u32).to_f64()
+                let g_ch = a0 * ((p00 >> 8) & 255u32).to_f64()
+                    + a1 * ((p10 >> 8) & 255u32).to_f64()
+                    + a2 * ((p01 >> 8) & 255u32).to_f64()
+                    + a3 * ((p11 >> 8) & 255u32).to_f64()
+                let r_ch = a0 * ((p00 >> 16) & 255u32).to_f64()
+                    + a1 * ((p10 >> 16) & 255u32).to_f64()
+                    + a2 * ((p01 >> 16) & 255u32).to_f64()
+                    + a3 * ((p11 >> 16) & 255u32).to_f64()
+                let rb = (r_ch / alpha + 0.5).to_u32()
+                let gb = (g_ch / alpha + 0.5).to_u32()
+                let bb = (b_ch / alpha + 0.5).to_u32()
+                result = result | (rb << 16) | (gb << 8) | bb
+            }
+            out[out_row + x.to_u64()] = result
+        }
+    }
+    c.pixels = out
+    c.width = new_width
+    c.height = new_height
+    true
+}
+
+pub fn Canvas.resize_extent(
+    mut c: Canvas,
+    new_width: i32,
+    new_height: i32,
+    offset_x: i32,
+    offset_y: i32,
+    fill_color: u32,
+) -> bool {
+    if !c.is_valid() || new_width <= 0 || new_height <= 0 {
+        return false
+    }
+    let nw = new_width.to_u64()
+    let nh = new_height.to_u64()
+    if nw > 67_108_864u64 / nh {
+        return false
+    }
+    let out = Vec.filled(nw * nh, fill_color)
+    let ox = offset_x.to_i64()
+    let oy = offset_y.to_i64()
+    let left = if ox < 0 { -ox } else { 0i64 }
+    let right_raw = nw.to_i64() - ox
+    let right = if right_raw > c.width.to_i64() { c.width.to_i64() } else { right_raw }
+    if left < right {
+        let swu = c.width.to_u64()
+        let nhi = nh.to_i64()
+        for y in 0..c.height {
+            let dy = y.to_i64() + oy
+            if dy < 0 || dy >= nhi {
+                continue
+            }
+            let dbase = dy.to_u64() * nw + (left + ox).to_u64()
+            let sbase = y.to_u64() * swu + left.to_u64()
+            let span = (right - left).to_u64()
+            for k in 0..span {
+                out[dbase + k] = c.pixels[sbase + k]
+            }
+        }
+    }
+    c.pixels = out
+    c.width = new_width
+    c.height = new_height
+    true
+}
+
+pub fn Canvas.clone_stamp(
+    mut c: Canvas,
+    src_x: i32,
+    src_y: i32,
+    dst_x: i32,
+    dst_y: i32,
+    radius: i32,
+) -> bool {
+    if !c.is_valid() || radius <= 0 {
+        return false
+    }
+    let source = c.pixels.clone()
+    let r = radius.to_i64()
+    let r2 = r * r
+    let sxi = src_x.to_i64()
+    let syi = src_y.to_i64()
+    let dxi = dst_x.to_i64()
+    let dyi = dst_y.to_i64()
+    let wi = c.width.to_i64()
+    let hi = c.height.to_i64()
+    let wu = c.width.to_u64()
+
+    let top = -r
+    if top < -syi { top = -syi }
+    if top < -dyi { top = -dyi }
+    let bottom = r
+    if bottom >= hi - syi { bottom = hi - syi - 1 }
+    if bottom >= hi - dyi { bottom = hi - dyi - 1 }
+    if top > bottom {
+        return true
+    }
+
+    for dy in top..=bottom {
+        let extent = isqrt_i64(r2 - dy * dy)
+        let left = -extent
+        let right = extent
+        if left < -sxi { left = -sxi }
+        if left < -dxi { left = -dxi }
+        if right >= wi - sxi { right = wi - sxi - 1 }
+        if right >= wi - dxi { right = wi - dxi - 1 }
+        if left <= right {
+            let dbase = (dyi + dy).to_u64() * wu + (dxi + left).to_u64()
+            let sbase = (syi + dy).to_u64() * wu + (sxi + left).to_u64()
+            let span = (right - left + 1).to_u64()
+            for k in 0..span {
+                c.pixels[dbase + k] = source[sbase + k]
+            }
+        }
+    }
+    true
+}
+
+priv fn round_to_i32(value: f64) -> i32 {
+    if value < 0.0 {
+        (value - 0.5).to_i32()
+    } else {
+        (value + 0.5).to_i32()
+    }
+}
+
+pub fn Canvas.warp_corners(
+    mut c: Canvas,
+    tl_dx: i32,
+    tl_dy: i32,
+    tr_dx: i32,
+    tr_dy: i32,
+    br_dx: i32,
+    br_dy: i32,
+    bl_dx: i32,
+    bl_dy: i32,
+    fill_color: u32,
+) -> bool {
+    if !c.is_valid() {
+        return false
+    }
+    let source = c.pixels.clone()
+    let w = c.width
+    let h = c.height
+    let wu = w.to_u64()
+    let max_x = if w > 1 { (w - 1).to_f64() } else { 1.0 }
+    let max_y = if h > 1 { (h - 1).to_f64() } else { 1.0 }
+    for y in 0..h {
+        let v = if h > 1 { y.to_f64() / max_y } else { 0.0 }
+        let row = y.to_u64() * wu
+        for x in 0..w {
+            let u = if w > 1 { x.to_f64() / max_x } else { 0.0 }
+            let top_dx = (1.0 - u) * tl_dx.to_f64() + u * tr_dx.to_f64()
+            let bot_dx = (1.0 - u) * bl_dx.to_f64() + u * br_dx.to_f64()
+            let top_dy = (1.0 - u) * tl_dy.to_f64() + u * tr_dy.to_f64()
+            let bot_dy = (1.0 - u) * bl_dy.to_f64() + u * br_dy.to_f64()
+            let wdx = (1.0 - v) * top_dx + v * bot_dx
+            let wdy = (1.0 - v) * top_dy + v * bot_dy
+            let sx = round_to_i32(x.to_f64() - wdx)
+            let sy = round_to_i32(y.to_f64() - wdy)
+            if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                c.pixels[row + x.to_u64()] = fill_color
+            } else {
+                c.pixels[row + x.to_u64()] = source[sy.to_u64() * wu + sx.to_u64()]
+            }
+        }
+    }
+    true
+}

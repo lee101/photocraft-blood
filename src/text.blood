@@ -1,0 +1,410 @@
+namespace openshopblood
+
+pub const TEXT_MAX_CHARS: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+pub fn text_align_factor(a: TextAlignment) -> f64 {
+    match a {
+        .Left => 0.0,
+        .Center => 1.0,
+        .Right => 2.0,
+    }
+}
+
+@derive(Copy)
+pub struct TextStyle {
+    pub size: f64,
+    pub tracking: f64,
+    pub line_spacing: f64,
+    pub alignment: TextAlignment,
+    pub weight: f64,
+    pub italic: f64,
+    pub antialias: bool,
+    pub color: u32,
+}
+
+pub fn TextStyle.default() -> TextStyle {
+    TextStyle {
+        size: 24.0,
+        tracking: 0.0,
+        line_spacing: 1.25,
+        alignment: .Left,
+        weight: 1.0,
+        italic: 0.0,
+        antialias: true,
+        color: 0xFF202020u32,
+    }
+}
+
+@derive(Copy)
+pub struct TextBounds {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+pub fn TextBounds.zero() -> TextBounds {
+    TextBounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+}
+
+pub struct TextLayer {
+    pub text: str,
+    pub style: TextStyle,
+    pub x: f64,
+    pub y: f64,
+    pub rotation: f64,
+    pub wrap_width: f64,
+    pub bounds: TextBounds,
+}
+
+@derive(Copy)
+pub struct TextLine {
+    pub start: u64,
+    pub length: u64,
+    pub x: f64,
+    pub baseline: f64,
+    pub advance: f64,
+}
+
+pub struct TextLayout {
+    pub lines: Vec<TextLine>,
+    pub width: f64,
+    pub height: f64,
+}
+
+// Original OpenShop mono stroke font (CC0-1.0), ported directly from openshop/src/text.c.
+priv fn glyph_strokes(ch: u8) -> str {
+    match ch {
+        32u8 => "",
+        33u8 => "3035 3738",
+        34u8 => "2022 4042",
+        35u8 => "2028 4048 0262 0666",
+        36u8 => "61301003234565473807 3038",
+        37u8 => "0068 10200110 47575847",
+        38u8 => "6860200204246864 240608284664",
+        39u8 => "3032",
+        40u8 => "5032143658",
+        41u8 => "1032543618",
+        42u8 => "143654 3058 543614",
+        43u8 => "143454 3236",
+        44u8 => "373826",
+        45u8 => "143454",
+        46u8 => "3738",
+        47u8 => "0860",
+        48u8 => "204062664828060220 1652",
+        49u8 => "123038 1858",
+        50u8 => "0220406263440868",
+        51u8 => "00204062634434 446566482806",
+        52u8 => "600464 6068",
+        53u8 => "600004446566482806",
+        54u8 => "6020020628486665442404",
+        55u8 => "00603428",
+        56u8 => "20406263442404030220 244465664828060524",
+        57u8 => "6444240201204062664828",
+        58u8 => "3233 3637",
+        59u8 => "3233 363726",
+        60u8 => "603408",
+        61u8 => "1262 1666",
+        62u8 => "003468",
+        63u8 => "02206062443435 3738",
+        64u8 => "6648280602204062664442242646",
+        65u8 => "08306068 1454",
+        66u8 => "00084866654404 004062634424",
+        67u8 => "602002062848",
+        68u8 => "00083866623000",
+        69u8 => "60000868 043444",
+        70u8 => "600008 0444",
+        71u8 => "602002062848666434",
+        72u8 => "0008 6068 0464",
+        73u8 => "0060 3038 0868",
+        74u8 => "0060 6066482806",
+        75u8 => "0008 600468",
+        76u8 => "000868",
+        77u8 => "0800346068",
+        78u8 => "08006860",
+        79u8 => "204062664828060220",
+        80u8 => "08004062634404",
+        81u8 => "204062664828060220 4468",
+        82u8 => "08004062634404 3468",
+        83u8 => "6020020314446566482806",
+        84u8 => "0060 3038",
+        85u8 => "000628486660",
+        86u8 => "003860",
+        87u8 => "00182834485860",
+        88u8 => "0068 6008",
+        89u8 => "003460 3438",
+        90u8 => "00600868",
+        91u8 => "50303858",
+        92u8 => "0068",
+        93u8 => "10303818",
+        94u8 => "043064",
+        95u8 => "0868",
+        96u8 => "2032",
+        123u8 => "50323414363858",
+        124u8 => "3038",
+        125u8 => "10323454363818",
+        126u8 => "04224462",
+        _ => "",
+    }
+}
+
+priv fn text_valid(t: TextLayer) -> bool {
+    let s = t.style
+    if !std.f64.is_finite(s.size) || s.size < 0.0 || s.size > 4096.0
+        || !std.f64.is_finite(s.tracking) || s.tracking < -s.size * 0.8 || s.tracking > 4096.0
+        || !std.f64.is_finite(s.line_spacing) || s.line_spacing <= 0.0 || s.line_spacing > 16.0
+        || !std.f64.is_finite(s.weight) || s.weight <= 0.0 || s.weight > 8.0
+        || !std.f64.is_finite(s.italic) || std.f64.abs(s.italic) > 4.0
+        || !std.f64.is_finite(t.x) || std.f64.abs(t.x) > 1e7
+        || !std.f64.is_finite(t.y) || std.f64.abs(t.y) > 1e7
+        || !std.f64.is_finite(t.rotation) || std.f64.abs(t.rotation) > 1e6
+        || !std.f64.is_finite(t.wrap_width) || t.wrap_width < 0.0 || t.wrap_width > 1e7
+    {
+        return false
+    }
+    let n = t.text.len()
+    if n > TEXT_MAX_CHARS {
+        return false
+    }
+    for i in 0u64..n {
+        let c = t.text.byte(i)
+        if c != 10u8 && (c < 32u8 || c > 126u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn arrange_text(t: TextLayer) -> Option<TextLayout> {
+    if !text_valid(t) {
+        return .None
+    }
+    let lines: Vec<TextLine> = []
+    let n = t.text.len()
+    if n == 0u64 || t.style.size == 0.0 {
+        return .Some(TextLayout { lines, width: 0.0, height: 0.0 })
+    }
+    let advance = t.style.size * 0.8
+    let tracking = t.style.tracking
+    let start: u64 = 0u64
+    let max_w = 0.0
+    for i in 0u64..=n {
+        let len = i - start
+        let width = if len > 0u64 { len.to_f64() * advance + (len - 1u64).to_f64() * tracking } else { 0.0 }
+        let wrap = i < n && t.text.byte(i) != 10u8 && len > 0u64 && t.wrap_width > 0.0 && width + tracking + advance > t.wrap_width
+        if i == n || t.text.byte(i) == 10u8 || wrap {
+            let baseline = t.style.size + lines.len().to_f64() * t.style.size * t.style.line_spacing
+            lines.push(TextLine { start, length: len, x: 0.0, baseline, advance: width })
+            if width > max_w { max_w = width }
+            start = if wrap { i } else { i + 1u64 }
+        }
+    }
+    let box_w = if t.wrap_width > 0.0 { t.wrap_width } else { max_w }
+    let af = text_align_factor(t.style.alignment) * 0.5
+    for line in mut lines {
+        line.x = (box_w - line.advance) * af
+    }
+    let height = t.style.size + (lines.len() - 1u64).to_f64() * t.style.size * t.style.line_spacing
+    .Some(TextLayout { lines, width: max_w, height })
+}
+
+pub fn text_measure(t: TextLayer) -> Option<(f64, f64)> {
+    let l = arrange_text(t)?
+    .Some((l.width, l.height))
+}
+
+priv fn push_capsule(mut p: Path, ax: f64, ay: f64, bx: f64, by: f64, r: f64) -> bool {
+    let len = std.f64.hypot(bx - ax, by - ay)
+    if len == 0.0 {
+        return true
+    }
+    let ux = (bx - ax) / len * r
+    let uy = (by - ay) / len * r
+    let nx = -uy
+    let ny = ux
+    let k = 1.3333333333333333
+    p.move_to(ax + nx, ay + ny)
+        && p.line_to(bx + nx, by + ny)
+        && p.cubic_to(bx + nx + k * ux, by + ny + k * uy, bx - nx + k * ux, by - ny + k * uy, bx - nx, by - ny)
+        && p.line_to(ax - nx, ay - ny)
+        && p.cubic_to(ax - nx - k * ux, ay - ny - k * uy, ax + nx - k * ux, ay + ny - k * uy, ax + nx, ay + ny)
+        && p.close()
+}
+
+pub fn text_to_path(t: TextLayer) -> Option<Path> {
+    let l = arrange_text(t)?
+    let p = Path.new()
+    let scale = t.style.size / 10.0
+    for line in l.lines {
+        for i in 0u64..line.length {
+            let ch = t.text.byte(line.start + i)
+            let is_lower = ch >= 97u8 && ch <= 122u8
+            let small = if is_lower { 0.75 } else { 1.0 }
+            let up = if is_lower { ch - 32u8 } else { ch }
+            let g = glyph_strokes(up)
+            let x = line.x + i.to_f64() * (t.style.size * 0.8 + t.style.tracking) + scale
+            let y = line.baseline - scale * 9.0
+            let prev = false
+            let ax = 0.0
+            let ay = 0.0
+            let glen = g.len()
+            let gi: u64 = 0u64
+            while gi < glen {
+                let b0 = g.byte(gi)
+                if b0 == 32u8 {
+                    prev = false
+                    gi += 1u64
+                    continue
+                }
+                if gi + 1u64 >= glen {
+                    break
+                }
+                let b1 = g.byte(gi + 1u64)
+                let bx = (b0.to_i32() - 48).to_f64() * scale * small
+                let by = ((b1.to_i32() - 48).to_f64() * small + 8.0 * (1.0 - small)) * scale
+                if prev {
+                    let it_a = t.style.italic * (8.0 * scale - ay)
+                    let it_b = t.style.italic * (8.0 * scale - by)
+                    if !push_capsule(mut p, x + ax + it_a, y + ay, x + bx + it_b, y + by, scale * 0.38 * t.style.weight) {
+                        return .None
+                    }
+                }
+                ax = bx
+                ay = by
+                prev = true
+                gi += 2u64
+            }
+        }
+    }
+    if !p.rotate(t.rotation) || !p.translate(t.x, t.y) {
+        return .None
+    }
+    .Some(p)
+}
+
+pub fn text_layout(mut t: TextLayer) -> Option<TextLayout> {
+    let l = arrange_text(t)?
+    let p = text_to_path(t)?
+    let bounds = if p.segments.len() > 0u64 {
+        let .Some(b) = p.bounds() else { return .None }
+        TextBounds { x0: b.0, y0: b.1, x1: b.2, y1: b.3 }
+    } else {
+        TextBounds.zero()
+    }
+    t.bounds = bounds
+    .Some(l)
+}
+
+pub fn text_create(s: str, style: TextStyle) -> Option<TextLayer> {
+    if s.len() > TEXT_MAX_CHARS {
+        return .None
+    }
+    let next = TextLayer {
+        text: s.clone(),
+        style,
+        x: 0.0,
+        y: 0.0,
+        rotation: 0.0,
+        wrap_width: 0.0,
+        bounds: TextBounds.zero(),
+    }
+    let _ = text_layout(mut next)?
+    .Some(next)
+}
+
+pub fn text_transform(mut t: TextLayer, x: f64, y: f64, rotation: f64) -> bool {
+    let next = TextLayer {
+        text: t.text.clone(),
+        style: t.style,
+        x,
+        y,
+        rotation,
+        wrap_width: t.wrap_width,
+        bounds: t.bounds,
+    }
+    if text_layout(mut next) is .None {
+        return false
+    }
+    t = next
+    true
+}
+
+priv fn text_composite(mut dst: Canvas, cov_canvas: Canvas, antialias: bool, sel: Option<view Selection>, color: u32) {
+    let ca = color >> 24
+    let cr = (color >> 16) & 255u32
+    let cg = (color >> 8) & 255u32
+    let cb = color & 255u32
+    let wu = dst.width.to_u64()
+    for y in 0..dst.height {
+        let rbase = y.to_u64() * wu
+        for x in 0..dst.width {
+            let i = rbase + x.to_u64()
+            let a = cov_canvas.pixels[i] >> 24
+            if !antialias {
+                a = if a >= 128u32 { 255u32 } else { 0u32 }
+            }
+            a = (a * ca + 127u32) / 255u32
+            let scov: u32 = match sel {
+                .Some(s) => s.coverage(x, y).to_u32(),
+                .None => 255u32,
+            }
+            a = (a * scov + 127u32) / 255u32
+            if a == 0u32 {
+                continue
+            }
+            let dp = dst.pixels[i]
+            let da = dp >> 24
+            let inv = 255u32 - a
+            let total = a * 255u32 + da * inv
+            let half = total / 2u32
+            let oa = (total + 127u32) / 255u32
+            let ob = (cb * a * 255u32 + (dp & 255u32) * da * inv + half) / total
+            let og = (cg * a * 255u32 + ((dp >> 8) & 255u32) * da * inv + half) / total
+            let or_ = (cr * a * 255u32 + ((dp >> 16) & 255u32) * da * inv + half) / total
+            dst.pixels[i] = (oa << 24) | (or_ << 16) | (og << 8) | ob
+        }
+    }
+}
+
+pub fn text_render(
+    mut c: Canvas,
+    t: TextLayer,
+    sel: Option<view Selection>,
+    stroke: Option<view PathStroke>,
+    stroke_color: u32,
+) -> bool {
+    if !c.is_valid() || c.pixel_count() > 33_554_432u64 {
+        return false
+    }
+    if sel is .Some(s) {
+        if !s.is_valid() || s.width != c.width || s.height != c.height {
+            return false
+        }
+    }
+    let .Some(p) = text_to_path(t) else { return false }
+    if p.segments.is_empty() {
+        return true
+    }
+    let temp = Canvas { width: c.width, height: c.height, pixels: c.pixels.clone() }
+    let .Some(cov) = Canvas.new(c.width, c.height) else { return false }
+    if !path_fill(mut cov, p, 0xFFFFFFFFu32, .NonZero, .None) {
+        return false
+    }
+    text_composite(mut temp, cov, t.style.antialias, sel, t.style.color)
+    if stroke is .Some(st) {
+        cov.clear(0u32)
+        if !path_stroke(mut cov, p, 0xFFFFFFFFu32, st, .None) {
+            return false
+        }
+        text_composite(mut temp, cov, t.style.antialias, sel, stroke_color)
+    }
+    c.pixels = temp.pixels
+    true
+}

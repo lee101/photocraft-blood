@@ -1,0 +1,1213 @@
+namespace openshopblood
+
+pub const APP_MAX_HISTORY: u64 = 20u64
+
+@derive(Copy, Eq, Show)
+pub enum EditorMenu {
+    None,
+    File,
+    Layer,
+    Select,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileDialogMode {
+    None,
+    Open,
+    Save,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActiveTool {
+    Brush,
+    Eraser,
+    Line,
+    Rect,
+    FilledRect,
+    Ellipse,
+    FilledEllipse,
+    Fill,
+    SelectRect,
+    SelectEllipse,
+    Wand,
+    Move,
+    Hand,
+    Zoom,
+    Lasso,
+    PolygonLasso,
+    Smudge,
+    Dodge,
+    Burn,
+    Sponge,
+    Blur,
+    Sharpen,
+    Heal,
+    Path,
+}
+
+pub fn active_tool_name(t: ActiveTool) -> str {
+    match t {
+        .Brush => "Brush",
+        .Eraser => "Eraser",
+        .Line => "Line",
+        .Rect => "Rect",
+        .FilledRect => "FillRect",
+        .Ellipse => "Ellipse",
+        .FilledEllipse => "FillElps",
+        .Fill => "Fill",
+        .SelectRect => "Marquee",
+        .SelectEllipse => "EllSel",
+        .Wand => "Wand",
+        .Move => "Move",
+        .Hand => "Hand",
+        .Zoom => "Zoom",
+        .Lasso => "Lasso",
+        .PolygonLasso => "PolyLas",
+        .Smudge => "Smudge",
+        .Dodge => "Dodge",
+        .Burn => "Burn",
+        .Sponge => "Sponge",
+        .Blur => "Blur",
+        .Sharpen => "Sharpen",
+        .Heal => "Heal",
+        .Path => "Path",
+    }
+}
+
+pub fn active_tool_short(t: ActiveTool) -> str {
+    match t {
+        .Brush => "B",
+        .Eraser => "E",
+        .Line => "L",
+        .Rect => "R",
+        .FilledRect => "FR",
+        .Ellipse => "O",
+        .FilledEllipse => "FO",
+        .Fill => "G",
+        .SelectRect => "M",
+        .SelectEllipse => "ME",
+        .Wand => "W",
+        .Move => "Q",
+        .Hand => "H",
+        .Zoom => "Z",
+        .Lasso => "LS",
+        .PolygonLasso => "PL",
+        .Smudge => "SM",
+        .Dodge => "DG",
+        .Burn => "BN",
+        .Sponge => "SP",
+        .Blur => "BL",
+        .Sharpen => "SH",
+        .Heal => "HL",
+        .Path => "P",
+    }
+}
+
+pub fn tool_from_rail_index(i: i32) -> ActiveTool {
+    match i {
+        0 => .Brush,
+        1 => .Eraser,
+        2 => .Line,
+        3 => .Rect,
+        4 => .FilledRect,
+        5 => .Ellipse,
+        6 => .FilledEllipse,
+        7 => .Fill,
+        8 => .SelectRect,
+        9 => .SelectEllipse,
+        10 => .Wand,
+        11 => .Move,
+        12 => .Hand,
+        13 => .Zoom,
+        14 => .Lasso,
+        15 => .PolygonLasso,
+        16 => .Smudge,
+        17 => .Dodge,
+        18 => .Burn,
+        19 => .Sponge,
+        20 => .Blur,
+        21 => .Sharpen,
+        22 => .Heal,
+        23 => .Path,
+        _ => .Brush,
+    }
+}
+
+priv fn hsv_to_rgb_u32(hue: i32, sat: i32, val: i32) -> u32 {
+    let h = ((hue % 360) + 360) % 360
+    let s = sat.to_f64() / 255.0
+    let v = val.to_f64() / 255.0
+    let c = v * s
+    let hp = h.to_f64() / 60.0
+    let rem = hp - std.f64.floor(hp / 2.0) * 2.0
+    let x = c * (1.0 - std.f64.abs(rem - 1.0))
+    let m = v - c
+    let sector = h / 60
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    if sector == 0 { r = c; g = x }
+    else if sector == 1 { r = x; g = c }
+    else if sector == 2 { g = c; b = x }
+    else if sector == 3 { g = x; b = c }
+    else if sector == 4 { r = x; b = c }
+    else { r = c; b = x }
+    let rb = ((r + m) * 255.0 + 0.5).to_u32()
+    let gb = ((g + m) * 255.0 + 0.5).to_u32()
+    let bb = ((b + m) * 255.0 + 0.5).to_u32()
+    0xFF000000u32 | (rb << 16) | (gb << 8) | bb
+}
+
+pub struct AppState {
+    pub doc: Document,
+    pub history: HistoryStack,
+    pub layout: AppLayout,
+    pub running: bool,
+    pub compact: bool,
+    pub panel_scroll: i32,
+    pub tool: ActiveTool,
+    pub brush_radius: i32,
+    pub brush_opacity: i32,
+    pub brush_hardness: i32,
+    pub brush_shape: OpenshopBrushShape,
+    pub brush_preset: i32,
+    pub fg_rgb: u32,
+    pub bg_rgb: u32,
+    pub picker_open: bool,
+    pub hue: i32,
+    pub zoom: f64,
+    pub pan_x: i32,
+    pub pan_y: i32,
+    pub space_down: bool,
+    pub dragging_slider: i32,
+    pub drawing: bool,
+    pub last_x: i32,
+    pub last_y: i32,
+    pub shaping: bool,
+    pub shape_x0: i32,
+    pub shape_y0: i32,
+    pub shape_x1: i32,
+    pub shape_y1: i32,
+    pub navigating: bool,
+    pub nav_start_x: i32,
+    pub nav_start_y: i32,
+    pub nav_pan_x: i32,
+    pub nav_pan_y: i32,
+    pub menu: EditorMenu,
+    pub file_mode: FileDialogMode,
+    pub filename: str,
+    pub status: str,
+    pub needs_composite: bool,
+    pub preview_canvas: Canvas,
+    pub preview_active: bool,
+    pub selection_stash: Option<Selection>,
+    pub poly_points: Vec<i32>,
+    pub seed: u32,
+    pub window: std.ffi.MutPtr<u8>,
+    pub renderer: std.ffi.MutPtr<u8>,
+    pub texture: std.ffi.MutPtr<u8>,
+    pub font: std.ffi.MutPtr<u8>,
+    pub ui_failed: bool,
+}
+
+priv fn swatch_rgb(i: i32) -> u32 {
+    match i {
+        0 => 0x1B1F24u32,
+        1 => 0xE53935u32,
+        2 => 0x43A047u32,
+        3 => 0x1E88E5u32,
+        4 => 0xFDD835u32,
+        _ => 0x8E24AAu32,
+    }
+}
+
+priv fn brush_argb(s: AppState) -> u32 {
+    let a = ((s.brush_opacity * 255 + 50) / 100).to_u32()
+    (a << 24) | (s.fg_rgb & 0xFFFFFFu32)
+}
+
+priv fn swatch_rect(layout: AppLayout, i: i32) -> AppRect {
+    AppRect { x: layout.right_panel.x + 8 + i * 31, y: 80, width: 28, height: 24 }
+}
+
+priv fn slider_rect(layout: AppLayout, idx: i32) -> AppRect {
+    let rx = layout.right_panel.x + 8
+    let rw = layout.right_panel.width - 16
+    let y = match idx {
+        0 => 152,
+        1 => 176,
+        2 => 200,
+        _ => 298,
+    }
+    AppRect { x: rx, y, width: rw, height: 14 }
+}
+
+priv fn layer_row_rect(s: AppState, row_idx: i32) -> AppRect {
+    AppRect {
+        x: s.layout.right_panel.x + 6,
+        y: 354 + row_idx * 44 - s.panel_scroll,
+        width: s.layout.right_panel.width - 12,
+        height: 40,
+    }
+}
+
+priv fn update_layout(mut s: AppState, w: i32, h: i32) {
+    s.layout = app_layout_compute(w, h, s.compact)
+    app_layout_view(mut s.layout, s.zoom, s.pan_x, s.pan_y)
+}
+
+priv fn init_app_state() -> Option<AppState> {
+    let doc = Document.new(APP_LAYOUT_CANVAS_WIDTH, APP_LAYOUT_CANVAS_HEIGHT, 0xFFFFFFFFu32)?
+    let preview = Canvas.new(APP_LAYOUT_CANVAS_WIDTH, APP_LAYOUT_CANVAS_HEIGHT)?
+    let layout = app_layout_default()
+    .Some(AppState {
+        doc,
+        history: HistoryStack.new(APP_MAX_HISTORY),
+        layout,
+        running: true,
+        compact: false,
+        panel_scroll: 0,
+        tool: .Brush,
+        brush_radius: 6,
+        brush_opacity: 100,
+        brush_hardness: 60,
+        brush_shape: .Round,
+        brush_preset: 0,
+        fg_rgb: 0x1B1F24u32,
+        bg_rgb: 0xFFFFFFu32,
+        picker_open: false,
+        hue: 210,
+        zoom: 0.0,
+        pan_x: 0,
+        pan_y: 0,
+        space_down: false,
+        dragging_slider: -1,
+        drawing: false,
+        last_x: 0,
+        last_y: 0,
+        shaping: false,
+        shape_x0: 0,
+        shape_y0: 0,
+        shape_x1: 0,
+        shape_y1: 0,
+        navigating: false,
+        nav_start_x: 0,
+        nav_start_y: 0,
+        nav_pan_x: 0,
+        nav_pan_y: 0,
+        menu: .None,
+        file_mode: .None,
+        filename: "untitled.psd".clone(),
+        status: "Ready".clone(),
+        needs_composite: true,
+        preview_canvas: preview,
+        preview_active: false,
+        selection_stash: .None,
+        poly_points: [],
+        seed: 9123u32,
+        window: std.ffi.MutPtr.null(),
+        renderer: std.ffi.MutPtr.null(),
+        texture: std.ffi.MutPtr.null(),
+        font: std.ffi.MutPtr.null(),
+        ui_failed: false,
+    })
+}
+
+priv fn init_sdl(mut s: AppState) -> bool needs { Sdl } {
+    if Sdl.init(SDL_INIT_VIDEO) != 0 {
+        return false
+    }
+    let _ = Sdl.ttf_init()
+    let win = sdl_create_window_title(
+        "OpenShop Blood",
+        APP_LAYOUT_WINDOW_WIDTH,
+        APP_LAYOUT_WINDOW_HEIGHT,
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE,
+    )
+    if win.is_null() {
+        return false
+    }
+    Sdl.set_window_min_size(win, 640, 480)
+    let ren = Sdl.create_renderer(win, -1, SDL_RENDERER_SOFTWARE)
+    if ren.is_null() {
+        ren = Sdl.create_renderer(win, -1, SDL_RENDERER_ACCELERATED)
+    }
+    if ren.is_null() {
+        Sdl.destroy_window(win)
+        return false
+    }
+    let _ = Sdl.set_draw_blend_mode(ren, SDL_BLENDMODE_BLEND)
+    let tex = Sdl.create_texture(
+        ren,
+        SDL_PIXELFORMAT_ARGB8888,
+        SDL_TEXTUREACCESS_STREAMING,
+        APP_LAYOUT_CANVAS_WIDTH,
+        APP_LAYOUT_CANVAS_HEIGHT,
+    )
+    if tex.is_null() {
+        Sdl.destroy_renderer(ren)
+        Sdl.destroy_window(win)
+        return false
+    }
+    let _ = Sdl.set_texture_blend_mode(tex, SDL_BLENDMODE_NONE)
+    let font = sdl_open_font_path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12)
+    s.window = win
+    s.renderer = ren
+    s.texture = tex
+    s.font = font
+    true
+}
+
+priv fn shutdown_sdl(mut s: AppState) needs { Sdl } {
+    if !s.font.is_null() { Sdl.ttf_close_font(s.font); s.font = std.ffi.MutPtr.null() }
+    if !s.texture.is_null() { Sdl.destroy_texture(s.texture); s.texture = std.ffi.MutPtr.null() }
+    if !s.renderer.is_null() { Sdl.destroy_renderer(s.renderer); s.renderer = std.ffi.MutPtr.null() }
+    if !s.window.is_null() { Sdl.destroy_window(s.window); s.window = std.ffi.MutPtr.null() }
+    if Sdl.ttf_was_init() != 0 { Sdl.ttf_quit() }
+    Sdl.quit()
+}
+
+priv fn render_checkerboard(ren: std.ffi.MutPtr<u8>, rect: AppRect) needs { Sdl } {
+    let cell = 16
+    let y = rect.y
+    while y < rect.y + rect.height {
+        let h = if rect.y + rect.height - y < cell { rect.y + rect.height - y } else { cell }
+        let x = rect.x
+        while x < rect.x + rect.width {
+            let w = if rect.x + rect.width - x < cell { rect.x + rect.width - x } else { cell }
+            let dark = ((((x - rect.x) / cell) + ((y - rect.y) / cell)) % 2) == 1
+            sdl_fill_rect(ren, x, y, w, h, if dark { 0xFFBBBBBBu32 } else { 0xFFE6E6E6u32 })
+            x += cell
+        }
+        y += cell
+    }
+}
+
+priv fn render_frame(mut s: AppState) needs { Sdl, std.Unsafe } {
+    if s.needs_composite {
+        let _ = s.doc.refresh_composite()
+        s.needs_composite = false
+    }
+    let ren = s.renderer
+    let ww = s.layout.window_width
+    let wh = s.layout.window_height
+    // Main background
+    sdl_fill_rect(ren, 0, 0, ww, wh, 0xFF1F1F23u32)
+
+    // Viewport + shadow border + canvas texture
+    let vp = s.layout.viewport
+    let cv = s.layout.canvas
+    sdl_fill_rect(ren, vp.x, vp.y, vp.width, vp.height, 0xFF1F1F23u32)
+    sdl_fill_rect(ren, cv.x - 1, cv.y - 1, cv.width + 2, cv.height + 2, 0xFF111113u32)
+    render_checkerboard(ren, cv)
+    let src_pixels: [u32] = if s.preview_active { s.preview_canvas.pixels } else { s.doc.composite.pixels }
+    let pitch = APP_LAYOUT_CANVAS_WIDTH * 4
+    if Sdl.update_texture(s.texture, .None, src_pixels, pitch) != 0 {
+        s.ui_failed = true
+    }
+    let dst_r = SdlRect { x: cv.x, y: cv.y, w: cv.width, h: cv.height }
+    let _ = Sdl.render_copy(ren, s.texture, .None, .Some(dst_r))
+
+    // Marching ants selection bounds (alternating dark/white dashes so visible on light and dark backgrounds)
+    if s.doc.selection.bounds() is .Some(b) {
+        let p0 = app_layout_canvas_to_screen(s.layout, b.x0, b.y0)
+        let p1 = app_layout_canvas_to_screen(s.layout, b.x1 + 1, b.y1 + 1)
+        let sx = p0.0
+        while sx < p1.0 {
+            let ex = if sx + 6 < p1.0 { sx + 6 } else { p1.0 }
+            let col = if (((sx - p0.0) / 6) % 2) == 0 { 0xFF111113u32 } else { 0xFFFFFFFFu32 }
+            sdl_fill_rect(ren, sx, p0.1, ex - sx, 1, col)
+            sdl_fill_rect(ren, sx, p1.1 - 1, ex - sx, 1, col)
+            sx += 6
+        }
+        let sy = p0.1
+        while sy < p1.1 {
+            let ey = if sy + 6 < p1.1 { sy + 6 } else { p1.1 }
+            let col = if (((sy - p0.1) / 6) % 2) == 0 { 0xFF111113u32 } else { 0xFFFFFFFFu32 }
+            sdl_fill_rect(ren, p0.0, sy, 1, ey - sy, col)
+            sdl_fill_rect(ren, p1.0 - 1, sy, 1, ey - sy, col)
+            sy += 6
+        }
+    }
+
+    if !s.compact {
+        // Options bar
+        let ob = s.layout.options_bar
+        sdl_fill_rect(ren, ob.x, ob.y, ob.width, ob.height, 0xFF2B2B30u32)
+        sdl_draw_rect(ren, ob.x, ob.y + ob.height - 1, ob.width, 1, 0xFF3E3E46u32)
+        sdl_draw_text(ren, s.font, "File", 12, 8, if s.menu == .File { 0xFF5DADE2u32 } else { 0xFFE6E6EAu32 })
+        sdl_draw_text(ren, s.font, "Layer", 52, 8, if s.menu == .Layer { 0xFF5DADE2u32 } else { 0xFFE6E6EAu32 })
+        sdl_draw_text(ren, s.font, "Select", 100, 8, if s.menu == .Select { 0xFF5DADE2u32 } else { 0xFFE6E6EAu32 })
+        let pname = vfx_brush_name(vfx_brush_from_i32(s.brush_preset) ?? .SoftRound)
+        let opt_info = "Tool: ${active_tool_name(s.tool)}  Size: ${s.brush_radius}px  Opacity: ${s.brush_opacity}%  Hardness: ${s.brush_hardness}%  Preset: $pname"
+        sdl_draw_text(ren, s.font, opt_info, 70, 30, 0xFFD8D8E0u32)
+        if s.file_mode != .None {
+            let prompt = if s.file_mode == .Save { "Save: ${s.filename}_" } else { "Open: ${s.filename}_" }
+            sdl_fill_rect(ren, 520, 4, 340, 22, 0xFF1A1A1Eu32)
+            sdl_draw_rect(ren, 520, 4, 340, 22, 0xFF5DADE2u32)
+            sdl_draw_text(ren, s.font, prompt, 528, 8, 0xFFFFFFFFu32)
+        }
+
+        // Left tool rail
+        let lt = s.layout.left_toolbar
+        sdl_fill_rect(ren, lt.x, lt.y, lt.width, lt.height, 0xFF28282Du32)
+        for ti in 0i32..24i32 {
+            let br = app_layout_toolbar_button(s.layout, ti)
+            if br.y + br.height > lt.y + lt.height {
+                break
+            }
+            let tool_i = tool_from_rail_index(ti)
+            let is_sel = tool_i == s.tool
+            sdl_fill_rect(ren, br.x, br.y, br.width, br.height, if is_sel { 0xFF5DADE2u32 } else { 0xFF383840u32 })
+            sdl_draw_rect(ren, br.x, br.y, br.width, br.height, if is_sel { 0xFF8FD3F4u32 } else { 0xFF4A4A54u32 })
+            sdl_draw_text(ren, s.font, active_tool_short(tool_i), br.x + 6, br.y + 8, if is_sel { 0xFF111113u32 } else { 0xFFE6E6EAu32 })
+        }
+
+        // Right panel (Color, Brush, Layers)
+        let rp = s.layout.right_panel
+        sdl_fill_rect(ren, rp.x, rp.y, rp.width, rp.height, 0xFF28282Du32)
+        sdl_draw_text(ren, s.font, "Color", rp.x + 8, 58, 0xFFD8D8E0u32)
+        sdl_fill_rect(ren, rp.x + 56, 56, 30, 20, 0xFF000000u32 | s.fg_rgb)
+        sdl_draw_rect(ren, rp.x + 56, 56, 30, 20, 0xFFFFFFFFu32)
+        sdl_fill_rect(ren, rp.x + 90, 56, 30, 20, 0xFF000000u32 | s.bg_rgb)
+        sdl_draw_rect(ren, rp.x + 90, 56, 30, 20, 0xFF888894u32)
+        sdl_fill_rect(ren, rp.x + 130, 56, 22, 20, if s.picker_open { 0xFF5DADE2u32 } else { 0xFF404048u32 })
+        sdl_draw_text(ren, s.font, "P", rp.x + 137, 59, 0xFFFFFFFFu32)
+
+        for si in 0i32..6i32 {
+            let sr = swatch_rect(s.layout, si)
+            sdl_fill_rect(ren, sr.x, sr.y, sr.width, sr.height, 0xFF000000u32 | swatch_rgb(si))
+            let sel_sw = swatch_rgb(si) == s.fg_rgb
+            sdl_draw_rect(ren, sr.x, sr.y, sr.width, sr.height, if sel_sw { 0xFF5DADE2u32 } else { 0xFF555560u32 })
+        }
+
+        // Brush shape toggle + sliders
+        sdl_fill_rect(ren, rp.x + 8, 118, rp.width - 16, 22, 0xFF383840u32)
+        let shape_name = match s.brush_shape { .Round => "Round", .Square => "Square", .Diamond => "Diamond" }
+        sdl_draw_text(ren, s.font, "Tip: $shape_name (click)", rp.x + 14, 122, 0xFFE6E6EAu32)
+
+        let active_idx = s.doc.active_layer()
+        let layer_op = if active_idx >= 0 && active_idx < s.doc.layer_count() {
+            s.doc.layers.layers[active_idx.to_u64()].opacity_percent
+        } else {
+            100
+        }
+        let svals: [i32; 4] = [s.brush_radius, s.brush_opacity, s.brush_hardness, layer_op]
+        let slabels: [str; 4] = [
+            "Size: ${s.brush_radius}",
+            "Opacity: ${s.brush_opacity}%",
+            "Hardness: ${s.brush_hardness}%",
+            "Layer Opacity: $layer_op%",
+        ]
+        for sli in 0i32..4i32 {
+            let sr = slider_rect(s.layout, sli)
+            sdl_draw_text(ren, s.font, slabels[sli.to_u64()], sr.x, sr.y - 12, 0xFFC8C8D0u32)
+            sdl_fill_rect(ren, sr.x, sr.y + 4, sr.width, 6, 0xFF1A1A1Eu32)
+            let fill_w = sr.width * svals[sli.to_u64()] / 100
+            if fill_w > sr.width { fill_w = sr.width }
+            sdl_fill_rect(ren, sr.x, sr.y + 4, fill_w, 6, 0xFF5DADE2u32)
+        }
+
+        // Layer action bar
+        let btn_y = 325
+        let bw = rp.width / 3
+        sdl_fill_rect(ren, rp.x, btn_y, bw - 2, 22, 0xFF383840u32)
+        sdl_draw_text(ren, s.font, "+Layer", rp.x + 10, btn_y + 4, 0xFFE6E6EAu32)
+        sdl_fill_rect(ren, rp.x + bw, btn_y, bw - 2, 22, 0xFF383840u32)
+        sdl_draw_text(ren, s.font, "Copy", rp.x + bw + 14, btn_y + 4, 0xFFE6E6EAu32)
+        sdl_fill_rect(ren, rp.x + bw * 2, btn_y, bw, 22, 0xFF383840u32)
+        sdl_draw_text(ren, s.font, "Del", rp.x + bw * 2 + 18, btn_y + 4, 0xFFE6E6EAu32)
+
+        // Blend mode + preset row
+        let cur_bm = if active_idx >= 0 && active_idx < s.doc.layer_count() {
+            blend_mode_name(s.doc.layers.layers[active_idx.to_u64()].blend_mode)
+        } else {
+            "Normal"
+        }
+        sdl_draw_text(ren, s.font, "Layers (${s.doc.layer_count()}/$MAX_LAYERS)  $cur_bm", rp.x + 8, 250, 0xFFE6E6EAu32)
+
+        // Layer rows (clipped inside right panel below action bar)
+        let _ = Sdl.render_set_clip_rect(ren, .Some(SdlRect { x: rp.x, y: 350, w: rp.width, h: rp.height - (350 - rp.y) }))
+        let nlayers = s.doc.layer_count()
+        for row_i in 0..nlayers {
+            let lidx = nlayers - 1 - row_i
+            let lu = lidx.to_u64()
+            let rr = layer_row_rect(s, row_i)
+            let is_act = lidx == active_idx
+            sdl_fill_rect(ren, rr.x, rr.y, rr.width, rr.height, if is_act { 0xFF5DADE2u32 } else { 0xFF32323Au32 })
+            // Visibility dot
+            let vis = s.doc.layers.layers[lu].visible
+            sdl_fill_rect(ren, rr.x + 6, rr.y + 10, 12, 12, if vis { 0xFFEEEEEEu32 } else { 0xFF4A4A52u32 })
+            // Lock indicator
+            let lck = s.doc.layers.layers[lu].locked
+            if lck {
+                sdl_fill_rect(ren, rr.x + 6, rr.y + 26, 12, 8, 0xFFE67E22u32)
+            }
+            // Thumbnail swatch (checkerboard if transparent, else sampled center pixel)
+            let thumb_px = s.doc.layers.layers[lu].canvas.get_pixel(APP_LAYOUT_CANVAS_WIDTH / 2, APP_LAYOUT_CANVAS_HEIGHT / 2)
+            if (thumb_px >> 24) == 0u32 {
+                sdl_fill_rect(ren, rr.x + 24, rr.y + 8, 10, 10, 0xFFBBBBBBu32)
+                sdl_fill_rect(ren, rr.x + 34, rr.y + 8, 10, 10, 0xFFE6E6E6u32)
+                sdl_fill_rect(ren, rr.x + 24, rr.y + 18, 10, 10, 0xFFE6E6E6u32)
+                sdl_fill_rect(ren, rr.x + 34, rr.y + 18, 10, 10, 0xFFBBBBBBu32)
+            } else {
+                sdl_fill_rect(ren, rr.x + 24, rr.y + 8, 20, 20, 0xFF000000u32 | (thumb_px & 0xFFFFFFu32))
+            }
+            sdl_draw_rect(ren, rr.x + 24, rr.y + 8, 20, 20, 0xFF1F1F23u32)
+            let indent = if s.doc.layers.layers[lu].node.parent_id != 0 { 10 } else { 0 }
+            let kind_tag = match s.doc.layers.layers[lu].node.kind {
+                .Group => if s.doc.layers.layers[lu].node.pass_through { "[PT] " } else { "[G] " },
+                .Adjustment => "[A] ",
+                .Raster => if s.doc.layers.layers[lu].node.clipped { "> " } else { "" },
+            }
+            let lname = "$kind_tag${s.doc.layers.layers[lu].name}"
+            sdl_draw_text(ren, s.font, lname, rr.x + 50 + indent, rr.y + 10, if is_act { 0xFF111113u32 } else { 0xFFEEEEEEu32 })
+        }
+        let _ = Sdl.render_set_clip_rect(ren, .None)
+
+        // Color picker popup overlay
+        if s.picker_open {
+            let px = rp.x + 8
+            let py = 114
+            for sy in 0i32..32i32 {
+                for sx in 0i32..40i32 {
+                    let sat = sx * 255 / 39
+                    let val = 255 - sy * 255 / 31
+                    sdl_fill_rect(ren, px + sx * 4, py + sy * 4, 4, 4, hsv_to_rgb_u32(s.hue, sat, val))
+                }
+            }
+            for hy in 0i32..32i32 {
+                sdl_fill_rect(ren, rp.x + 176, py + hy * 4, 16, 4, hsv_to_rgb_u32(hy * 360 / 32, 255, 255))
+            }
+        }
+
+        // Open menu dropdown
+        if s.menu != .None {
+            let mx = match s.menu { .File => 8, .Layer => 48, .Select => 96, .None => 0 }
+            sdl_fill_rect(ren, mx, 26, 136, 96, 0xFF2E2E35u32)
+            sdl_draw_rect(ren, mx, 26, 136, 96, 0xFF5DADE2u32)
+            match s.menu {
+                .File => {
+                    sdl_draw_text(ren, s.font, "Open...", mx + 10, 34, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Save...", mx + 10, 56, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Flatten", mx + 10, 78, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Quit", mx + 10, 100, 0xFFEEEEEEu32)
+                },
+                .Layer => {
+                    sdl_draw_text(ren, s.font, "New Layer", mx + 10, 34, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "New Group", mx + 10, 56, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Add Mask", mx + 10, 78, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Merge Down", mx + 10, 100, 0xFFEEEEEEu32)
+                },
+                .Select => {
+                    sdl_draw_text(ren, s.font, "Select All", mx + 10, 34, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Deselect", mx + 10, 56, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Invert", mx + 10, 78, 0xFFEEEEEEu32)
+                    sdl_draw_text(ren, s.font, "Feather 4px", mx + 10, 100, 0xFFEEEEEEu32)
+                },
+                .None => {},
+            }
+        }
+
+        // Bottom status bar
+        let bp = s.layout.bottom_panel
+        sdl_fill_rect(ren, bp.x, bp.y, bp.width, bp.height, 0xFF2B2B30u32)
+        let zpct = (s.layout.zoom * 100.0 + 0.5).to_i32()
+        let st_line = "${s.status} | Zoom: $zpct% | Layers: ${s.doc.layer_count()} | Undo: ${s.history.undo.len()} Redo: ${s.history.redo.len()}"
+        sdl_draw_text(ren, s.font, st_line, 10, bp.y + 4, 0xFFD0D0D8u32)
+    }
+}
+
+priv fn apply_slider_at(mut s: AppState, slider_idx: i32, sx: i32) {
+    let sr = slider_rect(s.layout, slider_idx)
+    let rel = sx - sr.x
+    let pct = rel * 100 / sr.width
+    if pct < 0 { pct = 0 }
+    if pct > 100 { pct = 100 }
+    if slider_idx == 0 {
+        s.brush_radius = if pct < 1 { 1 } else { pct }
+    } else if slider_idx == 1 {
+        s.brush_opacity = pct
+    } else if slider_idx == 2 {
+        s.brush_hardness = pct
+    } else {
+        let _ = s.doc.set_layer_opacity(s.doc.active_layer(), pct)
+        s.needs_composite = true
+    }
+}
+
+priv fn handle_key(mut s: AppState, key: i32, mods: u16) needs { std.sys.Fs } {
+    let ctrl = (mods & KMOD_CTRL) != 0u16
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    if s.file_mode != .None {
+        if key == SDLK_ESCAPE {
+            s.file_mode = .None
+            s.status = "Cancelled".clone()
+        } else if key == SDLK_RETURN {
+            let mode = s.file_mode
+            s.file_mode = .None
+            if mode == .Save {
+                match s.doc.save(s.filename) {
+                    .Ok(()) => s.status = "Saved ${s.filename}",
+                    .Err(e) => s.status = "Save error: $e",
+                }
+            } else {
+                s.history.push(s.doc.layers)
+                match s.doc.load_into_active(s.filename) {
+                    .Ok(()) => { s.status = "Opened ${s.filename}"; s.needs_composite = true },
+                    .Err(e) => s.status = "Open error: $e",
+                }
+            }
+        } else if key == SDLK_BACKSPACE && s.filename.len() > 0u64 {
+            let cut = s.filename.len() - 1u64
+            let next = ""
+            next.push(s.filename[0u64..cut])
+            s.filename = next
+        } else if key >= 32 && key <= 126 {
+            let b = std.bytes.Bytes.with_capacity(s.filename.len() + 1u64)
+            b.push_str(s.filename)
+            b.push_byte(key.to_u8())
+            s.filename = b.to_str() catch { _ => s.filename.clone() }
+        }
+        return
+    }
+    if ctrl {
+        if key == SDLK_z {
+            if s.history.undo(mut s.doc.layers) {
+                s.needs_composite = true
+                s.status = "Undo".clone()
+            }
+            return
+        }
+        if key == SDLK_y {
+            if s.history.redo(mut s.doc.layers) {
+                s.needs_composite = true
+                s.status = "Redo".clone()
+            }
+            return
+        }
+        if key == SDLK_n {
+            s.history.push(s.doc.layers)
+            let idx = s.doc.add_layer("")
+            if idx >= 0 {
+                s.needs_composite = true
+                s.status = "Added layer".clone()
+            }
+            return
+        }
+        if key == SDLK_s {
+            s.file_mode = .Save
+            return
+        }
+        if key == SDLK_o {
+            s.file_mode = .Open
+            return
+        }
+        if key == SDLK_SLASH {
+            let _ = s.doc.layers.toggle_solo(s.doc.active_layer())
+            s.needs_composite = true
+            return
+        }
+        if key == SDLK_0 {
+            s.zoom = 0.0
+            s.pan_x = 0
+            s.pan_y = 0
+            app_layout_view(mut s.layout, 0.0, 0, 0)
+            return
+        }
+        if key == SDLK_1 {
+            s.zoom = 1.0
+            app_layout_view(mut s.layout, 1.0, s.pan_x, s.pan_y)
+            return
+        }
+        if key == SDLK_d {
+            s.doc.selection.deselect()
+            return
+        }
+        if key == SDLK_a {
+            s.doc.selection.select_all()
+            return
+        }
+    }
+    if key == SDLK_TAB {
+        s.compact = !s.compact
+        update_layout(mut s, s.layout.window_width, s.layout.window_height)
+        return
+    }
+    if key == SDLK_SPACE {
+        s.space_down = true
+        return
+    }
+    if key == SDLK_ESCAPE {
+        s.menu = .None
+        s.shaping = false
+        s.preview_active = false
+        return
+    }
+    if key == SDLK_LEFTBRACKET {
+        s.brush_radius = if s.brush_radius > 1 { s.brush_radius - 2 } else { 1 }
+        if s.brush_radius < 1 { s.brush_radius = 1 }
+        return
+    }
+    if key == SDLK_RIGHTBRACKET {
+        s.brush_radius = if s.brush_radius < 98 { s.brush_radius + 2 } else { 100 }
+        return
+    }
+    if shift && key == SDLK_EQUALS {
+        let _ = s.doc.layers.cycle_blend_mode(s.doc.active_layer(), 1)
+        s.needs_composite = true
+        return
+    }
+    if shift && key == SDLK_MINUS {
+        let _ = s.doc.layers.cycle_blend_mode(s.doc.active_layer(), -1)
+        s.needs_composite = true
+        return
+    }
+    if key == SDLK_b { s.tool = .Brush }
+    else if key == SDLK_e { s.tool = .Eraser }
+    else if key == SDLK_l { s.tool = .Line }
+    else if key == SDLK_r { s.tool = .Rect }
+    else if key == SDLK_t { s.tool = .FilledRect }
+    else if key == SDLK_o { s.tool = .Ellipse }
+    else if key == SDLK_p { s.tool = .FilledEllipse }
+    else if key == SDLK_g || key == SDLK_f { s.tool = .Fill }
+    else if key == SDLK_m { s.tool = .SelectRect }
+    else if key == SDLK_w { s.tool = .Wand }
+    else if key == SDLK_q { s.tool = .Move }
+    else if key == SDLK_k { s.tool = .Hand }
+    else if key == SDLK_z { s.tool = .Zoom }
+}
+
+priv fn handle_mouse_down(mut s: AppState, mx: i32, my: i32, mods: u16) needs { std.sys.Fs } {
+    if !s.compact {
+        // Menu headers
+        if my < 26 {
+            if mx >= 4 && mx < 46 { s.menu = if s.menu == .File { .None } else { .File }; return }
+            if mx >= 46 && mx < 94 { s.menu = if s.menu == .Layer { .None } else { .Layer }; return }
+            if mx >= 94 && mx < 146 { s.menu = if s.menu == .Select { .None } else { .Select }; return }
+        }
+        // Open dropdown click
+        if s.menu != .None {
+            let mleft = match s.menu { .File => 8, .Layer => 48, .Select => 96, .None => 0 }
+            if mx >= mleft && mx < mleft + 136 && my >= 26 && my < 122 {
+                let row = (my - 26) / 24
+                let active_menu = s.menu
+                s.menu = .None
+                match active_menu {
+                    .File => {
+                        if row == 0 { s.file_mode = .Open }
+                        else if row == 1 { s.file_mode = .Save }
+                        else if row == 2 { s.history.push(s.doc.layers); let _ = s.doc.flatten(); s.needs_composite = true }
+                        else { s.running = false }
+                    },
+                    .Layer => {
+                        s.history.push(s.doc.layers)
+                        if row == 0 { let _ = s.doc.add_layer("") }
+                        else if row == 1 { let _ = s.doc.add_group("Group") }
+                        else if row == 2 { let _ = s.doc.add_layer_mask(s.doc.active_layer(), 255u8) }
+                        else { let _ = s.doc.merge_down(s.doc.active_layer()) }
+                        s.needs_composite = true
+                    },
+                    .Select => {
+                        if row == 0 { s.doc.selection.select_all() }
+                        else if row == 1 { s.doc.selection.deselect() }
+                        else if row == 2 { s.doc.selection.invert() }
+                        else { s.doc.selection.feather(4) }
+                    },
+                    .None => {},
+                }
+                return
+            }
+            s.menu = .None
+        }
+
+        // Left toolbar buttons
+        if s.layout.left_toolbar.contains(mx, my) {
+            for ti in 0i32..24i32 {
+                let br = app_layout_toolbar_button(s.layout, ti)
+                if br.contains(mx, my) {
+                    s.tool = tool_from_rail_index(ti)
+                    s.status = "Tool: ${active_tool_name(s.tool)}"
+                    return
+                }
+            }
+            return
+        }
+
+        // Right panel
+        if s.layout.right_panel.contains(mx, my) {
+            let rp = s.layout.right_panel
+            // Picker toggle
+            if mx >= rp.x + 130 && mx < rp.x + 152 && my >= 56 && my < 76 {
+                s.picker_open = !s.picker_open
+                return
+            }
+            // Picker interactions
+            if s.picker_open {
+                if mx >= rp.x + 176 && mx < rp.x + 192 && my >= 114 && my < 242 {
+                    s.hue = (my - 114) * 360 / 128
+                    return
+                }
+                if mx >= rp.x + 8 && mx < rp.x + 168 && my >= 114 && my < 242 {
+                    let sat = (mx - (rp.x + 8)) * 255 / 159
+                    let val = 255 - (my - 114) * 255 / 127
+                    s.fg_rgb = hsv_to_rgb_u32(s.hue, sat, val) & 0xFFFFFFu32
+                    return
+                }
+            }
+            // Color swatches
+            for si in 0i32..6i32 {
+                if swatch_rect(s.layout, si).contains(mx, my) {
+                    s.fg_rgb = swatch_rgb(si)
+                    return
+                }
+            }
+            // Brush shape cycler
+            if my >= 118 && my < 140 {
+                s.brush_shape = match s.brush_shape {
+                    .Round => .Square,
+                    .Square => .Diamond,
+                    .Diamond => .Round,
+                }
+                return
+            }
+            // Sliders
+            for sli in 0i32..4i32 {
+                if slider_rect(s.layout, sli).contains(mx, my) {
+                    s.dragging_slider = sli
+                    apply_slider_at(mut s, sli, mx)
+                    return
+                }
+            }
+            // Layer buttons (+Layer / Copy / Del)
+            if my >= 325 && my < 347 {
+                let bw = rp.width / 3
+                let rel = mx - rp.x
+                s.history.push(s.doc.layers)
+                if rel < bw {
+                    let _ = s.doc.add_layer("")
+                } else if rel < bw * 2 {
+                    let _ = s.doc.duplicate_layer(s.doc.active_layer(), "")
+                } else {
+                    let _ = s.doc.delete_layer(s.doc.active_layer())
+                }
+                s.needs_composite = true
+                return
+            }
+            // Layer rows
+            let nlayers = s.doc.layer_count()
+            for row_i in 0..nlayers {
+                let rr = layer_row_rect(s, row_i)
+                if rr.contains(mx, my) {
+                    let lidx = nlayers - 1 - row_i
+                    let rx = mx - rr.x
+                    let ry = my - rr.y
+                    if rx < 20 && ry < 24 {
+                        if s.doc.layers.toggle_visibility(lidx) {
+                            s.needs_composite = true
+                        }
+                    } else if rx < 20 && ry >= 24 {
+                        let _ = s.doc.layers.toggle_lock(lidx)
+                    } else {
+                        let _ = s.doc.select_layer(lidx)
+                    }
+                    return
+                }
+            }
+            return
+        }
+    }
+
+    // Canvas interaction
+    if s.space_down || s.tool == .Hand {
+        s.navigating = true
+        s.nav_start_x = mx
+        s.nav_start_y = my
+        s.nav_pan_x = s.pan_x
+        s.nav_pan_y = s.pan_y
+        return
+    }
+    if s.tool == .Zoom {
+        let alt = (mods & KMOD_ALT) != 0u16
+        let cur = if s.zoom <= 0.0 { s.layout.zoom } else { s.zoom }
+        let next = if alt { cur * 0.8 } else { cur * 1.25 }
+        if next < 0.2 { next = 0.2 }
+        if next > 8.0 { next = 8.0 }
+        s.zoom = next
+        app_layout_view(mut s.layout, s.zoom, s.pan_x, s.pan_y)
+        return
+    }
+    let .Some(pt) = app_layout_screen_to_canvas(s.layout, mx, my) else { return }
+    let cx = pt.0
+    let cy = pt.1
+    if s.tool == .Brush {
+        s.history.push(s.doc.layers)
+        s.drawing = true
+        s.last_x = cx
+        s.last_y = cy
+        let _ = s.doc.draw_stroke(cx, cy, cx, cy, s.brush_radius, brush_argb(s), s.brush_shape)
+        s.needs_composite = true
+    } else if s.tool == .Eraser {
+        s.history.push(s.doc.layers)
+        s.drawing = true
+        s.last_x = cx
+        s.last_y = cy
+        let _ = s.doc.erase_stroke(cx, cy, cx, cy, s.brush_radius, s.brush_shape)
+        s.needs_composite = true
+    } else if s.tool == .Fill {
+        s.history.push(s.doc.layers)
+        let _ = s.doc.fill(cx, cy, brush_argb(s))
+        s.needs_composite = true
+    } else if s.tool == .Wand {
+        let _ = s.doc.selection.magic_wand(s.doc.composite, cx, cy, 24, .Replace)
+    } else if s.tool == .Line || s.tool == .Rect || s.tool == .FilledRect || s.tool == .Ellipse || s.tool == .FilledEllipse || s.tool == .SelectRect || s.tool == .SelectEllipse || s.tool == .Move {
+        s.shaping = true
+        s.shape_x0 = cx
+        s.shape_y0 = cy
+        s.shape_x1 = cx
+        s.shape_y1 = cy
+    } else if s.tool == .Smudge || s.tool == .Dodge || s.tool == .Burn || s.tool == .Sponge || s.tool == .Blur || s.tool == .Sharpen || s.tool == .Heal {
+        s.history.push(s.doc.layers)
+        s.drawing = true
+        s.last_x = cx
+        s.last_y = cy
+    }
+}
+
+priv fn handle_mouse_move(mut s: AppState, mx: i32, my: i32) {
+    if s.dragging_slider >= 0 {
+        apply_slider_at(mut s, s.dragging_slider, mx)
+        return
+    }
+    if s.navigating {
+        s.pan_x = s.nav_pan_x + (mx - s.nav_start_x)
+        s.pan_y = s.nav_pan_y + (my - s.nav_start_y)
+        app_layout_view(mut s.layout, s.zoom, s.pan_x, s.pan_y)
+        return
+    }
+    let pt = app_layout_screen_to_canvas_clamped(s.layout, mx, my)
+    let cx = pt.0
+    let cy = pt.1
+    if s.drawing {
+        if s.tool == .Brush {
+            let _ = s.doc.draw_stroke(s.last_x, s.last_y, cx, cy, s.brush_radius, brush_argb(s), s.brush_shape)
+        } else if s.tool == .Eraser {
+            let _ = s.doc.erase_stroke(s.last_x, s.last_y, cx, cy, s.brush_radius, s.brush_shape)
+        } else {
+            let rt: PixelTool = match s.tool {
+                .Smudge => .Smudge,
+                .Dodge => .Dodge,
+                .Burn => .Burn,
+                .Sponge => .Sponge,
+                .Blur => .Blur,
+                .Sharpen => .Sharpen,
+                _ => .Heal,
+            }
+            let opts = pixel_tools_defaults(rt, s.brush_radius)
+            let seg: [i32; 4] = [s.last_x, s.last_y, cx, cy]
+            let _ = s.doc.retouch_stroke(rt, seg, opts, s.seed)
+        }
+        s.last_x = cx
+        s.last_y = cy
+        s.needs_composite = true
+        return
+    }
+    if s.shaping {
+        s.shape_x1 = cx
+        s.shape_y1 = cy
+        if s.tool == .Line || s.tool == .Rect || s.tool == .FilledRect || s.tool == .Ellipse || s.tool == .FilledEllipse {
+            let _ = s.doc.refresh_composite()
+            s.preview_canvas.copy_from(s.doc.composite)
+            let col = brush_argb(s)
+            match s.tool {
+                .Line => s.preview_canvas.draw_line(s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col),
+                .Rect => s.preview_canvas.draw_rect_outline(s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col),
+                .FilledRect => s.preview_canvas.draw_rect_filled(s.shape_x0, s.shape_y0, cx, cy, col),
+                .Ellipse => s.preview_canvas.draw_ellipse_outline((s.shape_x0 + cx) / 2, (s.shape_y0 + cy) / 2, (if cx > s.shape_x0 { cx - s.shape_x0 } else { s.shape_x0 - cx }) / 2, (if cy > s.shape_y0 { cy - s.shape_y0 } else { s.shape_y0 - cy }) / 2, s.brush_radius, col),
+                _ => s.preview_canvas.draw_ellipse_filled((s.shape_x0 + cx) / 2, (s.shape_y0 + cy) / 2, (if cx > s.shape_x0 { cx - s.shape_x0 } else { s.shape_x0 - cx }) / 2, (if cy > s.shape_y0 { cy - s.shape_y0 } else { s.shape_y0 - cy }) / 2, col),
+            }
+            s.preview_active = true
+        }
+    }
+}
+
+priv fn handle_mouse_up(mut s: AppState, mx: i32, my: i32) {
+    s.dragging_slider = -1
+    s.navigating = false
+    if s.drawing {
+        s.drawing = false
+        s.needs_composite = true
+    }
+    if s.shaping {
+        let pt = app_layout_screen_to_canvas_clamped(s.layout, mx, my)
+        let cx = pt.0
+        let cy = pt.1
+        s.shaping = false
+        s.preview_active = false
+        let col = brush_argb(s)
+        match s.tool {
+            .Line => { s.history.push(s.doc.layers); let _ = s.doc.draw_shape(.Line, s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col) },
+            .Rect => { s.history.push(s.doc.layers); let _ = s.doc.draw_shape(.Rect, s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col) },
+            .FilledRect => { s.history.push(s.doc.layers); let _ = s.doc.draw_shape(.FilledRect, s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col) },
+            .Ellipse => { s.history.push(s.doc.layers); let _ = s.doc.draw_shape(.Ellipse, s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col) },
+            .FilledEllipse => { s.history.push(s.doc.layers); let _ = s.doc.draw_shape(.FilledEllipse, s.shape_x0, s.shape_y0, cx, cy, s.brush_radius, col) },
+            .SelectRect => s.doc.selection.select_rect(s.shape_x0, s.shape_y0, cx, cy, .Replace),
+            .SelectEllipse => s.doc.selection.select_ellipse(s.shape_x0, s.shape_y0, cx, cy, .Replace),
+            .Move => { s.history.push(s.doc.layers); let _ = s.doc.translate_active(cx - s.shape_x0, cy - s.shape_y0) },
+            _ => {},
+        }
+        s.needs_composite = true
+    }
+}
+
+pub fn run_editor() -> u8 needs { Sdl, std.Unsafe, std.sys.Fs } {
+    let .Some(s) = init_app_state() else { return 1u8 }
+    if !init_sdl(mut s) {
+        return 1u8
+    }
+    defer shutdown_sdl(mut s)
+    let ev = Vec.filled(56u64, 0u8)
+    while s.running {
+        render_frame(mut s)
+        Sdl.render_present(s.renderer)
+        if Sdl.wait_event(mut ev) == 0 {
+            break
+        }
+        let et = ev_u32(ev, 0u64)
+        if et == SDL_QUIT {
+            s.running = false
+        } else if et == SDL_WINDOWEVENT && ev[12u64] == SDL_WINDOWEVENT_SIZE_CHANGED {
+            update_layout(mut s, ev_i32(ev, 16u64), ev_i32(ev, 20u64))
+        } else if et == SDL_KEYDOWN {
+            handle_key(mut s, ev_i32(ev, 20u64), ev_u16(ev, 24u64))
+        } else if et == SDL_KEYUP && ev_i32(ev, 20u64) == SDLK_SPACE {
+            s.space_down = false
+        } else if et == SDL_MOUSEBUTTONDOWN && ev[16u64] == SDL_BUTTON_LEFT {
+            handle_mouse_down(mut s, ev_i32(ev, 20u64), ev_i32(ev, 24u64), Sdl.get_mod_state())
+        } else if et == SDL_MOUSEMOTION {
+            handle_mouse_move(mut s, ev_i32(ev, 20u64), ev_i32(ev, 24u64))
+        } else if et == SDL_MOUSEBUTTONUP && ev[16u64] == SDL_BUTTON_LEFT {
+            handle_mouse_up(mut s, ev_i32(ev, 20u64), ev_i32(ev, 24u64))
+        } else if et == SDL_MOUSEWHEEL {
+            let dy = ev_i32(ev, 20u64)
+            s.panel_scroll -= dy * 24
+            if s.panel_scroll < 0 { s.panel_scroll = 0 }
+        }
+    }
+    0u8
+}
+
+priv fn capture_renderer_bmp(s: AppState, path: str) -> bool needs { Sdl, std.sys.Fs } {
+    let w = s.layout.window_width
+    let h = s.layout.window_height
+    let .Some(cap) = Canvas.new(w, h) else { return false }
+    if Sdl.render_read_pixels(s.renderer, .None, SDL_PIXELFORMAT_ARGB8888, mut cap.pixels, w * 4) != 0 {
+        return false
+    }
+    match canvas_save_bmp_file(cap, path) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn run_ui_self_test() -> u8 needs { Sdl, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let .Some(s) = init_app_state() else { return 1u8 }
+    if !init_sdl(mut s) {
+        std.sys.Stdio.eprintln("UI self-test: SDL init failed")
+        return 1u8
+    }
+    defer shutdown_sdl(mut s)
+    let _ = try { std.sys.Fs.make_dir_all("test-artifacts")?; () } catch { _ => () }
+
+    // Initial render
+    render_frame(mut s)
+    if s.ui_failed { std.sys.Stdio.eprintln("UI self-test: initial render failed"); return 1u8 }
+
+    // Ctrl+N adds layer, select red swatch, raise radius, paint stroke, check pixels
+    handle_key(mut s, SDLK_n, KMOD_CTRL)
+    if s.doc.layer_count() != 2 || s.doc.active_layer() != 1 {
+        std.sys.Stdio.eprintln("UI self-test: Ctrl+N failed")
+        return 1u8
+    }
+    let sw1 = swatch_rect(s.layout, 1)
+    handle_mouse_down(mut s, sw1.x + 10, sw1.y + 10, 0u16)
+    handle_mouse_up(mut s, sw1.x + 10, sw1.y + 10)
+    if s.fg_rgb != 0xE53935u32 {
+        std.sys.Stdio.eprintln("UI self-test: swatch click failed")
+        return 1u8
+    }
+    handle_key(mut s, SDLK_RIGHTBRACKET, 0u16)
+    let cx0 = s.layout.canvas.x + 220
+    let cy0 = s.layout.canvas.y + 220
+    let cx1 = s.layout.canvas.x + 420
+    handle_mouse_down(mut s, cx0, cy0, 0u16)
+    handle_mouse_move(mut s, cx1, cy0)
+    handle_mouse_up(mut s, cx1, cy0)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(300, 220) != 0xFFE53935u32 {
+        std.sys.Stdio.eprintln("UI self-test: painted pixel mismatch")
+        return 1u8
+    }
+
+    // Undo / Redo check
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(300, 220) != 0xFFFFFFFFu32 {
+        std.sys.Stdio.eprintln("UI self-test: undo failed")
+        return 1u8
+    }
+    handle_key(mut s, SDLK_y, KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(300, 220) != 0xFFE53935u32 {
+        std.sys.Stdio.eprintln("UI self-test: redo failed")
+        return 1u8
+    }
+
+    // Add a group + adjustment preview + rect outline shape
+    let rbtn = app_layout_toolbar_button(s.layout, 3)
+    handle_mouse_down(mut s, rbtn.x + 12, rbtn.y + 12, 0u16)
+    handle_mouse_up(mut s, rbtn.x + 12, rbtn.y + 12)
+    handle_mouse_down(mut s, s.layout.canvas.x + 180, s.layout.canvas.y + 150, 0u16)
+    handle_mouse_move(mut s, s.layout.canvas.x + 520, s.layout.canvas.y + 380)
+    handle_mouse_up(mut s, s.layout.canvas.x + 520, s.layout.canvas.y + 380)
+    render_frame(mut s)
+
+    // Marquee selection
+    s.doc.selection.select_rect(100, 100, 560, 420, .Replace)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s, "test-artifacts/editor-ui.bmp") {
+        std.sys.Stdio.eprintln("UI self-test: failed saving editor-ui.bmp")
+        return 1u8
+    }
+
+    // Verify rendered pixels directly from renderer
+    let w = s.layout.window_width
+    let h = s.layout.window_height
+    let .Some(cap) = Canvas.new(w, h) else { return 1u8 }
+    if Sdl.render_read_pixels(s.renderer, .None, SDL_PIXELFORMAT_ARGB8888, mut cap.pixels, w * 4) != 0 {
+        return 1u8
+    }
+    let sel_btn = app_layout_toolbar_button(s.layout, 3)
+    if cap.get_pixel(sel_btn.x + 2, sel_btn.y + 2) != 0xFF5DADE2u32 {
+        std.sys.Stdio.eprintln("UI self-test: active tool highlight pixel missing")
+        return 1u8
+    }
+
+    // Fill 8 layers & save capture
+    while s.doc.layer_count() < MAX_LAYERS {
+        handle_key(mut s, SDLK_n, KMOD_CTRL)
+    }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s, "test-artifacts/editor-ui-eight-layers.bmp") {
+        return 1u8
+    }
+
+    // Compact mode hides panels
+    handle_key(mut s, SDLK_TAB, 0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s, "test-artifacts/editor-ui-compact.bmp") {
+        return 1u8
+    }
+    let _ = try { std.sys.Stdio.write_out("UI self-test ok: test-artifacts/editor-ui.bmp, editor-ui-eight-layers.bmp, editor-ui-compact.bmp\n")?; () } catch { _ => () }
+    0u8
+}

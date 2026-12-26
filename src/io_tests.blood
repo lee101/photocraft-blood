@@ -1,0 +1,127 @@
+namespace openshopblood
+
+test "image codecs roundtrip PNG (stored + zlib), PPM, PGM, TGA (raw + RLE), BMP" {
+    let .Some(c) = Canvas.new(20, 14) else { assert false }
+    c.gradient_fill(0, 0, 19, 13, 0xFF103050u32, 0xCCF0A040u32, .Linear)
+    c.draw_rect_filled(4, 3, 12, 9, 0x80FF0080u32)
+
+    // PNG stored & compressed, all filters
+    for f in -1i32..=4i32 {
+        let .Ok(png_s) = encode_png(c, true, f, false) else { assert false }
+        let .Ok(dec_s) = decode_png(png_s) else { assert false }
+        assert dec_s.checksum_fnv1a() == c.checksum_fnv1a()
+    }
+    let .Ok(png_z) = encode_png(c, true, -1, true) else { assert false }
+    let .Ok(dec_z) = decode_png(png_z) else { assert false }
+    assert dec_z.checksum_fnv1a() == c.checksum_fnv1a()
+    // Reject bad CRC
+    png_z[12u64] = png_z[12u64] ^ 0xFFu8
+    assert decode_png(png_z).is_err()
+
+    // BMP roundtrip
+    let .Ok(bmp) = encode_bmp(c) else { assert false }
+    let .Ok(bmp_dec) = decode_bmp(bmp) else { assert false }
+    assert bmp_dec.checksum_fnv1a() == c.checksum_fnv1a()
+
+    // TGA raw & RLE roundtrip
+    let .Ok(tga_raw) = encode_tga(c, false, true) else { assert false }
+    let .Ok(tga_r_dec) = decode_tga(tga_raw) else { assert false }
+    assert tga_r_dec.checksum_fnv1a() == c.checksum_fnv1a()
+    let .Ok(tga_rle) = encode_tga(c, true, false) else { assert false }
+    let .Ok(tga_l_dec) = decode_tga(tga_rle) else { assert false }
+    assert tga_l_dec.checksum_fnv1a() == c.checksum_fnv1a()
+
+    // PPM & PGM roundtrip (opaque RGB)
+    let .Some(op) = Canvas.new(10, 8) else { assert false }
+    op.gradient_fill(0, 0, 9, 7, 0xFF000000u32, 0xFFFFFFFFu32, .Linear)
+    let .Ok(ppm) = encode_pnm(op, false) else { assert false }
+    let .Ok(ppm_dec) = decode_pnm(ppm) else { assert false }
+    assert ppm_dec.checksum_fnv1a() == op.checksum_fnv1a()
+    let .Ok(pgm) = encode_pnm(op, true) else { assert false }
+    let .Ok(pgm_dec) = decode_pnm(pgm) else { assert false }
+    assert pgm_dec.width == 10 && pgm_dec.height == 8
+
+    assert image_format_from_path("foo/bar.PNG") == .Png
+    assert image_format_from_path("x.tga") == .Tga
+    assert image_format_from_path("x.ppm") == .Ppm
+    assert image_format_from_path("x.pgm") == .Pgm
+    assert image_format_from_path("x.bmp") == .Bmp
+    assert image_format_from_path("x.xyz") == .Unknown
+}
+
+test "PSD flattened and layered roundtrip with nested groups, osIx, osAj, masks, clipping" {
+    let .Some(s) = LayerStack.new(16, 12, 0xFFFFFFFFu32) else { assert false }
+    let l1 = s.add("Base", 0xFF224466u32)
+    assert s.add_mask(l1, 180u8)
+    assert s.set_mask_enabled(l1, false)
+    assert s.set_opacity(l1, 75)
+    assert s.set_blend_mode(l1, .Multiply)
+    let g = s.add_group("Folder")
+    let c1 = s.add("Clipped", 0xFFEEAA22u32)
+    assert s.move_into(l1, g)
+    assert s.move_into(c1, g)
+    assert s.set_clipping(c1, true)
+    let adj = LayerAdjustment { kind: .Levels, values: [10, 240, 5, 250, 0], gamma: 1.4 }
+    let a1 = s.add_adjustment("Lvls", adj)
+    assert a1 >= 0
+    assert s.move_into(a1, g)
+
+    let .Some(bytes) = psd_encode_layers(s, 0xFFFFFFFFu32) else { assert false }
+    let .Some(loaded) = psd_decode_layers(bytes) else { assert false }
+    assert loaded.layer_count() == s.layer_count()
+    let .Some(c_orig) = Canvas.new(16, 12) else { assert false }
+    let .Some(c_load) = Canvas.new(16, 12) else { assert false }
+    assert s.composite_checked(mut c_orig, 0xFFFFFFFFu32)
+    assert loaded.composite_checked(mut c_load, 0xFFFFFFFFu32)
+    assert c_orig.checksum_fnv1a() == c_load.checksum_fnv1a()
+    assert loaded.layers[a1.to_u64()].node.kind == .Adjustment
+    assert loaded.layers[a1.to_u64()].node.adjustment.kind == .Levels
+    assert loaded.layers[a1.to_u64()].node.adjustment.values[1] == 240
+    assert loaded.layers[l1.to_u64()].has_mask
+    assert !loaded.layers[l1.to_u64()].mask_enabled
+
+    // Transactional rejection of corrupted PSD
+    let bad = bytes.clone()
+    bad[0u64] = 0u8
+    assert psd_decode_layers(bad).is_none()
+
+    // Flattened canvas roundtrip
+    let .Some(flat_bytes) = psd_encode_canvas(c_orig) else { assert false }
+    let .Some(flat_dec) = psd_decode_canvas(flat_bytes) else { assert false }
+    assert flat_dec.checksum_fnv1a() == c_orig.checksum_fnv1a()
+}
+
+test "document facade, pattern fill, layout, shortcuts, and JSON batch script" {
+    let .Some(doc) = Document.new(64, 48, 0xFFFFFFFFu32) else { assert false }
+    assert doc.add_layer("Top") == 1
+    assert doc.draw_stroke(4, 4, 20, 20, 2, 0xFFFF0000u32, .Round)
+    let .Some(pat) = Canvas.new(4, 4) else { assert false }
+    pat.clear(0x4000FF00u32)
+    assert doc.pattern_fill(pat, 0, 0, 100)
+    assert doc.is_dirty()
+    doc.mark_clean()
+    assert !doc.is_dirty()
+    assert doc.crop(2, 2, 33, 25)
+    assert doc.width() == 32 && doc.height() == 24
+
+    // Layout & shortcuts
+    let lay = app_layout_default()
+    assert lay.window_width == 1280 && lay.window_height == 800
+    let .Some(pt) = app_layout_screen_to_canvas(lay, lay.canvas.x + 10, lay.canvas.y + 10) else { assert false }
+    assert pt.0 >= 0 && pt.1 >= 0
+    assert paint_shortcut_action(98) == .ToolBrush
+    assert brush_shortcut_action(93) == .RadiusUp
+    assert canvas_shortcut_action(104) == .FlipHorizontal
+    assert file_shortcut_action(true, 115) == .Save
+    assert history_shortcut_action(true, 122) == .Undo
+    assert merge_shortcut_action(true, 109) == .Down
+    assert view_shortcut_result(.Right, true).dx == 10
+
+    // JSON batch script via in-memory filesystem
+    let json = r#"{"width":32,"height":24,"background":4294967295,"commands":[{"op":"add_layer","name":"Ink"},{"op":"filled_rect","x0":4,"y0":4,"x1":16,"y1":16,"color":4294901760},{"op":"flatten"}]}"#
+    provide { std.sys.MemFs } {
+        let .Ok(sdoc) = run_batch_script(json) else { assert false }
+        assert sdoc.layer_count() == 1
+        assert sdoc.composite.get_pixel(8, 8) == 0xFFFF0000u32
+    }
+}

@@ -1,0 +1,752 @@
+namespace openshopblood
+
+pub const PATH_LIMIT: u64 = 262_144u64
+pub const PATH_TOLERANCE: f64 = 0.015625
+pub const PATH_SAMPLES: i32 = 8
+
+@derive(Copy, Eq, Show)
+pub struct PathPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathVerb {
+    Move,
+    Line,
+    Cubic,
+    Quadratic,
+    Close,
+}
+
+@derive(Copy)
+pub struct PathSegment {
+    pub verb: PathVerb,
+    pub p0: PathPoint,
+    pub p1: PathPoint,
+    pub p2: PathPoint,
+}
+
+pub struct Path {
+    pub segments: Vec<PathSegment>,
+}
+
+@derive(Copy)
+pub struct PathVertex {
+    pub point: PathPoint,
+    pub is_move: bool,
+    pub is_close: bool,
+}
+
+pub struct PathPolyline {
+    pub vertices: Vec<PathVertex>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathFillRule {
+    EvenOdd,
+    NonZero,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathCap {
+    Butt,
+    Round,
+    Square,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+pub struct PathStroke {
+    pub width: f64,
+    pub cap: PathCap,
+    pub join: PathJoin,
+    pub miter_limit: f64,
+    pub dashes: Vec<f64>,
+    pub dash_phase: f64,
+}
+
+pub fn PathStroke.default(width: f64) -> PathStroke {
+    PathStroke { width, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [], dash_phase: 0.0 }
+}
+
+pub fn Path.new() -> Path {
+    Path { segments: [] }
+}
+
+pub fn Path.clear(mut p: Path) {
+    p.segments.clear()
+}
+
+priv fn valid_pt(p: PathPoint) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.abs(p.x) <= 1e9 && std.f64.abs(p.y) <= 1e9
+}
+
+priv fn pt_zero() -> PathPoint {
+    PathPoint { x: 0.0, y: 0.0 }
+}
+
+priv fn append_seg(mut p: Path, verb: PathVerb, a: PathPoint, b: PathPoint, c: PathPoint) -> bool {
+    if !valid_pt(a) || !valid_pt(b) || !valid_pt(c) {
+        return false
+    }
+    if verb != .Move && p.segments.is_empty() {
+        return false
+    }
+    if p.segments.len() >= PATH_LIMIT {
+        return false
+    }
+    p.segments.push(PathSegment { verb, p0: a, p1: b, p2: c })
+    true
+}
+
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) -> bool {
+    append_seg(mut p, .Move, PathPoint { x, y }, pt_zero(), pt_zero())
+}
+
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) -> bool {
+    append_seg(mut p, .Line, PathPoint { x, y }, pt_zero(), pt_zero())
+}
+
+pub fn Path.cubic_to(mut p: Path, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) -> bool {
+    append_seg(mut p, .Cubic, PathPoint { x: x1, y: y1 }, PathPoint { x: x2, y: y2 }, PathPoint { x, y })
+}
+
+pub fn Path.quadratic_to(mut p: Path, x1: f64, y1: f64, x: f64, y: f64) -> bool {
+    append_seg(mut p, .Quadratic, PathPoint { x: x1, y: y1 }, PathPoint { x, y }, pt_zero())
+}
+
+pub fn Path.close(mut p: Path) -> bool {
+    append_seg(mut p, .Close, pt_zero(), pt_zero(), pt_zero())
+}
+
+priv fn seg_pt_count(verb: PathVerb) -> i32 {
+    match verb {
+        .Close => 0,
+        .Cubic => 3,
+        .Quadratic => 2,
+        _ => 1,
+    }
+}
+
+pub fn Path.bounds(p: Path) -> Option<(f64, f64, f64, f64)> {
+    if p.segments.is_empty() {
+        return .None
+    }
+    let x0 = 1e9
+    let y0 = 1e9
+    let x1 = -1e9
+    let y1 = -1e9
+    for seg in p.segments {
+        let cnt = seg_pt_count(seg.verb)
+        if cnt >= 1 {
+            if seg.p0.x < x0 { x0 = seg.p0.x }
+            if seg.p0.x > x1 { x1 = seg.p0.x }
+            if seg.p0.y < y0 { y0 = seg.p0.y }
+            if seg.p0.y > y1 { y1 = seg.p0.y }
+        }
+        if cnt >= 2 {
+            if seg.p1.x < x0 { x0 = seg.p1.x }
+            if seg.p1.x > x1 { x1 = seg.p1.x }
+            if seg.p1.y < y0 { y0 = seg.p1.y }
+            if seg.p1.y > y1 { y1 = seg.p1.y }
+        }
+        if cnt >= 3 {
+            if seg.p2.x < x0 { x0 = seg.p2.x }
+            if seg.p2.x > x1 { x1 = seg.p2.x }
+            if seg.p2.y < y0 { y0 = seg.p2.y }
+            if seg.p2.y > y1 { y1 = seg.p2.y }
+        }
+    }
+    .Some((x0, y0, x1, y1))
+}
+
+priv fn xform_pt(q: PathPoint, a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64) -> PathPoint {
+    PathPoint { x: a * q.x + c * q.y + tx, y: b * q.x + d * q.y + ty }
+}
+
+pub fn Path.transform(mut p: Path, a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64) -> bool {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(c)
+        || !std.f64.is_finite(d) || !std.f64.is_finite(tx) || !std.f64.is_finite(ty)
+    {
+        return false
+    }
+    for seg in p.segments {
+        let cnt = seg_pt_count(seg.verb)
+        if cnt >= 1 && !valid_pt(xform_pt(seg.p0, a, b, c, d, tx, ty)) { return false }
+        if cnt >= 2 && !valid_pt(xform_pt(seg.p1, a, b, c, d, tx, ty)) { return false }
+        if cnt >= 3 && !valid_pt(xform_pt(seg.p2, a, b, c, d, tx, ty)) { return false }
+    }
+    for seg in mut p.segments {
+        let cnt = seg_pt_count(seg.verb)
+        if cnt >= 1 { seg.p0 = xform_pt(seg.p0, a, b, c, d, tx, ty) }
+        if cnt >= 2 { seg.p1 = xform_pt(seg.p1, a, b, c, d, tx, ty) }
+        if cnt >= 3 { seg.p2 = xform_pt(seg.p2, a, b, c, d, tx, ty) }
+    }
+    true
+}
+
+pub fn Path.translate(mut p: Path, x: f64, y: f64) -> bool {
+    p.transform(1.0, 0.0, 0.0, 1.0, x, y)
+}
+
+pub fn Path.scale(mut p: Path, x: f64, y: f64) -> bool {
+    p.transform(x, 0.0, 0.0, y, 0.0, 0.0)
+}
+
+pub fn Path.rotate(mut p: Path, radians: f64) -> bool {
+    let cs = std.f64.cos(radians)
+    let sn = std.f64.sin(radians)
+    p.transform(cs, sn, -sn, cs, 0.0, 0.0)
+}
+
+priv fn push_vert(mut line: PathPolyline, q: PathPoint, is_move: bool, is_close: bool, budget: u64) -> bool {
+    if line.vertices.len() >= budget || line.vertices.len() >= PATH_LIMIT {
+        return false
+    }
+    line.vertices.push(PathVertex { point: q, is_move, is_close })
+    true
+}
+
+priv fn mix_pt(a: PathPoint, b: PathPoint, t: f64) -> PathPoint {
+    PathPoint { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+priv fn dist_seg(p: PathPoint, a: PathPoint, b: PathPoint) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = dx * dx + dy * dy
+    let t = if l != 0.0 {
+        let r = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l
+        if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+    } else {
+        0.0
+    }
+    let q = mix_pt(a, b, t)
+    std.f64.hypot(p.x - q.x, p.y - q.y)
+}
+
+priv fn flatten_cubic(
+    mut line: PathPolyline,
+    a: PathPoint,
+    b: PathPoint,
+    c: PathPoint,
+    d: PathPoint,
+    tol: f64,
+    budget: u64,
+    depth: i32,
+) -> bool {
+    if dist_seg(b, a, d) <= tol && dist_seg(c, a, d) <= tol {
+        return push_vert(mut line, d, false, false, budget)
+    }
+    if depth >= 24 {
+        return false
+    }
+    let ab = mix_pt(a, b, 0.5)
+    let bc = mix_pt(b, c, 0.5)
+    let cd = mix_pt(c, d, 0.5)
+    let abc = mix_pt(ab, bc, 0.5)
+    let bcd = mix_pt(bc, cd, 0.5)
+    let mid = mix_pt(abc, bcd, 0.5)
+    flatten_cubic(mut line, a, ab, abc, mid, tol, budget, depth + 1)
+        && flatten_cubic(mut line, mid, bcd, cd, d, tol, budget, depth + 1)
+}
+
+pub fn Path.flatten(p: Path, tolerance: f64, budget: u64) -> Option<PathPolyline> {
+    if !std.f64.is_finite(tolerance) || tolerance <= 0.0 || budget == 0u64 || budget > PATH_LIMIT {
+        return .None
+    }
+    let line = PathPolyline { vertices: [] }
+    let current = pt_zero()
+    let start = pt_zero()
+    let closed = false
+    for s in p.segments {
+        if closed && s.verb != .Move && s.verb != .Close {
+            if !push_vert(mut line, current, true, false, budget) { return .None }
+            closed = false
+        }
+        let ok = match s.verb {
+            .Move => {
+                current = s.p0
+                start = s.p0
+                closed = false
+                push_vert(mut line, current, true, false, budget)
+            },
+            .Line => {
+                current = s.p0
+                push_vert(mut line, current, false, false, budget)
+            },
+            .Cubic => {
+                let res = flatten_cubic(mut line, current, s.p0, s.p1, s.p2, tolerance, budget, 0)
+                current = s.p2
+                res
+            },
+            .Quadratic => {
+                let c1 = mix_pt(current, s.p0, 2.0 / 3.0)
+                let c2 = mix_pt(s.p1, s.p0, 2.0 / 3.0)
+                let res = flatten_cubic(mut line, current, c1, c2, s.p1, tolerance, budget, 0)
+                current = s.p1
+                res
+            },
+            .Close => {
+                let res = if !closed {
+                    push_vert(mut line, start, false, true, budget)
+                } else {
+                    true
+                }
+                current = start
+                closed = true
+                res
+            },
+        }
+        if !ok {
+            return .None
+        }
+    }
+    .Some(line)
+}
+
+pub fn Path.from_marquee(x0: f64, y0: f64, x1: f64, y1: f64, ellipse: bool) -> Option<Path> {
+    if !valid_pt(PathPoint { x: x0, y: y0 }) || !valid_pt(PathPoint { x: x1, y: y1 }) {
+        return .None
+    }
+    let q = Path.new()
+    let ok = if ellipse {
+        let cx = (x0 + x1) / 2.0
+        let cy = (y0 + y1) / 2.0
+        let rx = (x1 - x0) / 2.0
+        let ry = (y1 - y0) / 2.0
+        let k = 0.5522847498307936
+        q.move_to(x1, cy)
+            && q.cubic_to(x1, cy + k * ry, cx + k * rx, y1, cx, y1)
+            && q.cubic_to(cx - k * rx, y1, x0, cy + k * ry, x0, cy)
+            && q.cubic_to(x0, cy - k * ry, cx - k * rx, y0, cx, y0)
+            && q.cubic_to(cx + k * rx, y0, x1, cy - k * ry, x1, cy)
+            && q.close()
+    } else {
+        q.move_to(x0, y0) && q.line_to(x1, y0) && q.line_to(x1, y1) && q.line_to(x0, y1) && q.close()
+    }
+    if ok { .Some(q) } else { .None }
+}
+
+@derive(Copy)
+priv struct Edge {
+    a: PathPoint,
+    b: PathPoint,
+}
+
+@derive(Copy)
+priv struct Crossing {
+    x: f64,
+    winding: i32,
+}
+
+priv fn rasterize_polyline(p: PathPolyline, width: i32, height: i32, rule: PathFillRule) -> Option<Vec<u8>> {
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    if wu > 67_108_864u64 / hu {
+        return .None
+    }
+    let mask = Vec.filled(wu * hu, 0u8)
+    let edges: Vec<Edge> = []
+    let s: u64 = 0u64
+    let vlen = p.vertices.len()
+    while s < vlen {
+        let end = s + 1u64
+        while end < vlen && !p.vertices[end].is_move {
+            end += 1u64
+        }
+        for i in (s + 1u64)..end {
+            edges.push(Edge { a: p.vertices[i - 1u64].point, b: p.vertices[i].point })
+        }
+        if end > s + 1u64 {
+            edges.push(Edge { a: p.vertices[end - 1u64].point, b: p.vertices[s].point })
+        }
+        s = end
+    }
+    let row = Vec.filled(wu, 0u8)
+    let cross: Vec<Crossing> = []
+    let wf = width.to_f64()
+    let sf = PATH_SAMPLES.to_f64()
+    for y in 0..height {
+        for r in mut row { r = 0u8 }
+        for sy in 0..PATH_SAMPLES {
+            let py = y.to_f64() + (sy.to_f64() + 0.5) / sf
+            cross.clear()
+            for e in edges {
+                if (e.a.y <= py && e.b.y > py) || (e.b.y <= py && e.a.y > py) {
+                    let cx = e.a.x + (py - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y)
+                    cross.push(Crossing { x: cx, winding: if e.b.y > e.a.y { 1 } else { -1 } })
+                }
+            }
+            if cross.len() > 1u64 {
+                cross.sort_by { (a: Crossing, b: Crossing) -> Ordering =>
+                    if a.x < b.x { .Less }
+                    else if a.x > b.x { .Greater }
+                    else if a.winding < b.winding { .Less }
+                    else if a.winding > b.winding { .Greater }
+                    else { .Equal }
+                }
+            }
+            let winding = 0
+            let clen = cross.len()
+            if clen >= 2u64 {
+                for i in 0u64..(clen - 1u64) {
+                    winding += cross[i].winding
+                    let filled = match rule {
+                        .NonZero => winding != 0,
+                        .EvenOdd => (winding % 2) != 0,
+                    }
+                    if !filled {
+                        continue
+                    }
+                    let l0 = cross[i].x
+                    let r0 = cross[i + 1u64].x
+                    let left = if l0 < 0.0 { 0.0 } else if l0 > wf { wf } else { l0 }
+                    let right = if r0 < 0.0 { 0.0 } else if r0 > wf { wf } else { r0 }
+                    let x0 = std.f64.floor(left).to_i32()
+                    let x1 = std.f64.ceil(right).to_i32()
+                    for x in x0..x1 {
+                        if x < 0 || x >= width { continue }
+                        let lo_raw = (left - x.to_f64()) * sf
+                        let lo_c = if lo_raw > 0.0 { lo_raw } else { 0.0 }
+                        let hi_raw = (right - x.to_f64()) * sf
+                        let hi_c = if hi_raw < sf { hi_raw } else { sf }
+                        let lo = std.f64.ceil(lo_c - 0.5).to_i32()
+                        let hi = std.f64.ceil(hi_c - 0.5).to_i32()
+                        if hi > lo {
+                            row[x.to_u64()] = (row[x.to_u64()].to_i32() + (hi - lo)).to_u8()
+                        }
+                    }
+                }
+            }
+        }
+        let rbase = y.to_u64() * wu
+        for x in 0u64..wu {
+            mask[rbase + x] = ((row[x].to_u32() * 255u32 + 32u32) / 64u32).to_u8()
+        }
+    }
+    .Some(mask)
+}
+
+priv fn composite_mask(mut c: Canvas, mask: [u8], color: u32, sel: Option<view Selection>) {
+    let wu = c.width.to_u64()
+    let ca = (color >> 24)
+    let cr = (color >> 16) & 255u32
+    let cg = (color >> 8) & 255u32
+    let cb = color & 255u32
+    for y in 0..c.height {
+        let rbase = y.to_u64() * wu
+        for x in 0..c.width {
+            let idx = rbase + x.to_u64()
+            let cov = mask[idx].to_u32()
+            if sel is .Some(s) {
+                if s.active {
+                    cov = (cov * s.coverage(x, y).to_u32() + 127u32) / 255u32
+                }
+            }
+            let sa = (ca * cov + 127u32) / 255u32
+            if sa == 0u32 {
+                continue
+            }
+            let dst = c.pixels[idx]
+            let da = dst >> 24
+            let inv = 255u32 - sa
+            let alpha = sa * 255u32 + da * inv
+            let half = alpha / 2u32
+            let oa = (alpha + 127u32) / 255u32
+            let ob = (cb * sa * 255u32 + (dst & 255u32) * da * inv + half) / alpha
+            let og = (cg * sa * 255u32 + ((dst >> 8) & 255u32) * da * inv + half) / alpha
+            let or_ = (cr * sa * 255u32 + ((dst >> 16) & 255u32) * da * inv + half) / alpha
+            c.pixels[idx] = (oa << 24) | (or_ << 16) | (og << 8) | ob
+        }
+    }
+}
+
+pub fn path_fill(mut c: Canvas, p: Path, color: u32, rule: PathFillRule, sel: Option<view Selection>) -> bool {
+    if !c.is_valid() { return false }
+    let .Some(flat) = p.flatten(PATH_TOLERANCE, PATH_LIMIT) else { return false }
+    let .Some(mask) = rasterize_polyline(flat, c.width, c.height, rule) else { return false }
+    composite_mask(mut c, mask, color, sel)
+    true
+}
+
+pub fn path_to_selection(p: Path, mut sel: Selection, rule: PathFillRule, feather: i32) -> bool {
+    if !sel.is_valid() || feather < 0 || feather > 1024 {
+        return false
+    }
+    let .Some(flat) = p.flatten(PATH_TOLERANCE, PATH_LIMIT) else { return false }
+    let .Some(mask) = rasterize_polyline(flat, sel.width, sel.height, rule) else { return false }
+    if feather > 0 {
+        let size = sel.width.to_u64() * sel.height.to_u64()
+        let tmp = Vec.filled(size, 0u8)
+        let wu = sel.width.to_u64()
+        let win = (2 * feather + 1).to_u32()
+        let fu = feather.to_u32()
+        for pass in 0..2 {
+            let outer = if pass == 1 { sel.width } else { sel.height }
+            let inner = if pass == 1 { sel.height } else { sel.width }
+            for a in 0..outer {
+                let sum: u32 = 0u32
+                for b in 0..(inner + feather) {
+                    if b < inner {
+                        let si = if pass == 1 { b.to_u64() * wu + a.to_u64() } else { a.to_u64() * wu + b.to_u64() }
+                        sum += mask[si].to_u32()
+                    }
+                    let old = b - 2 * feather - 1
+                    if old >= 0 {
+                        let oi = if pass == 1 { old.to_u64() * wu + a.to_u64() } else { a.to_u64() * wu + old.to_u64() }
+                        sum -= mask[oi].to_u32()
+                    }
+                    let dest = b - feather
+                    if dest >= 0 {
+                        let di = if pass == 1 { dest.to_u64() * wu + a.to_u64() } else { a.to_u64() * wu + dest.to_u64() }
+                        tmp[di] = ((sum + fu) / win).to_u8()
+                    }
+                }
+            }
+            let sw = std.mem.replace(mut mask, tmp)
+            tmp = sw
+        }
+    }
+    sel.mask = mask
+    sel.active = true
+    true
+}
+
+priv fn push_poly(mut out: PathPolyline, pts: [PathPoint]) -> bool {
+    let n = pts.len()
+    let area = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        area += a.x * b.y - a.y * b.x
+    }
+    for i in 0..n {
+        let j = if area < 0.0 { n - 1u64 - i } else { i }
+        if !push_vert(mut out, pts[j], i == 0u64, false, PATH_LIMIT) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_disk(mut out: PathPolyline, p: PathPoint, radius: f64) -> bool {
+    let v = 1.0 - PATH_TOLERANCE / radius
+    let vc = if v < -1.0 { -1.0 } else { v }
+    let angle = std.f64.acos(vc)
+    let count_f = std.f64.ceil(std.f64.PI / angle)
+    let count = if count_f < 12.0 { 12u64 } else { count_f.to_u64() }
+    if count > 8192u64 { return false }
+    for i in 0..count {
+        let t = std.f64.TAU * i.to_f64() / count.to_f64()
+        let q = PathPoint { x: p.x + radius * std.f64.cos(t), y: p.y + radius * std.f64.sin(t) }
+        if !push_vert(mut out, q, i == 0u64, false, PATH_LIMIT) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dir_pt(a: PathPoint, b: PathPoint) -> PathPoint {
+    let l = std.f64.hypot(b.x - a.x, b.y - a.y)
+    if l != 0.0 {
+        PathPoint { x: (b.x - a.x) / l, y: (b.y - a.y) / l }
+    } else {
+        pt_zero()
+    }
+}
+
+priv fn push_join(mut out: PathPolyline, a: PathPoint, p: PathPoint, b: PathPoint, s: PathStroke) -> bool {
+    let r = s.width / 2.0
+    if s.join == .Round {
+        return push_disk(mut out, p, r)
+    }
+    let u = dir_pt(a, p)
+    let v = dir_pt(p, b)
+    let cross = u.x * v.y - u.y * v.x
+    if std.f64.abs(cross) < 1e-12 {
+        return true
+    }
+    let sign = if cross > 0.0 { -1.0 } else { 1.0 }
+    let q = PathPoint { x: p.x - sign * u.y * r, y: p.y + sign * u.x * r }
+    let t = PathPoint { x: p.x - sign * v.y * r, y: p.y + sign * v.x * r }
+    let k = ((t.x - q.x) * v.y - (t.y - q.y) * v.x) / cross
+    let m = PathPoint { x: q.x + k * u.x, y: q.y + k * u.y }
+    if s.join == .Miter && std.f64.hypot(m.x - p.x, m.y - p.y) <= s.miter_limit * r {
+        let poly: [PathPoint; 4] = [p, q, m, t]
+        push_poly(mut out, poly)
+    } else {
+        let poly: [PathPoint; 3] = [p, q, t]
+        push_poly(mut out, poly)
+    }
+}
+
+priv fn push_cap(mut out: PathPolyline, p: PathPoint, dout: PathPoint, s: PathStroke) -> bool {
+    let r = s.width / 2.0
+    if s.cap == .Round {
+        return push_disk(mut out, p, r)
+    }
+    if s.cap == .Square {
+        let n = PathPoint { x: -dout.y * r, y: dout.x * r }
+        let q = PathPoint { x: p.x + dout.x * r, y: p.y + dout.y * r }
+        let pts: [PathPoint; 4] = [
+            PathPoint { x: p.x + n.x, y: p.y + n.y },
+            PathPoint { x: p.x - n.x, y: p.y - n.y },
+            PathPoint { x: q.x - n.x, y: q.y - n.y },
+            PathPoint { x: q.x + n.x, y: q.y + n.y },
+        ]
+        return push_poly(mut out, pts)
+    }
+    true
+}
+
+priv fn same_pt(a: PathPoint, b: PathPoint) -> bool {
+    std.f64.hypot(a.x - b.x, a.y - b.y) < 1e-9
+}
+
+priv fn outline_runs(mut out: PathPolyline, runs: PathPolyline, closed: bool, s: PathStroke) -> bool {
+    let rlen = runs.vertices.len()
+    if rlen < 2u64 {
+        return true
+    }
+    let first_end = 1u64
+    while first_end < rlen && !runs.vertices[first_end].is_move {
+        first_end += 1u64
+    }
+    let last_start = rlen - 1u64
+    while last_start > 0u64 && !runs.vertices[last_start].is_move {
+        last_start -= 1u64
+    }
+    let seam = closed && same_pt(runs.vertices[0u64].point, runs.vertices[rlen - 1u64].point)
+    let start: u64 = 0u64
+    while start < rlen {
+        let end = start + 1u64
+        while end < rlen && !runs.vertices[end].is_move {
+            end += 1u64
+        }
+        if end - start >= 2u64 {
+            for i in (start + 1u64)..end {
+                let a = runs.vertices[i - 1u64].point
+                let b = runs.vertices[i].point
+                let u = dir_pt(a, b)
+                let nx = -u.y * s.width / 2.0
+                let ny = u.x * s.width / 2.0
+                let pts: [PathPoint; 4] = [
+                    PathPoint { x: a.x + nx, y: a.y + ny },
+                    PathPoint { x: a.x - nx, y: a.y - ny },
+                    PathPoint { x: b.x - nx, y: b.y - ny },
+                    PathPoint { x: b.x + nx, y: b.y + ny },
+                ]
+                if !push_poly(mut out, pts) { return false }
+                if i + 1u64 < end {
+                    if !push_join(mut out, a, b, runs.vertices[i + 1u64].point, s) { return false }
+                }
+            }
+            if !(seam && start == 0u64) {
+                let d0 = dir_pt(runs.vertices[start + 1u64].point, runs.vertices[start].point)
+                if !push_cap(mut out, runs.vertices[start].point, d0, s) { return false }
+            }
+            if !(seam && end == rlen) {
+                let d1 = dir_pt(runs.vertices[end - 2u64].point, runs.vertices[end - 1u64].point)
+                if !push_cap(mut out, runs.vertices[end - 1u64].point, d1, s) { return false }
+            }
+        }
+        start = end
+    }
+    if seam && first_end >= 2u64 && rlen - last_start >= 2u64 {
+        return push_join(mut out, runs.vertices[rlen - 2u64].point, runs.vertices[0u64].point, runs.vertices[1u64].point, s)
+    }
+    true
+}
+
+priv fn path_fmod(a: f64, b: f64) -> f64 {
+    a - std.f64.trunc(a / b) * b
+}
+
+pub fn path_stroke(mut c: Canvas, p: Path, color: u32, s: PathStroke, sel: Option<view Selection>) -> bool {
+    if !c.is_valid() || !std.f64.is_finite(s.width) || s.width <= 0.0 || s.width > 1e6
+        || !std.f64.is_finite(s.miter_limit) || s.miter_limit < 1.0 || s.miter_limit > 1e6
+        || !std.f64.is_finite(s.dash_phase) || s.dashes.len() > 1024u64
+    {
+        return false
+    }
+    let total = 0.0
+    for d in s.dashes {
+        if !std.f64.is_finite(d) || d < 1e-6 || d > 1e9 {
+            return false
+        }
+        total += d
+    }
+    let dlen = s.dashes.len()
+    let dash_count = dlen * (if (dlen % 2u64) == 1u64 { 2u64 } else { 1u64 })
+    if (dlen % 2u64) == 1u64 { total = total * 2.0 }
+    let .Some(flat) = p.flatten(PATH_TOLERANCE, PATH_LIMIT) else { return false }
+    let outline = PathPolyline { vertices: [] }
+    let runs = PathPolyline { vertices: [] }
+    let flen = flat.vertices.len()
+    let start: u64 = 0u64
+    while start < flen {
+        let end = start + 1u64
+        while end < flen && !flat.vertices[end].is_move {
+            end += 1u64
+        }
+        let dash: u64 = 0u64
+        let remaining = 1e30
+        if dash_count > 0u64 {
+            let phase = path_fmod(s.dash_phase, total)
+            if phase < 0.0 { phase += total }
+            while phase >= s.dashes[dash % dlen] {
+                phase -= s.dashes[dash % dlen]
+                dash += 1u64
+            }
+            remaining = s.dashes[dash % dlen] - phase
+        }
+        runs.vertices.clear()
+        let continuing = false
+        for i in (start + 1u64)..end {
+            let a = flat.vertices[i - 1u64].point
+            let b = flat.vertices[i].point
+            let length = std.f64.hypot(b.x - a.x, b.y - a.y)
+            let pos = 0.0
+            if length < 1e-12 {
+                continue
+            }
+            while pos < length {
+                let step = if length - pos < remaining { length - pos } else { remaining }
+                if step <= 0.0 { return false }
+                if (dash % 2u64) == 0u64 {
+                    if !continuing {
+                        if !push_vert(mut runs, mix_pt(a, b, pos / length), true, false, PATH_LIMIT) { return false }
+                    }
+                    if !push_vert(mut runs, mix_pt(a, b, (pos + step) / length), false, false, PATH_LIMIT) { return false }
+                    continuing = true
+                } else {
+                    continuing = false
+                }
+                pos += step
+                remaining -= step
+                if remaining <= 1e-10 && dash_count > 0u64 {
+                    dash = (dash + 1u64) % dash_count
+                    remaining = s.dashes[dash % dlen]
+                    continuing = false
+                }
+            }
+        }
+        if !outline_runs(mut outline, runs, flat.vertices[end - 1u64].is_close, s) {
+            return false
+        }
+        start = end
+    }
+    let .Some(mask) = rasterize_polyline(outline, c.width, c.height, .NonZero) else { return false }
+    composite_mask(mut c, mask, color, sel)
+    true
+}

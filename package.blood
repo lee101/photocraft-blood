@@ -1,0 +1,58 @@
+Package {
+    name: "openshopblood"
+    entry: "openshopblood.main"
+    ffi: Ffi {
+        symbols: [
+            "SDL_Init",
+            "SDL_Quit",
+            "SDL_GetError",
+            "SDL_CreateWindow",
+            "SDL_DestroyWindow",
+            "SDL_SetWindowMinimumSize",
+            "SDL_SetWindowSize",
+            "SDL_SetWindowTitle",
+            "SDL_GetWindowSize",
+            "SDL_CreateRenderer",
+            "SDL_DestroyRenderer",
+            "SDL_SetRenderDrawColor",
+            "SDL_RenderClear",
+            "SDL_RenderFillRect",
+            "SDL_RenderDrawRect",
+            "SDL_RenderDrawLine",
+            "SDL_RenderDrawPoint",
+            "SDL_RenderSetClipRect",
+            "SDL_RenderCopy",
+            "SDL_RenderPresent",
+            "SDL_RenderReadPixels",
+            "SDL_CreateTexture",
+            "SDL_DestroyTexture",
+            "SDL_SetTextureBlendMode",
+            "SDL_UpdateTexture",
+            "SDL_CreateTextureFromSurface",
+            "SDL_CreateRGBSurfaceWithFormat",
+            "SDL_SetSurfaceBlendMode",
+            "SDL_FreeSurface",
+            "SDL_FillRect",
+            "SDL_SaveBMP",
+            "SDL_PollEvent",
+            "SDL_WaitEvent",
+            "SDL_PushEvent",
+            "SDL_GetModState",
+            "SDL_SetModState",
+            "SDL_GetMouseState",
+            "SDL_GetKeyboardState",
+            "SDL_WarpMouseInWindow",
+            "SDL_SetRenderDrawBlendMode",
+            "TTF_Init",
+            "TTF_Quit",
+            "TTF_WasInit",
+            "TTF_OpenFont",
+            "TTF_CloseFont",
+            "TTF_RenderUTF8_Blended",
+            "TTF_GetError",
+        ]
+        linux: Link {
+            libs: ["SDL2", "SDL2_ttf"]
+        }
+    }
+}

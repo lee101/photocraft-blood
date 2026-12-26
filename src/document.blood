@@ -1,0 +1,804 @@
+namespace openshopblood
+
+@derive(Copy, Eq, Show)
+pub enum OpenshopTool {
+    Brush,
+    Eraser,
+    Line,
+    Rect,
+    FilledRect,
+    Ellipse,
+    FilledEllipse,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpenshopBrushShape {
+    Round,
+    Square,
+    Diamond,
+}
+
+pub struct Document {
+    pub layers: LayerStack,
+    pub composite: Canvas,
+    pub selection: Selection,
+    pub channels: ChannelSet,
+    pub background_color: u32,
+    pub dirty: bool,
+}
+
+pub fn Document.new(width: i32, height: i32, background_color: u32) -> Option<Document> {
+    let layers = LayerStack.new(width, height, background_color)?
+    let composite = Canvas.new(width, height)?
+    let selection = Selection.new(width, height)?
+    let channels = ChannelSet.new(width, height)?
+    let doc = Document { layers, composite, selection, channels, background_color, dirty: false }
+    let _ = doc.refresh_composite()
+    .Some(doc)
+}
+
+pub fn Document.width(d: Document) -> i32 { d.layers.width }
+pub fn Document.height(d: Document) -> i32 { d.layers.height }
+pub fn Document.layer_count(d: Document) -> i32 { d.layers.layer_count() }
+pub fn Document.active_layer(d: Document) -> i32 { d.layers.active_layer }
+pub fn Document.is_dirty(d: Document) -> bool { d.dirty }
+pub fn Document.mark_clean(mut d: Document) { d.dirty = false }
+
+pub fn Document.refresh_composite(mut d: Document) -> bool {
+    d.layers.composite_checked(mut d.composite, d.background_color)
+}
+
+priv fn doc_active_editable(d: Document) -> Option<u64> {
+    let idx = d.layers.active_layer
+    if idx < 0 || idx >= d.layers.layer_count() {
+        return .None
+    }
+    let iu = idx.to_u64()
+    if d.layers.layers[iu].locked || d.layers.layers[iu].node.kind != .Raster || !d.layers.layers[iu].canvas.is_valid() {
+        return .None
+    }
+    .Some(iu)
+}
+
+priv fn doc_stamp_shape(mut c: Canvas, cx: i32, cy: i32, radius: i32, color: u32, shape: OpenshopBrushShape) {
+    if radius <= 0 {
+        return
+    }
+    match shape {
+        .Round => c.draw_circle(cx, cy, radius, color),
+        .Square => c.draw_rect_filled(cx - radius, cy - radius, cx + radius, cy + radius, color),
+        .Diamond => {
+            for dy in -radius..=radius {
+                let ady = if dy < 0 { -dy } else { dy }
+                let span = radius - ady
+                for dx in -span..=span {
+                    c.set_pixel(cx + dx, cy + dy, color)
+                }
+            }
+        },
+    }
+}
+
+priv fn doc_stroke_line(mut c: Canvas, x0_in: i32, y0_in: i32, x1: i32, y1: i32, radius: i32, color: u32, shape: OpenshopBrushShape) {
+    if shape == .Round {
+        c.draw_line(x0_in, y0_in, x1, y1, radius, color)
+        return
+    }
+    let dx = if x1 > x0_in { x1 - x0_in } else { x0_in - x1 }
+    let sx = if x0_in < x1 { 1 } else { -1 }
+    let dy = -(if y1 > y0_in { y1 - y0_in } else { y0_in - y1 })
+    let sy = if y0_in < y1 { 1 } else { -1 }
+    loop (x0: i32 = x0_in, y0: i32 = y0_in, err: i32 = dx + dy) {
+        doc_stamp_shape(mut c, x0, y0, radius, color, shape)
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = 2 * err
+        let nx = x0
+        let ny = y0
+        let ne = err
+        if e2 >= dy { ne += dy; nx += sx }
+        if e2 <= dx { ne += dx; ny += sy }
+        continue(nx, ny, ne)
+    }
+}
+
+priv fn doc_finish_edit(mut d: Document, iu: u64, orig: Option<Vec<u32>>) {
+    if orig is .Some(o) {
+        d.selection.clamp_edit(mut d.layers.layers[iu].canvas, o)
+    }
+    let _ = d.refresh_composite()
+    d.dirty = true
+}
+
+priv fn doc_maybe_backup(d: Document, iu: u64) -> Option<Vec<u32>> {
+    if d.selection.active {
+        .Some(d.layers.layers[iu].canvas.pixels.clone())
+    } else {
+        .None
+    }
+}
+
+// Layer operations
+pub fn Document.add_layer(mut d: Document, name: str) -> i32 {
+    let idx = d.layers.add(name, 0u32)
+    if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
+    idx
+}
+
+pub fn Document.insert_layer(mut d: Document, index: i32, name: str) -> i32 {
+    let idx = d.layers.insert(index, name, 0u32)
+    if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
+    idx
+}
+
+pub fn Document.select_layer(mut d: Document, index: i32) -> bool {
+    if index < 0 || index >= d.layers.layer_count() { return false }
+    d.layers.active_layer = index
+    true
+}
+
+pub fn Document.duplicate_layer(mut d: Document, index: i32, name: str) -> i32 {
+    let idx = d.layers.duplicate(index, name)
+    if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
+    idx
+}
+
+pub fn Document.delete_layer(mut d: Document, index: i32) -> bool {
+    if !d.layers.delete(index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.move_layer(mut d: Document, index: i32, direction: i32) -> bool {
+    if !d.layers.move_layer(index, direction) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_layer_visible(mut d: Document, index: i32, visible: bool) -> bool {
+    if index < 0 || index >= d.layers.layer_count() { return false }
+    if d.layers.layers[index.to_u64()].visible == visible { return false }
+    if !d.layers.toggle_visibility(index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_layer_locked(mut d: Document, index: i32, locked: bool) -> bool {
+    if index < 0 || index >= d.layers.layer_count() { return false }
+    if d.layers.layers[index.to_u64()].locked == locked { return false }
+    d.layers.toggle_lock(index)
+}
+
+pub fn Document.set_layer_opacity(mut d: Document, index: i32, opacity: i32) -> bool {
+    if !d.layers.set_opacity(index, opacity) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_layer_blend_mode(mut d: Document, index: i32, mode: BlendMode) -> bool {
+    if !d.layers.set_blend_mode(index, mode) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_group_pass_through(mut d: Document, index: i32, pass_through: bool) -> bool {
+    if !d.layers.set_pass_through(index, pass_through) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.add_layer_mask(mut d: Document, index: i32, alpha: u8) -> bool {
+    if !d.layers.add_mask(index, alpha) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.remove_layer_mask(mut d: Document, index: i32) -> bool {
+    if !d.layers.remove_mask(index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_layer_mask_enabled(mut d: Document, index: i32, enabled: bool) -> bool {
+    if !d.layers.set_mask_enabled(index, enabled) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.fill_layer_mask(mut d: Document, index: i32, alpha: u8) -> bool {
+    if !d.layers.fill_mask(index, alpha) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_layer_mask_pixel(mut d: Document, index: i32, x: i32, y: i32, alpha: u8) -> bool {
+    if !d.layers.set_mask_pixel(index, x, y, alpha) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.rename_layer(mut d: Document, index: i32, name: str) -> bool {
+    if !d.layers.rename(index, name) { return false }
+    d.dirty = true
+    true
+}
+
+pub fn Document.clear_layer(mut d: Document, index: i32) -> bool {
+    let color = if index == 0 { d.background_color } else { 0u32 }
+    if !d.layers.clear_layer(index, color) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.merge_down(mut d: Document, index: i32) -> bool {
+    if !d.layers.merge_down(index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.flatten(mut d: Document) -> bool {
+    if !d.layers.flatten(d.background_color) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.add_group(mut d: Document, name: str) -> i32 {
+    let idx = d.layers.add_group(name)
+    if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
+    idx
+}
+
+pub fn Document.ungroup(mut d: Document, index: i32) -> bool {
+    if !d.layers.ungroup(index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.move_into_group(mut d: Document, index: i32, group_index: i32) -> bool {
+    if !d.layers.move_into(index, group_index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.move_out_of_group(mut d: Document, index: i32) -> bool {
+    if !d.layers.move_out(index) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.set_group_expanded(mut d: Document, index: i32, expanded: bool) -> bool {
+    d.layers.set_expanded(index, expanded)
+}
+
+pub fn Document.set_clipping_mask(mut d: Document, index: i32, clipped: bool) -> bool {
+    if !d.layers.set_clipping(index, clipped) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.add_adjustment_layer(mut d: Document, name: str, adj: LayerAdjustment) -> i32 {
+    let idx = d.layers.add_adjustment(name, adj)
+    if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
+    idx
+}
+
+// Drawing / Painting
+pub fn Document.draw_stroke(mut d: Document, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, argb: u32, shape: OpenshopBrushShape) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    doc_stroke_line(mut d.layers.layers[iu].canvas, x0, y0, x1, y1, radius, argb, shape)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.erase_stroke(mut d: Document, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, shape: OpenshopBrushShape) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    let color = if d.layers.active_layer == 0 { d.background_color } else { 0u32 }
+    // Raw erase writes background/transparent pixels inside shape
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+    let sx = if x0 < x1 { 1 } else { -1 }
+    let dy = -(if y1 > y0 { y1 - y0 } else { y0 - y1 })
+    let sy = if y0 < y1 { 1 } else { -1 }
+    loop (cx: i32 = x0, cy: i32 = y0, err: i32 = dx + dy) {
+        let r2 = radius.to_i64() * radius.to_i64()
+        for py in (cy - radius)..=(cy + radius) {
+            for px in (cx - radius)..=(cx + radius) {
+                let odx = px - cx
+                let ody = py - cy
+                let hit = match shape {
+                    .Round => odx.to_i64() * odx.to_i64() + ody.to_i64() * ody.to_i64() <= r2,
+                    .Square => true,
+                    .Diamond => (if odx < 0 { -odx } else { odx }) + (if ody < 0 { -ody } else { ody }) <= radius,
+                }
+                if hit {
+                    d.layers.layers[iu].canvas.set_pixel_raw(px, py, color)
+                }
+            }
+        }
+        if cx == x1 && cy == y1 { break }
+        let e2 = 2 * err
+        let nx = cx
+        let ny = cy
+        let ne = err
+        if e2 >= dy { ne += dy; nx += sx }
+        if e2 <= dx { ne += dx; ny += sy }
+        continue(nx, ny, ne)
+    }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.draw_shape(mut d: Document, tool: OpenshopTool, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, argb: u32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    match tool {
+        .Brush => d.layers.layers[iu].canvas.draw_line(x0, y0, x1, y1, radius, argb),
+        .Eraser => { let _ = d.erase_stroke(x0, y0, x1, y1, radius, .Round); return true },
+        .Line => d.layers.layers[iu].canvas.draw_line(x0, y0, x1, y1, radius, argb),
+        .Rect => d.layers.layers[iu].canvas.draw_rect_outline(x0, y0, x1, y1, radius, argb),
+        .FilledRect => d.layers.layers[iu].canvas.draw_rect_filled(x0, y0, x1, y1, argb),
+        .Ellipse => {
+            let cx = (x0 + x1) / 2
+            let cy = (y0 + y1) / 2
+            let rx = (if x1 > x0 { x1 - x0 } else { x0 - x1 }) / 2
+            let ry = (if y1 > y0 { y1 - y0 } else { y0 - y1 }) / 2
+            d.layers.layers[iu].canvas.draw_ellipse_outline(cx, cy, rx, ry, radius, argb)
+        },
+        .FilledEllipse => {
+            let cx = (x0 + x1) / 2
+            let cy = (y0 + y1) / 2
+            let rx = (if x1 > x0 { x1 - x0 } else { x0 - x1 }) / 2
+            let ry = (if y1 > y0 { y1 - y0 } else { y0 - y1 }) / 2
+            d.layers.layers[iu].canvas.draw_ellipse_filled(cx, cy, rx, ry, argb)
+        },
+    }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.fill(mut d: Document, x: i32, y: i32, argb: u32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    let ok = d.layers.layers[iu].canvas.flood_fill(x, y, argb)
+    if !ok { return false }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+// Photoshop parity addition: tiled pattern fill on active layer (selection-masked).
+pub fn Document.pattern_fill(mut d: Document, pattern: Canvas, offset_x: i32, offset_y: i32, opacity_percent: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    if !pattern.is_valid() { return false }
+    let op = if opacity_percent < 0 { 0 } else if opacity_percent > 100 { 100 } else { opacity_percent }
+    if op == 0 { return true }
+    let orig = doc_maybe_backup(d, iu)
+    let pw = pattern.width
+    let ph = pattern.height
+    for y in 0..d.layers.height {
+        let py = ((y - offset_y) % ph + ph) % ph
+        for x in 0..d.layers.width {
+            let px = ((x - offset_x) % pw + pw) % pw
+            let src = pattern.get_pixel(px, py)
+            let sa = ((src >> 24).to_i32() * op + 50) / 100
+            let sc = (src & 0x00FFFFFFu32) | (sa.to_u32() << 24)
+            d.layers.layers[iu].canvas.set_pixel(x, y, sc)
+        }
+    }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.draw_vfx_stroke_path(mut d: Document, xy: [i32], radius: i32, argb: u32, preset: VfxBrushPreset, seed: u32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    let dyn = brush_dynamics_for_preset(preset, radius)
+    brush_engine_stroke_path(mut d.layers.layers[iu].canvas, xy, dyn, argb, seed)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.draw_vfx_stroke(mut d: Document, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, argb: u32, preset: VfxBrushPreset, seed: u32) -> bool {
+    let xy: [i32; 4] = [x0, y0, x1, y1]
+    d.draw_vfx_stroke_path(xy, radius, argb, preset, seed)
+}
+
+// Transforms
+pub fn Document.flip_active_horizontal(mut d: Document) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.flip_horizontal()
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.flip_active_vertical(mut d: Document) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.flip_vertical()
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.rotate_active_180(mut d: Document) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.rotate_180()
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.invert_active_rgb(mut d: Document) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.invert_rgb()
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.translate_active(mut d: Document, dx: i32, dy: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    let fill = if d.layers.active_layer == 0 { d.background_color } else { 0u32 }
+    d.layers.layers[iu].canvas.translate(dx, dy, fill)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.clone_stamp_active(mut d: Document, sx: i32, sy: i32, dx: i32, dy: i32, radius: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    if !d.layers.layers[iu].canvas.clone_stamp(sx, sy, dx, dy, radius) { return false }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.warp_active_corners(mut d: Document, tlx: i32, tly: i32, trx: i32, try_: i32, brx: i32, bry: i32, blx: i32, bly: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    let fill = if d.layers.active_layer == 0 { d.background_color } else { 0u32 }
+    if !d.layers.layers[iu].canvas.warp_corners(tlx, tly, trx, try_, brx, bry, blx, bly, fill) { return false }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+// Adjustments & Filters
+pub fn Document.apply_filter(mut d: Document, f: OsFilter, params: OsFilterParams) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    if !d.layers.layers[iu].canvas.apply_filter(f, params) { return false }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.apply_adjustment(mut d: Document, id: AdjustmentId, params: AdjustmentParams) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    if !d.layers.layers[iu].canvas.apply_adjustment(id, params) { return false }
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.adjust_brightness_contrast(mut d: Document, b: i32, c: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.adjust_brightness_contrast(b, c)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.adjust_hue_saturation(mut d: Document, h: i32, s: i32, l: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.adjust_hue_saturation(h, s, l)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.adjust_levels(mut d: Document, ib: i32, iw: i32, gamma: f64, ob: i32, ow: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.adjust_levels(ib, iw, gamma, ob, ow)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.desaturate_active(mut d: Document) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.desaturate()
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.posterize_active(mut d: Document, levels: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.posterize(levels)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.threshold_active(mut d: Document, level: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.threshold(level)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.blur_active(mut d: Document, radius: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.gaussian_blur(radius)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.sharpen_active(mut d: Document, amount: i32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.sharpen(amount)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+// Gradient, Retouch, Path, Text
+pub fn Document.gradient_fill(mut d: Document, x0: i32, y0: i32, x1: i32, y1: i32, start: u32, end: u32, gtype: GradientType) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    let orig = doc_maybe_backup(d, iu)
+    d.layers.layers[iu].canvas.gradient_fill(x0, y0, x1, y1, start, end, gtype)
+    doc_finish_edit(mut d, iu, orig)
+    true
+}
+
+pub fn Document.retouch_stroke(mut d: Document, tool: PixelTool, xy: [i32], opts: PixelToolOptions, seed: u32) -> (i32, PixelToolRect) {
+    let .Some(iu) = doc_active_editable(d) else { return (-1, PixelToolRect.empty()) }
+    let sd = seed
+    let res = pixel_tools_stroke(tool, mut d.layers.layers[iu].canvas, .Some(d.selection), xy, opts, mut sd)
+    if res.0 > 0 {
+        let _ = d.refresh_composite()
+        d.dirty = true
+    }
+    res
+}
+
+pub fn Document.path_fill(mut d: Document, p: Path, color: u32, rule: PathFillRule) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    if !path_fill(mut d.layers.layers[iu].canvas, p, color, rule, .Some(d.selection)) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.path_stroke(mut d: Document, p: Path, color: u32, style: PathStroke) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    if !path_stroke(mut d.layers.layers[iu].canvas, p, color, style, .Some(d.selection)) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.path_to_selection(mut d: Document, p: Path, rule: PathFillRule, feather: i32) -> bool {
+    path_to_selection(p, mut d.selection, rule, feather)
+}
+
+pub fn Document.text_render(mut d: Document, t: TextLayer, stroke: Option<view PathStroke>, stroke_color: u32) -> bool {
+    let .Some(iu) = doc_active_editable(d) else { return false }
+    if !text_render(mut d.layers.layers[iu].canvas, t, .Some(d.selection), stroke, stroke_color) { return false }
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+// Geometry (reject saved channels like C openshop)
+pub fn Document.resize_image(mut d: Document, new_w: i32, new_h: i32) -> bool {
+    if d.channels.count() > 0 { return false }
+    if !d.layers.resize_image(new_w, new_h) { return false }
+    let .Some(comp) = Canvas.new(new_w, new_h) else { return false }
+    if !d.selection.resize(new_w, new_h) { return false }
+    if !d.channels.items.is_empty() { return false }
+    d.channels.width = new_w
+    d.channels.height = new_h
+    d.composite = comp
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.resize_canvas(mut d: Document, new_w: i32, new_h: i32, ox: i32, oy: i32) -> bool {
+    if d.channels.count() > 0 { return false }
+    if !d.layers.resize_canvas(new_w, new_h, ox, oy, d.background_color) { return false }
+    let .Some(comp) = Canvas.new(new_w, new_h) else { return false }
+    if !d.selection.resize(new_w, new_h) { return false }
+    d.channels.width = new_w
+    d.channels.height = new_h
+    d.composite = comp
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+pub fn Document.crop(mut d: Document, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    if d.channels.count() > 0 { return false }
+    if !d.layers.crop(x0, y0, x1, y1, d.background_color) { return false }
+    let nw = d.layers.width
+    let nh = d.layers.height
+    let .Some(comp) = Canvas.new(nw, nh) else { return false }
+    if !d.selection.resize(nw, nh) { return false }
+    d.channels.width = nw
+    d.channels.height = nh
+    d.composite = comp
+    let _ = d.refresh_composite()
+    d.dirty = true
+    true
+}
+
+// File I/O with extension dispatch
+priv fn is_psd_ext(path: str) -> bool {
+    let n = path.len()
+    if n < 4u64 { return false }
+    let b0 = path.byte(n - 4u64)
+    let b1 = path.byte(n - 3u64)
+    let b2 = path.byte(n - 2u64)
+    let b3 = path.byte(n - 1u64)
+    b0 == 46u8
+        && (b1 == 112u8 || b1 == 80u8)
+        && (b2 == 115u8 || b2 == 83u8)
+        && (b3 == 100u8 || b3 == 68u8)
+}
+
+pub fn Document.save(mut d: Document, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = d.refresh_composite()
+    if is_psd_ext(path) {
+        if d.layers.solo_index == -1 {
+            if psd_save_layers(d.layers, d.background_color, path) {
+                d.dirty = false
+                return .Ok(())
+            }
+        }
+        if psd_save_canvas(d.composite, path) {
+            d.dirty = false
+            return .Ok(())
+        }
+        return .Err("PSD save failed".clone())
+    }
+    canvas_save_image(d.composite, path)?
+    d.dirty = false
+    .Ok(())
+}
+
+pub fn Document.load_into_active(mut d: Document, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if is_psd_ext(path) {
+        if psd_load_layers(path) is .Some(stack) {
+            let .Some(comp) = Canvas.new(stack.width, stack.height) else { return .Err("out of memory".clone()) }
+            let .Some(sel) = Selection.new(stack.width, stack.height) else { return .Err("out of memory".clone()) }
+            let .Some(ch) = ChannelSet.new(stack.width, stack.height) else { return .Err("out of memory".clone()) }
+            d.layers = stack
+            d.composite = comp
+            d.selection = sel
+            d.channels = ch
+            let _ = d.refresh_composite()
+            d.dirty = false
+            return .Ok(())
+        }
+        let .Some(c) = psd_load_canvas(path) else { return .Err("PSD load failed".clone()) }
+        let .Some(iu) = doc_active_editable(d) else { return .Err("active layer locked or non-raster".clone()) }
+        d.layers.layers[iu].canvas.clear(d.background_color)
+        let mw = if d.layers.width < c.width { d.layers.width } else { c.width }
+        let mh = if d.layers.height < c.height { d.layers.height } else { c.height }
+        for y in 0..mh {
+            for x in 0..mw {
+                d.layers.layers[iu].canvas.set_pixel_raw(x, y, c.get_pixel(x, y))
+            }
+        }
+        let _ = d.refresh_composite()
+        d.dirty = true
+        return .Ok(())
+    }
+    let .Some(iu) = doc_active_editable(d) else { return .Err("active layer locked or non-raster".clone()) }
+    canvas_load_image(mut d.layers.layers[iu].canvas, path, d.background_color)?
+    let _ = d.refresh_composite()
+    d.dirty = true
+    .Ok(())
+}
+
+// JSON batch command script runner (Photoshop / openshop-api.mjs concept)
+@derive(std.Json)
+pub struct ScriptCommand {
+    pub op: str,
+    pub name: str = "",
+    pub path: str = "",
+    pub x0: i32 = 0,
+    pub y0: i32 = 0,
+    pub x1: i32 = 0,
+    pub y1: i32 = 0,
+    pub radius: i32 = 8,
+    pub color: u32 = 0xFF000000u32,
+    pub amount: i32 = 100,
+    pub value: i32 = 0,
+    pub value2: i32 = 0,
+}
+
+@derive(std.Json)
+pub struct BatchScript {
+    pub width: i32 = 800,
+    pub height: i32 = 600,
+    pub background: u32 = 0xFFFFFFFFu32,
+    pub commands: Vec<ScriptCommand>,
+}
+
+pub fn run_batch_script(json_text: str) -> Result<Document, str> needs { std.sys.Fs } {
+    let script = std.json.decode<BatchScript>(json_text) catch {
+        _ => return .Err("invalid JSON batch script".clone())
+    }
+    let .Some(doc) = Document.new(script.width, script.height, script.background) else {
+        return .Err("invalid document dimensions".clone())
+    }
+    for cmd in script.commands {
+        if cmd.op == "add_layer" {
+            let _ = doc.add_layer(cmd.name)
+        } else if cmd.op == "add_group" {
+            let _ = doc.add_group(cmd.name)
+        } else if cmd.op == "set_opacity" {
+            let _ = doc.set_layer_opacity(doc.active_layer(), cmd.value)
+        } else if cmd.op == "set_blend_mode" {
+            let _ = doc.set_layer_blend_mode(doc.active_layer(), blend_mode_from_i32(cmd.value))
+        } else if cmd.op == "select_layer" {
+            let _ = doc.select_layer(cmd.value)
+        } else if cmd.op == "brush" {
+            let _ = doc.draw_stroke(cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.radius, cmd.color, .Round)
+        } else if cmd.op == "rect" {
+            let _ = doc.draw_shape(.Rect, cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.radius, cmd.color)
+        } else if cmd.op == "filled_rect" {
+            let _ = doc.draw_shape(.FilledRect, cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.radius, cmd.color)
+        } else if cmd.op == "ellipse" {
+            let _ = doc.draw_shape(.Ellipse, cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.radius, cmd.color)
+        } else if cmd.op == "filled_ellipse" {
+            let _ = doc.draw_shape(.FilledEllipse, cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.radius, cmd.color)
+        } else if cmd.op == "fill" {
+            let _ = doc.fill(cmd.x0, cmd.y0, cmd.color)
+        } else if cmd.op == "gradient" {
+            let _ = doc.gradient_fill(cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.color, cmd.value.to_u32(), gradient_type_from_i32(cmd.value2))
+        } else if cmd.op == "filter" {
+            if os_filter_from_i32(cmd.value) is .Some(f) {
+                let p = os_filter_default_params(f)
+                let p2 = OsFilterParams { radius: cmd.radius, amount_percent: cmd.amount, ..p }
+                let _ = doc.apply_filter(f, p2)
+            }
+        } else if cmd.op == "brightness_contrast" {
+            let _ = doc.adjust_brightness_contrast(cmd.value, cmd.value2)
+        } else if cmd.op == "select_rect" {
+            let op = selection_op_from_i32(cmd.value) ?? .Replace
+            doc.selection.select_rect(cmd.x0, cmd.y0, cmd.x1, cmd.y1, op)
+        } else if cmd.op == "deselect" {
+            doc.selection.deselect()
+        } else if cmd.op == "flatten" {
+            let _ = doc.flatten()
+        } else if cmd.op == "save" {
+            doc.save(cmd.path)?
+        } else if cmd.op == "load" {
+            doc.load_into_active(cmd.path)?
+        } else {
+            return .Err("unknown batch op: ${cmd.op}")
+        }
+    }
+    .Ok(doc)
+}

@@ -1,0 +1,961 @@
+namespace openshopblood
+
+pub const OS_FILTER_COUNT: i32 = 18
+
+@derive(Copy, Eq, Show)
+pub enum OsFilter {
+    Grayscale,
+    Invert,
+    BoxBlur,
+    GaussianBlur,
+    MotionBlur,
+    Sharpen,
+    UnsharpMask,
+    Emboss,
+    FindEdges,
+    Pixelate,
+    AddNoise,
+    Median,
+    Sepia,
+    Vignette,
+    OilPaint,
+    Watercolor,
+    Solarize,
+    HighPass,
+}
+
+@derive(Copy)
+pub struct OsFilterParams {
+    pub radius: i32,
+    pub amount_percent: i32,
+    pub angle_degrees: i32,
+    pub levels: i32,
+    pub seed: u32,
+}
+
+pub fn os_filter_valid(f: i32) -> bool {
+    f >= 0 && f < OS_FILTER_COUNT
+}
+
+pub fn os_filter_from_i32(f: i32) -> Option<OsFilter> {
+    match f {
+        0 => .Some(.Grayscale),
+        1 => .Some(.Invert),
+        2 => .Some(.BoxBlur),
+        3 => .Some(.GaussianBlur),
+        4 => .Some(.MotionBlur),
+        5 => .Some(.Sharpen),
+        6 => .Some(.UnsharpMask),
+        7 => .Some(.Emboss),
+        8 => .Some(.FindEdges),
+        9 => .Some(.Pixelate),
+        10 => .Some(.AddNoise),
+        11 => .Some(.Median),
+        12 => .Some(.Sepia),
+        13 => .Some(.Vignette),
+        14 => .Some(.OilPaint),
+        15 => .Some(.Watercolor),
+        16 => .Some(.Solarize),
+        17 => .Some(.HighPass),
+        _ => .None,
+    }
+}
+
+pub fn os_filter_to_i32(f: OsFilter) -> i32 {
+    match f {
+        .Grayscale => 0,
+        .Invert => 1,
+        .BoxBlur => 2,
+        .GaussianBlur => 3,
+        .MotionBlur => 4,
+        .Sharpen => 5,
+        .UnsharpMask => 6,
+        .Emboss => 7,
+        .FindEdges => 8,
+        .Pixelate => 9,
+        .AddNoise => 10,
+        .Median => 11,
+        .Sepia => 12,
+        .Vignette => 13,
+        .OilPaint => 14,
+        .Watercolor => 15,
+        .Solarize => 16,
+        .HighPass => 17,
+    }
+}
+
+pub fn os_filter_name(f: OsFilter) -> str {
+    match f {
+        .Grayscale => "Grayscale",
+        .Invert => "Invert",
+        .BoxBlur => "Box Blur",
+        .GaussianBlur => "Gaussian Blur",
+        .MotionBlur => "Motion Blur",
+        .Sharpen => "Sharpen",
+        .UnsharpMask => "Unsharp Mask",
+        .Emboss => "Emboss",
+        .FindEdges => "Find Edges",
+        .Pixelate => "Pixelate",
+        .AddNoise => "Add Noise",
+        .Median => "Median",
+        .Sepia => "Sepia",
+        .Vignette => "Vignette",
+        .OilPaint => "Oil Paint",
+        .Watercolor => "Watercolor",
+        .Solarize => "Solarize",
+        .HighPass => "High Pass",
+    }
+}
+
+pub fn os_filter_default_params(f: OsFilter) -> OsFilterParams {
+    let p = OsFilterParams { radius: 4, amount_percent: 100, angle_degrees: 45, levels: 32, seed: 1u32 }
+    match f {
+        .MotionBlur => OsFilterParams { radius: 12, ..p },
+        .Sharpen => OsFilterParams { radius: 1, ..p },
+        .UnsharpMask => OsFilterParams { radius: 3, amount_percent: 125, ..p },
+        .Pixelate => OsFilterParams { radius: 8, ..p },
+        .AddNoise => OsFilterParams { amount_percent: 12, ..p },
+        .Median => OsFilterParams { radius: 2, ..p },
+        .Vignette => OsFilterParams { radius: 70, amount_percent: 60, ..p },
+        .OilPaint => OsFilterParams { levels: 16, ..p },
+        .Watercolor => OsFilterParams { radius: 2, amount_percent: 60, ..p },
+        .Solarize => OsFilterParams { levels: 128, ..p },
+        _ => p,
+    }
+}
+
+pub fn os_luminance_rgb(r: u8, g: u8, b: u8) -> u8 {
+    ((299 * r.to_i32() + 587 * g.to_i32() + 114 * b.to_i32() + 500) / 1000).to_u8()
+}
+
+pub fn os_grayscale_bytes(mut pixels: [u8], width: i32, height: i32, channels: i32) {
+    if width <= 0 || height <= 0 || (channels != 3 && channels != 4) {
+        return
+    }
+    let count = width.to_u64() * height.to_u64()
+    let ch = channels.to_u64()
+    if pixels.len() < count * ch {
+        return
+    }
+    for i in 0..count {
+        let base = i * ch
+        let g = os_luminance_rgb(pixels[base], pixels[base + 1u64], pixels[base + 2u64])
+        pixels[base] = g
+        pixels[base + 1u64] = g
+        pixels[base + 2u64] = g
+    }
+}
+
+priv fn f_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn f_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn f_lround(x: f64) -> i32 {
+    if x >= 0.0 {
+        (x + 0.5).to_i32()
+    } else {
+        (x - 0.5).to_i32()
+    }
+}
+
+priv fn f_ch(p: u32, k: i32) -> i32 {
+    ((p >> (16 - 8 * k).to_u32()) & 255u32).to_i32()
+}
+
+priv fn f_rgb(original: u32, r: f64, g: f64, b: f64) -> u32 {
+    let rb = f_clamp_i32(f_lround(r), 0, 255).to_u32()
+    let gb = f_clamp_i32(f_lround(g), 0, 255).to_u32()
+    let bb = f_clamp_i32(f_lround(b), 0, 255).to_u32()
+    (original & 0xFF000000u32) | (rb << 16) | (gb << 8) | bb
+}
+
+priv fn f_sample(pixels: [u32], width: i32, height: i32, x: i64, y: i64) -> u32 {
+    let cx = f_clamp_i64(x, 0, width.to_i64() - 1)
+    let cy = f_clamp_i64(y, 0, height.to_i64() - 1)
+    pixels[cy.to_u64() * width.to_u64() + cx.to_u64()]
+}
+
+priv fn f_luma(p: u32) -> f64 {
+    0.299 * f_ch(p, 0).to_f64() + 0.587 * f_ch(p, 1).to_f64() + 0.114 * f_ch(p, 2).to_f64()
+}
+
+@overflow(wrap)
+priv fn f_rand_next(state: u32) -> u32 {
+    state * 1664525u32 + 1013904223u32
+}
+
+priv fn box_horizontal(src: [u32], width: i32, height: i32, radius: i32, mut tmp: [u16]) {
+    let wu = width.to_u64()
+    for y in 0..height {
+        let row_base = y.to_u64() * wu
+        let out_base = row_base * 3u64
+        let s0: i32 = 0
+        let s1: i32 = 0
+        let s2: i32 = 0
+        for dx in -radius..=radius {
+            let cx = f_clamp_i32(dx, 0, width - 1)
+            let p = src[row_base + cx.to_u64()]
+            s0 += ((p >> 16) & 255u32).to_i32()
+            s1 += ((p >> 8) & 255u32).to_i32()
+            s2 += (p & 255u32).to_i32()
+        }
+        for x in 0..width {
+            let oi = out_base + x.to_u64() * 3u64
+            tmp[oi] = s0.to_u16()
+            tmp[oi + 1u64] = s1.to_u16()
+            tmp[oi + 2u64] = s2.to_u16()
+            let sub_x = if x < radius { 0 } else { x - radius }
+            let add_x = if width - 1 - x <= radius { width - 1 } else { x + radius + 1 }
+            let ps = src[row_base + sub_x.to_u64()]
+            let pa = src[row_base + add_x.to_u64()]
+            s0 += ((pa >> 16) & 255u32).to_i32() - ((ps >> 16) & 255u32).to_i32()
+            s1 += ((pa >> 8) & 255u32).to_i32() - ((ps >> 8) & 255u32).to_i32()
+            s2 += (pa & 255u32).to_i32() - (ps & 255u32).to_i32()
+        }
+    }
+}
+
+priv fn box_vertical(tmp: [u16], width: i32, height: i32, radius: i32, mut dst: [u32]) {
+    let wu = width.to_u64()
+    let n = 2 * radius + 1
+    let scale = 1.0 / (n * n).to_f64()
+    let sum_buf = Vec.filled(96u64, 0i32)
+    let tile: i32 = 0
+    while tile < width {
+        let cols = if width - tile < 32 { width - tile } else { 32 }
+        let cols3 = (cols * 3).to_u64()
+        for j in 0..cols3 {
+            sum_buf[j] = 0
+        }
+        let tile_u = tile.to_u64()
+        for dy in -radius..=radius {
+            let cy = f_clamp_i32(dy, 0, height - 1)
+            let rbase = (cy.to_u64() * wu + tile_u) * 3u64
+            for j in 0..cols3 {
+                sum_buf[j] += tmp[rbase + j].to_i32()
+            }
+        }
+        for y in 0..height {
+            let dbase = y.to_u64() * wu + tile_u
+            for x in 0..cols {
+                let xu = x.to_u64()
+                let b3 = xu * 3u64
+                let r = (sum_buf[b3].to_f64() * scale + 0.5).to_u32()
+                let g = (sum_buf[b3 + 1u64].to_f64() * scale + 0.5).to_u32()
+                let b = (sum_buf[b3 + 2u64].to_f64() * scale + 0.5).to_u32()
+                dst[dbase + xu] = (dst[dbase + xu] & 0xFF000000u32) | (r << 16) | (g << 8) | b
+            }
+            let sub_y = if y < radius { 0 } else { y - radius }
+            let add_y = if height - 1 - y <= radius { height - 1 } else { y + radius + 1 }
+            let sbase = (sub_y.to_u64() * wu + tile_u) * 3u64
+            let abase = (add_y.to_u64() * wu + tile_u) * 3u64
+            for j in 0..cols3 {
+                sum_buf[j] += tmp[abase + j].to_i32() - tmp[sbase + j].to_i32()
+            }
+        }
+        tile += 32
+    }
+}
+
+pub fn Canvas.filter_grayscale(mut c: Canvas) {
+    if !c.is_valid() {
+        return
+    }
+    for p in mut c.pixels {
+        let v = os_luminance_rgb(
+            ((p >> 16) & 255u32).to_u8(),
+            ((p >> 8) & 255u32).to_u8(),
+            (p & 255u32).to_u8(),
+        ).to_u32()
+        p = (p & 0xFF000000u32) | (v << 16) | (v << 8) | v
+    }
+}
+
+pub fn Canvas.filter_invert(mut c: Canvas) {
+    if !c.is_valid() {
+        return
+    }
+    for p in mut c.pixels {
+        p = p ^ 0x00FFFFFFu32
+    }
+}
+
+pub fn Canvas.filter_box_blur(mut c: Canvas, radius_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let radius = f_clamp_i32(radius_in, 0, 64)
+    if radius == 0 {
+        return
+    }
+    let count = c.pixel_count()
+    let tmp = Vec.filled(count * 3u64, 0u16)
+    box_horizontal(c.pixels, c.width, c.height, radius, mut tmp)
+    box_vertical(tmp, c.width, c.height, radius, mut c.pixels)
+}
+
+priv fn gaussian_pixels(src: [u32], width: i32, height: i32, radius: i32, mut dst: [u32]) {
+    let count = width.to_u64() * height.to_u64()
+    if radius <= 0 {
+        for i in 0..count {
+            dst[i] = src[i]
+        }
+        return
+    }
+    let klen = (2 * radius + 1).to_u64()
+    let kernel: Vec<f64> = Vec.filled(klen, 0.0)
+    let sigma = if radius.to_f64() / 2.0 > 0.5 { radius.to_f64() / 2.0 } else { 0.5 }
+    let inv2s2 = 2.0 * sigma * sigma
+    let total = 0.0
+    for d in -radius..=radius {
+        let w = std.f64.exp(-(d * d).to_f64() / inv2s2)
+        kernel[(d + radius).to_u64()] = w
+        total += w
+    }
+    for i in 0..klen {
+        kernel[i] = kernel[i] / total
+    }
+
+    let tmp = Vec.filled(count * 3u64, 0.0f32)
+    let wu = width.to_u64()
+    for y in 0..height {
+        let rbase = y.to_u64() * wu
+        for x in 0..width {
+            let s0 = 0.0
+            let s1 = 0.0
+            let s2 = 0.0
+            for d in -radius..=radius {
+                let cx = f_clamp_i64(x.to_i64() + d.to_i64(), 0, width.to_i64() - 1)
+                let p = src[rbase + cx.to_u64()]
+                let kw = kernel[(d + radius).to_u64()]
+                s0 += ((p >> 16) & 255u32).to_f64() * kw
+                s1 += ((p >> 8) & 255u32).to_f64() * kw
+                s2 += (p & 255u32).to_f64() * kw
+            }
+            let ti = (rbase + x.to_u64()) * 3u64
+            tmp[ti] = s0.to_f32()
+            tmp[ti + 1u64] = s1.to_f32()
+            tmp[ti + 2u64] = s2.to_f32()
+        }
+    }
+    for y in 0..height {
+        let rbase = y.to_u64() * wu
+        for x in 0..width {
+            let xu = x.to_u64()
+            let s0 = 0.0
+            let s1 = 0.0
+            let s2 = 0.0
+            for d in -radius..=radius {
+                let cy = f_clamp_i64(y.to_i64() + d.to_i64(), 0, height.to_i64() - 1)
+                let j = (cy.to_u64() * wu + xu) * 3u64
+                let kw = kernel[(d + radius).to_u64()]
+                s0 += tmp[j].to_f64() * kw
+                s1 += tmp[j + 1u64].to_f64() * kw
+                s2 += tmp[j + 2u64].to_f64() * kw
+            }
+            let idx = rbase + xu
+            dst[idx] = (src[idx] & 0xFF000000u32)
+                | ((s0 + 0.5).to_u32() << 16)
+                | ((s1 + 0.5).to_u32() << 8)
+                | (s2 + 0.5).to_u32()
+        }
+    }
+}
+
+pub fn Canvas.filter_gaussian_blur(mut c: Canvas, radius_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let radius = f_clamp_i32(radius_in, 0, 64)
+    if radius == 0 {
+        return
+    }
+    if radius <= 4 {
+        let src = c.pixels.clone()
+        gaussian_pixels(src, c.width, c.height, radius, mut c.pixels)
+        return
+    }
+    let count = c.pixel_count()
+    let tmp = Vec.filled(count * 3u64, 0u16)
+    let sigma = radius.to_f64() / 2.0
+    let lower = std.f64.sqrt(4.0 * sigma * sigma + 1.0).to_i32()
+    if (lower & 1) == 0 {
+        lower -= 1
+    }
+    let lf = lower.to_f64()
+    let small = f_lround((12.0 * sigma * sigma - 3.0 * lf * lf - 12.0 * lf - 9.0) / (-4.0 * lf - 4.0))
+    for i in 0i32..3i32 {
+        let r = (lower + (if i < small { 0 } else { 2 })) / 2
+        box_horizontal(c.pixels, c.width, c.height, r, mut tmp)
+        box_vertical(tmp, c.width, c.height, r, mut c.pixels)
+    }
+}
+
+pub fn Canvas.filter_motion_blur(mut c: Canvas, radius_in: i32, angle_degrees: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let radius = f_clamp_i32(radius_in, 0, 64)
+    if radius == 0 {
+        return
+    }
+    let src = c.pixels.clone()
+    let angle = (angle_degrees % 360).to_f64() * (std.f64.PI / 180.0)
+    let cosine = std.f64.cos(angle)
+    let sine = std.f64.sin(angle)
+    let klen = (2 * radius + 1).to_u64()
+    let dxs = Vec.filled(klen, 0i32)
+    let dys = Vec.filled(klen, 0i32)
+    let w0: Vec<f64> = Vec.filled(klen, 0.0)
+    let w1: Vec<f64> = Vec.filled(klen, 0.0)
+    let w2: Vec<f64> = Vec.filled(klen, 0.0)
+    let w3: Vec<f64> = Vec.filled(klen, 0.0)
+    for d in -radius..=radius {
+        let j = (d + radius).to_u64()
+        let sx = d.to_f64() * cosine
+        let sy = d.to_f64() * sine
+        let dx = std.f64.floor(sx).to_i32()
+        let dy = std.f64.floor(sy).to_i32()
+        dxs[j] = dx
+        dys[j] = dy
+        let fx = sx - dx.to_f64()
+        let fy = sy - dy.to_f64()
+        w0[j] = (1.0 - fx) * (1.0 - fy)
+        w1[j] = fx * (1.0 - fy)
+        w2[j] = (1.0 - fx) * fy
+        w3[j] = fx * fy
+    }
+    let n = klen.to_f64()
+    let wu = c.width.to_u64()
+    for y in 0..c.height {
+        let rbase = y.to_u64() * wu
+        for x in 0..c.width {
+            let s0 = 0.0
+            let s1 = 0.0
+            let s2 = 0.0
+            for j in 0..klen {
+                let ix = x.to_i64() + dxs[j].to_i64()
+                let iy = y.to_i64() + dys[j].to_i64()
+                let a = f_sample(src, c.width, c.height, ix, iy)
+                let b = f_sample(src, c.width, c.height, ix + 1, iy)
+                let e = f_sample(src, c.width, c.height, ix, iy + 1)
+                let f = f_sample(src, c.width, c.height, ix + 1, iy + 1)
+                let wa = w0[j]
+                let wb = w1[j]
+                let we = w2[j]
+                let wf = w3[j]
+                s0 += wa * f_ch(a, 0).to_f64() + wb * f_ch(b, 0).to_f64() + we * f_ch(e, 0).to_f64() + wf * f_ch(f, 0).to_f64()
+                s1 += wa * f_ch(a, 1).to_f64() + wb * f_ch(b, 1).to_f64() + we * f_ch(e, 1).to_f64() + wf * f_ch(f, 1).to_f64()
+                s2 += wa * f_ch(a, 2).to_f64() + wb * f_ch(b, 2).to_f64() + we * f_ch(e, 2).to_f64() + wf * f_ch(f, 2).to_f64()
+            }
+            let idx = rbase + x.to_u64()
+            c.pixels[idx] = f_rgb(src[idx], s0 / n, s1 / n, s2 / n)
+        }
+    }
+}
+
+pub fn Canvas.filter_unsharp_mask(mut c: Canvas, radius_in: i32, amount_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let radius = f_clamp_i32(radius_in, 0, 64)
+    let amount_percent = f_clamp_i32(amount_in, 0, 500)
+    if radius == 0 || amount_percent == 0 {
+        return
+    }
+    let count = c.pixel_count()
+    let blur = Vec.filled(count, 0u32)
+    gaussian_pixels(c.pixels, c.width, c.height, radius, mut blur)
+    let amount = amount_percent.to_f64() / 100.0
+    for i in 0..count {
+        let p = c.pixels[i]
+        let q = blur[i]
+        let r0 = f_ch(p, 0).to_f64()
+        let g0 = f_ch(p, 1).to_f64()
+        let b0 = f_ch(p, 2).to_f64()
+        c.pixels[i] = f_rgb(
+            p,
+            r0 + amount * (r0 - f_ch(q, 0).to_f64()),
+            g0 + amount * (g0 - f_ch(q, 1).to_f64()),
+            b0 + amount * (b0 - f_ch(q, 2).to_f64()),
+        )
+    }
+}
+
+pub fn Canvas.filter_sharpen(mut c: Canvas, amount_percent: i32) {
+    c.filter_unsharp_mask(1, amount_percent)
+}
+
+priv fn sobel_at(src: [u32], width: i32, height: i32, x: i32, y: i32) -> (f64, f64, f64, f64, f64, f64) {
+    let gx0 = 0.0
+    let gx1 = 0.0
+    let gx2 = 0.0
+    let gy0 = 0.0
+    let gy1 = 0.0
+    let gy2 = 0.0
+    for dy in -1i32..=1i32 {
+        let wx = if dy == 0 { 2.0 } else { 1.0 }
+        for dx in -1i32..=1i32 {
+            let wy = if dx == 0 { 2.0 } else { 1.0 }
+            let p = f_sample(src, width, height, x.to_i64() + dx.to_i64(), y.to_i64() + dy.to_i64())
+            let mx = dx.to_f64() * wx
+            let my = dy.to_f64() * wy
+            gx0 += f_ch(p, 0).to_f64() * mx
+            gx1 += f_ch(p, 1).to_f64() * mx
+            gx2 += f_ch(p, 2).to_f64() * mx
+            gy0 += f_ch(p, 0).to_f64() * my
+            gy1 += f_ch(p, 1).to_f64() * my
+            gy2 += f_ch(p, 2).to_f64() * my
+        }
+    }
+    (gx0, gx1, gx2, gy0, gy1, gy2)
+}
+
+pub fn Canvas.filter_emboss(mut c: Canvas, angle_degrees: i32, amount_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let src = c.pixels.clone()
+    let angle = (angle_degrees % 360).to_f64() * (std.f64.PI / 180.0)
+    let dx = std.f64.cos(angle)
+    let dy = std.f64.sin(angle)
+    let amount = f_clamp_i32(amount_in, 0, 500).to_f64() / 100.0
+    let wu = c.width.to_u64()
+    for y in 0..c.height {
+        let rbase = y.to_u64() * wu
+        for x in 0..c.width {
+            let s = sobel_at(src, c.width, c.height, x, y)
+            let v = 128.0 + amount * (dx * (0.299 * s.0 + 0.587 * s.1 + 0.114 * s.2) + dy * (0.299 * s.3 + 0.587 * s.4 + 0.114 * s.5)) / 3.0
+            let idx = rbase + x.to_u64()
+            c.pixels[idx] = f_rgb(src[idx], v, v, v)
+        }
+    }
+}
+
+pub fn Canvas.filter_find_edges(mut c: Canvas) {
+    if !c.is_valid() {
+        return
+    }
+    let src = c.pixels.clone()
+    let wu = c.width.to_u64()
+    for y in 0..c.height {
+        let rbase = y.to_u64() * wu
+        for x in 0..c.width {
+            let s = sobel_at(src, c.width, c.height, x, y)
+            let v0 = 255.0 - std.f64.hypot(s.0, s.3)
+            let v1 = 255.0 - std.f64.hypot(s.1, s.4)
+            let v2 = 255.0 - std.f64.hypot(s.2, s.5)
+            let idx = rbase + x.to_u64()
+            c.pixels[idx] = f_rgb(src[idx], v0, v1, v2)
+        }
+    }
+}
+
+pub fn Canvas.filter_pixelate(mut c: Canvas, radius_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let max_dim = if c.width > c.height { c.width } else { c.height }
+    let radius = f_clamp_i32(radius_in, 1, max_dim)
+    let wu = c.width.to_u64()
+    let y: i32 = 0
+    while y < c.height {
+        let h = if c.height - y < radius { c.height - y } else { radius }
+        let x: i32 = 0
+        while x < c.width {
+            let w = if c.width - x < radius { c.width - x } else { radius }
+            let s0 = 0.0
+            let s1 = 0.0
+            let s2 = 0.0
+            for j in 0..h {
+                let rbase = (y + j).to_u64() * wu
+                for i in 0..w {
+                    let p = c.pixels[rbase + (x + i).to_u64()]
+                    s0 += f_ch(p, 0).to_f64()
+                    s1 += f_ch(p, 1).to_f64()
+                    s2 += f_ch(p, 2).to_f64()
+                }
+            }
+            let n = (w * h).to_f64()
+            let color = f_rgb(0u32, s0 / n, s1 / n, s2 / n)
+            for j in 0..h {
+                let rbase = (y + j).to_u64() * wu
+                for i in 0..w {
+                    let idx = rbase + (x + i).to_u64()
+                    c.pixels[idx] = (c.pixels[idx] & 0xFF000000u32) | color
+                }
+            }
+            x += w
+        }
+        y += h
+    }
+}
+
+pub fn Canvas.filter_add_noise(mut c: Canvas, amount_in: i32, seed_in: u32) {
+    if !c.is_valid() {
+        return
+    }
+    let amount_percent = f_clamp_i32(amount_in, 0, 100)
+    if amount_percent == 0 {
+        return
+    }
+    let sigma = 255.0 * amount_percent.to_f64() / 100.0
+    let seed = seed_in
+    for p in mut c.pixels {
+        let noise = -6.0
+        for _j in 0..12 {
+            seed = f_rand_next(seed)
+            noise += (seed.to_f64() + 0.5) / 4294967296.0
+        }
+        let delta = f_lround(noise * sigma)
+        p = f_rgb(
+            p,
+            (f_ch(p, 0) + delta).to_f64(),
+            (f_ch(p, 1) + delta).to_f64(),
+            (f_ch(p, 2) + delta).to_f64(),
+        )
+    }
+}
+
+priv fn hist_update(mut hist: [i32], mut coarse: [i32], p: u32, delta: i32) {
+    let r = ((p >> 16) & 255u32).to_u64()
+    let g = ((p >> 8) & 255u32).to_u64()
+    let b = (p & 255u32).to_u64()
+    hist[r] += delta
+    coarse[r >> 4] += delta
+    hist[256u64 + g] += delta
+    coarse[16u64 + (g >> 4)] += delta
+    hist[512u64 + b] += delta
+    coarse[32u64 + (b >> 4)] += delta
+}
+
+pub fn Canvas.filter_median(mut c: Canvas, radius_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let radius = f_clamp_i32(radius_in, 0, 4)
+    if radius == 0 {
+        return
+    }
+    let src = c.pixels.clone()
+    let w = c.width
+    let h = c.height
+    let wu = w.to_u64()
+    let middle = ((2 * radius + 1) * (2 * radius + 1)) / 2
+    let hist = Vec.filled(768u64, 0i32)
+    let coarse = Vec.filled(48u64, 0i32)
+    for y in 0..h {
+        for v in mut hist { v = 0 }
+        for v in mut coarse { v = 0 }
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                hist_update(mut hist, mut coarse, f_sample(src, w, h, dx.to_i64(), y.to_i64() + dy.to_i64()), 1)
+            }
+        }
+        let rbase = y.to_u64() * wu
+        for x in 0..w {
+            let out_rgb: u32 = 0u32
+            for k in 0u64..3u64 {
+                let sum = 0
+                let group: u64 = 0u64
+                let cbase = k * 16u64
+                while group < 15u64 && sum + coarse[cbase + group] <= middle {
+                    sum += coarse[cbase + group]
+                    group += 1u64
+                }
+                let hbase = k * 256u64
+                let start_b = group * 16u64
+                let val: u32 = 0u32
+                for bi in start_b..(start_b + 16u64) {
+                    sum += hist[hbase + bi]
+                    if sum > middle {
+                        val = bi.to_u32()
+                        break
+                    }
+                }
+                out_rgb = out_rgb | (val << (16u64 - 8u64 * k).to_u32())
+            }
+            let idx = rbase + x.to_u64()
+            c.pixels[idx] = (src[idx] & 0xFF000000u32) | out_rgb
+            for dy in -radius..=radius {
+                let py = y.to_i64() + dy.to_i64()
+                hist_update(mut hist, mut coarse, f_sample(src, w, h, x.to_i64() - radius.to_i64(), py), -1)
+                hist_update(mut hist, mut coarse, f_sample(src, w, h, x.to_i64() + radius.to_i64() + 1, py), 1)
+            }
+        }
+    }
+}
+
+pub fn Canvas.filter_sepia(mut c: Canvas) {
+    if !c.is_valid() {
+        return
+    }
+    for p in mut c.pixels {
+        let r = f_ch(p, 0).to_f64()
+        let g = f_ch(p, 1).to_f64()
+        let b = f_ch(p, 2).to_f64()
+        p = f_rgb(
+            p,
+            0.393 * r + 0.769 * g + 0.189 * b,
+            0.349 * r + 0.686 * g + 0.168 * b,
+            0.272 * r + 0.534 * g + 0.131 * b,
+        )
+    }
+}
+
+pub fn Canvas.filter_solarize(mut c: Canvas, levels_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let levels = f_clamp_i32(levels_in, 0, 255)
+    for p in mut c.pixels {
+        let r = f_ch(p, 0)
+        let g = f_ch(p, 1)
+        let b = f_ch(p, 2)
+        if r > levels { r = 255 - r }
+        if g > levels { g = 255 - g }
+        if b > levels { b = 255 - b }
+        p = f_rgb(p, r.to_f64(), g.to_f64(), b.to_f64())
+    }
+}
+
+pub fn Canvas.filter_high_pass(mut c: Canvas, radius_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let count = c.pixel_count()
+    let blur = Vec.filled(count, 0u32)
+    gaussian_pixels(c.pixels, c.width, c.height, f_clamp_i32(radius_in, 0, 64), mut blur)
+    for i in 0..count {
+        let p = c.pixels[i]
+        let q = blur[i]
+        c.pixels[i] = f_rgb(
+            p,
+            (128 + f_ch(p, 0) - f_ch(q, 0)).to_f64(),
+            (128 + f_ch(p, 1) - f_ch(q, 1)).to_f64(),
+            (128 + f_ch(p, 2) - f_ch(q, 2)).to_f64(),
+        )
+    }
+}
+
+pub fn Canvas.filter_vignette(mut c: Canvas, amount_in: i32, radius_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let amount = f_clamp_i32(amount_in, 0, 100).to_f64() / 100.0
+    let feather = f_clamp_i32(radius_in, 1, 100).to_f64() / 100.0
+    let cx = (c.width - 1).to_f64() / 2.0
+    let cy = (c.height - 1).to_f64() / 2.0
+    let rx = if cx > 1.0 { cx } else { 1.0 }
+    let ry = if cy > 1.0 { cy } else { 1.0 }
+    let sqrt2 = std.f64.sqrt(2.0)
+    let wu = c.width.to_u64()
+    for y in 0..c.height {
+        let rbase = y.to_u64() * wu
+        let ny = (y.to_f64() - cy) / ry
+        for x in 0..c.width {
+            let nx = (x.to_f64() - cx) / rx
+            let distance = std.f64.hypot(nx, ny) / sqrt2
+            let raw_t = (distance - (1.0 - feather)) / feather
+            let t = if raw_t < 0.0 { 0.0 } else if raw_t > 1.0 { 1.0 } else { raw_t }
+            let scale = 1.0 - amount * t * t * (3.0 - 2.0 * t)
+            let idx = rbase + x.to_u64()
+            let p = c.pixels[idx]
+            c.pixels[idx] = f_rgb(
+                p,
+                f_ch(p, 0).to_f64() * scale,
+                f_ch(p, 1).to_f64() * scale,
+                f_ch(p, 2).to_f64() * scale,
+            )
+        }
+    }
+}
+
+priv fn oil_bucket(mut counts: [i32], mut sums: [i32], p: u32, delta: i32) {
+    let b = (p >> 24).to_u64()
+    counts[b] += delta
+    let sb = b * 3u64
+    sums[sb] += delta * ((p >> 16) & 255u32).to_i32()
+    sums[sb + 1u64] += delta * ((p >> 8) & 255u32).to_i32()
+    sums[sb + 2u64] += delta * (p & 255u32).to_i32()
+}
+
+priv fn oil_similar(a: u32, b: u32) -> bool {
+    let dr = ((a >> 16) & 255u32).to_i32() - ((b >> 16) & 255u32).to_i32()
+    let dg = ((a >> 8) & 255u32).to_i32() - ((b >> 8) & 255u32).to_i32()
+    let db = (a & 255u32).to_i32() - (b & 255u32).to_i32()
+    let adr = if dr < 0 { -dr } else { dr }
+    let adg = if dg < 0 { -dg } else { dg }
+    let adb = if db < 0 { -db } else { db }
+    adr <= 10 && adg <= 10 && adb <= 10
+}
+
+pub fn Canvas.filter_oil_paint(mut c: Canvas, radius_in: i32, levels_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let radius = f_clamp_i32(radius_in, 0, 16)
+    let levels = f_clamp_i32(levels_in, 2, 256)
+    if radius == 0 {
+        return
+    }
+    let count = c.pixel_count()
+    let src = Vec.filled(count, 0u32)
+    for i in 0..count {
+        let p = c.pixels[i]
+        let bucket = (f_luma(p).to_i32() * levels / 256).to_u32()
+        src[i] = (p & 0xFFFFFFu32) | (bucket << 24)
+    }
+    let w = c.width
+    let h = c.height
+    let wu = w.to_u64()
+    let counts = Vec.filled(256u64, 0i32)
+    let sums = Vec.filled(768u64, 0i32)
+    for y in 0..h {
+        for v in mut counts { v = 0 }
+        for v in mut sums { v = 0 }
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                oil_bucket(mut counts, mut sums, f_sample(src, w, h, dx.to_i64(), y.to_i64() + dy.to_i64()), 1)
+            }
+        }
+        let rbase = y.to_u64() * wu
+        for x in 0..w {
+            let idx = rbase + x.to_u64()
+            let cur = src[idx]
+            let center = (cur >> 24).to_i32()
+            let best = center
+            for b in 0..levels {
+                let cb = counts[b.to_u64()]
+                let cbest = counts[best.to_u64()]
+                let db = if b > center { b - center } else { center - b }
+                let dbest = if best > center { best - center } else { center - best }
+                if cb > cbest || (cb == cbest && db < dbest) {
+                    best = b
+                }
+            }
+            let coherent = false
+            let dsteps: [i32; 2] = [-1, 1]
+            for dy in dsteps {
+                for dx in dsteps {
+                    if oil_similar(cur, f_sample(src, w, h, (x + dx).to_i64(), y.to_i64()))
+                        && oil_similar(cur, f_sample(src, w, h, x.to_i64(), (y + dy).to_i64()))
+                        && oil_similar(cur, f_sample(src, w, h, (x + dx).to_i64(), (y + dy).to_i64()))
+                    {
+                        coherent = true
+                    }
+                }
+            }
+            for axis in 0..2 {
+                let line = true
+                for d in -2i32..=2i32 {
+                    let sx = if axis == 1 { x } else { x + d }
+                    let sy = if axis == 1 { y + d } else { y }
+                    if !oil_similar(cur, f_sample(src, w, h, sx.to_i64(), sy.to_i64())) {
+                        line = false
+                    }
+                }
+                if line {
+                    coherent = true
+                }
+            }
+            if coherent && counts[center.to_u64()] * 4 >= counts[best.to_u64()] {
+                best = center
+            }
+            let bu = best.to_u64()
+            let n = counts[bu].to_f64()
+            let sb = bu * 3u64
+            c.pixels[idx] = f_rgb(
+                c.pixels[idx],
+                sums[sb].to_f64() / n,
+                sums[sb + 1u64].to_f64() / n,
+                sums[sb + 2u64].to_f64() / n,
+            )
+            for dy in -radius..=radius {
+                let py = y.to_i64() + dy.to_i64()
+                oil_bucket(mut counts, mut sums, f_sample(src, w, h, x.to_i64() - radius.to_i64(), py), -1)
+                oil_bucket(mut counts, mut sums, f_sample(src, w, h, x.to_i64() + radius.to_i64() + 1, py), 1)
+            }
+        }
+    }
+}
+
+pub fn Canvas.filter_watercolor(mut c: Canvas, radius_in: i32, amount_in: i32) {
+    if !c.is_valid() {
+        return
+    }
+    let amount = f_clamp_i32(amount_in, 0, 100).to_f64() / 100.0
+    if amount == 0.0 {
+        return
+    }
+    let r = f_clamp_i32(radius_in, 0, 4)
+    let smooth = Canvas { width: c.width, height: c.height, pixels: c.pixels.clone() }
+    smooth.filter_median(r)
+    smooth.filter_box_blur(r)
+    let washes: Vec<f64> = Vec.filled(256u64, 0.0)
+    for v in 0u64..256u64 {
+        washes[v] = v.to_f64() - 2.0 * std.f64.sin(v.to_f64() * (std.f64.PI / 8.0))
+    }
+    let w = c.width
+    let h = c.height
+    let wu = w.to_u64()
+    for y in 0..h {
+        let grain_y = 1.5 * std.f64.sin(y.to_f64() * 0.07)
+        let rbase = y.to_u64() * wu
+        for x in 0..w {
+            let gx = f_luma(f_sample(smooth.pixels, w, h, x.to_i64() + 1, y.to_i64()))
+                - f_luma(f_sample(smooth.pixels, w, h, x.to_i64() - 1, y.to_i64()))
+            let gy = f_luma(f_sample(smooth.pixels, w, h, x.to_i64(), y.to_i64() + 1))
+                - f_luma(f_sample(smooth.pixels, w, h, x.to_i64(), y.to_i64() - 1))
+            let edge = std.f64.hypot(gx, gy) * 0.5
+            let grain = grain_y * std.f64.sin(x.to_f64() * 0.09)
+            let darken = if edge * 0.65 < 36.0 { edge * 0.65 } else { 36.0 }
+            let idx = rbase + x.to_u64()
+            let p = c.pixels[idx]
+            let sp = smooth.pixels[idx]
+            let r0 = f_ch(p, 0).to_f64()
+            let g0 = f_ch(p, 1).to_f64()
+            let b0 = f_ch(p, 2).to_f64()
+            let wr = washes[((sp >> 16) & 255u32).to_u64()]
+            let wg = washes[((sp >> 8) & 255u32).to_u64()]
+            let wb = washes[(sp & 255u32).to_u64()]
+            c.pixels[idx] = f_rgb(
+                p,
+                r0 + amount * (wr - r0 - darken + grain),
+                g0 + amount * (wg - g0 - darken + grain),
+                b0 + amount * (wb - b0 - darken + grain),
+            )
+        }
+    }
+}
+
+pub fn Canvas.apply_filter(mut c: Canvas, f: OsFilter, p: OsFilterParams) -> bool {
+    if !c.is_valid() {
+        return false
+    }
+    match f {
+        .Grayscale => c.filter_grayscale(),
+        .Invert => c.filter_invert(),
+        .BoxBlur => c.filter_box_blur(p.radius),
+        .GaussianBlur => c.filter_gaussian_blur(p.radius),
+        .MotionBlur => c.filter_motion_blur(p.radius, p.angle_degrees),
+        .Sharpen => c.filter_sharpen(p.amount_percent),
+        .UnsharpMask => c.filter_unsharp_mask(p.radius, p.amount_percent),
+        .Emboss => c.filter_emboss(p.angle_degrees, p.amount_percent),
+        .FindEdges => c.filter_find_edges(),
+        .Pixelate => c.filter_pixelate(p.radius),
+        .AddNoise => c.filter_add_noise(p.amount_percent, p.seed),
+        .Median => c.filter_median(p.radius),
+        .Sepia => c.filter_sepia(),
+        .Vignette => c.filter_vignette(p.amount_percent, p.radius),
+        .OilPaint => c.filter_oil_paint(p.radius, p.levels),
+        .Watercolor => c.filter_watercolor(p.radius, p.amount_percent),
+        .Solarize => c.filter_solarize(p.levels),
+        .HighPass => c.filter_high_pass(p.radius),
+    }
+    true
+}

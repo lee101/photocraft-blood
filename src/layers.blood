@@ -1,0 +1,1651 @@
+namespace openshopblood
+
+pub const MAX_LAYERS: i32 = 8
+pub const LAYER_NAME_MAX: u64 = 32u64
+pub const LAYER_ADJUST_COUNT: i32 = 8
+
+@derive(Copy, Eq, Show)
+pub enum LayerKind {
+    Raster,
+    Group,
+    Adjustment,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerAdjustmentKind {
+    BrightnessContrast,
+    HueSaturation,
+    Levels,
+    Desaturate,
+    Posterize,
+    Threshold,
+    GaussianBlur,
+    Sharpen,
+}
+
+pub fn layer_adjust_kind_from_i32(k: i32) -> Option<LayerAdjustmentKind> {
+    match k {
+        0 => .Some(.BrightnessContrast),
+        1 => .Some(.HueSaturation),
+        2 => .Some(.Levels),
+        3 => .Some(.Desaturate),
+        4 => .Some(.Posterize),
+        5 => .Some(.Threshold),
+        6 => .Some(.GaussianBlur),
+        7 => .Some(.Sharpen),
+        _ => .None,
+    }
+}
+
+pub fn layer_adjust_kind_to_i32(k: LayerAdjustmentKind) -> i32 {
+    match k {
+        .BrightnessContrast => 0,
+        .HueSaturation => 1,
+        .Levels => 2,
+        .Desaturate => 3,
+        .Posterize => 4,
+        .Threshold => 5,
+        .GaussianBlur => 6,
+        .Sharpen => 7,
+    }
+}
+
+@derive(Copy)
+pub struct LayerAdjustment {
+    pub kind: LayerAdjustmentKind,
+    pub values: [i32; 5],
+    pub gamma: f64,
+}
+
+pub fn LayerAdjustment.default(kind: LayerAdjustmentKind) -> LayerAdjustment {
+    match kind {
+        .BrightnessContrast => LayerAdjustment { kind, values: [0, 0, 0, 0, 0], gamma: 1.0 },
+        .HueSaturation => LayerAdjustment { kind, values: [0, 0, 0, 0, 0], gamma: 1.0 },
+        .Levels => LayerAdjustment { kind, values: [0, 255, 0, 255, 0], gamma: 1.0 },
+        .Desaturate => LayerAdjustment { kind, values: [0, 0, 0, 0, 0], gamma: 1.0 },
+        .Posterize => LayerAdjustment { kind, values: [4, 0, 0, 0, 0], gamma: 1.0 },
+        .Threshold => LayerAdjustment { kind, values: [128, 0, 0, 0, 0], gamma: 1.0 },
+        .GaussianBlur => LayerAdjustment { kind, values: [2, 0, 0, 0, 0], gamma: 1.0 },
+        .Sharpen => LayerAdjustment { kind, values: [100, 0, 0, 0, 0], gamma: 1.0 },
+    }
+}
+
+@derive(Copy)
+pub struct LayerNode {
+    pub kind: LayerKind,
+    pub id: i32,
+    pub parent_id: i32,
+    pub expanded: bool,
+    pub clipped: bool,
+    pub pass_through: bool,
+    pub adjustment: LayerAdjustment,
+}
+
+pub fn LayerNode.empty(id: i32) -> LayerNode {
+    LayerNode {
+        kind: .Raster,
+        id,
+        parent_id: 0,
+        expanded: true,
+        clipped: false,
+        pass_through: false,
+        adjustment: LayerAdjustment.default(.BrightnessContrast),
+    }
+}
+
+pub struct Layer {
+    pub node: LayerNode,
+    pub canvas: Canvas,
+    pub mask: Canvas,
+    pub has_mask: bool,
+    pub mask_enabled: bool,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity_percent: i32,
+    pub blend_mode: BlendMode,
+    pub name: str,
+}
+
+pub struct LayerStack {
+    pub width: i32,
+    pub height: i32,
+    pub active_layer: i32,
+    pub solo_index: i32,
+    pub layers: Vec<Layer>,
+}
+
+pub fn LayerStack.empty() -> LayerStack {
+    LayerStack { width: 0, height: 0, active_layer: 0, solo_index: -1, layers: [] }
+}
+
+pub fn LayerStack.new(width: i32, height: i32, background_color: u32) -> Option<LayerStack> {
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    let stack = LayerStack { width, height, active_layer: 0, solo_index: -1, layers: [] }
+    if stack.add("Background", background_color) < 0 {
+        return .None
+    }
+    stack.active_layer = 0
+    .Some(stack)
+}
+
+pub fn LayerStack.layer_count(s: LayerStack) -> i32 {
+    s.layers.len().to_i32()
+}
+
+priv fn safe_truncate_name(name: str) -> str {
+    let max_b = LAYER_NAME_MAX - 1u64
+    if name.len() <= max_b {
+        return name.clone()
+    }
+    let cut = name.floor_char_boundary(max_b)
+    let out = ""
+    out.push(name[0u64..cut])
+    out
+}
+
+priv fn mask_color(alpha: u8) -> u32 {
+    let a = alpha.to_u32()
+    (a << 24) | (a << 16) | (a << 8) | a
+}
+
+priv fn apply_layer_opacity(src: u32, opacity_percent: i32) -> u32 {
+    if opacity_percent >= 100 {
+        return src
+    }
+    if opacity_percent <= 0 {
+        return 0u32
+    }
+    let alpha = ((src >> 24) & 0xFFu32).to_i32()
+    let oa = ((alpha * opacity_percent + 50) / 100).to_u32()
+    (src & 0x00FFFFFFu32) | (oa << 24)
+}
+
+priv fn node_straight_pixel(pixel: u32) -> u32 {
+    let alpha = pixel >> 24
+    if alpha == 0u32 {
+        return 0u32
+    }
+    let half = alpha / 2u32
+    let r = (((pixel >> 16) & 255u32) * 255u32 + half) / alpha
+    let g = (((pixel >> 8) & 255u32) * 255u32 + half) / alpha
+    let b = ((pixel & 255u32) * 255u32 + half) / alpha
+    if r > 255u32 { r = 255u32 }
+    if g > 255u32 { g = 255u32 }
+    if b > 255u32 { b = 255u32 }
+    (pixel & 0xFF000000u32) | (r << 16) | (g << 8) | b
+}
+
+priv fn layer_mask_alpha_at(layer: Layer, idx: u64) -> u32 {
+    if !layer.has_mask || !layer.mask_enabled || layer.mask.pixels.len() <= idx {
+        return 255u32
+    }
+    (layer.mask.pixels[idx] >> 24) & 0xFFu32
+}
+
+priv fn apply_layer_mask(layer: Layer, src: u32, idx: u64) -> u32 {
+    let ma = layer_mask_alpha_at(layer, idx)
+    if ma == 255u32 {
+        return src
+    }
+    let a = ((src >> 24) & 0xFFu32) * ma + 127u32
+    (src & 0x00FFFFFFu32) | ((a / 255u32) << 24)
+}
+
+priv fn effective_pixel(layer: Layer, idx: u64) -> u32 {
+    if idx >= layer.canvas.pixels.len() {
+        return 0u32
+    }
+    apply_layer_mask(layer, layer.canvas.pixels[idx], idx)
+}
+
+priv fn node_descendant(s: LayerStack, index: i32, ancestor: i32) -> bool {
+    let target = s.layers[ancestor.to_u64()].node.id
+    let parent = s.layers[index.to_u64()].node.parent_id
+    let n = s.layer_count()
+    for _depth in 0..MAX_LAYERS {
+        if parent == 0 {
+            return false
+        }
+        if parent == target {
+            return true
+        }
+        let next = 0
+        for i in 0..n {
+            if s.layers[i.to_u64()].node.id == parent {
+                next = s.layers[i.to_u64()].node.parent_id
+            }
+        }
+        parent = next
+    }
+    false
+}
+
+priv fn next_node_id(s: LayerStack) -> i32 {
+    let n = s.layer_count()
+    for id in 1..=(MAX_LAYERS + 1) {
+        let used = false
+        for i in 0..n {
+            if s.layers[i.to_u64()].node.id == id {
+                used = true
+                break
+            }
+        }
+        if !used {
+            return id
+        }
+    }
+    0
+}
+
+priv fn node_base(s: LayerStack, index: i32) -> i32 {
+    let parent_id = s.layers[index.to_u64()].node.parent_id
+    loop (i: i32 = index - 1) {
+        if i < 0 {
+            break -1
+        }
+        let node = s.layers[i.to_u64()].node
+        if node.parent_id != parent_id || node.clipped {
+            continue(i - 1)
+        }
+        if node.kind == .Adjustment {
+            break -1
+        }
+        break i
+    }
+}
+
+priv fn node_validate_clipping(mut s: LayerStack) {
+    let n = s.layer_count()
+    for i in 0..n {
+        if s.layers[i.to_u64()].node.clipped && node_base(s, i) < 0 {
+            s.layers[i.to_u64()].node.clipped = false
+        }
+    }
+}
+
+priv fn layer_name_exists(s: LayerStack, name: str, skip_index: i32) -> bool {
+    let n = s.layer_count()
+    for i in 0..n {
+        if i == skip_index {
+            continue
+        }
+        if s.layers[i.to_u64()].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unique_layer_name(s: LayerStack, skip_index: i32, preferred: str, fallback: str) -> str {
+    let base = if preferred.len() > 0u64 {
+        safe_truncate_name(preferred)
+    } else if fallback.len() > 0u64 {
+        safe_truncate_name(fallback)
+    } else {
+        "Layer".clone()
+    }
+    if !layer_name_exists(s, base, skip_index) {
+        return base
+    }
+    loop (suffix: i32 = 2) {
+        let cand = safe_truncate_name("$base $suffix")
+        if !layer_name_exists(s, cand, skip_index) {
+            break cand
+        }
+        continue(suffix + 1)
+    }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn duplicate_name_base(source_name: str) -> str {
+    if source_name.is_empty() {
+        return "Layer Copy".clone()
+    }
+    let pos_opt: Option<u64> = try { .Some(source_name.find(" Copy")?) } catch { _ => .None }
+    if pos_opt is .Some(pos) {
+        let after = pos + 5u64
+        if after == source_name.len() {
+            return source_name.clone()
+        }
+        if source_name.byte(after) == 32u8 {
+            let digits: view str = source_name[(after + 1u64)..source_name.len()]
+            if all_ascii_digits(digits) {
+                let out = ""
+                out.push(source_name[0u64..after])
+                return safe_truncate_name(out)
+            }
+        }
+    }
+    let out = source_name.clone()
+    out.push(" Copy")
+    safe_truncate_name(out)
+}
+
+priv fn default_layer_name(s: LayerStack, index: i32) -> str {
+    let base = if index == 0 { "Background" } else { "Layer" }
+    unique_layer_name(s, index, "", base)
+}
+
+pub fn LayerStack.can_insert(s: LayerStack) -> bool {
+    s.layer_count() < MAX_LAYERS
+}
+
+pub fn LayerStack.insert(mut s: LayerStack, index_in: i32, name: str, clear_color: u32) -> i32 {
+    if !s.can_insert() {
+        return -1
+    }
+    let n = s.layer_count()
+    let index = if index_in < 0 { 0 } else if index_in > n { n } else { index_in }
+    let .Some(canvas) = Canvas.new(s.width, s.height) else { return -1 }
+    canvas.clear(clear_color)
+    let id = next_node_id(s)
+    let final_name = if name.len() > 0u64 {
+        unique_layer_name(s, -1, name, "Layer")
+    } else {
+        default_layer_name(s, index)
+    }
+    let fresh = Layer {
+        node: LayerNode.empty(id),
+        canvas,
+        mask: Canvas.empty(),
+        has_mask: false,
+        mask_enabled: true,
+        visible: true,
+        locked: false,
+        opacity_percent: 100,
+        blend_mode: .Normal,
+        name: final_name,
+    }
+    s.layers.push(fresh)
+    let iu = index.to_u64()
+    loop (j: u64 = n.to_u64()) {
+        if j <= iu {
+            break
+        }
+        s.layers.swap(j, j - 1u64)
+        continue(j - 1u64)
+    }
+    s.active_layer = index
+    if s.solo_index >= index {
+        s.solo_index += 1
+    }
+    index
+}
+
+pub fn LayerStack.add(mut s: LayerStack, name: str, clear_color: u32) -> i32 {
+    let n = s.layer_count()
+    s.insert(n, name, clear_color)
+}
+
+pub fn LayerStack.cycle(mut s: LayerStack, direction: i32) -> i32 {
+    let n = s.layer_count()
+    if n <= 1 || direction == 0 {
+        return -1
+    }
+    let idx = s.active_layer + direction
+    if idx < 0 { idx = n - 1 }
+    if idx >= n { idx = 0 }
+    s.active_layer = idx
+    idx
+}
+
+pub fn LayerStack.toggle_solo(mut s: LayerStack, index: i32) -> bool {
+    if index < 0 || index >= s.layer_count() {
+        return false
+    }
+    s.solo_index = if s.solo_index == index { -1 } else { index }
+    true
+}
+
+priv fn node_visible(s: LayerStack, index: i32) -> bool {
+    if !s.layers[index.to_u64()].visible {
+        return false
+    }
+    let n = s.layer_count()
+    for i in 0..n {
+        if node_descendant(s, index, i) && !s.layers[i.to_u64()].visible {
+            return false
+        }
+    }
+    true
+}
+
+priv fn node_can_hide(s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    for i in 0..n {
+        if i != index && !node_descendant(s, i, index) && node_visible(s, i) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LayerStack.visible_count(s: LayerStack) -> i32 {
+    let count: i32 = 0
+    let n = s.layer_count()
+    for i in 0..n {
+        if node_visible(s, i) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn LayerStack.rename(mut s: LayerStack, index: i32, name: str) -> bool {
+    if index < 0 || index >= s.layer_count() || name.is_empty() {
+        return false
+    }
+    let next = safe_truncate_name(name)
+    if s.layers[index.to_u64()].name == next {
+        return false
+    }
+    s.layers[index.to_u64()].name = next
+    true
+}
+
+priv fn matches_reset_scope(s: LayerStack, index: i32, req_vis: bool, req_unl: bool, req_lck: bool, skip_bg: bool) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    if skip_bg && index == 0 { return false }
+    let l = s.layers[index.to_u64()]
+    if req_vis && !l.visible { return false }
+    if req_unl && l.locked { return false }
+    if req_lck && !l.locked { return false }
+    true
+}
+
+pub fn LayerStack.can_reset_names_in_scope(s: LayerStack, req_vis: bool, req_unl: bool, req_lck: bool, skip_bg: bool) -> bool {
+    let n = s.layer_count()
+    for i in 0..n {
+        if !matches_reset_scope(s, i, req_vis, req_unl, req_lck, skip_bg) {
+            continue
+        }
+        if s.layers[i.to_u64()].name != default_layer_name(s, i) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LayerStack.reset_names_in_scope(mut s: LayerStack, req_vis: bool, req_unl: bool, req_lck: bool, skip_bg: bool) -> bool {
+    let changed = false
+    let n = s.layer_count()
+    for i in 0..n {
+        if !matches_reset_scope(s, i, req_vis, req_unl, req_lck, skip_bg) {
+            continue
+        }
+        let next = default_layer_name(s, i)
+        if s.layers[i.to_u64()].name != next {
+            s.layers[i.to_u64()].name = next
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn LayerStack.reset_name(mut s: LayerStack, index: i32) -> bool {
+    if index < 0 || index >= s.layer_count() {
+        return false
+    }
+    let next = default_layer_name(s, index)
+    if s.layers[index.to_u64()].name == next {
+        return false
+    }
+    s.layers[index.to_u64()].name = next
+    true
+}
+
+pub fn LayerStack.toggle_lock(mut s: LayerStack, index: i32) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    s.layers[index.to_u64()].locked = !s.layers[index.to_u64()].locked
+    true
+}
+
+pub fn LayerStack.show_all(mut s: LayerStack) -> bool {
+    let n = s.layer_count()
+    if s.solo_index == -1 && s.visible_count() == n {
+        return false
+    }
+    for i in 0..n {
+        s.layers[i.to_u64()].visible = true
+    }
+    s.solo_index = -1
+    true
+}
+
+pub fn LayerStack.show(mut s: LayerStack, index: i32) -> bool {
+    if index < 0 || index >= s.layer_count() || s.layers[index.to_u64()].visible {
+        return false
+    }
+    s.layers[index.to_u64()].visible = true
+    true
+}
+
+pub fn LayerStack.hide_and_advance(mut s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || !s.layers[index.to_u64()].visible || !node_can_hide(s, index) {
+        return false
+    }
+    s.layers[index.to_u64()].visible = false
+    if s.solo_index == index {
+        s.solo_index = -1
+    }
+    for offset in 1..n {
+        let next = (index + offset) % n
+        if node_visible(s, next) {
+            s.active_layer = next
+            return true
+        }
+    }
+    true
+}
+
+pub fn LayerStack.toggle_visibility(mut s: LayerStack, index: i32) -> bool {
+    if index < 0 || index >= s.layer_count() {
+        return false
+    }
+    if s.layers[index.to_u64()].visible && !node_can_hide(s, index) {
+        return false
+    }
+    s.layers[index.to_u64()].visible = !s.layers[index.to_u64()].visible
+    true
+}
+
+pub fn LayerStack.clear_layer(mut s: LayerStack, index: i32, color: u32) -> bool {
+    if index < 0 || index >= s.layer_count() {
+        return false
+    }
+    let iu = index.to_u64()
+    if s.layers[iu].node.kind != .Raster || s.layers[iu].locked {
+        return false
+    }
+    if !s.layers[iu].canvas.is_valid() {
+        let .Some(c) = Canvas.new(s.width, s.height) else { return false }
+        s.layers[iu].canvas = c
+    }
+    s.layers[iu].canvas.clear(color)
+    true
+}
+
+pub fn LayerStack.add_mask(mut s: LayerStack, index: i32, alpha: u8) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].locked || s.layers[iu].has_mask { return false }
+    let .Some(m) = Canvas.new(s.width, s.height) else { return false }
+    m.clear(mask_color(alpha))
+    s.layers[iu].mask = m
+    s.layers[iu].has_mask = true
+    s.layers[iu].mask_enabled = true
+    true
+}
+
+pub fn LayerStack.remove_mask(mut s: LayerStack, index: i32) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].locked || !s.layers[iu].has_mask { return false }
+    s.layers[iu].mask = Canvas.empty()
+    s.layers[iu].has_mask = false
+    s.layers[iu].mask_enabled = true
+    true
+}
+
+pub fn LayerStack.set_mask_enabled(mut s: LayerStack, index: i32, enabled: bool) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if !s.layers[iu].has_mask || s.layers[iu].mask_enabled == enabled { return false }
+    s.layers[iu].mask_enabled = enabled
+    true
+}
+
+pub fn LayerStack.fill_mask(mut s: LayerStack, index: i32, alpha: u8) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].locked || !s.layers[iu].has_mask || !s.layers[iu].mask.is_valid() { return false }
+    s.layers[iu].mask.clear(mask_color(alpha))
+    true
+}
+
+pub fn LayerStack.set_mask_pixel(mut s: LayerStack, index: i32, x: i32, y: i32, alpha: u8) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].locked || !s.layers[iu].has_mask || !s.layers[iu].mask.is_valid() { return false }
+    s.layers[iu].mask.set_pixel_raw(x, y, mask_color(alpha))
+    true
+}
+
+pub fn LayerStack.set_opacity(mut s: LayerStack, index: i32, opacity_in: i32) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let op = if opacity_in < 0 { 0 } else if opacity_in > 100 { 100 } else { opacity_in }
+    let iu = index.to_u64()
+    if s.layers[iu].opacity_percent == op { return false }
+    s.layers[iu].opacity_percent = op
+    true
+}
+
+pub fn LayerStack.set_blend_mode(mut s: LayerStack, index: i32, mode: BlendMode) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].blend_mode == mode { return false }
+    s.layers[iu].blend_mode = mode
+    true
+}
+
+pub fn LayerStack.cycle_blend_mode(mut s: LayerStack, index: i32, direction: i32) -> bool {
+    if index < 0 || index >= s.layer_count() || direction == 0 { return false }
+    let iu = index.to_u64()
+    s.layers[iu].blend_mode = blend_mode_cycle(s.layers[iu].blend_mode, direction)
+    true
+}
+
+pub fn LayerStack.set_pass_through(mut s: LayerStack, index: i32, pass_through: bool) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].node.kind != .Group || s.layers[iu].locked { return false }
+    if s.layers[iu].node.pass_through == pass_through { return false }
+    s.layers[iu].node.pass_through = pass_through
+    true
+}
+
+pub fn LayerStack.can_delete(s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || n <= 1 || s.layers[index.to_u64()].locked {
+        return false
+    }
+    let removed: i32 = 1
+    for i in 0..n {
+        if !node_descendant(s, i, index) { continue }
+        if s.layers[i.to_u64()].locked { return false }
+        removed += 1
+    }
+    removed < n
+}
+
+priv fn remove_layer_at(mut s: LayerStack, index: i32) {
+    let iu = index.to_u64()
+    let last = s.layers.len() - 1u64
+    loop (j: u64 = iu) {
+        if j >= last { break }
+        s.layers.swap(j, j + 1u64)
+        continue(j + 1u64)
+    }
+    let _ = s.layers.pop() catch { _ => return }
+    let n = s.layer_count()
+    if s.active_layer >= n {
+        s.active_layer = n - 1
+    } else if s.active_layer > index {
+        s.active_layer -= 1
+    }
+    if s.solo_index == index {
+        s.solo_index = -1
+    } else if s.solo_index > index {
+        s.solo_index -= 1
+    }
+}
+
+pub fn LayerStack.delete(mut s: LayerStack, index_in: i32) -> bool {
+    if !s.can_delete(index_in) {
+        return false
+    }
+    let index = index_in
+    let id = s.layers[index.to_u64()].node.id
+    loop () {
+        let found_desc = -1
+        let n = s.layer_count()
+        for i in 0..n {
+            if i != index && node_descendant(s, i, index) {
+                found_desc = i
+            }
+        }
+        if found_desc < 0 {
+            break
+        }
+        remove_layer_at(mut s, found_desc)
+        let n2 = s.layer_count()
+        for j in 0..n2 {
+            if s.layers[j.to_u64()].node.id == id {
+                index = j
+                break
+            }
+        }
+        continue()
+    }
+    remove_layer_at(mut s, index)
+    node_validate_clipping(mut s)
+    true
+}
+
+pub fn LayerStack.can_duplicate(s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if !s.can_insert() || index < 0 || index >= n {
+        return false
+    }
+    let count: i32 = 1
+    for i in 0..n {
+        if node_descendant(s, i, index) { count += 1 }
+    }
+    s.layers[index.to_u64()].canvas.is_valid() && n + count <= MAX_LAYERS
+}
+
+priv fn duplicate_group(mut s: LayerStack, index: i32, name: str) -> i32 {
+    let n = s.layer_count()
+    let first = n
+    let old_ids = Vec.filled(MAX_LAYERS.to_u64(), 0i32)
+    let new_ids = Vec.filled(MAX_LAYERS.to_u64(), 0i32)
+    let result = -1
+    for i in 0..n {
+        if i != index && !node_descendant(s, i, index) {
+            continue
+        }
+        let src_node = s.layers[i.to_u64()].node
+        let src_name = s.layers[i.to_u64()].name.clone()
+        let src_vis = s.layers[i.to_u64()].visible
+        let src_lck = s.layers[i.to_u64()].locked
+        let src_op = s.layers[i.to_u64()].opacity_percent
+        let src_bm = s.layers[i.to_u64()].blend_mode
+        let src_hm = s.layers[i.to_u64()].has_mask
+        let src_me = s.layers[i.to_u64()].mask_enabled
+        let src_px = s.layers[i.to_u64()].canvas.pixels.clone()
+        let src_mask: Option<Canvas> = if src_hm && s.layers[i.to_u64()].mask.is_valid() {
+            .Some(s.layers[i.to_u64()].mask.clone())
+        } else {
+            .None
+        }
+        let base_label = duplicate_name_base(src_name)
+        let pref = if i == index && name.len() > 0u64 { name } else { base_label }
+        let added = s.add(pref, 0u32)
+        if added < 0 {
+            return -1
+        }
+        let au = added.to_u64()
+        let new_id = s.layers[au].node.id
+        s.layers[au].node = src_node
+        s.layers[au].node.id = new_id
+        s.layers[au].visible = src_vis
+        s.layers[au].locked = src_lck
+        s.layers[au].opacity_percent = src_op
+        s.layers[au].blend_mode = src_bm
+        s.layers[au].has_mask = src_hm
+        s.layers[au].mask_enabled = src_me
+        s.layers[au].canvas.pixels = src_px
+        if src_mask is .Some(m) {
+            s.layers[au].mask = m
+        }
+        old_ids[i.to_u64()] = src_node.id
+        new_ids[i.to_u64()] = new_id
+        if i == index { result = added }
+    }
+    let total = s.layer_count()
+    for i in first..total {
+        let iu = i.to_u64()
+        let pid = s.layers[iu].node.parent_id
+        for j in 0..n {
+            if old_ids[j.to_u64()] != 0 && pid == old_ids[j.to_u64()] {
+                s.layers[iu].node.parent_id = new_ids[j.to_u64()]
+                break
+            }
+        }
+    }
+    s.active_layer = result
+    result
+}
+
+pub fn LayerStack.duplicate(mut s: LayerStack, index: i32, name: str) -> i32 {
+    if !s.can_duplicate(index) {
+        return -1
+    }
+    if s.layers[index.to_u64()].node.kind == .Group {
+        return duplicate_group(mut s, index, name)
+    }
+    let iu = index.to_u64()
+    let src_node = s.layers[iu].node
+    let src_name = s.layers[iu].name.clone()
+    let src_vis = s.layers[iu].visible
+    let src_lck = s.layers[iu].locked
+    let src_op = s.layers[iu].opacity_percent
+    let src_bm = s.layers[iu].blend_mode
+    let src_hm = s.layers[iu].has_mask
+    let src_me = s.layers[iu].mask_enabled
+    let src_px = s.layers[iu].canvas.pixels.clone()
+    let src_mask: Option<Canvas> = if src_hm && s.layers[iu].mask.is_valid() {
+        .Some(s.layers[iu].mask.clone())
+    } else {
+        .None
+    }
+    let label = if name.len() > 0u64 { name } else { duplicate_name_base(src_name) }
+    let res = s.insert(index + 1, label, 0u32)
+    if res < 0 {
+        return -1
+    }
+    let ru = res.to_u64()
+    let id = s.layers[ru].node.id
+    s.layers[ru].node = src_node
+    s.layers[ru].node.id = id
+    s.layers[ru].visible = src_vis
+    s.layers[ru].locked = src_lck
+    s.layers[ru].opacity_percent = src_op
+    s.layers[ru].blend_mode = src_bm
+    s.layers[ru].has_mask = src_hm
+    s.layers[ru].mask_enabled = src_me
+    s.layers[ru].canvas.pixels = src_px
+    if src_mask is .Some(m) {
+        s.layers[ru].mask = m
+    }
+    res
+}
+
+pub fn LayerStack.move_layer(mut s: LayerStack, index: i32, direction: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || direction == 0 {
+        return false
+    }
+    let step = if direction < 0 { -1 } else { 1 }
+    let pid = s.layers[index.to_u64()].node.parent_id
+    let other = loop (o: i32 = index + direction) {
+        if o < 0 || o >= n { break -1 }
+        if s.layers[o.to_u64()].node.parent_id == pid { break o }
+        continue(o + step)
+    }
+    if other < 0 {
+        return false
+    }
+    s.layers.swap(index.to_u64(), other.to_u64())
+    s.active_layer = other
+    if s.solo_index == index {
+        s.solo_index = other
+    } else if s.solo_index == other {
+        s.solo_index = index
+    }
+    node_validate_clipping(mut s)
+    true
+}
+
+pub fn LayerStack.move_to_edge(mut s: LayerStack, index: i32, direction: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || direction == 0 {
+        return false
+    }
+    let target = if direction < 0 { 0 } else { n - 1 }
+    if index == target {
+        return false
+    }
+    if direction < 0 {
+        loop (j: i32 = index) {
+            if j <= 0 { break }
+            s.layers.swap(j.to_u64(), (j - 1).to_u64())
+            continue(j - 1)
+        }
+    } else {
+        loop (j: i32 = index) {
+            if j >= n - 1 { break }
+            s.layers.swap(j.to_u64(), (j + 1).to_u64())
+            continue(j + 1)
+        }
+    }
+    s.active_layer = target
+    if s.solo_index == index {
+        s.solo_index = target
+    } else if direction < 0 && s.solo_index >= 0 && s.solo_index < index {
+        s.solo_index += 1
+    } else if direction > 0 && s.solo_index > index {
+        s.solo_index -= 1
+    }
+    node_validate_clipping(mut s)
+    true
+}
+
+priv fn node_previous(s: LayerStack, index: i32) -> i32 {
+    let pid = s.layers[index.to_u64()].node.parent_id
+    loop (i: i32 = index - 1) {
+        if i < 0 { break -1 }
+        if s.layers[i.to_u64()].node.parent_id == pid { break i }
+        continue(i - 1)
+    }
+}
+
+priv fn node_merge_members(s: LayerStack, index: i32) -> (i32, Vec<bool>) {
+    let n = s.layer_count()
+    let members = Vec.filled(n.to_u64(), false)
+    let lower = node_previous(s, index)
+    if lower < 0 {
+        return (-1, members)
+    }
+    let scope = s.layers[index.to_u64()].node.parent_id
+    let is_adj = s.layers[index.to_u64()].node.kind == .Adjustment
+    let base = if s.layers[index.to_u64()].node.clipped { node_base(s, index) } else { lower }
+    for i in 0..n {
+        if i == index || i == lower || (i < index && s.layers[i.to_u64()].node.parent_id == scope && (is_adj || i >= base)) {
+            members[i.to_u64()] = true
+        }
+    }
+    for i in 0..n {
+        if !members[i.to_u64()] { continue }
+        for j in 0..n {
+            if node_descendant(s, j, i) {
+                members[j.to_u64()] = true
+            }
+        }
+    }
+    (lower, members)
+}
+
+priv fn node_can_merge(s: LayerStack, index: i32) -> bool {
+    let mm = node_merge_members(s, index)
+    if mm.0 < 0 { return false }
+    let n = s.layer_count()
+    for i in 0..n {
+        if mm.1[i.to_u64()] && s.layers[i.to_u64()].locked {
+            return false
+        }
+    }
+    true
+}
+
+priv fn node_merge_down(mut s: LayerStack, index: i32) -> bool {
+    let mm = node_merge_members(s, index)
+    let lower = mm.0
+    let members = mm.1
+    if lower < 0 || !node_can_merge(s, index) {
+        return false
+    }
+    let scope = s.clone()
+    let parent = s.layers[index.to_u64()].node.parent_id
+    scope.solo_index = -1
+    let n = s.layer_count()
+    for i in 0..n {
+        if !members[i.to_u64()] {
+            scope.layers[i.to_u64()].visible = false
+        }
+        if members[i.to_u64()] && scope.layers[i.to_u64()].node.parent_id == parent {
+            scope.layers[i.to_u64()].node.parent_id = 0
+        }
+    }
+    let .Some(result) = Canvas.new(s.width, s.height) else { return false }
+    if !scope.composite_checked(mut result, 0u32) {
+        return false
+    }
+    for p in mut result.pixels {
+        p = node_straight_pixel(p)
+    }
+    let active_id = s.layers[s.active_layer.to_u64()].node.id
+    let solo_id = if s.solo_index >= 0 { s.layers[s.solo_index.to_u64()].node.id } else { 0 }
+    let lower_id = s.layers[lower.to_u64()].node.id
+    let lower_name = s.layers[lower.to_u64()].name.clone()
+    let merged = Layer {
+        node: LayerNode {
+            kind: .Raster,
+            id: lower_id,
+            parent_id: parent,
+            expanded: true,
+            clipped: false,
+            pass_through: false,
+            adjustment: LayerAdjustment.default(.BrightnessContrast),
+        },
+        canvas: result,
+        mask: Canvas.empty(),
+        has_mask: false,
+        mask_enabled: true,
+        visible: true,
+        locked: false,
+        opacity_percent: 100,
+        blend_mode: .Normal,
+        name: lower_name,
+    }
+    let merged_opt: Option<Layer> = .Some(move merged)
+    let kept: Vec<Layer> = []
+    let old = std.mem.replace(mut s.layers, [])
+    let i: i32 = 0
+    for l in move old {
+        if members[i.to_u64()] {
+            if l.node.id == active_id { active_id = lower_id }
+            if l.node.id == solo_id { solo_id = lower_id }
+            if i == lower {
+                if std.mem.replace(mut merged_opt, .None) is .Some(m) {
+                    kept.push(move m)
+                }
+            }
+        } else {
+            kept.push(move l)
+        }
+        i += 1
+    }
+    s.layers = move kept
+    s.solo_index = -1
+    let nn = s.layer_count()
+    for k in 0..nn {
+        let kid = s.layers[k.to_u64()].node.id
+        if kid == active_id { s.active_layer = k }
+        if kid == solo_id { s.solo_index = k }
+    }
+    node_validate_clipping(mut s)
+    true
+}
+
+pub fn LayerStack.can_merge_down(s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if index <= 0 || index >= n {
+        return false
+    }
+    let upper = s.layers[index.to_u64()]
+    let lower = s.layers[(index - 1).to_u64()]
+    if upper.node.kind != .Raster || upper.node.clipped || lower.node.kind != .Raster
+        || upper.node.parent_id != 0 || lower.node.parent_id != 0
+    {
+        return node_can_merge(s, index)
+    }
+    !lower.locked && !upper.locked && lower.canvas.is_valid() && upper.canvas.is_valid()
+}
+
+pub fn LayerStack.merge_down(mut s: LayerStack, index: i32) -> bool {
+    if !s.can_merge_down(index) {
+        return false
+    }
+    let iu = index.to_u64()
+    let lu = (index - 1).to_u64()
+    if s.layers[iu].node.kind != .Raster || s.layers[iu].node.clipped
+        || s.layers[lu].node.kind != .Raster || s.layers[iu].node.parent_id != 0
+        || s.layers[lu].node.parent_id != 0
+    {
+        return node_merge_down(mut s, index)
+    }
+    let total = s.width.to_u64() * s.height.to_u64()
+    let l_op = s.layers[lu].opacity_percent
+    let u_op = s.layers[iu].opacity_percent
+    let u_bm = s.layers[iu].blend_mode
+    for p in 0..total {
+        let lp = apply_layer_opacity(effective_pixel(s.layers[lu], p), l_op)
+        let up = apply_layer_opacity(effective_pixel(s.layers[iu], p), u_op)
+        s.layers[lu].canvas.pixels[p] = blend_mode_composite(lp, up, u_bm)
+    }
+    s.layers[lu].visible = s.layers[lu].visible || s.layers[iu].visible
+    s.layers[lu].opacity_percent = 100
+    s.layers[lu].blend_mode = .Normal
+    s.layers[lu].mask = Canvas.empty()
+    s.layers[lu].has_mask = false
+    s.layers[lu].mask_enabled = true
+    remove_layer_at(mut s, index)
+    true
+}
+
+pub fn LayerStack.can_merge_up(s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n - 1 {
+        return false
+    }
+    let lower = s.layers[index.to_u64()]
+    let upper = s.layers[(index + 1).to_u64()]
+    if lower.node.kind != .Raster || upper.node.kind != .Raster || upper.node.clipped
+        || lower.node.parent_id != 0 || upper.node.parent_id != 0
+    {
+        return node_can_merge(s, index + 1)
+    }
+    !lower.locked && !upper.locked && lower.canvas.is_valid() && upper.canvas.is_valid()
+}
+
+pub fn LayerStack.merge_up(mut s: LayerStack, index: i32) -> bool {
+    if !s.can_merge_up(index) {
+        return false
+    }
+    let iu = index.to_u64()
+    let uu = (index + 1).to_u64()
+    if s.layers[iu].node.kind != .Raster || s.layers[uu].node.kind != .Raster
+        || s.layers[uu].node.clipped || s.layers[iu].node.parent_id != 0
+        || s.layers[uu].node.parent_id != 0
+    {
+        return node_merge_down(mut s, index + 1)
+    }
+    let total = s.width.to_u64() * s.height.to_u64()
+    let l_op = s.layers[iu].opacity_percent
+    let u_op = s.layers[uu].opacity_percent
+    let u_bm = s.layers[uu].blend_mode
+    for p in 0..total {
+        let lp = apply_layer_opacity(effective_pixel(s.layers[iu], p), l_op)
+        let up = apply_layer_opacity(effective_pixel(s.layers[uu], p), u_op)
+        s.layers[uu].canvas.pixels[p] = blend_mode_composite(lp, up, u_bm)
+    }
+    s.layers[uu].visible = s.layers[iu].visible || s.layers[uu].visible
+    s.layers[uu].opacity_percent = 100
+    s.layers[uu].blend_mode = .Normal
+    s.layers[uu].mask = Canvas.empty()
+    s.layers[uu].has_mask = false
+    s.layers[uu].mask_enabled = true
+    let old_solo = s.solo_index
+    remove_layer_at(mut s, index)
+    if old_solo == index {
+        s.solo_index = index
+    }
+    true
+}
+
+pub fn LayerStack.can_flatten(s: LayerStack) -> bool {
+    if s.layers.is_empty() { return false }
+    for l in s.layers {
+        if l.locked { return false }
+    }
+    true
+}
+
+pub fn LayerStack.flatten(mut s: LayerStack, background_color: u32) -> bool {
+    if !s.can_flatten() { return false }
+    let .Some(comp) = Canvas.new(s.width, s.height) else { return false }
+    if !s.composite_checked(mut comp, background_color) {
+        return false
+    }
+    let base_name = s.layers[0u64].name.clone()
+    let base_id = s.layers[0u64].node.id
+    let base = Layer {
+        node: LayerNode.empty(base_id),
+        canvas: comp,
+        mask: Canvas.empty(),
+        has_mask: false,
+        mask_enabled: true,
+        visible: true,
+        locked: false,
+        opacity_percent: 100,
+        blend_mode: .Normal,
+        name: base_name,
+    }
+    s.layers = [base]
+    s.active_layer = 0
+    s.solo_index = -1
+    true
+}
+
+pub fn LayerStack.stamp_visible_would_change(s: LayerStack, index: i32, background_color: u32) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let target = s.layers[index.to_u64()]
+    if target.node.kind != .Raster || target.locked { return false }
+    let .Some(comp) = Canvas.new(s.width, s.height) else { return false }
+    if !s.composite_checked(mut comp, background_color) { return false }
+    if !target.visible || target.opacity_percent != 100 || target.has_mask || target.blend_mode != .Normal {
+        return true
+    }
+    let total = comp.pixels.len()
+    for i in 0..total {
+        let cur = if i < target.canvas.pixels.len() { target.canvas.pixels[i] } else { 0u32 }
+        if cur != comp.pixels[i] {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LayerStack.stamp_visible_into(mut s: LayerStack, index: i32, background_color: u32) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].locked || !s.stamp_visible_would_change(index, background_color) {
+        return false
+    }
+    let .Some(comp) = Canvas.new(s.width, s.height) else { return false }
+    if !s.composite_checked(mut comp, background_color) { return false }
+    s.layers[iu].canvas = comp
+    s.layers[iu].visible = true
+    s.layers[iu].opacity_percent = 100
+    s.layers[iu].blend_mode = .Normal
+    s.layers[iu].mask = Canvas.empty()
+    s.layers[iu].has_mask = false
+    s.layers[iu].mask_enabled = true
+    true
+}
+
+pub fn LayerStack.stamp_visible_new(mut s: LayerStack, name: str, background_color: u32) -> i32 {
+    if !s.can_insert() { return -1 }
+    let .Some(comp) = Canvas.new(s.width, s.height) else { return -1 }
+    if !s.composite_checked(mut comp, background_color) { return -1 }
+    let idx = s.add(name, 0u32)
+    if idx >= 0 {
+        s.layers[idx.to_u64()].canvas = comp
+    }
+    idx
+}
+
+priv fn node_shown(s: LayerStack, index: i32) -> bool {
+    let solo = s.solo_index
+    if solo < 0 || solo >= s.layer_count() {
+        return s.layers[index.to_u64()].visible
+    }
+    if index == solo || node_descendant(s, solo, index) {
+        return true
+    }
+    node_descendant(s, index, solo) && s.layers[index.to_u64()].visible
+}
+
+priv fn node_adjust(mut c: Canvas, a: LayerAdjustment) -> bool {
+    let v = a.values
+    match a.kind {
+        .BrightnessContrast => c.adjust_brightness_contrast(v[0], v[1]),
+        .HueSaturation => c.adjust_hue_saturation(v[0], v[1], v[2]),
+        .Levels => c.adjust_levels(v[0], v[1], a.gamma, v[2], v[3]),
+        .Desaturate => c.desaturate(),
+        .Posterize => c.posterize(v[0]),
+        .Threshold => c.threshold(v[0]),
+        .GaussianBlur => c.gaussian_blur(v[0]),
+        .Sharpen => c.sharpen(v[0]),
+    }
+    true
+}
+
+priv fn node_mix(a: u32, b: u32, weight: u32) -> u32 {
+    let iw = 255u32 - weight
+    let c0 = (((a & 255u32) * iw + (b & 255u32) * weight + 127u32) / 255u32)
+    let c1 = ((((a >> 8) & 255u32) * iw + ((b >> 8) & 255u32) * weight + 127u32) / 255u32)
+    let c2 = ((((a >> 16) & 255u32) * iw + ((b >> 16) & 255u32) * weight + 127u32) / 255u32)
+    let c3 = ((((a >> 24) & 255u32) * iw + ((b >> 24) & 255u32) * weight + 127u32) / 255u32)
+    (c3 << 24) | (c2 << 16) | (c1 << 8) | c0
+}
+
+priv fn composite_scope_into(s: LayerStack, parent: i32, depth: i32, background: u32, move pass_in: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    if depth > MAX_LAYERS {
+        return .None
+    }
+    let count = s.width.to_u64() * s.height.to_u64()
+    let out = match move pass_in {
+        .Some(buf) => buf,
+        .None => Vec.filled(count, background),
+    }
+    let under = out.clone()
+    let base = Vec.filled(count, 0u32)
+    let clipped = Vec.filled(count, 0u32)
+    let base_mode: BlendMode = .Normal
+    let n = s.layer_count()
+
+    for i in 0..n {
+        let iu = i.to_u64()
+        let node = s.layers[iu].node
+        if node.parent_id != parent {
+            continue
+        }
+        if !node_shown(s, i) {
+            if !node.clipped && node.kind != .Adjustment {
+                for p in 0..count {
+                    base[p] = 0u32
+                    under[p] = out[p]
+                    clipped[p] = 0u32
+                }
+                let solo = s.solo_index
+                if solo >= 0 && solo < n && s.layers[solo.to_u64()].node.clipped && node_base(s, solo) == i {
+                    let cov_buf = if node.kind == .Group {
+                        let normal = s.clone()
+                        normal.solo_index = -1
+                        composite_scope_into(normal, node.id, depth + 1, 0u32, .None)?
+                    } else {
+                        s.layers[iu].canvas.pixels.clone()
+                    }
+                    let op = s.layers[iu].opacity_percent
+                    for p in 0..count {
+                        let px = if p < cov_buf.len() { cov_buf[p] } else { 0u32 }
+                        base[p] = apply_layer_opacity(apply_layer_mask(s.layers[iu], px, p), op)
+                    }
+                    base_mode = .Normal
+                }
+            }
+            continue
+        }
+        if node.kind == .Adjustment {
+            let temp = Vec.filled(count, 0u32)
+            for p in 0..count {
+                temp[p] = node_straight_pixel(if node.clipped { clipped[p] } else { out[p] })
+            }
+            let tc = Canvas { width: s.width, height: s.height, pixels: temp }
+            if !node_adjust(mut tc, node.adjustment) {
+                return .None
+            }
+            let op_w = (s.layers[iu].opacity_percent * 255 + 50).to_u32() / 100u32
+            for p in 0..count {
+                let weight = (op_w * layer_mask_alpha_at(s.layers[iu], p) + 127u32) / 255u32
+                let adjusted = blend_mode_composite(0u32, tc.pixels[p], .Normal)
+                if node.clipped {
+                    clipped[p] = node_mix(clipped[p], adjusted, weight)
+                    let cp = clipped[p]
+                    let oa = ((base[p] >> 24) * (cp >> 24) + 127u32) / 255u32
+                    let px = (node_straight_pixel(cp) & 0xFFFFFFu32) | (oa << 24)
+                    out[p] = blend_mode_composite(under[p], px, base_mode)
+                } else {
+                    out[p] = node_mix(out[p], adjusted, weight)
+                    base[p] = 0u32
+                }
+            }
+            continue
+        }
+        if node.kind == .Group && node.pass_through && !node.clipped && s.layers[iu].opacity_percent >= 100 && !s.layers[iu].has_mask && s.layers[iu].blend_mode == .Normal {
+            // Photoshop pass-through group: children blend directly onto parent out buffer.
+            let moved_out = std.mem.replace(mut out, [])
+            let next_out = composite_scope_into(s, node.id, depth + 1, 0u32, Option.Some(move moved_out))?
+            out = next_out
+            for p in 0..count {
+                under[p] = out[p]
+                base[p] = out[p]
+                clipped[p] = out[p] | 0xFF000000u32
+            }
+            base_mode = .Normal
+            continue
+        }
+        let is_group = node.kind == .Group
+        let group_buf: Option<Vec<u32>> = if is_group {
+            .Some(composite_scope_into(s, node.id, depth + 1, 0u32, .None)?)
+        } else {
+            .None
+        }
+        if !node.clipped {
+            base_mode = s.layers[iu].blend_mode
+        }
+        let op = s.layers[iu].opacity_percent
+        let bm = s.layers[iu].blend_mode
+        for p in 0..count {
+            let raw = match group_buf {
+                .Some(gb) => node_straight_pixel(gb[p]),
+                .None => if p < s.layers[iu].canvas.pixels.len() { s.layers[iu].canvas.pixels[p] } else { 0u32 },
+            }
+            let pixel = apply_layer_opacity(apply_layer_mask(s.layers[iu], raw, p), op)
+            if node.clipped {
+                clipped[p] = blend_mode_composite(clipped[p], pixel, bm)
+                let cp = clipped[p]
+                let oa = ((base[p] >> 24) * (cp >> 24) + 127u32) / 255u32
+                let res = (node_straight_pixel(cp) & 0xFFFFFFu32) | (oa << 24)
+                out[p] = blend_mode_composite(under[p], res, base_mode)
+            } else {
+                under[p] = out[p]
+                base[p] = pixel
+                clipped[p] = pixel | 0xFF000000u32
+                out[p] = blend_mode_composite(out[p], pixel, base_mode)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+pub fn LayerStack.composite_checked(s: LayerStack, mut dest: Canvas, background_color: u32) -> bool {
+    if !dest.is_valid() || dest.width != s.width || dest.height != s.height {
+        return false
+    }
+    let special = false
+    for l in s.layers {
+        if l.node.kind != .Raster || l.node.clipped {
+            special = true
+            break
+        }
+    }
+    if !special {
+        s.composite(mut dest, background_color)
+        return true
+    }
+    let .Some(out) = composite_scope_into(s, 0, 0, background_color, .None) else { return false }
+    dest.pixels = out
+    true
+}
+
+pub fn LayerStack.composite(s: LayerStack, mut dest: Canvas, background_color: u32) {
+    if !dest.is_valid() || dest.width != s.width || dest.height != s.height {
+        return
+    }
+    for l in s.layers {
+        if l.node.kind != .Raster || l.node.clipped {
+            let _ = s.composite_checked(mut dest, background_color)
+            return
+        }
+    }
+    let active: Vec<u64> = []
+    let n = s.layer_count()
+    for k in 0..n {
+        let ku = k.to_u64()
+        let solo = s.solo_index == k
+        if (s.solo_index >= 0 && !solo) || (!s.layers[ku].visible && !solo)
+            || !s.layers[ku].canvas.is_valid() || s.layers[ku].opacity_percent <= 0
+        {
+            continue
+        }
+        active.push(ku)
+    }
+    let total = s.width.to_u64() * s.height.to_u64()
+    let tile = Vec.filled(256u64, background_color)
+    let begin: u64 = 0u64
+    while begin < total {
+        let len = if total - begin < 256u64 { total - begin } else { 256u64 }
+        for i in 0..len {
+            tile[i] = background_color
+        }
+        for ku in active {
+            let masked = s.layers[ku].has_mask && s.layers[ku].mask_enabled && s.layers[ku].mask.is_valid()
+            let op = s.layers[ku].opacity_percent
+            let bm = s.layers[ku].blend_mode
+            if !masked && op >= 100 && bm == .Normal {
+                for i in 0..len {
+                    let src = s.layers[ku].canvas.pixels[begin + i]
+                    let sa = src >> 24
+                    if sa == 255u32 {
+                        tile[i] = src
+                    } else if sa != 0u32 {
+                        tile[i] = blend_mode_composite(tile[i], src, .Normal)
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    let raw = s.layers[ku].canvas.pixels[begin + i]
+                    let src = if masked { apply_layer_mask(s.layers[ku], raw, begin + i) } else { raw }
+                    let s2 = apply_layer_opacity(src, op)
+                    if (s2 >> 24) != 0u32 {
+                        tile[i] = blend_mode_composite(tile[i], s2, bm)
+                    }
+                }
+            }
+        }
+        for i in 0..len {
+            dest.pixels[begin + i] = tile[i]
+        }
+        begin += 256u64
+    }
+}
+
+pub fn LayerStack.resize_image(mut s: LayerStack, new_width: i32, new_height: i32) -> bool {
+    if new_width <= 0 || new_height <= 0 { return false }
+    let n = s.layer_count()
+    for i in 0..n {
+        let iu = i.to_u64()
+        if s.layers[iu].canvas.is_valid() {
+            if !s.layers[iu].canvas.resize_bilinear(new_width, new_height) {
+                return false
+            }
+        }
+        if s.layers[iu].mask.is_valid() {
+            if !s.layers[iu].mask.resize_bilinear(new_width, new_height) {
+                return false
+            }
+            for p in mut s.layers[iu].mask.pixels {
+                p = mask_color((p >> 24).to_u8())
+            }
+        }
+    }
+    s.width = new_width
+    s.height = new_height
+    true
+}
+
+pub fn LayerStack.resize_canvas(mut s: LayerStack, new_width: i32, new_height: i32, offset_x: i32, offset_y: i32, background_fill: u32) -> bool {
+    if new_width <= 0 || new_height <= 0 { return false }
+    let n = s.layer_count()
+    for i in 0..n {
+        let iu = i.to_u64()
+        let fill = if i == 0 { background_fill } else { 0u32 }
+        if s.layers[iu].canvas.is_valid() {
+            if !s.layers[iu].canvas.resize_extent(new_width, new_height, offset_x, offset_y, fill) {
+                return false
+            }
+        }
+        if s.layers[iu].mask.is_valid() {
+            if !s.layers[iu].mask.resize_extent(new_width, new_height, offset_x, offset_y, 0u32) {
+                return false
+            }
+        }
+    }
+    s.width = new_width
+    s.height = new_height
+    true
+}
+
+pub fn LayerStack.crop(mut s: LayerStack, x0: i32, y0: i32, x1: i32, y1: i32, background_fill: u32) -> bool {
+    let left = if x0 < x1 { x0 } else { x1 }
+    let right = if x0 < x1 { x1 } else { x0 }
+    let top = if y0 < y1 { y0 } else { y1 }
+    let bottom = if y0 < y1 { y1 } else { y0 }
+    if left < 0 { left = 0 }
+    if top < 0 { top = 0 }
+    if right >= s.width { right = s.width - 1 }
+    if bottom >= s.height { bottom = s.height - 1 }
+    if right < left || bottom < top {
+        return false
+    }
+    s.resize_canvas(right - left + 1, bottom - top + 1, -left, -top, background_fill)
+}
+
+pub fn LayerStack.add_group(mut s: LayerStack, name: str) -> i32 {
+    let label = if name.len() > 0u64 { name } else { "Group" }
+    let idx = s.add(label, 0u32)
+    if idx >= 0 {
+        s.layers[idx.to_u64()].node.kind = .Group
+    }
+    idx
+}
+
+pub fn LayerStack.set_expanded(mut s: LayerStack, index: i32, expanded: bool) -> bool {
+    if index < 0 || index >= s.layer_count() { return false }
+    let iu = index.to_u64()
+    if s.layers[iu].node.kind != .Group || s.layers[iu].node.expanded == expanded { return false }
+    s.layers[iu].node.expanded = expanded
+    true
+}
+
+pub fn LayerStack.move_into(mut s: LayerStack, index: i32, group_index: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || group_index < 0 || group_index >= n || index == group_index {
+        return false
+    }
+    let iu = index.to_u64()
+    let gu = group_index.to_u64()
+    if s.layers[iu].locked || s.layers[gu].locked || s.layers[gu].node.kind != .Group || node_descendant(s, group_index, index) {
+        return false
+    }
+    if s.layers[iu].node.parent_id == s.layers[gu].node.id {
+        return false
+    }
+    s.layers[iu].node.parent_id = s.layers[gu].node.id
+    node_validate_clipping(mut s)
+    true
+}
+
+pub fn LayerStack.move_out(mut s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || s.layers[index.to_u64()].locked {
+        return false
+    }
+    let parent = s.layers[index.to_u64()].node.parent_id
+    if parent == 0 {
+        return false
+    }
+    let parent_idx = -1
+    for i in 0..n {
+        if s.layers[i.to_u64()].node.id == parent && !s.layers[i.to_u64()].locked {
+            parent_idx = i
+            break
+        }
+    }
+    if parent_idx < 0 {
+        return false
+    }
+    let active_id = s.layers[s.active_layer.to_u64()].node.id
+    let solo_id = if s.solo_index >= 0 { s.layers[s.solo_index.to_u64()].node.id } else { 0 }
+    let grandparent = s.layers[parent_idx.to_u64()].node.parent_id
+    s.layers[index.to_u64()].node.parent_id = grandparent
+    // Move moved node directly after parent in array order.
+    let target = if parent_idx > index { parent_idx } else { parent_idx + 1 }
+    if index < target {
+        loop (j: i32 = index) {
+            if j >= target { break }
+            s.layers.swap(j.to_u64(), (j + 1).to_u64())
+            continue(j + 1)
+        }
+    } else if index > target {
+        loop (j: i32 = index) {
+            if j <= target { break }
+            s.layers.swap(j.to_u64(), (j - 1).to_u64())
+            continue(j - 1)
+        }
+    }
+    for k in 0..n {
+        let kid = s.layers[k.to_u64()].node.id
+        if kid == active_id { s.active_layer = k }
+        if kid == solo_id { s.solo_index = k }
+    }
+    node_validate_clipping(mut s)
+    true
+}
+
+pub fn LayerStack.ungroup(mut s: LayerStack, index: i32) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || s.layers[index.to_u64()].node.kind != .Group
+        || s.layers[index.to_u64()].locked || n <= 1
+    {
+        return false
+    }
+    let id = s.layers[index.to_u64()].node.id
+    let parent = s.layers[index.to_u64()].node.parent_id
+    for i in 0..n {
+        if s.layers[i.to_u64()].node.parent_id == id && s.layers[i.to_u64()].locked {
+            return false
+        }
+    }
+    for i in 0..n {
+        if s.layers[i.to_u64()].node.parent_id == id {
+            s.layers[i.to_u64()].node.parent_id = parent
+        }
+    }
+    s.delete(index)
+}
+
+pub fn LayerStack.set_clipping(mut s: LayerStack, index: i32, clipped: bool) -> bool {
+    let n = s.layer_count()
+    if index < 0 || index >= n || s.layers[index.to_u64()].locked {
+        return false
+    }
+    if clipped && node_base(s, index) < 0 {
+        return false
+    }
+    if s.layers[index.to_u64()].node.clipped == clipped {
+        return false
+    }
+    s.layers[index.to_u64()].node.clipped = clipped
+    node_validate_clipping(mut s)
+    true
+}
+
+pub fn LayerStack.add_adjustment(mut s: LayerStack, name: str, adj: LayerAdjustment) -> i32 {
+    if !std.f64.is_finite(adj.gamma) {
+        return -1
+    }
+    if adj.kind == .Levels {
+        if adj.values[0] < 0 || adj.values[1] > 255 || adj.values[0] >= adj.values[1]
+            || adj.gamma <= 0.0 || adj.values[2] < 0 || adj.values[3] > 255
+            || adj.values[2] > adj.values[3]
+        {
+            return -1
+        }
+    }
+    let label = if name.len() > 0u64 { name } else { "Adjustment" }
+    let idx = s.add(label, 0u32)
+    if idx >= 0 {
+        s.layers[idx.to_u64()].node.kind = .Adjustment
+        s.layers[idx.to_u64()].node.adjustment = adj
+    }
+    idx
+}

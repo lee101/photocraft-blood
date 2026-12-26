@@ -1,0 +1,342 @@
+namespace openshopblood
+
+pub const PIXEL_TOOL_COUNT: i32 = 7
+
+@derive(Copy, Eq, Show)
+pub enum PixelTool {
+    Smudge,
+    Dodge,
+    Burn,
+    Sponge,
+    Blur,
+    Sharpen,
+    Heal,
+}
+
+@derive(Copy)
+pub struct PixelToolOptions {
+    pub radius: i32,
+    pub strength_percent: i32,
+    pub saturate: bool,
+    pub source_dx: i32,
+    pub source_dy: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PixelToolRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+pub fn PixelToolRect.empty() -> PixelToolRect {
+    PixelToolRect { x0: 0, y0: 0, x1: -1, y1: -1 }
+}
+
+pub fn PixelToolRect.is_non_empty(r: PixelToolRect) -> bool {
+    r.x1 >= r.x0
+}
+
+priv fn pt_clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn pt_lround(x: f64) -> i32 {
+    if x >= 0.0 { (x + 0.5).to_i32() } else { (x - 0.5).to_i32() }
+}
+
+@overflow(wrap)
+priv fn pt_rand(seed: u32) -> u32 {
+    seed * 1664525u32 + 1013904223u32
+}
+
+pub fn pixel_tools_valid(t: i32) -> bool {
+    t >= 0 && t < PIXEL_TOOL_COUNT
+}
+
+pub fn pixel_tools_from_i32(t: i32) -> Option<PixelTool> {
+    match t {
+        0 => .Some(.Smudge),
+        1 => .Some(.Dodge),
+        2 => .Some(.Burn),
+        3 => .Some(.Sponge),
+        4 => .Some(.Blur),
+        5 => .Some(.Sharpen),
+        6 => .Some(.Heal),
+        _ => .None,
+    }
+}
+
+pub fn pixel_tools_name(t: PixelTool) -> str {
+    match t {
+        .Smudge => "Smudge",
+        .Dodge => "Dodge",
+        .Burn => "Burn",
+        .Sponge => "Sponge",
+        .Blur => "Blur",
+        .Sharpen => "Sharpen",
+        .Heal => "Heal",
+    }
+}
+
+pub fn pixel_tools_defaults(t: PixelTool, radius: i32) -> PixelToolOptions {
+    PixelToolOptions {
+        radius: pt_clamp(radius, 1, 256),
+        strength_percent: if t == .Heal { 80 } else { 50 },
+        saturate: false,
+        source_dx: 0,
+        source_dy: 0,
+    }
+}
+
+priv fn pt_mark(mut r: PixelToolRect, x: i32, y: i32) {
+    if r.x1 < r.x0 {
+        r.x0 = x
+        r.y0 = y
+        r.x1 = x
+        r.y1 = y
+        return
+    }
+    if x < r.x0 { r.x0 = x }
+    if y < r.y0 { r.y0 = y }
+    if x > r.x1 { r.x1 = x }
+    if y > r.y1 { r.y1 = y }
+}
+
+priv fn pt_fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn pt_fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+// Returns (-1 on invalid input, 0 no change, 1 changed) + dirty rect.
+pub fn pixel_tools_stroke(
+    tool: PixelTool,
+    mut c: Canvas,
+    sel: Option<view Selection>,
+    xy: [i32],
+    options: PixelToolOptions,
+    mut seed: u32,
+) -> (i32, PixelToolRect) {
+    let changed = PixelToolRect.empty()
+    if !c.is_valid() {
+        return (-1, changed)
+    }
+    if xy.len() < 2u64 {
+        return (0, changed)
+    }
+    if sel is .Some(s) {
+        if s.active && (!s.is_valid() || s.width != c.width || s.height != c.height) {
+            return (-1, changed)
+        }
+    }
+    let radius = pt_clamp(options.radius, 0, 256)
+    let strength = pt_clamp(options.strength_percent, 0, 100)
+    if radius == 0 || strength == 0 {
+        return (0, changed)
+    }
+    let count = (xy.len() / 2u64).to_i32()
+    let minx = xy[0u64].to_f64()
+    let maxx = minx
+    let miny = xy[1u64].to_f64()
+    let maxy = miny
+    for i in 1..count {
+        let px = xy[i.to_u64() * 2u64].to_f64()
+        let py = xy[i.to_u64() * 2u64 + 1u64].to_f64()
+        minx = pt_fmin(minx, px)
+        maxx = pt_fmax(maxx, px)
+        miny = pt_fmin(miny, py)
+        maxy = pt_fmax(maxy, py)
+    }
+    let rf = radius.to_f64()
+    let wf = c.width.to_f64()
+    let hf = c.height.to_f64()
+    if maxx + rf < 0.0 || maxy + rf < 0.0 || minx - rf >= wf || miny - rf >= hf {
+        return (0, changed)
+    }
+    let x0 = pt_fmax(0.0, minx - rf).to_i32()
+    let y0 = pt_fmax(0.0, miny - rf).to_i32()
+    let x1 = pt_fmin(wf - 1.0, maxx + rf).to_i32()
+    let y1 = pt_fmin(hf - 1.0, maxy + rf).to_i32()
+    let halo = if tool == .Heal { radius * 2 } else { 1 }
+    let sx = pt_clamp(x0 - halo, 0, c.width - 1)
+    let sy = pt_clamp(y0 - halo, 0, c.height - 1)
+    let ex = pt_fmin(wf - 1.0, x1.to_f64() + halo.to_f64()).to_i32()
+    let ey = pt_fmin(hf - 1.0, y1.to_f64() + halo.to_f64()).to_i32()
+    if tool == .Heal {
+        sx = pt_fmin(sx.to_f64(), pt_fmax(0.0, pt_fmin(wf - 1.0, x0.to_f64() + options.source_dx.to_f64()))).to_i32()
+        sy = pt_fmin(sy.to_f64(), pt_fmax(0.0, pt_fmin(hf - 1.0, y0.to_f64() + options.source_dy.to_f64()))).to_i32()
+        ex = pt_fmax(ex.to_f64(), pt_fmax(0.0, pt_fmin(wf - 1.0, x1.to_f64() + options.source_dx.to_f64()))).to_i32()
+        ey = pt_fmax(ey.to_f64(), pt_fmax(0.0, pt_fmin(hf - 1.0, y1.to_f64() + options.source_dy.to_f64()))).to_i32()
+    }
+    let bw = ex - sx + 1
+    let bh = ey - sy + 1
+    let bwu = bw.to_u64()
+    let cwu = c.width.to_u64()
+    let src = Vec.filled(bwu * bh.to_u64(), 0u32)
+    for y in sy..=ey {
+        let sbase = (y - sy).to_u64() * bwu
+        let cbase = y.to_u64() * cwu + sx.to_u64()
+        for k in 0..bwu {
+            src[sbase + k] = c.pixels[cbase + k]
+        }
+    }
+    let reverse = count > 1 && ((xy[(count - 1).to_u64() * 2u64] - xy[0u64]).to_f64() + (xy[(count - 1).to_u64() * 2u64 + 1u64] - xy[1u64]).to_f64() < 0.0)
+    let segs = if count > 1 { count - 1 } else { 1 }
+    let r2 = rf * rf
+    let strength_f = strength.to_f64() / 100.0
+
+    for row in y0..=y1 {
+        let y = if reverse { y1 - (row - y0) } else { row }
+        let rbase = y.to_u64() * cwu
+        for col in x0..=x1 {
+            let x = if reverse { x1 - (col - x0) } else { col }
+            let best = 1e100
+            let vx = 0.0
+            let vy = 0.0
+            let along = 0.0
+            for i in 0..segs {
+                let a = i.to_u64() * 2u64
+                let b = if count > 1 { a + 2u64 } else { a }
+                let ax = xy[a].to_f64()
+                let ay = xy[a + 1u64].to_f64()
+                let dx = xy[b].to_f64() - ax
+                let dy = xy[b + 1u64].to_f64() - ay
+                let length = dx * dx + dy * dy
+                let proj = if length != 0.0 {
+                    ((x.to_f64() - ax) * dx + (y.to_f64() - ay) * dy) / length
+                } else {
+                    0.0
+                }
+                let t = pt_fmax(0.0, pt_fmin(1.0, proj))
+                let px = x.to_f64() - (ax + t * dx)
+                let py = y.to_f64() - (ay + t * dy)
+                let d = px * px + py * py
+                if d < best {
+                    best = d
+                    vx = dx
+                    vy = dy
+                    along = proj
+                }
+            }
+            if best >= r2 {
+                continue
+            }
+            let cov = match sel {
+                .Some(s) => s.coverage(x, y).to_f64(),
+                .None => 255.0,
+            }
+            let amount = strength_f * (1.0 - std.f64.sqrt(best) / rf) * cov / 255.0
+            if amount <= 0.0 {
+                continue
+            }
+            let idx = rbase + x.to_u64()
+            let old = c.pixels[idx]
+            let out = old & 0xFF000000u32
+            if tool == .Smudge {
+                if along <= 0.0 || along > 1.0 {
+                    continue
+                }
+                let dx = if std.f64.abs(vx) >= std.f64.abs(vy) {
+                    if vx > 0.0 { 1 } else if vx < 0.0 { -1 } else { 0 }
+                } else {
+                    0
+                }
+                let dy = if std.f64.abs(vy) > std.f64.abs(vx) {
+                    if vy > 0.0 { 1 } else { -1 }
+                } else {
+                    0
+                }
+                let px = x - dx
+                let py = y - dy
+                if (dx == 0 && dy == 0) || px < x0 || px > x1 || py < y0 || py > y1 {
+                    continue
+                }
+                let pcov = match sel {
+                    .Some(s) => s.coverage(px, py).to_f64(),
+                    .None => 255.0,
+                }
+                amount = pt_fmin(amount, strength_f * pcov / 255.0)
+                seed = pt_rand(seed)
+                amount = amount * (0.85 + (seed >> 24).to_f64() / 1700.0)
+                let other = py.to_u64() * cwu + px.to_u64()
+                let pickup = c.pixels[other]
+                let back = pickup & 0xFF000000u32
+                for k in 0u32..3u32 {
+                    let sh = k * 8u32
+                    let a = ((old >> sh) & 255u32).to_i32()
+                    let b = ((pickup >> sh) & 255u32).to_i32()
+                    let delta = pt_lround((b - a).to_f64() * amount)
+                    out = out | ((a + delta).to_u32() << sh)
+                    back = back | ((b - delta).to_u32() << sh)
+                }
+                if back != pickup {
+                    c.pixels[other] = back
+                    pt_mark(mut changed, px, py)
+                }
+            } else {
+                let m0 = 0.0
+                let m1 = 0.0
+                let m2 = 0.0
+                if tool == .Blur || tool == .Sharpen || tool == .Heal {
+                    let step = if tool == .Heal { radius } else { 1 }
+                    let samples: f64 = 0.0
+                    for dy in -1i32..=1i32 {
+                        for dx in -1i32..=1i32 {
+                            if tool == .Heal && dx == 0 && dy == 0 {
+                                continue
+                            }
+                            let px = pt_clamp(x + dx * step, sx, ex)
+                            let py = pt_clamp(y + dy * step, sy, ey)
+                            let p = src[(py - sy).to_u64() * bwu + (px - sx).to_u64()]
+                            m0 += (p & 255u32).to_f64()
+                            m1 += ((p >> 8) & 255u32).to_f64()
+                            m2 += ((p >> 16) & 255u32).to_f64()
+                            samples += 1.0
+                        }
+                    }
+                    m0 = m0 / samples
+                    m1 = m1 / samples
+                    m2 = m2 / samples
+                }
+                let r0 = (old & 255u32).to_f64()
+                let r1 = ((old >> 8) & 255u32).to_f64()
+                let r2_c = ((old >> 16) & 255u32).to_f64()
+                let gray = (pt_fmax(r0, pt_fmax(r1, r2_c)) + pt_fmin(r0, pt_fmin(r1, r2_c))) / 2.0
+                let scale = if options.saturate { 1.0 + amount } else { 1.0 - amount }
+                if tool == .Sponge && options.saturate {
+                    let vals: [f64; 3] = [r0, r1, r2_c]
+                    for v in vals {
+                        let d = v - gray
+                        if d > 0.0 { scale = pt_fmin(scale, (255.0 - gray) / d) }
+                        if d < 0.0 { scale = pt_fmin(scale, -gray / d) }
+                    }
+                }
+                let rgbs: [f64; 3] = [r0, r1, r2_c]
+                let means: [f64; 3] = [m0, m1, m2]
+                for k in 0u64..3u64 {
+                    let v = rgbs[k]
+                    let sh = (k * 8u64).to_u32()
+                    let target = match tool {
+                        .Dodge => v + (255.0 - v) * amount,
+                        .Burn => v * (1.0 - amount),
+                        .Sponge => gray + (v - gray) * scale,
+                        .Blur => v + (means[k] - v) * amount,
+                        .Sharpen => v + (v - means[k]) * amount,
+                        .Heal => {
+                            let px = pt_fmax(sx.to_f64(), pt_fmin(ex.to_f64(), x.to_f64() + options.source_dx.to_f64())).to_i32()
+                            let py = pt_fmax(sy.to_f64(), pt_fmin(ey.to_f64(), y.to_f64() + options.source_dy.to_f64())).to_i32()
+                            let clone = ((src[(py - sy).to_u64() * bwu + (px - sx).to_u64()] >> sh) & 255u32).to_f64()
+                            v + ((means[k] * 0.85 + clone * 0.15) - v) * amount
+                        },
+                        .Smudge => v,
+                    }
+                    out = out | (pt_clamp(pt_lround(target), 0, 255).to_u32() << sh)
+                }
+            }
+            if old != out {
+                c.pixels[idx] = out
+                pt_mark(mut changed, x, y)
+            }
+        }
+    }
+    (if changed.is_non_empty() { 1 } else { 0 }, changed)
+}

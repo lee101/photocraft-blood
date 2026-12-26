@@ -1,0 +1,45 @@
+namespace openshopblood
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 {
+            let cmd = args[0u64]
+            if cmd == "--self-test-ui" {
+                return provide { Sdl, std.Unsafe } { run_ui_self_test() }
+            }
+            if cmd == "--bench" {
+                let iters = if args.len() > 1u64 {
+                    std.num.parse_i64(args[1u64]) catch { _ => 3i64 }
+                } else {
+                    3i64
+                }
+                return run_benchmarks(iters.to_i32())
+            }
+            if cmd == "--script" && args.len() > 1u64 {
+                let text = std.sys.Fs.read_text(args[1u64]) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("cannot read script")
+                        return 1u8
+                    }
+                }
+                match run_batch_script(text) {
+                    .Ok(_) => {
+                        let _ = try { std.sys.Stdio.write_out("script ok\n")?; () } catch { _ => () }
+                        return 0u8
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("script error: $e")
+                        return 1u8
+                    },
+                }
+            }
+            if cmd == "--help" || cmd == "-h" {
+                let msg = "openshopblood - pure-Blood Photoshop-parity image editor\nUsage:\n  openshopblood                  Launch SDL2 desktop editor\n  openshopblood --self-test-ui   Run headless UI self-test (SDL_VIDEODRIVER=dummy)\n  openshopblood --bench [N]      Run 23-benchmark suite (default N=3)\n  openshopblood --script FILE    Run JSON batch command script\n"
+                let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { _ => () }
+                return 0u8
+            }
+        }
+        provide { Sdl, std.Unsafe } { run_editor() }
+    }
+}

@@ -1,0 +1,792 @@
+namespace openshopblood
+
+pub const IO_LIMIT: u64 = 268_435_456u64
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Unknown,
+    Bmp,
+    Png,
+    Ppm,
+    Pgm,
+    Tga,
+}
+
+priv fn io_be32(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1u64].to_u32() << 16)
+        | (data[pos + 2u64].to_u32() << 8)
+        | data[pos + 3u64].to_u32()
+}
+
+priv fn io_le16(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8)
+}
+
+priv fn io_le32(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8)
+        | (data[pos + 2u64].to_u32() << 16)
+        | (data[pos + 3u64].to_u32() << 24)
+}
+
+priv fn io_dims_ok(w: u32, h: u32) -> bool {
+    w > 0u32 && h > 0u32 && w <= 2_147_483_647u32 && h <= 2_147_483_647u32
+        && w.to_u64() <= (IO_LIMIT / 4u64) / h.to_u64()
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn image_format_from_path(path: str) -> ImageFormat {
+    let n = path.len()
+    let dot: Option<u64> = loop (i: u64 = n) {
+        if i == 0u64 { break .None }
+        let idx = i - 1u64
+        if path.byte(idx) == 46u8 { break .Some(idx) }
+        if path.byte(idx) == 47u8 { break .None }
+        continue(idx)
+    }
+    let .Some(d) = dot else { return .Unknown }
+    let elen = n - d
+    if elen == 4u64 {
+        let c1 = ascii_lower(path.byte(d + 1u64))
+        let c2 = ascii_lower(path.byte(d + 2u64))
+        let c3 = ascii_lower(path.byte(d + 3u64))
+        if c1 == 112u8 && c2 == 110u8 && c3 == 103u8 { return .Png }
+        if c1 == 112u8 && c2 == 112u8 && c3 == 109u8 { return .Ppm }
+        if c1 == 112u8 && c2 == 103u8 && c3 == 109u8 { return .Pgm }
+        if c1 == 116u8 && c2 == 103u8 && c3 == 97u8 { return .Tga }
+        if c1 == 98u8 && c2 == 109u8 && c3 == 112u8 { return .Bmp }
+    }
+    .Unknown
+}
+
+priv fn png_predictor(filter: u8, a: u32, b: u32, c: u32) -> u32 {
+    if filter == 1u8 { return a }
+    if filter == 2u8 { return b }
+    if filter == 3u8 { return (a + b) / 2u32 }
+    if filter == 4u8 {
+        let p = a.to_i32() + b.to_i32() - c.to_i32()
+        let da = p - a.to_i32()
+        let db = p - b.to_i32()
+        let dc = p - c.to_i32()
+        let pa = if da < 0 { -da } else { da }
+        let pb = if db < 0 { -db } else { db }
+        let pc = if dc < 0 { -dc } else { dc }
+        if pa <= pb && pa <= pc { return a }
+        if pb <= pc { return b }
+        return c
+    }
+    0u32
+}
+
+priv fn tag_eq4(data: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[pos] == a && data[pos + 1u64] == b && data[pos + 2u64] == c && data[pos + 3u64] == d
+}
+
+pub fn decode_png(data: [u8]) -> Result<Canvas, str> {
+    let n = data.len()
+    if n < 8u64
+        || data[0u64] != 0x89u8 || data[1u64] != 80u8 || data[2u64] != 78u8 || data[3u64] != 71u8
+        || data[4u64] != 13u8 || data[5u64] != 10u8 || data[6u64] != 26u8 || data[7u64] != 10u8
+    {
+        return .Err("invalid PNG signature".clone())
+    }
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let ctype: u8 = 0u8
+    let channels: u64 = 0u64
+    let palette_count: u64 = 0u64
+    let palette = Vec.filled(768u64, 0u8)
+    let alpha_pal = Vec.filled(256u64, 255u8)
+    let trns_bytes = Vec.filled(6u64, 0u8)
+    let compressed: Vec<u8> = []
+    let raw_size: u64 = 0u64
+    let ihdr = false
+    let plte = false
+    let trns = false
+    let idat = false
+    let ended_idat = false
+    let done = false
+    let pos: u64 = 8u64
+
+    while pos <= n && n - pos >= 12u64 {
+        let len = io_be32(data, pos).to_u64()
+        if len > n - pos - 12u64 {
+            return .Err("truncated PNG chunk".clone())
+        }
+        let tag_pos = pos + 4u64
+        let data_pos = pos + 8u64
+        let expected_crc = io_be32(data, data_pos + len)
+        let actual_crc = std.hash.crc32(data[tag_pos..(data_pos + len)])
+        if actual_crc != expected_crc {
+            return .Err("PNG chunk CRC32 mismatch".clone())
+        }
+        for i in 0u64..4u64 {
+            let ch = data[tag_pos + i]
+            let ok_az = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+            if !ok_az {
+                return .Err("invalid PNG chunk tag".clone())
+            }
+        }
+        if (data[tag_pos + 2u64] & 32u8) != 0u8 {
+            return .Err("invalid PNG reserved bit".clone())
+        }
+        let is_ihdr = tag_eq4(data, tag_pos, 73u8, 72u8, 68u8, 82u8)
+        let is_plte = tag_eq4(data, tag_pos, 80u8, 76u8, 84u8, 69u8)
+        let is_trns = tag_eq4(data, tag_pos, 116u8, 82u8, 78u8, 83u8)
+        let is_idat = tag_eq4(data, tag_pos, 73u8, 68u8, 65u8, 84u8)
+        let is_iend = tag_eq4(data, tag_pos, 73u8, 69u8, 78u8, 68u8)
+        if !ihdr && !is_ihdr {
+            return .Err("PNG must start with IHDR".clone())
+        }
+        if is_ihdr {
+            if ihdr || len != 13u64 {
+                return .Err("invalid PNG IHDR".clone())
+            }
+            w = io_be32(data, data_pos)
+            h = io_be32(data, data_pos + 4u64)
+            let depth = data[data_pos + 8u64]
+            ctype = data[data_pos + 9u64]
+            let comp = data[data_pos + 10u64]
+            let filt = data[data_pos + 11u64]
+            let interlace = data[data_pos + 12u64]
+            if !io_dims_ok(w, h) || depth != 8u8 || comp != 0u8 || filt != 0u8 {
+                return .Err("unsupported PNG dimensions, depth or compression".clone())
+            }
+            if interlace != 0u8 {
+                return .Err("Adam7/interlaced PNG is unsupported".clone())
+            }
+            channels = match ctype {
+                0u8 => 1u64,
+                2u8 => 3u64,
+                3u8 => 1u64,
+                4u8 => 2u64,
+                6u8 => 4u64,
+                _ => 0u64,
+            }
+            if channels == 0u64 {
+                return .Err("unsupported PNG color type".clone())
+            }
+            let stride = w.to_u64() * channels
+            if stride > (IO_LIMIT - 1u64) / h.to_u64() {
+                return .Err("PNG working set exceeds limit".clone())
+            }
+            raw_size = (stride + 1u64) * h.to_u64()
+            ihdr = true
+        } else if is_plte {
+            if plte || idat || trns || len == 0u64 || len > 768u64 || (len % 3u64) != 0u64 || ctype == 0u8 || ctype == 4u8 {
+                return .Err("invalid PNG PLTE".clone())
+            }
+            for i in 0u64..len {
+                palette[i] = data[data_pos + i]
+            }
+            palette_count = len / 3u64
+            plte = true
+        } else if is_trns {
+            if trns || idat {
+                return .Err("invalid PNG tRNS placement".clone())
+            }
+            if ctype == 3u8 {
+                if !plte || len == 0u64 || len > palette_count {
+                    return .Err("invalid PNG palette tRNS".clone())
+                }
+                for i in 0u64..len {
+                    alpha_pal[i] = data[data_pos + i]
+                }
+            } else if ctype == 0u8 || ctype == 2u8 {
+                let want: u64 = if ctype == 0u8 { 2u64 } else { 6u64 }
+                if len != want {
+                    return .Err("invalid PNG tRNS length".clone())
+                }
+                for i in 0u64..len {
+                    trns_bytes[i] = data[data_pos + i]
+                }
+            } else {
+                return .Err("invalid PNG tRNS color type".clone())
+            }
+            trns = true
+        } else if is_idat {
+            if ended_idat || (ctype == 3u8 && !plte) {
+                return .Err("invalid PNG IDAT order".clone())
+            }
+            if compressed.len() + len > IO_LIMIT {
+                return .Err("PNG IDAT exceeds limit".clone())
+            }
+            for i in 0u64..len {
+                compressed.push(data[data_pos + i])
+            }
+            idat = true
+        } else if is_iend {
+            if len != 0u64 || !idat || pos + 12u64 != n {
+                return .Err("invalid PNG IEND".clone())
+            }
+            done = true
+            break
+        } else if (data[tag_pos] & 32u8) == 0u8 {
+            return .Err("unsupported critical PNG chunk".clone())
+        }
+        if idat && !is_idat {
+            ended_idat = true
+        }
+        pos += len + 12u64
+    }
+    if !done {
+        return .Err("missing PNG IEND".clone())
+    }
+    // Use std.compress.deflate.inflate_zlib (supports stored, fixed and dynamic Huffman + Adler32 check!).
+    let opts = std.compress.deflate.Options { max_out: raw_size, max_blocks: 1_000_000u64, size_hint: raw_size }
+    let raw = std.compress.deflate.inflate_zlib(compressed, opts) catch {
+        _ => return .Err("invalid PNG deflate stream or Adler32".clone())
+    }
+    if raw.len() != raw_size {
+        return .Err("PNG inflated size mismatch".clone())
+    }
+    let stride = w.to_u64() * channels
+    let hu = h.to_u64()
+    let wu = w.to_u64()
+    for y in 0u64..hu {
+        let rbase = (stride + 1u64) * y
+        let filter = raw[rbase]
+        if filter > 4u8 {
+            return .Err("invalid PNG row filter".clone())
+        }
+        let dbase = rbase + 1u64
+        for x in 0u64..stride {
+            let a: u32 = if x >= channels { raw[dbase + x - channels].to_u32() } else { 0u32 }
+            let b: u32 = if y > 0u64 { raw[dbase + x - (stride + 1u64)].to_u32() } else { 0u32 }
+            let c: u32 = if y > 0u64 && x >= channels { raw[dbase + x - (stride + 1u64) - channels].to_u32() } else { 0u32 }
+            let pred = png_predictor(filter, a, b, c)
+            raw[dbase + x] = ((raw[dbase + x].to_u32() + pred) & 255u32).to_u8()
+        }
+    }
+    let .Some(canvas) = Canvas.new(w.to_i32(), h.to_i32()) else {
+        return .Err("out of memory".clone())
+    }
+    for y in 0u64..hu {
+        let rbase = (stride + 1u64) * y + 1u64
+        let pbase = y * wu
+        for x in 0u64..wu {
+            let off = rbase + x * channels
+            let r: u32 = 0u32
+            let g: u32 = 0u32
+            let b: u32 = 0u32
+            let a: u32 = 255u32
+            if ctype == 3u8 {
+                let idx = raw[off].to_u64()
+                if idx >= palette_count {
+                    return .Err("PNG palette index out of range".clone())
+                }
+                r = palette[idx * 3u64].to_u32()
+                g = palette[idx * 3u64 + 1u64].to_u32()
+                b = palette[idx * 3u64 + 2u64].to_u32()
+                a = alpha_pal[idx].to_u32()
+            } else if ctype == 0u8 || ctype == 4u8 {
+                let v = raw[off].to_u32()
+                r = v
+                g = v
+                b = v
+                if ctype == 4u8 {
+                    a = raw[off + 1u64].to_u32()
+                } else if trns && trns_bytes[0u64] == 0u8 && trns_bytes[1u64].to_u32() == v {
+                    a = 0u32
+                }
+            } else {
+                r = raw[off].to_u32()
+                g = raw[off + 1u64].to_u32()
+                b = raw[off + 2u64].to_u32()
+                if ctype == 6u8 {
+                    a = raw[off + 3u64].to_u32()
+                } else if trns
+                    && trns_bytes[0u64] == 0u8 && trns_bytes[2u64] == 0u8 && trns_bytes[4u64] == 0u8
+                    && r == trns_bytes[1u64].to_u32()
+                    && g == trns_bytes[3u64].to_u32()
+                    && b == trns_bytes[5u64].to_u32()
+                {
+                    a = 0u32
+                }
+            }
+            canvas.pixels[pbase + x] = (a << 24) | (r << 16) | (g << 8) | b
+        }
+    }
+    .Ok(canvas)
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+// filter: -1 adaptive, 0 none, 1 sub, 2 up, 3 average, 4 paeth
+pub fn encode_png(c: Canvas, with_alpha: bool, filter: i32, compress: bool) -> Result<Vec<u8>, str> {
+    if !c.is_valid() || filter < -1 || filter > 4 {
+        return .Err("invalid PNG save arguments".clone())
+    }
+    let ch: u64 = if with_alpha { 4u64 } else { 3u64 }
+    let wu = c.width.to_u64()
+    let hu = c.height.to_u64()
+    let stride = wu * ch
+    let raw_size = (stride + 1u64) * hu
+    if raw_size > IO_LIMIT {
+        return .Err("image too large".clone())
+    }
+    let raw = Vec.filled(raw_size, 0u8)
+    let row = Vec.filled(stride, 0u8)
+    let prev = Vec.filled(stride, 0u8)
+    for y in 0u64..hu {
+        let pbase = y * wu
+        for x in 0u64..wu {
+            let px = c.pixels[pbase + x]
+            let off = x * ch
+            row[off] = ((px >> 16) & 255u32).to_u8()
+            row[off + 1u64] = ((px >> 8) & 255u32).to_u8()
+            row[off + 2u64] = (px & 255u32).to_u8()
+            if with_alpha {
+                row[off + 3u64] = ((px >> 24) & 255u32).to_u8()
+            }
+        }
+        let best_score: u64 = std.u64.MAX
+        let best_f: u8 = if filter < 0 { 0u8 } else { filter.to_u8() }
+        let f_lo: i32 = if filter < 0 { 0 } else { filter }
+        let f_hi: i32 = if filter < 0 { 4 } else { filter }
+        for f in f_lo..=f_hi {
+            let fu = f.to_u8()
+            let score: u64 = 0u64
+            for x in 0u64..stride {
+                let a: u32 = if x >= ch { row[x - ch].to_u32() } else { 0u32 }
+                let b: u32 = if y > 0u64 { prev[x].to_u32() } else { 0u32 }
+                let cv: u32 = if y > 0u64 && x >= ch { prev[x - ch].to_u32() } else { 0u32 }
+                let d = (row[x].to_u32() + 256u32 - png_predictor(fu, a, b, cv)) & 255u32
+                score += (if d < 128u32 { d } else { 256u32 - d }).to_u64()
+            }
+            if score < best_score {
+                best_score = score
+                best_f = fu
+            }
+        }
+        let dbase = (stride + 1u64) * y
+        raw[dbase] = best_f
+        for x in 0u64..stride {
+            let a: u32 = if x >= ch { row[x - ch].to_u32() } else { 0u32 }
+            let b: u32 = if y > 0u64 { prev[x].to_u32() } else { 0u32 }
+            let cv: u32 = if y > 0u64 && x >= ch { prev[x - ch].to_u32() } else { 0u32 }
+            raw[dbase + 1u64 + x] = ((row[x].to_u32() + 256u32 - png_predictor(best_f, a, b, cv)) & 255u32).to_u8()
+        }
+        let sw = std.mem.replace(mut prev, row)
+        row = sw
+    }
+    let zlib_bytes: Vec<u8> = if compress {
+        std.compress.deflate.deflate_zlib(raw)
+    } else {
+        let zb = std.bytes.Bytes.with_capacity(raw_size + 64u64)
+        zb.push_byte(0x78u8)
+        zb.push_byte(0x01u8)
+        let off: u64 = 0u64
+        while off < raw_size {
+            let rem = raw_size - off
+            let len: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+            let last: u8 = if off + len == raw_size { 1u8 } else { 0u8 }
+            zb.push_byte(last)
+            zb.push_u16_le(len.to_u16())
+            zb.push_u16_le((len.to_u16()) ^ 0xFFFFu16)
+            zb.push_bytes(raw[off..(off + len)])
+            off += len
+        }
+        zb.push_u32_be(std.compress.deflate.adler32(raw))
+        std.bytes.Bytes.into_vec(move zb)
+    }
+    let out = std.bytes.Bytes.with_capacity(zlib_bytes.len() + 64u64)
+    let sig: [u8; 8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(c.width.to_u32())
+    ihdr.push_u32_be(c.height.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(if with_alpha { 6u8 } else { 2u8 })
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let ihdr_tag: [u8; 4] = [73u8, 72u8, 68u8, 82u8]
+    let idat_tag: [u8; 4] = [73u8, 68u8, 65u8, 84u8]
+    let iend_tag: [u8; 4] = [73u8, 69u8, 78u8, 68u8]
+    push_png_chunk(mut out, ihdr_tag, ihdr.view_of())
+    push_png_chunk(mut out, idat_tag, zlib_bytes)
+    let empty_bytes: [u8] = []
+    push_png_chunk(mut out, iend_tag, empty_bytes)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn pnm_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+priv fn pnm_number(data: [u8], mut at: u64) -> Option<u32> {
+    let n = data.len()
+    loop () {
+        while at < n && pnm_is_space(data[at]) {
+            at += 1u64
+        }
+        if at == n || data[at] != 35u8 {
+            break
+        }
+        while at < n && data[at] != 10u8 && data[at] != 13u8 {
+            at += 1u64
+        }
+        continue()
+    }
+    let v: u32 = 0u32
+    let start = at
+    while at < n && data[at] >= 48u8 && data[at] <= 57u8 {
+        if v > (4_294_967_295u32 - 9u32) / 10u32 {
+            return .None
+        }
+        v = v * 10u32 + (data[at] - 48u8).to_u32()
+        at += 1u64
+    }
+    if at > start { .Some(v) } else { .None }
+}
+
+pub fn decode_pnm(data: [u8]) -> Result<Canvas, str> {
+    let n = data.len()
+    if n < 3u64 || data[0u64] != 80u8 || (data[1u64] != 53u8 && data[1u64] != 54u8) || !pnm_is_space(data[2u64]) {
+        return .Err("invalid PPM/PGM header".clone())
+    }
+    let at: u64 = 2u64
+    let .Some(w) = pnm_number(data, mut at) else { return .Err("invalid PPM/PGM width".clone()) }
+    let .Some(h) = pnm_number(data, mut at) else { return .Err("invalid PPM/PGM height".clone()) }
+    let .Some(maxv) = pnm_number(data, mut at) else { return .Err("invalid PPM/PGM maxval".clone()) }
+    if !io_dims_ok(w, h) || maxv == 0u32 || maxv > 255u32 || at == n || !pnm_is_space(data[at]) {
+        return .Err("invalid PPM/PGM header (8-bit samples required)".clone())
+    }
+    let sep = data[at]
+    at += 1u64
+    if sep == 13u8 && at < n && data[at] == 10u8 {
+        at += 1u64
+    }
+    let ch: u64 = if data[1u64] == 54u8 { 3u64 } else { 1u64 }
+    let count = w.to_u64() * h.to_u64()
+    if count * ch != n - at {
+        return .Err("invalid PPM/PGM raster length".clone())
+    }
+    for i in at..n {
+        if data[i].to_u32() > maxv {
+            return .Err("PPM/PGM sample exceeds maxval".clone())
+        }
+    }
+    let .Some(canvas) = Canvas.new(w.to_i32(), h.to_i32()) else {
+        return .Err("out of memory".clone())
+    }
+    let half = maxv / 2u32
+    for i in 0u64..count {
+        let r = (data[at].to_u32() * 255u32 + half) / maxv
+        let g = if ch == 3u64 { (data[at + 1u64].to_u32() * 255u32 + half) / maxv } else { r }
+        let b = if ch == 3u64 { (data[at + 2u64].to_u32() * 255u32 + half) / maxv } else { r }
+        canvas.pixels[i] = 0xFF000000u32 | (r << 16) | (g << 8) | b
+        at += ch
+    }
+    .Ok(canvas)
+}
+
+pub fn encode_pnm(c: Canvas, grayscale: bool) -> Result<Vec<u8>, str> {
+    if !c.is_valid() {
+        return .Err("invalid PPM/PGM save arguments".clone())
+    }
+    let magic = if grayscale { "P5" } else { "P6" }
+    let header = "$magic\n${c.width} ${c.height}\n255\n"
+    let ch: u64 = if grayscale { 1u64 } else { 3u64 }
+    let out = std.bytes.Bytes.with_capacity(header.len() + c.pixel_count() * ch)
+    out.push_str(header)
+    for px in c.pixels {
+        let r = (px >> 16) & 255u32
+        let g = (px >> 8) & 255u32
+        let b = px & 255u32
+        if grayscale {
+            out.push_byte(((77u32 * r + 150u32 * g + 29u32 * b + 128u32) >> 8).to_u8())
+        } else {
+            out.push_byte(r.to_u8())
+            out.push_byte(g.to_u8())
+            out.push_byte(b.to_u8())
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn tga_header_ok(data: [u8]) -> bool {
+    if data.len() < 18u64 { return false }
+    let cmap = data[1u64]
+    let itype = data[2u64]
+    let bpp = data[16u64]
+    let desc = data[17u64]
+    cmap == 0u8
+        && (itype == 2u8 || itype == 10u8)
+        && (bpp == 24u8 || bpp == 32u8)
+        && (desc & 0xC0u8) == 0u8
+        && ((desc & 15u8) == 0u8 || (bpp == 32u8 && (desc & 15u8) == 8u8))
+}
+
+pub fn decode_tga(data: [u8]) -> Result<Canvas, str> {
+    if !tga_header_ok(data) {
+        return .Err("unsupported TGA (24/32-bit truecolour required)".clone())
+    }
+    let n = data.len()
+    let w = io_le16(data, 12u64)
+    let h = io_le16(data, 14u64)
+    let ch = (data[16u64] / 8u8).to_u64()
+    let at = 18u64 + data[0u64].to_u64()
+    if !io_dims_ok(w, h) || at > n {
+        return .Err("invalid TGA dimensions or header".clone())
+    }
+    let .Some(canvas) = Canvas.new(w.to_i32(), h.to_i32()) else {
+        return .Err("out of memory".clone())
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let count = wu * hu
+    let used: u64 = 0u64
+    let is_rle = data[2u64] == 10u8
+    let has_alpha = ch == 4u64 && (data[17u64] & 15u8) == 8u8
+    let top_down = (data[17u64] & 32u8) != 0u8
+    let right_left = (data[17u64] & 16u8) != 0u8
+    while used < count {
+        let run: u64 = 1u64
+        let repeat = false
+        if is_rle {
+            if at >= n {
+                return .Err("truncated TGA RLE packet".clone())
+            }
+            let pkt = data[at]
+            at += 1u64
+            repeat = (pkt & 128u8) != 0u8
+            run = (pkt & 127u8).to_u64() + 1u64
+        }
+        let need = if repeat { ch } else { run * ch }
+        if run > count - used || need > n - at {
+            return .Err("truncated or invalid TGA raster".clone())
+        }
+        for _i in 0u64..run {
+            let b = data[at].to_u32()
+            let g = data[at + 1u64].to_u32()
+            let r = data[at + 2u64].to_u32()
+            let a = if has_alpha { data[at + 3u64].to_u32() } else { 255u32 }
+            let x = used % wu
+            let y = used / wu
+            if !top_down { y = hu - 1u64 - y }
+            if right_left { x = wu - 1u64 - x }
+            canvas.pixels[y * wu + x] = (a << 24) | (r << 16) | (g << 8) | b
+            used += 1u64
+            if !repeat { at += ch }
+        }
+        if repeat { at += ch }
+    }
+    .Ok(canvas)
+}
+
+pub fn encode_tga(c: Canvas, rle: bool, top_down: bool) -> Result<Vec<u8>, str> {
+    if !c.is_valid() || c.width > 65535 || c.height > 65535 {
+        return .Err("invalid TGA save arguments".clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(18u64 + c.pixel_count() * 4u64)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(if rle { 10u8 } else { 2u8 })
+    for _i in 0..5 { out.push_byte(0u8) }
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(c.width.to_u16())
+    out.push_u16_le(c.height.to_u16())
+    out.push_byte(32u8)
+    out.push_byte(8u8 | (if top_down { 32u8 } else { 0u8 }))
+    let wu = c.width.to_u64()
+    for row in 0..c.height {
+        let y = if top_down { row } else { c.height - 1 - row }
+        let rbase = y.to_u64() * wu
+        let x: i32 = 0
+        while x < c.width {
+            let px = c.pixels[rbase + x.to_u64()]
+            let run: i32 = 1
+            if rle {
+                while run < 128 && x + run < c.width && c.pixels[rbase + (x + run).to_u64()] == px {
+                    run += 1
+                }
+                out.push_byte(128u8 | (run - 1).to_u8())
+            }
+            out.push_byte((px & 255u32).to_u8())
+            out.push_byte(((px >> 8) & 255u32).to_u8())
+            out.push_byte(((px >> 16) & 255u32).to_u8())
+            out.push_byte(((px >> 24) & 255u32).to_u8())
+            x += run
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// Pure-Blood 24-bit/32-bit uncompressed BMP encoder & decoder.
+pub fn encode_bmp(c: Canvas) -> Result<Vec<u8>, str> {
+    if !c.is_valid() {
+        return .Err("invalid BMP save arguments".clone())
+    }
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    let data_size = w * h * 4u64
+    let file_size = 54u64 + data_size
+    let out = std.bytes.Bytes.with_capacity(file_size)
+    // BITMAPFILEHEADER (14 bytes)
+    out.push_byte(66u8)
+    out.push_byte(77u8)
+    out.push_u32_le(file_size.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(54u32)
+    // BITMAPINFOHEADER (40 bytes)
+    out.push_u32_le(40u32)
+    out.push_u32_le(c.width.to_u32())
+    out.push_u32_le(c.height.to_u32())
+    out.push_u16_le(1u16)
+    out.push_u16_le(32u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(data_size.to_u32())
+    out.push_u32_le(2835u32)
+    out.push_u32_le(2835u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // Bottom-up BGRA rows
+    for row in 0..c.height {
+        let y = c.height - 1 - row
+        let rbase = y.to_u64() * w
+        for x in 0u64..w {
+            out.push_u32_le(c.pixels[rbase + x])
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn decode_bmp(data: [u8]) -> Result<Canvas, str> {
+    if data.len() < 54u64 || data[0u64] != 66u8 || data[1u64] != 77u8 {
+        return .Err("invalid BMP signature".clone())
+    }
+    let pixel_off = io_le32(data, 10u64).to_u64()
+    let dib_size = io_le32(data, 14u64)
+    if dib_size < 40u32 {
+        return .Err("unsupported BMP header size".clone())
+    }
+    let w_raw = io_le32(data, 18u64).to_i32()
+    let h_raw = io_le32(data, 22u64).to_i32()
+    let bpp = io_le16(data, 28u64)
+    let comp = io_le32(data, 30u64)
+    if w_raw <= 0 || h_raw == 0 || (bpp != 24u32 && bpp != 32u32) || (comp != 0u32 && comp != 3u32) {
+        return .Err("unsupported BMP format (24/32-bit uncompressed required)".clone())
+    }
+    let top_down = h_raw < 0
+    let h_abs = (if top_down { -h_raw } else { h_raw }).to_u32()
+    let w = w_raw.to_u32()
+    if !io_dims_ok(w, h_abs) {
+        return .Err("invalid BMP dimensions".clone())
+    }
+    let bypp = (bpp / 8u32).to_u64()
+    let row_stride = ((w.to_u64() * bypp + 3u64) / 4u64) * 4u64
+    let hu = h_abs.to_u64()
+    let wu = w.to_u64()
+    if pixel_off > data.len() || row_stride * hu > data.len() - pixel_off {
+        return .Err("truncated BMP pixel data".clone())
+    }
+    let .Some(canvas) = Canvas.new(w.to_i32(), h_abs.to_i32()) else {
+        return .Err("out of memory".clone())
+    }
+    for row in 0u64..hu {
+        let y = if top_down { row } else { hu - 1u64 - row }
+        let sbase = pixel_off + row * row_stride
+        let dbase = y * wu
+        for x in 0u64..wu {
+            let p = sbase + x * bypp
+            let b = data[p].to_u32()
+            let g = data[p + 1u64].to_u32()
+            let r = data[p + 2u64].to_u32()
+            let a = if bypp == 4u64 { data[p + 3u64].to_u32() } else { 255u32 }
+            canvas.pixels[dbase + x] = (a << 24) | (r << 16) | (g << 8) | b
+        }
+    }
+    .Ok(canvas)
+}
+
+priv fn detect_image_format(data: [u8], path: str) -> ImageFormat {
+    let n = data.len()
+    if n >= 8u64 && data[0u64] == 0x89u8 && data[1u64] == 80u8 && data[2u64] == 78u8 && data[3u64] == 71u8 {
+        return .Png
+    }
+    if n >= 2u64 && data[0u64] == 66u8 && data[1u64] == 77u8 { return .Bmp }
+    if n >= 2u64 && data[0u64] == 80u8 && data[1u64] == 54u8 { return .Ppm }
+    if n >= 2u64 && data[0u64] == 80u8 && data[1u64] == 53u8 { return .Pgm }
+    if tga_header_ok(data) { return .Tga }
+    image_format_from_path(path)
+}
+
+pub fn canvas_read_image(path: str) -> Result<Canvas, str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return .Err("cannot open image".clone()) }
+    match detect_image_format(data, path) {
+        .Png => decode_png(data),
+        .Ppm | .Pgm => decode_pnm(data),
+        .Tga => decode_tga(data),
+        .Bmp => decode_bmp(data),
+        .Unknown => .Err("unknown image format".clone()),
+    }
+}
+
+pub fn canvas_load_image(mut c: Canvas, path: str, background_color: u32) -> Result<(), str> needs { std.sys.Fs } {
+    if !c.is_valid() {
+        return .Err("invalid destination canvas".clone())
+    }
+    let loaded = canvas_read_image(path)?
+    c.clear(background_color)
+    let w = if c.width < loaded.width { c.width } else { loaded.width }
+    let h = if c.height < loaded.height { c.height } else { loaded.height }
+    let cwu = c.width.to_u64()
+    let lwu = loaded.width.to_u64()
+    for y in 0..h {
+        let cb = y.to_u64() * cwu
+        let lb = y.to_u64() * lwu
+        for x in 0..w {
+            c.pixels[cb + x.to_u64()] = loaded.pixels[lb + x.to_u64()]
+        }
+    }
+    .Ok(())
+}
+
+pub fn canvas_save_png_file(c: Canvas, path: str, with_alpha: bool, filter: i32) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = encode_png(c, with_alpha, filter, false)?
+    std.sys.Fs.write(path, bytes) catch { _ => return .Err("image write failed".clone()) }
+    .Ok(())
+}
+
+pub fn canvas_save_pnm_file(c: Canvas, path: str, grayscale: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = encode_pnm(c, grayscale)?
+    std.sys.Fs.write(path, bytes) catch { _ => return .Err("image write failed".clone()) }
+    .Ok(())
+}
+
+pub fn canvas_save_tga_file(c: Canvas, path: str, rle: bool, top_down: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = encode_tga(c, rle, top_down)?
+    std.sys.Fs.write(path, bytes) catch { _ => return .Err("image write failed".clone()) }
+    .Ok(())
+}
+
+pub fn canvas_save_bmp_file(c: Canvas, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = encode_bmp(c)?
+    std.sys.Fs.write(path, bytes) catch { _ => return .Err("image write failed".clone()) }
+    .Ok(())
+}
+
+pub fn canvas_save_image(c: Canvas, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match image_format_from_path(path) {
+        .Png => canvas_save_png_file(c, path, true, -1),
+        .Ppm => canvas_save_pnm_file(c, path, false),
+        .Pgm => canvas_save_pnm_file(c, path, true),
+        .Tga => canvas_save_tga_file(c, path, true, true),
+        .Bmp => canvas_save_bmp_file(c, path),
+        .Unknown => .Err("unsupported output image extension".clone()),
+    }
+}

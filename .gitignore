@@ -1,0 +1,14 @@
+.blood/
+openshopblood
+openshopblood_bench
+test-artifacts/
+tmp/
+*.psd
+*.png
+*.bmp
+*.tga
+*.ppm
+*.pgm
+*.o
+*.profdata
+*.profraw

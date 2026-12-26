@@ -1,0 +1,210 @@
+namespace openshopblood
+
+pub const BLEND_MODE_COUNT: i32 = 14
+
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    LinearDodge,
+    LinearBurn,
+    Difference,
+    Exclusion,
+}
+
+pub fn blend_mode_from_i32(mode: i32) -> BlendMode {
+    match mode {
+        0 => .Normal,
+        1 => .Multiply,
+        2 => .Screen,
+        3 => .Overlay,
+        4 => .SoftLight,
+        5 => .HardLight,
+        6 => .Darken,
+        7 => .Lighten,
+        8 => .ColorDodge,
+        9 => .ColorBurn,
+        10 => .LinearDodge,
+        11 => .LinearBurn,
+        12 => .Difference,
+        13 => .Exclusion,
+        _ => .Normal,
+    }
+}
+
+pub fn blend_mode_to_i32(mode: BlendMode) -> i32 {
+    match mode {
+        .Normal => 0,
+        .Multiply => 1,
+        .Screen => 2,
+        .Overlay => 3,
+        .SoftLight => 4,
+        .HardLight => 5,
+        .Darken => 6,
+        .Lighten => 7,
+        .ColorDodge => 8,
+        .ColorBurn => 9,
+        .LinearDodge => 10,
+        .LinearBurn => 11,
+        .Difference => 12,
+        .Exclusion => 13,
+    }
+}
+
+pub fn blend_mode_name(mode: BlendMode) -> str {
+    match mode {
+        .Normal => "Normal",
+        .Multiply => "Multiply",
+        .Screen => "Screen",
+        .Overlay => "Overlay",
+        .SoftLight => "Soft Light",
+        .HardLight => "Hard Light",
+        .Darken => "Darken",
+        .Lighten => "Lighten",
+        .ColorDodge => "Color Dodge",
+        .ColorBurn => "Color Burn",
+        .LinearDodge => "Linear Dodge",
+        .LinearBurn => "Linear Burn",
+        .Difference => "Difference",
+        .Exclusion => "Exclusion",
+    }
+}
+
+pub fn blend_mode_valid(mode: i32) -> bool {
+    mode >= 0 && mode < BLEND_MODE_COUNT
+}
+
+pub fn blend_mode_cycle(mode: BlendMode, direction: i32) -> BlendMode {
+    let cur = blend_mode_to_i32(mode)
+    let next = cur + (if direction >= 0 { 1 } else { -1 })
+    if next < 0 {
+        blend_mode_from_i32(BLEND_MODE_COUNT - 1)
+    } else if next >= BLEND_MODE_COUNT {
+        .Normal
+    } else {
+        blend_mode_from_i32(next)
+    }
+}
+
+priv fn clamp_u8_i32(v: i32) -> u8 {
+    if v < 0 {
+        0u8
+    } else if v > 255 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn soft_light_channel(dst: u8, src: u8) -> u8 {
+    let d = dst.to_f64() / 255.0
+    let s = src.to_f64() / 255.0
+    let out = if s <= 0.5 {
+        d - (1.0 - 2.0 * s) * d * (1.0 - d)
+    } else {
+        let dd = if d <= 0.25 {
+            ((16.0 * d - 12.0) * d + 4.0) * d
+        } else {
+            std.f64.sqrt(d)
+        }
+        d + (2.0 * s - 1.0) * (dd - d)
+    }
+    clamp_u8_i32((out * 255.0 + 0.5).to_i32())
+}
+
+pub fn blend_mode_channel(mode: BlendMode, dst: u8, src: u8) -> u8 {
+    let d = dst.to_i32()
+    let s = src.to_i32()
+    match mode {
+        .Multiply => ((d * s + 127) / 255).to_u8(),
+        .Screen => (255 - ((255 - d) * (255 - s) + 127) / 255).to_u8(),
+        .Overlay => blend_mode_channel(.HardLight, src, dst),
+        .SoftLight => soft_light_channel(dst, src),
+        .HardLight => {
+            if s <= 127 {
+                ((d * 2 * s + 127) / 255).to_u8()
+            } else {
+                (255 - ((255 - d) * (2 * (255 - s)) + 127) / 255).to_u8()
+            }
+        },
+        .Darken => if d < s { dst } else { src },
+        .Lighten => if d > s { dst } else { src },
+        .ColorDodge => {
+            if s >= 255 {
+                255u8
+            } else {
+                clamp_u8_i32((d * 255) / (255 - s))
+            }
+        },
+        .ColorBurn => {
+            if s <= 0 {
+                0u8
+            } else {
+                clamp_u8_i32(255 - ((255 - d) * 255) / s)
+            }
+        },
+        .LinearDodge => clamp_u8_i32(d + s),
+        .LinearBurn => clamp_u8_i32(d + s - 255),
+        .Difference => (if d > s { d - s } else { s - d }).to_u8(),
+        .Exclusion => (d + s - (2 * d * s + 127) / 255).to_u8(),
+        .Normal => src,
+    }
+}
+
+pub fn blend_mode_composite(dst: u32, src: u32, mode: BlendMode) -> u32 {
+    let sa = ((src >> 24) & 0xFFu32).to_u8()
+    if sa == 0u8 {
+        return dst
+    }
+    let da = ((dst >> 24) & 0xFFu32).to_u8()
+    if sa == 255u8 && (mode == .Normal || da == 0u8) {
+        return src
+    }
+
+    let sr = ((src >> 16) & 0xFFu32).to_u8()
+    let sg = ((src >> 8) & 0xFFu32).to_u8()
+    let sb = (src & 0xFFu32).to_u8()
+    let dr = ((dst >> 16) & 0xFFu32).to_u8()
+    let dg = ((dst >> 8) & 0xFFu32).to_u8()
+    let db = (dst & 0xFFu32).to_u8()
+
+    let br = sr
+    let bg = sg
+    let bb = sb
+    if mode != .Normal && da > 0u8 {
+        let mr = blend_mode_channel(mode, dr, sr)
+        let mg = blend_mode_channel(mode, dg, sg)
+        let mb = blend_mode_channel(mode, db, sb)
+        if da == 255u8 {
+            br = mr
+            bg = mg
+            bb = mb
+        } else {
+            let dai = da.to_i32()
+            let invd = 255 - dai
+            br = ((mr.to_i32() * dai + sr.to_i32() * invd + 127) / 255).to_u8()
+            bg = ((mg.to_i32() * dai + sg.to_i32() * invd + 127) / 255).to_u8()
+            bb = ((mb.to_i32() * dai + sb.to_i32() * invd + 127) / 255).to_u8()
+        }
+    }
+
+    if sa == 255u8 {
+        return 0xFF000000u32 | (br.to_u32() << 16) | (bg.to_u32() << 8) | bb.to_u32()
+    }
+
+    let sai = sa.to_i32()
+    let inv = 255 - sai
+    let out_r = ((br.to_i32() * sai + dr.to_i32() * inv + 127) / 255).to_u32()
+    let out_g = ((bg.to_i32() * sai + dg.to_i32() * inv + 127) / 255).to_u32()
+    let out_b = ((bb.to_i32() * sai + db.to_i32() * inv + 127) / 255).to_u32()
+    let out_a = (sai + ((da.to_i32() * inv + 127) / 255)).to_u32()
+    (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+}

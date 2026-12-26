@@ -1,0 +1,221 @@
+namespace openshopblood
+
+pub const SDL_INIT_VIDEO: u32 = 0x20u32
+pub const SDL_WINDOWPOS_CENTERED: i32 = 0x2FFF0000
+pub const SDL_WINDOW_SHOWN: u32 = 0x4u32
+pub const SDL_WINDOW_RESIZABLE: u32 = 0x20u32
+pub const SDL_RENDERER_ACCELERATED: u32 = 0x2u32
+pub const SDL_RENDERER_SOFTWARE: u32 = 0x1u32
+pub const SDL_PIXELFORMAT_ARGB8888: u32 = 0x16362004u32
+pub const SDL_TEXTUREACCESS_STREAMING: i32 = 1
+pub const SDL_BLENDMODE_NONE: i32 = 0
+pub const SDL_BLENDMODE_BLEND: i32 = 1
+
+pub const SDL_QUIT: u32 = 0x100u32
+pub const SDL_WINDOWEVENT: u32 = 0x200u32
+pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6u8
+pub const SDL_KEYDOWN: u32 = 0x300u32
+pub const SDL_KEYUP: u32 = 0x301u32
+pub const SDL_MOUSEMOTION: u32 = 0x400u32
+pub const SDL_MOUSEBUTTONDOWN: u32 = 0x401u32
+pub const SDL_MOUSEBUTTONUP: u32 = 0x402u32
+pub const SDL_MOUSEWHEEL: u32 = 0x403u32
+pub const SDL_BUTTON_LEFT: u8 = 1u8
+pub const SDL_BUTTON_RIGHT: u8 = 3u8
+
+pub const SDLK_RETURN: i32 = 13
+pub const SDLK_ESCAPE: i32 = 27
+pub const SDLK_BACKSPACE: i32 = 8
+pub const SDLK_TAB: i32 = 9
+pub const SDLK_SPACE: i32 = 32
+pub const SDLK_LEFTBRACKET: i32 = 91
+pub const SDLK_RIGHTBRACKET: i32 = 93
+pub const SDLK_SLASH: i32 = 47
+pub const SDLK_0: i32 = 48
+pub const SDLK_1: i32 = 49
+pub const SDLK_n: i32 = 110
+pub const SDLK_s: i32 = 115
+pub const SDLK_o: i32 = 111
+pub const SDLK_z: i32 = 122
+pub const SDLK_y: i32 = 121
+pub const SDLK_q: i32 = 113
+pub const SDLK_k: i32 = 107
+pub const SDLK_m: i32 = 109
+pub const SDLK_w: i32 = 119
+pub const SDLK_b: i32 = 98
+pub const SDLK_e: i32 = 101
+pub const SDLK_l: i32 = 108
+pub const SDLK_r: i32 = 114
+pub const SDLK_t: i32 = 116
+pub const SDLK_p: i32 = 112
+pub const SDLK_g: i32 = 103
+pub const SDLK_i: i32 = 105
+pub const SDLK_f: i32 = 102
+pub const SDLK_d: i32 = 100
+pub const SDLK_x: i32 = 120
+pub const SDLK_a: i32 = 97
+pub const SDLK_MINUS: i32 = 45
+pub const SDLK_EQUALS: i32 = 61
+
+pub const KMOD_SHIFT: u16 = 0x0003u16
+pub const KMOD_CTRL: u16 = 0x00C0u16
+pub const KMOD_ALT: u16 = 0x0300u16
+
+@repr(C)
+@derive(Copy)
+pub struct SdlRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SdlColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> std.ffi.MutPtr<u8> = "SDL_CreateWindow"
+    fn destroy_window(win: std.ffi.MutPtr<u8>) = "SDL_DestroyWindow"
+    fn set_window_min_size(win: std.ffi.MutPtr<u8>, w: i32, h: i32) = "SDL_SetWindowMinimumSize"
+    fn set_window_size(win: std.ffi.MutPtr<u8>, w: i32, h: i32) = "SDL_SetWindowSize"
+    fn set_window_title(win: std.ffi.MutPtr<u8>, title: std.ffi.CStr) = "SDL_SetWindowTitle"
+    fn create_renderer(win: std.ffi.MutPtr<u8>, index: i32, flags: u32) -> std.ffi.MutPtr<u8> = "SDL_CreateRenderer"
+    fn destroy_renderer(ren: std.ffi.MutPtr<u8>) = "SDL_DestroyRenderer"
+    fn set_draw_color(ren: std.ffi.MutPtr<u8>, r: u8, g: u8, b: u8, a: u8) -> i32 = "SDL_SetRenderDrawColor"
+    fn set_draw_blend_mode(ren: std.ffi.MutPtr<u8>, mode: i32) -> i32 = "SDL_SetRenderDrawBlendMode"
+    fn render_clear(ren: std.ffi.MutPtr<u8>) -> i32 = "SDL_RenderClear"
+    fn render_fill_rect(ren: std.ffi.MutPtr<u8>, rect: SdlRect) -> i32 = "SDL_RenderFillRect"
+    fn render_draw_rect(ren: std.ffi.MutPtr<u8>, rect: SdlRect) -> i32 = "SDL_RenderDrawRect"
+    fn render_draw_line(ren: std.ffi.MutPtr<u8>, x1: i32, y1: i32, x2: i32, y2: i32) -> i32 = "SDL_RenderDrawLine"
+    fn render_draw_point(ren: std.ffi.MutPtr<u8>, x: i32, y: i32) -> i32 = "SDL_RenderDrawPoint"
+    fn render_set_clip_rect(ren: std.ffi.MutPtr<u8>, rect: Option<SdlRect>) -> i32 = "SDL_RenderSetClipRect"
+    fn render_copy(ren: std.ffi.MutPtr<u8>, tex: std.ffi.MutPtr<u8>, src: Option<SdlRect>, dst: Option<SdlRect>) -> i32 = "SDL_RenderCopy"
+    fn render_present(ren: std.ffi.MutPtr<u8>) = "SDL_RenderPresent"
+    fn render_read_pixels(ren: std.ffi.MutPtr<u8>, rect: Option<SdlRect>, fmt: u32, @ptr mut pixels: [u32], pitch: i32) -> i32 = "SDL_RenderReadPixels"
+    fn create_texture(ren: std.ffi.MutPtr<u8>, fmt: u32, access: i32, w: i32, h: i32) -> std.ffi.MutPtr<u8> = "SDL_CreateTexture"
+    fn destroy_texture(tex: std.ffi.MutPtr<u8>) = "SDL_DestroyTexture"
+    fn set_texture_blend_mode(tex: std.ffi.MutPtr<u8>, mode: i32) -> i32 = "SDL_SetTextureBlendMode"
+    fn update_texture(tex: std.ffi.MutPtr<u8>, rect: Option<SdlRect>, @ptr pixels: [u32], pitch: i32) -> i32 = "SDL_UpdateTexture"
+    fn create_texture_from_surface(ren: std.ffi.MutPtr<u8>, surf: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> = "SDL_CreateTextureFromSurface"
+    fn free_surface(surf: std.ffi.MutPtr<u8>) = "SDL_FreeSurface"
+    fn poll_event(@ptr mut ev: [u8]) -> i32 = "SDL_PollEvent"
+    fn wait_event(@ptr mut ev: [u8]) -> i32 = "SDL_WaitEvent"
+    fn get_mod_state() -> u16 = "SDL_GetModState"
+    fn ttf_init() -> i32 = "TTF_Init"
+    fn ttf_was_init() -> i32 = "TTF_WasInit"
+    fn ttf_quit() = "TTF_Quit"
+    fn ttf_open_font(file: std.ffi.CStr, ptsize: i32) -> std.ffi.MutPtr<u8> = "TTF_OpenFont"
+    fn ttf_close_font(font: std.ffi.MutPtr<u8>) = "TTF_CloseFont"
+    fn ttf_render_utf8_blended(font: std.ffi.MutPtr<u8>, text: std.ffi.CStr, move color: SdlColor) -> std.ffi.MutPtr<u8> = "TTF_RenderUTF8_Blended"
+}
+
+pub fn ev_u32(ev: [u8], off: u64) -> u32 {
+    ev[off].to_u32()
+        | (ev[off + 1u64].to_u32() << 8)
+        | (ev[off + 2u64].to_u32() << 16)
+        | (ev[off + 3u64].to_u32() << 24)
+}
+
+pub fn ev_i32(ev: [u8], off: u64) -> i32 {
+    ev_u32(ev, off).to_i32()
+}
+
+pub fn ev_u16(ev: [u8], off: u64) -> u16 {
+    ev[off].to_u16() | (ev[off + 1u64].to_u16() << 8)
+}
+
+pub fn sdl_surface_size(surf: std.ffi.MutPtr<u8>) -> (i32, i32) needs { std.Unsafe } {
+    if surf.is_null() {
+        return (0, 0)
+    }
+    let raw = surf.raw()
+    let wp: std.ffi.Ptr<i32> = std.ffi.Ptr.from_raw(raw + 16u64)
+    let hp: std.ffi.Ptr<i32> = std.ffi.Ptr.from_raw(raw + 20u64)
+    (wp.read(), hp.read())
+}
+
+pub fn sdl_open_font_path(path: str, ptsize: i32) -> std.ffi.MutPtr<u8> needs { Sdl } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { _ => return std.ffi.MutPtr.null() }
+        Sdl.ttf_open_font(cs, ptsize)
+    }
+}
+
+pub fn sdl_create_window_title(title: str, w: i32, h: i32, flags: u32) -> std.ffi.MutPtr<u8> needs { Sdl } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(title) catch { _ => return std.ffi.MutPtr.null() }
+        Sdl.create_window(cs, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags)
+    }
+}
+
+pub fn sdl_set_window_title_str(win: std.ffi.MutPtr<u8>, title: str) needs { Sdl } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(title) catch { _ => return }
+        Sdl.set_window_title(win, cs)
+    }
+}
+
+pub fn sdl_draw_text(
+    ren: std.ffi.MutPtr<u8>,
+    font: std.ffi.MutPtr<u8>,
+    text: str,
+    x: i32,
+    y: i32,
+    color_argb: u32,
+) needs { Sdl, std.Unsafe } {
+    if font.is_null() || text.is_empty() {
+        return
+    }
+    let col = SdlColor {
+        r: ((color_argb >> 16) & 255u32).to_u8(),
+        g: ((color_argb >> 8) & 255u32).to_u8(),
+        b: (color_argb & 255u32).to_u8(),
+        a: ((color_argb >> 24) & 255u32).to_u8(),
+    }
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(text) catch { _ => return }
+        let surf = Sdl.ttf_render_utf8_blended(font, cs, move col)
+        if surf.is_null() {
+            return
+        }
+        let sz = sdl_surface_size(surf)
+        let tex = Sdl.create_texture_from_surface(ren, surf)
+        Sdl.free_surface(surf)
+        if tex.is_null() {
+            return
+        }
+        let dst = SdlRect { x, y, w: sz.0, h: sz.1 }
+        let _ = Sdl.render_copy(ren, tex, .None, .Some(dst))
+        Sdl.destroy_texture(tex)
+    }
+}
+
+pub fn sdl_fill_rect(ren: std.ffi.MutPtr<u8>, x: i32, y: i32, w: i32, h: i32, argb: u32) needs { Sdl } {
+    let _ = Sdl.set_draw_color(
+        ren,
+        ((argb >> 16) & 255u32).to_u8(),
+        ((argb >> 8) & 255u32).to_u8(),
+        (argb & 255u32).to_u8(),
+        ((argb >> 24) & 255u32).to_u8(),
+    )
+    let _ = Sdl.render_fill_rect(ren, SdlRect { x, y, w, h })
+}
+
+pub fn sdl_draw_rect(ren: std.ffi.MutPtr<u8>, x: i32, y: i32, w: i32, h: i32, argb: u32) needs { Sdl } {
+    let _ = Sdl.set_draw_color(
+        ren,
+        ((argb >> 16) & 255u32).to_u8(),
+        ((argb >> 8) & 255u32).to_u8(),
+        (argb & 255u32).to_u8(),
+        ((argb >> 24) & 255u32).to_u8(),
+    )
+    let _ = Sdl.render_draw_rect(ren, SdlRect { x, y, w, h })
+}

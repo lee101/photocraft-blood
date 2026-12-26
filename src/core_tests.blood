@@ -1,0 +1,227 @@
+namespace openshopblood
+
+test "blend modes valid, names, cycle, and math" {
+    assert blend_mode_valid(0)
+    assert blend_mode_valid(13)
+    assert !blend_mode_valid(-1)
+    assert !blend_mode_valid(14)
+    assert blend_mode_name(.Normal) == "Normal"
+    assert blend_mode_name(.Exclusion) == "Exclusion"
+    assert blend_mode_cycle(.Normal, -1) == .Exclusion
+    assert blend_mode_cycle(.Exclusion, 1) == .Normal
+    assert blend_mode_channel(.Multiply, 128u8, 255u8) == 128u8
+    assert blend_mode_channel(.Multiply, 128u8, 0u8) == 0u8
+    assert blend_mode_channel(.Screen, 0u8, 128u8) == 128u8
+    assert blend_mode_channel(.Screen, 255u8, 128u8) == 255u8
+    assert blend_mode_channel(.Darken, 100u8, 200u8) == 100u8
+    assert blend_mode_channel(.Lighten, 100u8, 200u8) == 200u8
+    assert blend_mode_channel(.Difference, 200u8, 150u8) == 50u8
+    assert blend_mode_channel(.LinearDodge, 200u8, 100u8) == 255u8
+    assert blend_mode_channel(.LinearBurn, 50u8, 50u8) == 0u8
+    assert blend_mode_channel(.ColorDodge, 100u8, 255u8) == 255u8
+    assert blend_mode_channel(.ColorBurn, 100u8, 0u8) == 0u8
+    assert blend_mode_channel(.Overlay, 64u8, 128u8) == blend_mode_channel(.HardLight, 128u8, 64u8)
+    let sl = blend_mode_channel(.SoftLight, 128u8, 192u8)
+    assert sl > 128u8
+    assert blend_mode_composite(0xFF112233u32, 0x00FFFFFFu32, .Normal) == 0xFF112233u32
+    assert blend_mode_composite(0xFF112233u32, 0xFF445566u32, .Normal) == 0xFF445566u32
+    let comp_semi = blend_mode_composite(0xFF000000u32, 0x80FFFFFFu32, .Normal)
+    assert (comp_semi >> 24) == 0xFFu32
+    let r = (comp_semi >> 16) & 0xFFu32
+    assert r >= 127u32 && r <= 129u32
+}
+
+test "canvas primitives, transforms, fill, clone, resize, warp" {
+    let .Some(c) = Canvas.new(64, 48) else { assert false }
+    c.clear(0xFF102030u32)
+    assert c.get_pixel(5, 5) == 0xFF102030u32
+    c.set_pixel(10, 10, 0xFFFF0000u32)
+    assert c.get_pixel(10, 10) == 0xFFFF0000u32
+    c.set_pixel(10, 10, 0x0000FF00u32)
+    assert c.get_pixel(10, 10) == 0xFFFF0000u32
+    assert c.get_pixel(-1, 0) == 0u32
+
+    c.draw_rect_filled(4, 4, 20, 20, 0xFF00FF00u32)
+    assert c.get_pixel(12, 12) == 0xFF00FF00u32
+    c.draw_rect_outline(2, 2, 22, 22, 1, 0xFF0000FFu32)
+    assert c.get_pixel(2, 2) == 0xFF0000FFu32
+    c.draw_ellipse_filled(40, 24, 10, 8, 0xFFFFFF00u32)
+    assert c.get_pixel(40, 24) == 0xFFFFFF00u32
+    c.draw_ellipse_outline(40, 24, 10, 8, 1, 0xFFFF00FFu32)
+    c.draw_line(0, 0, 63, 47, 2, 0xFFFFFFFFu32)
+
+    let .Some(ff) = Canvas.new(16, 16) else { assert false }
+    ff.clear(0xFF000000u32)
+    ff.draw_rect_outline(2, 2, 13, 13, 1, 0xFFFFFFFFu32)
+    assert ff.flood_fill(8, 8, 0xFF123456u32)
+    assert ff.get_pixel(8, 8) == 0xFF123456u32
+    assert ff.get_pixel(0, 0) == 0xFF000000u32
+
+    let before_flip = ff.clone()
+    ff.flip_horizontal()
+    ff.flip_horizontal()
+    assert ff.checksum_fnv1a() == before_flip.checksum_fnv1a()
+    ff.flip_vertical()
+    ff.flip_vertical()
+    assert ff.checksum_fnv1a() == before_flip.checksum_fnv1a()
+    ff.rotate_180()
+    ff.rotate_180()
+    assert ff.checksum_fnv1a() == before_flip.checksum_fnv1a()
+    ff.invert_rgb()
+    assert (ff.get_pixel(0, 0) & 0xFFFFFFu32) == 0xFFFFFFu32
+    ff.invert_rgb()
+    assert ff.checksum_fnv1a() == before_flip.checksum_fnv1a()
+
+    ff.translate(2, 3, 0xFFAA0000u32)
+    assert ff.get_pixel(0, 0) == 0xFFAA0000u32
+    assert ff.clone_stamp(10, 10, 4, 4, 3)
+    assert ff.resize_bilinear(32, 24)
+    assert ff.width == 32 && ff.height == 24
+    assert ff.resize_extent(40, 30, 4, 3, 0xFF112233u32)
+    assert ff.get_pixel(0, 0) == 0xFF112233u32
+    assert ff.warp_corners(1, 0, -1, 0, 0, 1, 0, -1, 0xFF000000u32)
+}
+
+test "gradient linear and radial" {
+    assert gradient_type_valid(0)
+    assert gradient_type_valid(1)
+    assert !gradient_type_valid(2)
+    assert gradient_lerp_argb(0xFF000000u32, 0xFFFFFFFFu32, 0.0) == 0xFF000000u32
+    assert gradient_lerp_argb(0xFF000000u32, 0xFFFFFFFFu32, 1.0) == 0xFFFFFFFFu32
+    let mid = gradient_lerp_argb(0xFF000000u32, 0xFFFFFFFFu32, 0.5)
+    assert ((mid >> 16) & 0xFFu32) == 128u32
+    let .Some(c) = Canvas.new(32, 32) else { assert false }
+    c.gradient_fill(0, 0, 31, 0, 0xFF000000u32, 0xFFFFFFFFu32, .Linear)
+    assert c.get_pixel(0, 10) == 0xFF000000u32
+    assert c.get_pixel(31, 10) == 0xFFFFFFFFu32
+    c.gradient_fill(16, 16, 31, 16, 0xFFFFFFFFu32, 0xFF000000u32, .Radial)
+    assert c.get_pixel(16, 16) == 0xFFFFFFFFu32
+    assert c.get_pixel(0, 0) == 0xFF000000u32
+}
+
+test "selection ops, magic wand, lasso, feather, morphology, stash" {
+    let .Some(s) = Selection.new(32, 32) else { assert false }
+    assert s.is_empty()
+    s.select_rect(4, 5, 12, 15, .Replace)
+    assert !s.is_empty()
+    let .Some(b) = s.bounds() else { assert false }
+    assert b.x0 == 4 && b.y0 == 5 && b.x1 == 12 && b.y1 == 15
+    s.select_rect(10, 10, 20, 20, .Subtract)
+    assert s.coverage(11, 11) == 0u8
+    assert s.coverage(5, 6) == 255u8
+    s.select_ellipse(2, 2, 14, 14, .Add)
+    assert s.coverage(8, 8) == 255u8
+
+    let tri: [i32; 6] = [10, 2, 28, 28, 2, 28]
+    assert s.select_polygon(tri, .Replace)
+    assert s.coverage(12, 20) == 255u8
+    assert s.coverage(1, 1) == 0u8
+
+    let .Some(saved) = Selection.new(32, 32) else { assert false }
+    assert saved.copy_from(s)
+    s.feather(2)
+    assert s.coverage(12, 20) > 0u8
+    assert s.restore(saved)
+    assert s.coverage(12, 20) == 255u8
+    assert s.grow(1)
+    assert s.shrink(1)
+    assert s.smooth(2)
+    s.invert()
+    assert s.coverage(1, 1) == 255u8
+    s.select_all()
+    assert s.coverage(0, 0) == 255u8
+    s.deselect()
+    assert s.is_empty()
+
+    let .Some(c) = Canvas.new(32, 32) else { assert false }
+    c.clear(0xFF101010u32)
+    c.draw_rect_filled(10, 10, 20, 20, 0xFFE0E0E0u32)
+    assert s.magic_wand(c, 15, 15, 10, .Replace)
+    assert s.coverage(15, 15) == 255u8
+    assert s.coverage(0, 0) == 0u8
+
+    let orig = c.pixels.clone()
+    c.clear(0xFFFF0000u32)
+    s.clamp_edit(mut c, orig)
+    assert c.get_pixel(15, 15) == 0xFFFF0000u32
+    assert c.get_pixel(0, 0) == 0xFF101010u32
+}
+
+test "all 8 basic and 13 advanced adjustments" {
+    let .Some(c) = Canvas.new(16, 16) else { assert false }
+    c.gradient_fill(0, 0, 15, 15, 0xFF204080u32, 0xFFE0C060u32, .Linear)
+    let orig = c.clone()
+
+    let t1 = orig.clone()
+    t1.adjust_brightness_contrast(15, 20)
+    assert t1.checksum_fnv1a() != orig.checksum_fnv1a()
+    let t2 = orig.clone()
+    t2.adjust_hue_saturation(45, 20, 10)
+    assert t2.checksum_fnv1a() != orig.checksum_fnv1a()
+    let t3 = orig.clone()
+    t3.adjust_levels(10, 240, 1.2, 5, 250)
+    assert t3.checksum_fnv1a() != orig.checksum_fnv1a()
+    let t4 = orig.clone()
+    t4.desaturate()
+    let p4 = t4.get_pixel(8, 8)
+    assert ((p4 >> 16) & 255u32) == ((p4 >> 8) & 255u32) && ((p4 >> 8) & 255u32) == (p4 & 255u32)
+    let t5 = orig.clone()
+    t5.posterize(4)
+    let t6 = orig.clone()
+    t6.threshold(128)
+    let t7 = orig.clone()
+    t7.gaussian_blur(2)
+    let t8 = orig.clone()
+    t8.sharpen(100)
+    assert t5.checksum_fnv1a() != t6.checksum_fnv1a()
+    assert t7.checksum_fnv1a() != orig.checksum_fnv1a()
+    assert t8.checksum_fnv1a() != orig.checksum_fnv1a()
+
+    // All 13 advanced adjustments
+    for i in 0i32..ADJUSTMENT_COUNT {
+        let .Some(id) = adjustment_from_i32(i) else { assert false }
+        let p = adjustment_default_params(id)
+        if id == .Curves {
+            p.curves[0u64] = AdjustmentCurve {
+                points: [AdjustmentPoint { x: 0.0, y: 0.0 }, AdjustmentPoint { x: 128.0, y: 180.0 }, AdjustmentPoint { x: 255.0, y: 255.0 }],
+            }
+        } else if id == .Exposure { p.exposure = 0.5 }
+        else if id == .Vibrance { p.vibrance = 40.0 }
+        else if id == .SelectiveColour { p.cmyk = [20.0, -10.0, 5.0, 0.0] }
+        else if id == .PhotoFilter { p.density = 35.0; p.colours = [0xFFEC8A00u32, 0xFFFFFFFFu32] }
+        else if id == .ShadowsHighlights { p.shadows = 30.0; p.highlights = 20.0 }
+        let tmp = orig.clone()
+        assert tmp.apply_adjustment(id, p)
+        // Alpha preserved
+        assert (tmp.get_pixel(5, 5) >> 24) == 0xFFu32
+    }
+    // Reject NaN parameter without modifying canvas
+    let bad_p = adjustment_default_params(.Exposure)
+    bad_p.exposure = std.f64.NAN
+    let guard = orig.clone()
+    assert !guard.apply_adjustment(.Exposure, bad_p)
+    assert guard.checksum_fnv1a() == orig.checksum_fnv1a()
+    // Per-channel invert
+    let inv_p = adjustment_default_params(.Invert)
+    inv_p.channels = 1u32
+    let inv_c = Canvas.new(1, 1) ?? Canvas.empty()
+    inv_c.clear(0xFF102030u32)
+    assert inv_c.apply_adjustment(.Invert, inv_p)
+    assert inv_c.get_pixel(0, 0) == 0xFFEF2030u32
+}
+
+test "all 18 filters with defaults" {
+    let .Some(orig) = Canvas.new(24, 24) else { assert false }
+    orig.gradient_fill(0, 0, 23, 23, 0xFF336699u32, 0xFFEEAA44u32, .Linear)
+    orig.draw_rect_filled(6, 6, 17, 17, 0xFFCC2244u32)
+    for fi in 0i32..OS_FILTER_COUNT {
+        let .Some(f) = os_filter_from_i32(fi) else { assert false }
+        let p = os_filter_default_params(f)
+        let tmp = orig.clone()
+        assert tmp.apply_filter(f, p)
+        assert tmp.width == 24 && tmp.height == 24
+        assert (tmp.get_pixel(12, 12) >> 24) == 0xFFu32
+    }
+    assert os_luminance_rgb(255u8, 255u8, 255u8) == 255u8
+    assert os_luminance_rgb(0u8, 0u8, 0u8) == 0u8
+}

@@ -1,0 +1,162 @@
+namespace openshopblood
+
+pub struct LayerSnapshot {
+    pub node: LayerNode,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity_percent: i32,
+    pub blend_mode: BlendMode,
+    pub has_mask: bool,
+    pub mask_enabled: bool,
+    pub name: str,
+    pub pixels: Vec<u32>,
+    pub mask_pixels: Option<Vec<u32>>,
+}
+
+pub struct Snapshot {
+    pub width: i32,
+    pub height: i32,
+    pub active_layer: i32,
+    pub solo_index: i32,
+    pub layers: Vec<LayerSnapshot>,
+}
+
+pub fn Snapshot.from_layers(stack: LayerStack) -> Option<Snapshot> {
+    if stack.width <= 0 || stack.height <= 0 || stack.layers.is_empty() {
+        return .None
+    }
+    let snap_layers: Vec<LayerSnapshot> = []
+    for l in stack.layers {
+        let mask_px: Option<Vec<u32>> = if l.has_mask && l.mask.is_valid() {
+            .Some(l.mask.pixels.clone())
+        } else {
+            .None
+        }
+        snap_layers.push(LayerSnapshot {
+            node: l.node,
+            visible: l.visible,
+            locked: l.locked,
+            opacity_percent: l.opacity_percent,
+            blend_mode: l.blend_mode,
+            has_mask: l.has_mask,
+            mask_enabled: l.mask_enabled,
+            name: l.name.clone(),
+            pixels: l.canvas.pixels.clone(),
+            mask_pixels: mask_px,
+        })
+    }
+    .Some(Snapshot {
+        width: stack.width,
+        height: stack.height,
+        active_layer: stack.active_layer,
+        solo_index: stack.solo_index,
+        layers: snap_layers,
+    })
+}
+
+pub fn Snapshot.apply(snap: Snapshot, mut stack: LayerStack) -> bool {
+    if snap.width != stack.width || snap.height != stack.height {
+        return false
+    }
+    let n = snap.layers.len().to_i32()
+    if n <= 0 || n > MAX_LAYERS {
+        return false
+    }
+    let per_layer = snap.width.to_u64() * snap.height.to_u64()
+    let rebuilt: Vec<Layer> = []
+    for sl in snap.layers {
+        let px = if sl.pixels.len() == per_layer {
+            sl.pixels.clone()
+        } else {
+            Vec.filled(per_layer, 0u32)
+        }
+        let mask = if sl.has_mask {
+            let mpx = match sl.mask_pixels {
+                .Some(mp) => if mp.len() == per_layer { mp.clone() } else { Vec.filled(per_layer, 0xFFFFFFFFu32) },
+                .None => Vec.filled(per_layer, 0xFFFFFFFFu32),
+            }
+            Canvas { width: snap.width, height: snap.height, pixels: mpx }
+        } else {
+            Canvas.empty()
+        }
+        rebuilt.push(Layer {
+            node: sl.node,
+            canvas: Canvas { width: snap.width, height: snap.height, pixels: px },
+            mask,
+            has_mask: sl.has_mask,
+            mask_enabled: if sl.has_mask { sl.mask_enabled } else { true },
+            visible: sl.visible,
+            locked: sl.locked,
+            opacity_percent: sl.opacity_percent,
+            blend_mode: sl.blend_mode,
+            name: sl.name.clone(),
+        })
+    }
+    stack.layers = rebuilt
+    let active = snap.active_layer
+    if active < 0 { active = 0 }
+    if active >= n { active = n - 1 }
+    stack.active_layer = active
+    stack.solo_index = if snap.solo_index >= n { -1 } else { snap.solo_index }
+    true
+}
+
+pub struct HistoryStack {
+    pub capacity: u64,
+    pub undo: Vec<Snapshot>,
+    pub redo: Vec<Snapshot>,
+}
+
+pub fn HistoryStack.new(capacity: u64) -> HistoryStack {
+    HistoryStack { capacity, undo: [], redo: [] }
+}
+
+pub fn HistoryStack.clear(mut h: HistoryStack) {
+    h.undo.clear()
+    h.redo.clear()
+}
+
+priv fn push_bounded(mut list: Vec<Snapshot>, cap: u64, move snap: Snapshot) {
+    if cap == 0u64 {
+        return
+    }
+    if list.len() >= cap {
+        let last = list.len() - 1u64
+        for j in 0u64..last {
+            list.swap(j, j + 1u64)
+        }
+        let _ = list.pop() catch { _ => return }
+    }
+    list.push(move snap)
+}
+
+pub fn HistoryStack.push(mut h: HistoryStack, layers: LayerStack) {
+    if h.capacity == 0u64 {
+        return
+    }
+    let .Some(snap) = Snapshot.from_layers(layers) else { return }
+    push_bounded(mut h.undo, h.capacity, move snap)
+    h.redo.clear()
+}
+
+pub fn HistoryStack.undo(mut h: HistoryStack, mut layers: LayerStack) -> bool {
+    if h.undo.is_empty() {
+        return false
+    }
+    if Snapshot.from_layers(layers) is .Some(cur) {
+        push_bounded(mut h.redo, h.capacity, move cur)
+    }
+    let prev = h.undo.pop() catch { _ => return false }
+    prev.apply(mut layers)
+}
+
+pub fn HistoryStack.redo(mut h: HistoryStack, mut layers: LayerStack) -> bool {
+    if h.redo.is_empty() {
+        return false
+    }
+    if Snapshot.from_layers(layers) is .Some(cur) {
+        push_bounded(mut h.undo, h.capacity, move cur)
+    }
+    let next = h.redo.pop() catch { _ => return false }
+    next.apply(mut layers)
+}

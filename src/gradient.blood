@@ -1,0 +1,66 @@
+namespace openshopblood
+
+@derive(Copy, Eq, Show)
+pub enum GradientType {
+    Linear,
+    Radial,
+}
+
+pub fn gradient_type_valid(t: i32) -> bool {
+    t == 0 || t == 1
+}
+
+pub fn gradient_type_from_i32(t: i32) -> GradientType {
+    if t == 1 { .Radial } else { .Linear }
+}
+
+pub fn gradient_lerp_argb(start: u32, end: u32, t_in: f64) -> u32 {
+    let t = if t_in < 0.0 { 0.0 } else if t_in > 1.0 { 1.0 } else { t_in }
+    let sa = ((start >> 24) & 0xFFu32).to_i32()
+    let sr = ((start >> 16) & 0xFFu32).to_i32()
+    let sg = ((start >> 8) & 0xFFu32).to_i32()
+    let sb = (start & 0xFFu32).to_i32()
+    let ea = ((end >> 24) & 0xFFu32).to_i32()
+    let er = ((end >> 16) & 0xFFu32).to_i32()
+    let eg = ((end >> 8) & 0xFFu32).to_i32()
+    let eb = (end & 0xFFu32).to_i32()
+    let a = (sa.to_f64() + (ea - sa).to_f64() * t + 0.5).to_u32()
+    let r = (sr.to_f64() + (er - sr).to_f64() * t + 0.5).to_u32()
+    let g = (sg.to_f64() + (eg - sg).to_f64() * t + 0.5).to_u32()
+    let b = (sb.to_f64() + (eb - sb).to_f64() * t + 0.5).to_u32()
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+pub fn Canvas.gradient_fill(
+    mut c: Canvas,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    start: u32,
+    end: u32,
+    gtype: GradientType,
+) {
+    if !c.is_valid() {
+        return
+    }
+    let dx = (x1 - x0).to_f64()
+    let dy = (y1 - y0).to_f64()
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 {
+        c.clear(end)
+        return
+    }
+    let len = std.f64.sqrt(len2)
+    for y in 0..c.height {
+        let py = (y - y0).to_f64()
+        for x in 0..c.width {
+            let px = (x - x0).to_f64()
+            let t = match gtype {
+                .Radial => std.f64.sqrt(px * px + py * py) / len,
+                .Linear => (px * dx + py * dy) / len2,
+            }
+            c.set_pixel(x, y, gradient_lerp_argb(start, end, t))
+        }
+    }
+}

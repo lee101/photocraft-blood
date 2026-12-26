@@ -1,0 +1,491 @@
+namespace openshopblood
+
+@derive(Copy, Eq, Show)
+pub enum SelectionOp {
+    Replace,
+    Add,
+    Subtract,
+}
+
+pub fn selection_op_from_i32(op: i32) -> Option<SelectionOp> {
+    match op {
+        0 => .Some(.Replace),
+        1 => .Some(.Add),
+        2 => .Some(.Subtract),
+        _ => .None,
+    }
+}
+
+pub struct Selection {
+    pub width: i32,
+    pub height: i32,
+    pub active: bool,
+    pub mask: Vec<u8>,
+}
+
+pub fn Selection.empty() -> Selection {
+    Selection { width: 0, height: 0, active: false, mask: [] }
+}
+
+pub fn Selection.new(width: i32, height: i32) -> Option<Selection> {
+    if width <= 0 || height <= 0 {
+        return .None
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 268_435_456u64 / h {
+        return .None
+    }
+    .Some(Selection { width, height, active: false, mask: Vec.filled(w * h, 0u8) })
+}
+
+pub fn Selection.is_valid(s: Selection) -> bool {
+    s.width > 0 && s.height > 0 && s.mask.len() == s.width.to_u64() * s.height.to_u64()
+}
+
+pub fn Selection.resize(mut s: Selection, width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return false
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 268_435_456u64 / h {
+        return false
+    }
+    s.mask = Vec.filled(w * h, 0u8)
+    s.width = width
+    s.height = height
+    s.active = false
+    true
+}
+
+pub fn Selection.select_all(mut s: Selection) {
+    if !s.is_valid() {
+        return
+    }
+    for m in mut s.mask {
+        m = 255u8
+    }
+    s.active = true
+}
+
+pub fn Selection.deselect(mut s: Selection) {
+    if !s.is_valid() {
+        return
+    }
+    for m in mut s.mask {
+        m = 0u8
+    }
+    s.active = false
+}
+
+pub fn Selection.invert(mut s: Selection) {
+    if !s.is_valid() {
+        return
+    }
+    if !s.active {
+        for m in mut s.mask {
+            m = 0u8
+        }
+        s.active = true
+        return
+    }
+    for m in mut s.mask {
+        m = 255u8 - m
+    }
+}
+
+priv fn sel_apply_op(mut s: Selection, x: i32, y: i32, value: u8, op: SelectionOp) {
+    if x < 0 || y < 0 || x >= s.width || y >= s.height {
+        return
+    }
+    let idx = y.to_u64() * s.width.to_u64() + x.to_u64()
+    let cur = s.mask[idx]
+    match op {
+        .Subtract => {
+            s.mask[idx] = if value > cur { 0u8 } else { cur - value }
+        },
+        _ => {
+            if value > cur {
+                s.mask[idx] = value
+            }
+        },
+    }
+}
+
+priv fn sel_begin_op(mut s: Selection, op: SelectionOp) {
+    if op == .Replace {
+        for m in mut s.mask {
+            m = 0u8
+        }
+    }
+    s.active = true
+}
+
+pub fn Selection.select_rect(mut s: Selection, x0: i32, y0: i32, x1: i32, y1: i32, op: SelectionOp) {
+    if !s.is_valid() {
+        return
+    }
+    let left = if x0 < x1 { x0 } else { x1 }
+    let right = if x0 < x1 { x1 } else { x0 }
+    let top = if y0 < y1 { y0 } else { y1 }
+    let bottom = if y0 < y1 { y1 } else { y0 }
+    sel_begin_op(mut s, op)
+    for y in top..=bottom {
+        for x in left..=right {
+            sel_apply_op(mut s, x, y, 255u8, op)
+        }
+    }
+}
+
+pub fn Selection.select_ellipse(mut s: Selection, x0: i32, y0: i32, x1: i32, y1: i32, op: SelectionOp) {
+    if !s.is_valid() {
+        return
+    }
+    let left = if x0 < x1 { x0 } else { x1 }
+    let right = if x0 < x1 { x1 } else { x0 }
+    let top = if y0 < y1 { y0 } else { y1 }
+    let bottom = if y0 < y1 { y1 } else { y0 }
+    let cx = (left + right).to_f64() / 2.0
+    let cy = (top + bottom).to_f64() / 2.0
+    let rx = (right - left).to_f64() / 2.0 + 0.5
+    let ry = (bottom - top).to_f64() / 2.0 + 0.5
+    if rx <= 0.0 || ry <= 0.0 {
+        return
+    }
+    sel_begin_op(mut s, op)
+    for y in top..=bottom {
+        let ny = (y.to_f64() - cy) / ry
+        for x in left..=right {
+            let nx = (x.to_f64() - cx) / rx
+            if nx * nx + ny * ny <= 1.0 {
+                sel_apply_op(mut s, x, y, 255u8, op)
+            }
+        }
+    }
+}
+
+priv fn wand_matches(a: u32, b: u32, tolerance: i32) -> bool {
+    let dr = ((a >> 16) & 0xFFu32).to_i32() - ((b >> 16) & 0xFFu32).to_i32()
+    let dg = ((a >> 8) & 0xFFu32).to_i32() - ((b >> 8) & 0xFFu32).to_i32()
+    let db = (a & 0xFFu32).to_i32() - (b & 0xFFu32).to_i32()
+    let adr = if dr < 0 { -dr } else { dr }
+    let adg = if dg < 0 { -dg } else { dg }
+    let adb = if db < 0 { -db } else { db }
+    adr <= tolerance && adg <= tolerance && adb <= tolerance
+}
+
+pub fn Selection.magic_wand(
+    mut s: Selection,
+    source: Canvas,
+    x: i32,
+    y: i32,
+    tolerance_in: i32,
+    op: SelectionOp,
+) -> bool {
+    if !s.is_valid() || !source.is_valid() {
+        return false
+    }
+    if s.width != source.width || s.height != source.height {
+        return false
+    }
+    if x < 0 || y < 0 || x >= s.width || y >= s.height {
+        return false
+    }
+    let tolerance = if tolerance_in < 0 { 0 } else if tolerance_in > 255 { 255 } else { tolerance_in }
+    let w = s.width
+    let h = s.height
+    let wu = w.to_u64()
+    let visited = Vec.filled(wu * h.to_u64(), 0u8)
+    let stack: Vec<u64> = Vec.with_capacity(1024u64)
+    let seed_color = source.get_pixel(x, y)
+    sel_begin_op(mut s, op)
+    let start_idx = y.to_u64() * wu + x.to_u64()
+    stack.push(start_idx)
+    visited[start_idx] = 1u8
+    while stack.len() > 0u64 {
+        let idx = stack.pop() catch { _ => break }
+        if !wand_matches(seed_color, source.pixels[idx], tolerance) {
+            continue
+        }
+        let px = (idx % wu).to_i32()
+        let py = (idx / wu).to_i32()
+        sel_apply_op(mut s, px, py, 255u8, op)
+        if px + 1 < w {
+            let ni = idx + 1u64
+            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+        }
+        if px > 0 {
+            let ni = idx - 1u64
+            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+        }
+        if py + 1 < h {
+            let ni = idx + wu
+            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+        }
+        if py > 0 {
+            let ni = idx - wu
+            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+        }
+    }
+    true
+}
+
+pub fn Selection.feather(mut s: Selection, radius_in: i32) {
+    if !s.is_valid() || !s.active || radius_in <= 0 {
+        return
+    }
+    let radius = if radius_in > 64 { 64 } else { radius_in }
+    let window = radius * 2 + 1
+    let w = s.width
+    let h = s.height
+    let wu = w.to_u64()
+    let src = Vec.filled(s.mask.len(), 0u8)
+
+    for pass in 0..2 {
+        for i in 0..s.mask.len() {
+            src[i] = s.mask[i]
+        }
+        if pass == 0 {
+            for y in 0..h {
+                let base = y.to_u64() * wu
+                let sum: i32 = 0
+                for dx in -radius..=radius {
+                    let cx = if dx < 0 { 0 } else if dx >= w { w - 1 } else { dx }
+                    sum += src[base + cx.to_u64()].to_i32()
+                }
+                for x in 0..w {
+                    s.mask[base + x.to_u64()] = (sum / window).to_u8()
+                    let add = if x + radius + 1 >= w { w - 1 } else { x + radius + 1 }
+                    let sub = if x - radius < 0 { 0 } else { x - radius }
+                    sum += src[base + add.to_u64()].to_i32() - src[base + sub.to_u64()].to_i32()
+                }
+            }
+        } else {
+            for x in 0..w {
+                let xu = x.to_u64()
+                let sum: i32 = 0
+                for dy in -radius..=radius {
+                    let cy = if dy < 0 { 0 } else if dy >= h { h - 1 } else { dy }
+                    sum += src[cy.to_u64() * wu + xu].to_i32()
+                }
+                for y in 0..h {
+                    s.mask[y.to_u64() * wu + xu] = (sum / window).to_u8()
+                    let add = if y + radius + 1 >= h { h - 1 } else { y + radius + 1 }
+                    let sub = if y - radius < 0 { 0 } else { y - radius }
+                    sum += src[add.to_u64() * wu + xu].to_i32() - src[sub.to_u64() * wu + xu].to_i32()
+                }
+            }
+        }
+    }
+}
+
+pub fn Selection.coverage(s: Selection, x: i32, y: i32) -> u8 {
+    if !s.is_valid() || !s.active {
+        return 255u8
+    }
+    if x < 0 || y < 0 || x >= s.width || y >= s.height {
+        return 0u8
+    }
+    s.mask[y.to_u64() * s.width.to_u64() + x.to_u64()]
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool {
+    if !s.is_valid() || !s.active {
+        return true
+    }
+    for m in s.mask {
+        if m != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct SelectionBounds {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+pub fn Selection.bounds(s: Selection) -> Option<SelectionBounds> {
+    if !s.is_valid() || !s.active {
+        return .None
+    }
+    let min_x = s.width
+    let min_y = s.height
+    let max_x = -1
+    let max_y = -1
+    let found = false
+    let wu = s.width.to_u64()
+    for y in 0..s.height {
+        let base = y.to_u64() * wu
+        for x in 0..s.width {
+            if s.mask[base + x.to_u64()] != 0u8 {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+                found = true
+            }
+        }
+    }
+    if !found {
+        .None
+    } else {
+        .Some(SelectionBounds { x0: min_x, y0: min_y, x1: max_x, y1: max_y })
+    }
+}
+
+pub fn Selection.clamp_edit(s: Selection, mut canvas: Canvas, original: [u32]) {
+    if !s.is_valid() || !s.active || !canvas.is_valid() {
+        return
+    }
+    if canvas.width != s.width || canvas.height != s.height {
+        return
+    }
+    let count = s.mask.len()
+    if original.len() < count {
+        return
+    }
+    for i in 0..count {
+        let cov = s.mask[i].to_u32()
+        if cov == 255u32 {
+            continue
+        }
+        if cov == 0u32 {
+            canvas.pixels[i] = original[i]
+            continue
+        }
+        let edited = canvas.pixels[i]
+        let orig = original[i]
+        let inv = 255u32 - cov
+        let a = (((edited >> 24) & 0xFFu32) * cov + ((orig >> 24) & 0xFFu32) * inv + 127u32) / 255u32
+        let r = (((edited >> 16) & 0xFFu32) * cov + ((orig >> 16) & 0xFFu32) * inv + 127u32) / 255u32
+        let g = (((edited >> 8) & 0xFFu32) * cov + ((orig >> 8) & 0xFFu32) * inv + 127u32) / 255u32
+        let b = ((edited & 0xFFu32) * cov + (orig & 0xFFu32) * inv + 127u32) / 255u32
+        canvas.pixels[i] = (a << 24) | (r << 16) | (g << 8) | b
+    }
+}
+
+pub fn Selection.select_lasso(mut s: Selection, xy: [i32], op: SelectionOp) -> bool {
+    if !s.is_valid() || xy.len() < 6u64 {
+        return false
+    }
+    let count = (xy.len() / 2u64).to_i32()
+    if count < 3 {
+        return false
+    }
+    sel_begin_op(mut s, op)
+    for y in 0..s.height {
+        let py = y.to_f64() + 0.5
+        for x in 0..s.width {
+            let px = x.to_f64() + 0.5
+            let inside = false
+            let j = count - 1
+            for i in 0..count {
+                let ax = xy[i.to_u64() * 2u64].to_f64()
+                let ay = xy[i.to_u64() * 2u64 + 1u64].to_f64()
+                let bx = xy[j.to_u64() * 2u64].to_f64()
+                let by = xy[j.to_u64() * 2u64 + 1u64].to_f64()
+                if (ay > py) != (by > py) && px < ax + (py - ay) * (bx - ax) / (by - ay) {
+                    inside = !inside
+                }
+                j = i
+            }
+            if inside {
+                sel_apply_op(mut s, x, y, 255u8, op)
+            }
+        }
+    }
+    true
+}
+
+pub fn Selection.select_polygon(mut s: Selection, xy: [i32], op: SelectionOp) -> bool {
+    s.select_lasso(xy, op)
+}
+
+priv fn selection_shape(mut s: Selection, passes_in: i32, mode: i32) -> bool {
+    if !s.is_valid() || !s.active || passes_in <= 0 {
+        return false
+    }
+    let passes = if passes_in > 256 { 256 } else { passes_in }
+    let w = s.width
+    let h = s.height
+    let wu = w.to_u64()
+    let size = s.mask.len()
+    let next = Vec.filled(size, 0u8)
+    for _pass in 0..passes {
+        for y in 0..h {
+            for x in 0..w {
+                let value = if mode == 1 { 255u8 } else { 0u8 }
+                let votes: i32 = 0
+                for dy in -1i32..=1i32 {
+                    let ny = y + dy
+                    for dx in -1i32..=1i32 {
+                        let nx = x + dx
+                        let v = if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                            0u8
+                        } else {
+                            s.mask[ny.to_u64() * wu + nx.to_u64()]
+                        }
+                        if mode == 0 && v > value { value = v }
+                        if mode == 1 && v < value { value = v }
+                        if v >= 128u8 { votes += 1 }
+                    }
+                }
+                next[y.to_u64() * wu + x.to_u64()] = if mode == 2 {
+                    if votes >= 5 { 255u8 } else { 0u8 }
+                } else {
+                    value
+                }
+            }
+        }
+        let same = true
+        for i in 0..size {
+            if next[i] != s.mask[i] {
+                same = false
+                break
+            }
+        }
+        if same {
+            break
+        }
+        for i in 0..size {
+            s.mask[i] = next[i]
+        }
+    }
+    true
+}
+
+pub fn Selection.grow(mut s: Selection, radius: i32) -> bool {
+    selection_shape(mut s, radius, 0)
+}
+
+pub fn Selection.shrink(mut s: Selection, radius: i32) -> bool {
+    selection_shape(mut s, radius, 1)
+}
+
+pub fn Selection.smooth(mut s: Selection, passes: i32) -> bool {
+    selection_shape(mut s, passes, 2)
+}
+
+pub fn Selection.copy_from(mut dest: Selection, source: Selection) -> bool {
+    if !source.is_valid() {
+        return false
+    }
+    dest.width = source.width
+    dest.height = source.height
+    dest.active = source.active
+    dest.mask = source.mask.clone()
+    true
+}
+
+pub fn Selection.restore(mut s: Selection, saved: Selection) -> bool {
+    if !saved.is_valid() || s.width != saved.width || s.height != saved.height {
+        return false
+    }
+    s.copy_from(saved)
+}

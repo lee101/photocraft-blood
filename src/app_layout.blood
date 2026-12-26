@@ -1,0 +1,128 @@
+namespace openshopblood
+
+pub const APP_LAYOUT_WINDOW_WIDTH: i32 = 1280
+pub const APP_LAYOUT_WINDOW_HEIGHT: i32 = 800
+pub const APP_LAYOUT_CANVAS_WIDTH: i32 = 800
+pub const APP_LAYOUT_CANVAS_HEIGHT: i32 = 600
+pub const APP_LAYOUT_TOOL_COUNT: i32 = 8
+
+@derive(Copy, Eq, Show)
+pub struct AppRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn AppRect.zero() -> AppRect {
+    AppRect { x: 0, y: 0, width: 0, height: 0 }
+}
+
+pub fn AppRect.contains(r: AppRect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+}
+
+@derive(Copy)
+pub struct AppLayout {
+    pub window_width: i32,
+    pub window_height: i32,
+    pub canvas: AppRect,
+    pub viewport: AppRect,
+    pub options_bar: AppRect,
+    pub zoom: f64,
+    pub left_toolbar: AppRect,
+    pub right_panel: AppRect,
+    pub bottom_panel: AppRect,
+}
+
+priv fn al_clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn app_layout_view(mut layout: AppLayout, zoom_in: f64, pan_x: i32, pan_y: i32) {
+    let zoom = zoom_in
+    if zoom <= 0.0 {
+        let vw = if layout.viewport.width > 32 { layout.viewport.width - 32 } else { layout.viewport.width }
+        let vh = if layout.viewport.height > 32 { layout.viewport.height - 32 } else { layout.viewport.height }
+        let zx = vw.to_f64() / APP_LAYOUT_CANVAS_WIDTH.to_f64()
+        let zy = vh.to_f64() / APP_LAYOUT_CANVAS_HEIGHT.to_f64()
+        zoom = if zx < zy { zx } else { zy }
+        if zoom > 1.0 { zoom = 1.0 }
+    }
+    layout.zoom = zoom
+    let w = (APP_LAYOUT_CANVAS_WIDTH.to_f64() * zoom).to_i32()
+    let h = (APP_LAYOUT_CANVAS_HEIGHT.to_f64() * zoom).to_i32()
+    if w < 1 { w = 1 }
+    if h < 1 { h = 1 }
+    layout.canvas = AppRect {
+        x: layout.viewport.x + (layout.viewport.width - w) / 2 + pan_x,
+        y: layout.viewport.y + (layout.viewport.height - h) / 2 + pan_y,
+        width: w,
+        height: h,
+    }
+}
+
+pub fn app_layout_compute(width_in: i32, height_in: i32, compact: bool) -> AppLayout {
+    let width = if width_in < 1 { 1 } else { width_in }
+    let height = if height_in < 1 { 1 } else { height_in }
+    let top = if height > 76 { 52 } else { 0 }
+    let bottom = if height > 76 { 24 } else { 0 }
+    let rail = if width > 320 { 64 } else { 0 }
+    let panel = if width > 320 { al_clamp(width / 5, 200, 300) } else { 0 }
+    if width - rail - panel < 1 { panel = 0 }
+    let viewport = AppRect { x: rail, y: top, width: width - rail - panel, height: height - top - bottom }
+    let layout = AppLayout {
+        window_width: width,
+        window_height: height,
+        canvas: AppRect.zero(),
+        viewport,
+        options_bar: if compact { AppRect.zero() } else { AppRect { x: 0, y: 0, width, height: top } },
+        zoom: 1.0,
+        left_toolbar: if compact { AppRect.zero() } else { AppRect { x: 0, y: top, width: rail, height: viewport.height } },
+        right_panel: if compact { AppRect.zero() } else { AppRect { x: width - panel, y: top, width: panel, height: viewport.height } },
+        bottom_panel: if compact { AppRect.zero() } else { AppRect { x: 0, y: height - bottom, width, height: bottom } },
+    }
+    app_layout_view(mut layout, 0.0, 0, 0)
+    layout
+}
+
+pub fn app_layout_default() -> AppLayout {
+    app_layout_compute(APP_LAYOUT_WINDOW_WIDTH, APP_LAYOUT_WINDOW_HEIGHT, false)
+}
+
+pub fn app_layout_compact() -> AppLayout {
+    app_layout_compute(APP_LAYOUT_WINDOW_WIDTH, APP_LAYOUT_WINDOW_HEIGHT, true)
+}
+
+pub fn app_layout_canvas_to_screen(layout: AppLayout, x: i32, y: i32) -> (i32, i32) {
+    let sx = layout.canvas.x + ((x.to_i64() * layout.canvas.width.to_i64() + APP_LAYOUT_CANVAS_WIDTH.to_i64() - 1) / APP_LAYOUT_CANVAS_WIDTH.to_i64()).to_i32()
+    let sy = layout.canvas.y + ((y.to_i64() * layout.canvas.height.to_i64() + APP_LAYOUT_CANVAS_HEIGHT.to_i64() - 1) / APP_LAYOUT_CANVAS_HEIGHT.to_i64()).to_i32()
+    (sx, sy)
+}
+
+pub fn app_layout_screen_to_canvas(layout: AppLayout, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
+    if !layout.viewport.contains(screen_x, screen_y) || !layout.canvas.contains(screen_x, screen_y) {
+        return .None
+    }
+    let cx = ((screen_x - layout.canvas.x).to_i64() * APP_LAYOUT_CANVAS_WIDTH.to_i64() / layout.canvas.width.to_i64()).to_i32()
+    let cy = ((screen_y - layout.canvas.y).to_i64() * APP_LAYOUT_CANVAS_HEIGHT.to_i64() / layout.canvas.height.to_i64()).to_i32()
+    .Some((cx, cy))
+}
+
+pub fn app_layout_screen_to_canvas_clamped(layout: AppLayout, screen_x: i32, screen_y: i32) -> (i32, i32) {
+    let cx = al_clamp(((screen_x - layout.canvas.x).to_i64() * APP_LAYOUT_CANVAS_WIDTH.to_i64() / layout.canvas.width.to_i64()).to_i32(), 0, APP_LAYOUT_CANVAS_WIDTH - 1)
+    let cy = al_clamp(((screen_y - layout.canvas.y).to_i64() * APP_LAYOUT_CANVAS_HEIGHT.to_i64() / layout.canvas.height.to_i64()).to_i32(), 0, APP_LAYOUT_CANVAS_HEIGHT - 1)
+    (cx, cy)
+}
+
+pub fn app_layout_toolbar_button(layout: AppLayout, index: i32) -> AppRect {
+    let step = (layout.viewport.height - 16) / 12
+    if step > 44 { step = 44 }
+    if step < 28 { step = 28 }
+    AppRect {
+        x: 3 + (index % 2) * 30,
+        y: layout.viewport.y + 12 + (index / 2) * step,
+        width: 28,
+        height: if step > 38 { 34 } else { step - 4 },
+    }
+}
