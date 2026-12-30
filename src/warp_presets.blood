@@ -1,0 +1,142 @@
+namespace openshopblood
+
+priv fn warp_style(k: i32) -> str {
+    match k {
+        0 => "none",1 => "arc",2 => "arcLower",3 => "arcUpper",4 => "arch",5 => "bulge",
+        6 => "shellLower",7 => "shellUpper",8 => "flag",9 => "wave",10 => "fish",
+        11 => "rise",12 => "fisheye",13 => "inflate",14 => "squeeze",15 => "twist",
+        16 => "cylinder",_ => "custom",
+    }
+}
+
+priv fn warp_kind(name: str) -> Option<i32> {
+    for k in 0i32..18i32 {
+        for target in [warp_style(k),"warp${warp_style(k)}"] {
+            let j = 0u64
+            let same = true
+            for i in 0u64..name.len() {
+                let c = name.byte(i)
+                if c == 32u8 || (c >= 9u8 && c <= 13u8) { continue }
+                if j >= target.len() || ascii_lower(c) != ascii_lower(target.byte(j)) { same = false; break }
+                j += 1u64
+            }
+            if same && j == target.len() { return .Some(k) }
+        }
+    }
+    .None
+}
+
+priv fn warp_blend(a: PathPoint,b: PathPoint,t: f64) -> PathPoint {
+    PathPoint { x: openshopblood.warp_math.blend(a.x,b.x,t),y: openshopblood.warp_math.blend(a.y,b.y,t) }
+}
+
+priv fn warp_edge(i: i32,y: f64,b: f64,up: bool,h: f64) -> PathPoint {
+    if std.f64.abs(b) < 1e-9 || i == 0 || i == 3 { return PathPoint { x: i.to_f64()/3.0,y } }
+    let angle = std.f64.abs(b)*3.141592653589793
+    let n = std.f64.sin(angle*0.5)
+    let k = 4.0/3.0*std.f64.tan(angle*0.25)*0.5/n
+    let s = if (b > 0.0) == up { -1.0f64 } else { 1.0f64 }
+    let dx = k*std.f64.cos(angle*0.5)
+    PathPoint { x: if i == 1 { dx } else { 1.0-dx },y: y+s*k*n/h }
+}
+
+priv fn warp_arc(i: i32,v: f64,b: f64,h: f64) -> PathPoint {
+    if std.f64.abs(b) < 1e-9 { return PathPoint { x: i.to_f64()/3.0,y: v } }
+    let half = std.f64.abs(b)*3.141592653589793*0.5
+    let r = 0.5/std.f64.sin(half)
+    let k = 4.0/3.0*std.f64.tan(half*0.5)
+    let s = if b > 0.0 { -1.0f64 } else { 1.0f64 }
+    let cy = if b > 0.0 { h+r*std.f64.cos(half) } else { -r*std.f64.cos(half) }
+    let big = r+h*(if b > 0.0 { 1.0-v } else { v })
+    let a = if i < 2 { -half } else { half }
+    let l = if i == 1 { k*big } else if i == 2 { -k*big } else { 0.0 }
+    PathPoint { x: 0.5+big*std.f64.sin(a)+l*std.f64.cos(a),y: (cy+s*big*std.f64.cos(a)+l*(-s*std.f64.sin(a)))/h }
+}
+
+priv fn warp_control(kind: i32,i: i32,j: i32,b: f64,h: f64) -> PathPoint {
+    let u = i.to_f64()/3.0
+    let v = j.to_f64()/3.0
+    let p = PathPoint { x: u,y: v }
+    let xmid = i == 1 || i == 2
+    let ymid = j == 1 || j == 2
+    let dx = if i < 2 { -1.0f64 } else { 1.0f64 }
+    let dy = if j < 2 { -1.0f64 } else { 1.0f64 }
+    match kind {
+        1 => return warp_arc(i,v,b,h),
+        2 | 3 | 5 => {
+            let top = if kind == 2 { PathPoint { x: u,y: 0.0 } } else { warp_edge(i,0.0,b,true,h) }
+            let bottom = if kind == 3 { PathPoint { x: u,y: 1.0 } } else { warp_edge(i,1.0,b,false,h) }
+            return warp_blend(top,bottom,v)
+        },
+        4 => return warp_edge(i,v,b,true,h),
+        6 => { if j == 3 || (j == 2 && !xmid) { return warp_arc(i,v,-b,h) } },
+        7 => { if j == 0 || (j == 1 && !xmid) { return warp_arc(i,v,b,h) } },
+        8 => { if xmid { p.y += dx*2.0*b } },
+        9 => { if xmid && ymid { p.y -= dx*(4.0/3.0)*b } },
+        10 => { if xmid { p.y -= dx*dy*(if ymid { 2.0/3.0 } else { 2.0 })*b } },
+        11 => { if i < 2 { p.y += 2.0*b } },
+        12 => { if xmid && ymid { p.x += dx*2.0/3.0*b; p.y += dy*2.0/3.0*b } },
+        13 | 14 => {
+            let sign = if kind == 13 { 1.0f64 } else { -1.0f64 }
+            if ymid { p.x += sign*dx*b/(if xmid { 9.0 } else { 3.0 }) }
+            if xmid { p.y += dy*b/(if ymid { 9.0 } else { 3.0 }) }
+        },
+        15 => {
+            if xmid && ymid {
+                if (i == j) == (b >= 0.0) { p.x -= dx*std.f64.abs(b) }
+                else { p.y -= dy*std.f64.abs(b) }
+            }
+        },
+        _ => {},
+    }
+    p
+}
+
+priv fn warp_shift(p: PathPoint,a: PathPoint,b: PathPoint,f: f64) -> PathPoint {
+    let mid = PathPoint { x: (a.x+b.x)*0.5,y: (a.y+b.y)*0.5 }
+    let q = warp_blend(mid,p,f)
+    PathPoint { x: q.x-p.x,y: q.y-p.y }
+}
+
+priv fn warp_preset(kind: i32,b: f64,hd: f64,vd: f64,vertical: bool,aspect: f64) -> Vec<PathPoint> {
+    let h = if vertical { 1.0/aspect } else { aspect }
+    let x = if vertical { vd } else { hd }
+    let y = if vertical { hd } else { vd }
+    let g: Vec<PathPoint> = []
+    for j in 0i32..4i32 {
+        for i in 0i32..4i32 { g.push(warp_control(kind,i,j,b,h)) }
+    }
+    if y != 0.0 {
+        let base = g.clone()
+        for i in 0u64..4u64 {
+            let a = warp_shift(base[i],base[0],base[3],1.0-y)
+            let d = warp_shift(base[i+12u64],base[12],base[15],1.0+y)
+            for j in 0u64..4u64 {
+                let delta = warp_blend(a,d,j.to_f64()/3.0)
+                g[i+4u64*j].x += delta.x
+                g[i+4u64*j].y += delta.y
+            }
+        }
+    }
+    if x != 0.0 {
+        for i in 0u64..4u64 {
+            let factor = 1.0+x*(2.0*i.to_f64()/3.0-1.0)
+            let mid = PathPoint { x: (g[i].x+g[i+12u64].x)*0.5,y: (g[i].y+g[i+12u64].y)*0.5 }
+            for j in 0u64..4u64 {
+                let k = i+4u64*j
+                g[k] = warp_blend(mid,g[k],factor)
+            }
+        }
+    }
+    if vertical {
+        let result: Vec<PathPoint> = []
+        for j in 0u64..4u64 {
+            for i in 0u64..4u64 {
+                let p = g[4u64*i+j]
+                result.push(PathPoint { x: p.y,y: p.x })
+            }
+        }
+        return move result
+    }
+    g
+}

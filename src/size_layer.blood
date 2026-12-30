@@ -1,0 +1,247 @@
+namespace openshopblood
+
+priv fn size_canvas(w: i32,h: i32) -> MaskBox {
+    MaskBox { right: w.to_i64(),bottom: h.to_i64() }
+}
+
+priv fn size_outside(b: MaskBox,w: i32,h: i32) -> bool {
+    b.x < 0i64 || b.y < 0i64 || b.right > w.to_i64() || b.bottom > h.to_i64()
+}
+
+priv fn size_shift(b: MaskBox,dx: i64,dy: i64) -> MaskBox {
+    MaskBox { x: b.x+dx,y: b.y+dy,right: b.right+dx,bottom: b.bottom+dy }
+}
+
+// Preserve the original PSD rectangle. A stroke can grow the rectangle
+// inside the canvas after import or resizing.
+priv fn size_rect(l: Layer) -> MaskBox {
+    let b = l.extent.box
+    let w = l.canvas.width.to_i64()
+    let h = l.canvas.height.to_i64()
+    if b.right == b.x { return MaskBox { right: w,bottom: h } }
+    if b.x <= 0i64 && b.y <= 0i64 && b.right >= w && b.bottom >= h { return b }
+    for i in 0u64..l.canvas.pixels.len() {
+        if l.canvas.pixels[i] != 0u32 { spill_include(mut b,i.to_i64()%w,i.to_i64()/w) }
+    }
+    b
+}
+
+priv fn size_sample(l: Layer,x: i64,y: i64) -> u32 {
+    let w = l.canvas.width.to_i64()
+    if x >= 0i64 && y >= 0i64 && x < w && y < l.canvas.height.to_i64() {
+        return l.canvas.pixels[(y*w+x).to_u64()]
+    }
+    size_read(l.extent,x,y,0u32)
+}
+
+priv fn size_write(l: Layer,record: [u32],b: MaskBox,shift: u32,channel: u64,mut out: std.bytes.Bytes,mut packed: Vec<u8>) {
+    let row = Vec.filled((b.right-b.x).to_u64(),0u8)
+    let at = out.len()
+    for y in b.y..b.bottom { out.push_u16_be(0u16) }
+    for y in b.y..b.bottom {
+        for x in b.x..b.right {
+            if !l.process.is_empty() {
+                let raw = if x >= 0i64 && y >= 0i64 && x < l.canvas.width.to_i64() && y < l.canvas.height.to_i64() {
+                    let k = (y*l.canvas.width.to_i64()+x).to_u64()
+                    [l.process[k],l.canvas.pixels[k]>>24]
+                } else { press_edge(l,x,y) }
+                row[(x-b.x).to_u64()] = if channel == 4u64 { raw[1].to_u8() } else { ((raw[0]>>shift)&255u32).to_u8() }
+                continue
+            }
+            let p = if !record.is_empty() && x >= 0i64 && y >= 0i64 && x < l.canvas.width.to_i64() && y < l.canvas.height.to_i64() {
+                record[(y*l.canvas.width.to_i64()+x).to_u64()]
+            } else { size_sample(l,x,y) }
+            row[(x-b.x).to_u64()] = ((p>>shift)&255u32).to_u8()
+        }
+        packed.clear()
+        pack_bits_row(row,mut packed)
+        out.push_bytes(packed)
+        patch_u16_be(mut out,at+(y-b.y).to_u64()*2u64,packed.len().to_u16())
+    }
+}
+
+priv fn size_input(l: Layer,mask: bool) -> Option<SizePlane> {
+    let b = if mask { spill_rect(l) } else { size_rect(l) }
+    if !mask && (l.node.kind == .Type || l.node.kind == .Smart) && l.extent.pixels.is_empty() {
+        // Do not retain a canvas-sized copy for a small label near an edge.
+        b = MaskBox {}
+        let w = l.canvas.width.to_i64()
+        for i in 0u64..l.canvas.pixels.len() {
+            if l.canvas.pixels[i] != 0u32 { spill_include(mut b,i.to_i64()%w,i.to_i64()/w) }
+        }
+        if b.right == b.x { b = size_canvas(1,1) }
+    }
+    if !mask && b.x == 0i64 && b.y == 0i64 && b.right == l.canvas.width.to_i64() && b.bottom == l.canvas.height.to_i64() {
+        return .Some(SizePlane { box: b,pixels: l.canvas.pixels.clone() })
+    }
+    let p = size_blank(b,0u32)?
+    for y in b.y..b.bottom {
+        for x in b.x..b.right {
+            p.pixels[size_index(b,x,y)] = if mask { mask_color(spill_sample(l,x,y)) } else { size_sample(l,x,y) }
+        }
+    }
+    .Some(move p)
+}
+
+priv fn size_install(mut l: Layer,move p: SizePlane,w: i32,h: i32,mask: bool,fill: u32) -> bool {
+    let .Some(c) = Canvas.new(w,h) else { return false }
+    c.clear(fill)
+    let b = p.box
+    for y in std.num.max(0i64,b.y)..std.num.min(h.to_i64(),b.bottom) {
+        for x in std.num.max(0i64,b.x)..std.num.min(w.to_i64(),b.right) {
+            c.pixels[(y*w.to_i64()+x).to_u64()] = p.pixels[size_index(b,x,y)]
+        }
+    }
+    if mask {
+        l.mask = move c
+        l.spill = MaskSpill {}
+        if size_outside(b,w,h) {
+            let edge = MaskSpill { x: b.x,y: b.y,w: b.right-b.x,h: b.bottom-b.y }
+            for v in p.pixels { edge.bytes.push((v>>24).to_u8()) }
+            l.spill = move edge
+        }
+        mask_rebuild(mut l)
+    } else {
+        l.canvas = move c
+        if size_outside(b,w,h) { l.extent = move p }
+        else { l.extent = SizePlane { box: b } }
+    }
+    true
+}
+
+priv fn size_filter_mask(mask: [u8],canvas: MaskBox,w: i32,h: i32,sx: f64,sy: f64) -> Option<Vec<u8>> {
+    let source = size_blank(canvas,0u32)?
+    for i in 0u64..mask.len() { source.pixels[i] = mask_color(mask[i]) }
+    let plane = size_resample(source,canvas,sx,sy,.Linear,true,0xffffffffu32,0)?
+    let out = Vec.filled(w.to_u64()*h.to_u64(),255u8)
+    for y in 0..h {
+        for x in 0..w {
+            out[(y*w+x).to_u64()] = (size_read(plane,x.to_i64(),y.to_i64(),0xffffffffu32)&255u32).to_u8()
+        }
+    }
+    .Some(move out)
+}
+
+priv fn size_layer(mut l: Layer,canvas: MaskBox,w: i32,h: i32,dx: i32,dy: i32,resize: bool,filter: SizeFilter,bg: bool,color: u32,noise: i32) -> bool {
+    let sx = w.to_f64()/canvas.right.to_f64()
+    let sy = h.to_f64()/canvas.bottom.to_f64()
+    let keep = false
+    if l.node.kind == .Smart {
+        let .Some(obj) = std.mem.replace(mut l.smart,.None) else { return false }
+        let ax = if resize { sx } else { 1.0 }
+        let ay = if resize { sy } else { 1.0 }
+        if smart_basis(obj.quad,obj.width,obj.height,obj.basis) is .Some(m) {
+            obj.basis = .Some(outline_mul([ax,0.0,dx.to_f64(),0.0,ay,dy.to_f64(),0.0,0.0,1.0],m))
+        }
+        obj.quad = smart_map_quad(obj.quad,ax,ay,dx,dy)
+        if !smart_valid(obj.quad) { return false }
+        if !obj.fx.mask.is_empty() {
+            if obj.fx.mask.len() != l.canvas.pixels.len() { return false }
+            if resize {
+                let .Some(mask) = size_filter_mask(obj.fx.mask,canvas,w,h,sx,sy) else { return false }
+                obj.fx.mask = move mask
+            } else {
+                obj.fx = obj.fx.resized(l.canvas.width,l.canvas.height,w,h,ax,ay,dx,dy)
+            }
+        }
+        l.smart = .Some(move obj)
+        keep = !resize
+    }
+    if l.node.kind == .Type {
+        let .Some(t) = std.mem.replace(mut l.type_data,.None) else { return false }
+        if resize {
+            // Transform the finished layout, not the font metrics or box.
+            t.x *= sx
+            t.y *= sy
+            t.scale_x *= sx
+            t.scale_y *= sy
+        } else {
+            // Canvas Size moves the existing pixels, including imported ink.
+            t.x += dx.to_f64()
+            t.y += dy.to_f64()
+            keep = true
+        }
+        if !t.valid() { return false }
+        l.type_data = .Some(move t)
+    }
+    if l.node.kind == .Fill {
+        let .Some(paint) = std.mem.replace(mut l.paint,.None) else { return false }
+        keep = size_keep_fill(paint,l.canvas.width,l.canvas.height,sx,sy,openshopblood.style_math.resize_factor(sx,sy).to_f32(),resize)
+        paint.authored = keep
+        l.paint = .Some(move paint)
+    }
+    if l.node.kind != .Raster && !keep {
+        l.extent = SizePlane {}
+        // vm_prepare_scaled already rendered complex shapes at the new
+        // resolution. Do not allocate another full canvas before vm_commit.
+        if l.smart is .Some(obj) {
+            let .Some(src) = smart_source(obj.data) else { return false }
+            let .Some(c) = smart_draw(src,obj.quad,w,h,obj.warp,obj.interpolation,obj.basis) else { return false }
+            if !obj.fx.render(mut c) { return false }
+            l.canvas = move c
+        } else if l.type_data is .Some(t) {
+            let .Some(c) = type_canvas(t,w,h) else { return false }
+            l.canvas = move c
+        } else if l.shape is .Some(sh) && ol_baked(sh) {
+            if l.vector.is_none() { return false }
+        } else {
+            let .Some(c) = Canvas.new(w,h) else { return false }
+            if l.shape is .Some(shape) { c.clear(shape.color) }
+            l.canvas = move c
+        }
+    } else {
+        let .Some(source) = size_input(l,false) else { return false }
+        if resize {
+            let .Some(p) = size_resample(source,canvas,sx,sy,filter,false,0u32,noise) else { return false }
+            let tight = size_coverage(p,true,0u32)
+            if !size_install(mut l,move p,w,h,false,0u32) { return false }
+            if l.extent.pixels.is_empty() { l.extent.box = tight }
+        } else {
+            source.box = size_shift(source.box,dx.to_i64(),dy.to_i64())
+            if !spill_fits(source.box) { return false }
+            let grows = w.to_i64() > canvas.right || h.to_i64() > canvas.bottom
+            let unlock = bg && grows && color == 0u32
+            if bg && !unlock && grows {
+                let .Some(c) = Canvas.new(w,h) else { return false }
+                for y in 0..h {
+                    for x in 0..w {
+                        let u = x-dx
+                        let v = y-dy
+                        c.pixels[y.to_u64()*w.to_u64()+x.to_u64()] = if size_contains(canvas,u.to_i64(),v.to_i64()) {
+                            l.canvas.pixels[v.to_u64()*canvas.right.to_u64()+u.to_u64()]
+                        } else { color }
+                    }
+                }
+                l.canvas = move c
+                l.extent = SizePlane {}
+            } else {
+                if unlock { l.name = "Layer 0"; l.locked = false; l.protection = 0u32 }
+                if bg && !unlock {
+                    source.cut_background = true
+                    for y in source.box.y..source.box.bottom {
+                        for x in source.box.x..source.box.right {
+                            if x < 0i64 || y < 0i64 || x >= w.to_i64() || y >= h.to_i64() {
+                                source.pixels[size_index(source.box,x,y)] = 0u32
+                            }
+                        }
+                    }
+                }
+                if !size_install(mut l,move source,w,h,false,0u32) { return false }
+            }
+        }
+    }
+    if l.has_mask {
+        if resize {
+            let .Some(source) = size_input(l,true) else { return false }
+            let fill = mask_color(l.mask_default)
+            let .Some(p) = size_resample(source,canvas,sx,sy,.Linear,true,fill,0) else { return false }
+            if !size_install(mut l,move p,w,h,true,fill) { return false }
+        } else {
+            let .Some((m,p)) = spill_reframe(l,w,h,dx,dy) else { return false }
+            l.mask = move m
+            l.spill = move p
+            mask_rebuild(mut l)
+        }
+    }
+    true
+}

@@ -1,0 +1,34 @@
+namespace openshopblood
+
+test "Resolution only preserves pixels and selection; invalid dimensions fail atomically" {
+    let .Some(d) = Document.new(50,8,0xff327541u32) else { assert false }
+    d.selection.select_rect(2,1,4,4,.Replace)
+    let cmd = SizeCommand { op: "image.imageSize",keepPrintSize: true }
+    for dpi in [0.99f64,30000.01,30000.0] {
+        cmd.resolution = .Some(dpi)
+        assert size_command(mut d,cmd).is_none()
+    }
+    cmd.units = "pt"
+    cmd.width = .Some(0.0)
+    cmd.resolution = .Some(96.5)
+    assert size_command(mut d,cmd).is_none()
+    assert !d.dirty && d.layers.dpi == 72.0f32
+    cmd.resample = "none"
+    assert size_command(mut d,cmd).is_some()
+    assert d.dirty && d.layers.dpi == 96.5f32 && d.selection.active
+    assert d.width() == 50 && d.height() == 8 && d.layers.layers[0].canvas.pixels[0] == 0xff327541u32
+}
+
+test "Fractional resolution survives layered PSD and TIFF and flat TIFF" {
+    let .Some(d) = Document.new(13,8,0xff327541u32) else { assert false }
+    d.layers.dpi = 119.125f32
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(layers) = psd_decode_layers(bytes) else { assert false }
+    assert layers.dpi == d.layers.dpi
+    for layered in [false,true] {
+        let opts = TiffOptions { layered, zip: false, transparency: true }
+        let .Some(file) = tiff_encode_document(d.composite,d.layers,opts) else { assert false }
+        let .Some(stack) = tiff_decode(file,true) else { assert false }
+        assert stack.dpi == d.layers.dpi
+    }
+}

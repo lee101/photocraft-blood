@@ -1,0 +1,296 @@
+namespace openshopblood
+
+test "Airbrush doubles the click, deposits on a stationary clock and bounds stale input" {
+    let c = InkPaint { op: "paint.stroke",points: [[8.0,9.0]],brush: PenAxes { buildUp: true },
+        smoothing: .Some(.Bool { value: false }) }
+    let .Some(click) = ink_placement(c,false) else { assert false }
+    assert click.centers.len() == 2u64 && click.stylus.len() == 2u64
+    c.points.push([8.0,9.0,1.0,0.0,0.0,0.0,300.0])
+    let .Some(hold) = ink_placement(c,false) else { assert false }
+    assert hold.centers.len() == 5u64
+    c.points.push([8.0,9.0,1.0,0.0,0.0,0.0,52000.0])
+    let .Some(stall) = ink_placement(c,false) else { assert false }
+    assert stall.centers.len() == 6u64
+}
+
+test "Mouse samples wait sixteen milliseconds and held catch-up moves in fifty millisecond steps" {
+    let c = InkPaint { op: "paint.stroke",points: [[3.0,5.0],[23.0,5.0,1.0,0.0,0.0,0.0,8.0,1.0,0.0],
+        [43.0,5.0,1.0,0.0,0.0,0.0,16.0,1.0,0.0],[43.0,5.0,1.0,0.0,0.0,0.0,116.0,1.0,0.0]] }
+    let .Some(path) = motion_path(c,0.1,true) else { assert false }
+    assert path.points.len() == 4u64 && path.lagging
+    assert std.f64.abs(path.points[1].x-9.2) < 1e-6
+    assert path.points[2].x > 19.0 && path.points[3].x > 26.0
+    c.brush.smoothing.catchUpOnEnd = true
+    let .Some(finish) = motion_path(c,0.1,true) else { assert false }
+    assert finish.points.len() == 5u64 && finish.points[4].x == 43.0 && !finish.lagging
+    assert stroke_elapsed(4u32,4294967290u32) == 10.0
+}
+
+test "Pulled string leaves the brush behind even on release and zoom changes its radius" {
+    let c = InkPaint { op: "paint.stroke",points: [[0.0,5.0],[45.0,5.0]],zoom: 2.0 }
+    c.brush.smoothing = StrokeSmoothing { pulledString: true,catchUpOnEnd: true }
+    let .Some(path) = motion_path(c,0.2,false) else { assert false }
+    assert path.points.len() == 2u64 && path.points[1].x == 15.0
+    c.brush.smoothing.adjustForZoom = false
+    let .Some(short) = motion_path(c,0.2,false) else { assert false }
+    assert short.points.len() == 1u64 && !short.lagging
+}
+
+test "Brush Pose respects provenance, independent axes and legacy override" {
+    let pose = BrushPose { enabled: true,tiltX: 45.0,tiltY: -20.0,pressure: 0.25,rotation: 90.0 }
+    let .Some(mouse) = stylus_read([1.0,2.0],pose) else { assert false }
+    assert mouse.x == 45.0f32 && mouse.y == -20.0f32 && mouse.force == 0.25f32 && mouse.rotation == 90.0f32
+    let .Some(pen) = stylus_read([1.0,2.0,1.0],pose) else { assert false }
+    assert stylus_same(pen,Stylus {})
+    pose.overrideTilt = true
+    pose.overrideTiltY = .Some(false)
+    let .Some(mixed) = stylus_read([1.0,2.0,0.5,31.0,7.0],pose) else { assert false }
+    assert mixed.x == 45.0f32 && mixed.y == 7.0f32 && mixed.force == 0.5f32
+    assert stylus_read([1.0,2.0,0.7,0.0,0.0,0.0,0.0,1.0,2.0],pose).is_none()
+}
+
+test "Barrel smoothing and chord interpolation use different arcs" {
+    let a = Stylus { rotation: 350.0f32,wheel: 0.0f32 }
+    let b = Stylus { rotation: 10.0f32,wheel: 1.0f32 }
+    assert stylus_lerp(a,b,0.5f32,true).rotation == 0.0f32
+    let mid = stylus_lerp(a,b,0.5f32,false)
+    assert mid.rotation == 180.0f32 && mid.wheel == 0.5f32
+}
+
+test "A rotating narrow tip clips work without changing spacing or dropping edge pixels" {
+    let c = InkPaint { op: "paint.stroke",size: 60.0,spacing: 0.5,hardness: 1.0,
+        points: [[11.5,2.5],[11.5,32.5],[41.5,32.5]],smoothing: .Some(.Bool { value: false }) }
+    pose_apply(mut c.brush,PoseOptions { ratio: 20,turn: 3 })
+    let .Some(run) = ink_centers(c) else { assert false }
+    assert run.centers.len() == 11u64 && run.centers[1].y == 8.5
+    assert run.directions[0] == -90.0f32 && run.directions[6] == 0.0f32
+    let tip = round_profile(60.0f32,1.0f32,false,false)
+    for angle in [0.0f32,15.0f32,44.9f32,-89.0f32,170.0f32] {
+        tip.pose = tip_pose(angle,0.2f32,false,false)
+        let s = ellipse_stamp(tip,1.0f32)
+        let box = ellipse_bounds(s)
+        assert box[0] < tip.damage || box[1] < tip.damage
+        for y in (-tip.damage)..=tip.damage {
+            for x in (-tip.damage)..=tip.damage {
+                if x < -box[0] || x > box[0] || y < -box[1] || y > box[1] {
+                    assert dual_dist2(s,x.to_f32()+0.49f32,y.to_f32()-0.49f32) >= s.minor.reach2
+                }
+            }
+        }
+    }
+}
+
+test "Sampled tips center on a source pixel, reject malformed grids and filter outside with zero" {
+    let grid = TipGrid { w: 2,h: 2,pixels: [0.0f32,0.0f32,0.0f32,1.0f32] }
+    let t = tip_build(PenAxes {},false,move grid)
+    let m = tip_map(t,1.0f32,TipPose {})
+    assert t.measured && !m.reduced
+    assert tip_value(t,m,0.0f32,0.0f32,false) == 1.0f32
+    assert tip_value(t,m,0.5f32,0.5f32,false) == 0.25f32
+    assert tip_value(t,m,1.0f32,0.0f32,false) == 0.0f32
+    let small = tip_map(t,0.5f32,TipPose {})
+    assert small.reduced && small.level == 1u64
+    let c = InkPaint { op: "paint.stroke",points: [[3.5,2.5]] }
+    c.brush.tip = .Some(std.json.decode<std.json.Value>("{\"sampled\":{\"width\":2,\"height\":2,\"data\":[0,1]}}") catch { _ => { assert false } })
+    assert grain_prepare(c).is_none()
+}
+
+test "Pressure size controls spacing, pressure opacity caps overlap and a mouse stays full size" {
+    let c = InkPaint { op: "paint.stroke",size: 20.0,spacing: 0.5,
+        brush: PenAxes { pressureSize: true,pressureOpacity: true },
+        points: [[10.5,12.5,0.25],[30.5,12.5,0.25]],seed: .Some(1u64) }
+    let .Some(run) = ink_centers(c) else { assert false }
+    assert run.centers.len() == 8u64 && run.stylus.len() == run.centers.len()
+    assert run.centers[1].x == 13.0 && run.stylus[1].force == 0.25f32
+    let .Some(d) = Document.new(40,25,0u32) else { assert false }
+    assert ink_paint(mut d,c,0xffffffu32,0u32).is_some()
+    for pixel in d.layers.layers[0].canvas.pixels { assert (pixel>>24) <= 64u32 }
+    assert (d.layers.layers[0].canvas.get_pixel(10,12)>>24) >= 63u32
+    c.points = [[10.5,12.5],[30.5,12.5]]
+    let .Some(mouse) = ink_centers(c) else { assert false }
+    assert mouse.centers.len() == 2u64 && mouse.stylus[1].force == 1.0f32
+    assert openshopblood.ink_math.transfer(0.75f32,1.0f32,0.2f32) == 0.75f32
+}
+
+test "Size Fade stops spacing at zero and jitter leaves the original pitch unchanged" {
+    let c = InkPaint { op: "paint.stroke",points: [[1.0,1.0],[999999.0,1.0]],size: 20.0,spacing: 0.5,
+        smoothing: .Some(.Bool { value: false }) }
+    pen_apply(mut c.brush,2)
+    let .Some(run) = ink_centers(c) else { assert false }
+    assert run.centers.len() == 65u64 && run.sizes[64] == 0.0f32
+    c.points = [[1.0,1.0],[81.0,1.0]]
+    pen_apply(mut c.brush,4)
+    let .Some(jitter) = ink_centers(c) else { assert false }
+    assert jitter.centers.len() == 9u64 && jitter.centers[8].x == 81.0
+}
+
+test "Brush response keeps the last duplicate and limits overshoot at flat steps" {
+    let .Some(k) = dab_curve([[1.0,1.0],[0.5,0.2],[0.25,0.1],[0.0,0.0],[0.25,0.6]]) else { assert false }
+    assert dab_response(k,0.25f32) == 0.6f32 && dab_response(k,0.4f32) == 0.6f32
+    let last = 0.0f32
+    for i in 0u64..101u64 {
+        let v = dab_response(k,i.to_f32()/100.0f32)
+        assert v >= last && v <= 1.0f32
+        last = v
+    }
+    assert dab_curve([[0.0]]).is_none()
+}
+
+test "Scatter uses the first segment normal, independent streams and bounded counts" {
+    let c = InkPaint { op: "paint.stroke",points: [[12.0,8.0],[12.0,18.0]],size: 10.0,spacing: 1.0,
+        seed: .Some(7u64),smoothing: .Some(.Bool { value: false }) }
+    c.brush.scattering = scatter_settings(ScatterOptions { enabled: true,count: 17 })
+    let .Some(run) = ink_centers(c) else { assert false }
+    assert run.centers.len() == 32u64 && run.steps[15] == 0u64 && run.steps[16] == 1u64
+    assert run.centers[0].x != run.centers[1].x
+    for j in 0u64..16u64 { assert std.f64.abs(run.centers[j].y-8.0) < 0.00001 }
+    let .Some(d) = Document.new(24,24,0u32) else { assert false }
+    c.brush.scattering.scatter.jitter = 10.1
+    assert ink_paint(mut d,c,0xffffffu32,0u32).is_none()
+    assert !d.dirty && d.layers.layers[0].canvas.get_pixel(12,8) == 0u32
+}
+
+test "Later pigment recolors a saturated dab without increasing coverage" {
+    let pixels = Vec.filled(1u64,[0.0f32; 4])
+    let red = [1.0f32,0.0f32,0.0f32,0.0f32]
+    let blue = [0.0f32,0.0f32,1.0f32,0.0f32]
+    dab_deposit(mut pixels,0u64,0.0f32,1.0f32,1.0f32,1.0f32,red,3u64)
+    dab_deposit(mut pixels,0u64,1.0f32,0.5f32,0.5f32,1.0f32,blue,3u64)
+    assert pixels[0][0] == 0.75f32 && pixels[0][2] == 0.25f32
+    dab_deposit(mut pixels,0u64,0.0f32,1.0f32,0.25f32,0.25f32,blue,3u64)
+    assert pixels[0][0] == 0.0f32 && pixels[0][2] == 0.25f32
+}
+
+test "Dual Brush spacing is independent of the primary Size Fade and scales with its preset" {
+    let cmd = InkPaint { op: "paint.stroke",size: 40.0,points: [[12.0,12.0],[92.0,12.0]],
+        smoothing: .Some(.Bool { value: false }) }
+    cmd.brush.dualBrush = DualSettings { enabled: true,size: .Some(10.0),spacing: 0.5 }
+    cmd.brush.shapeDynamics = DabShape { enabled: true,size: DabControl { control: "fade",fadeSteps: 2u32 } }
+    let .Some(run) = ink_centers(cmd) else { assert false }
+    assert run.centers.len() == 3u64 && run.secondary.len() == 9u64
+    assert run.secondary[1].x == 22.0
+    cmd.brush.size = .Some(40.0)
+    assert dual_size(cmd) == 10.0f32
+    cmd.brush.dualBrush.scatter = 11.0
+    assert ink_centers(cmd).is_none()
+}
+
+test "Wet Edges treats the rim and center differently and Dual Brush cannot add paint" {
+    assert openshopblood.wet_math.tone(0.5f32) == 0.75f32
+    assert openshopblood.wet_math.tone(1.0f32) < 0.6f32
+    assert openshopblood.wet_math.gain(1.0f32,0.0f32) == 0.5f32
+    for mode in 0i32..10i32 { assert dual_mask(mode,0.0f32,1.0f32,true) == 0.0f32 }
+}
+
+test "Incremental RGB brush matches complete tile replay after each pointer update" {
+    for mode in ["Multiply","Color Burn","Dissolve","Behind","Clear"] {
+        let .Some(d) = Document.new(257,131,0x80667788u32) else { assert false }
+        let .Some(full) = Document.new(257,131,0x80667788u32) else { assert false }
+        d.selection.select_rect(1,2,251,120,.Replace)
+        full.selection.select_rect(1,2,251,120,.Replace)
+        let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+        let c = InkPaint { op: "paint.stroke",size: 18.0,hardness: 0.3,mode: mode.clone(),seed: .Some(17u64),opacity: .Some(0.57) }
+        if mode == "Multiply" { c.brush = PenAxes { pressureSize: true,pressureOpacity: true } }
+        if mode == "Multiply" { pose_apply(mut c.brush,PoseOptions { ratio: 44,turn: 3,variation: 40,squeeze: 1 }) }
+        if mode == "Multiply" || mode == "Color Burn" || mode == "Clear" {
+            stylus_apply(mut c.brush,StylusOptions { projection: true,scale: 120 })
+        }
+        if mode == "Behind" { pen_apply(mut c.brush,2) }
+        if mode == "Behind" || mode == "Color Burn" {
+            c.brush.wetEdges = true
+            c.brush.dualBrush = dual_settings(DualOptions { mode: 1,roundness: 43,angle: -38,count: 2,diameter: 155 })
+        }
+        if mode == "Color Burn" {
+            c.brush.tip = .Some(std.json.decode<std.json.Value>("{\"sampled\":{\"width\":2,\"height\":2,\"data\":[1,0,0,1]}}") catch { _ => { assert false } })
+            c.brush.dualBrush.tip = c.brush.tip.clone()
+            c.brush.dualBrush.flip = true
+            pose_apply(mut c.brush,PoseOptions { ratio: 62,turn: 4,swing: 32,horizontal: 2 })
+        }
+        if mode == "Dissolve" { pen_apply(mut c.brush,4) }
+        if mode == "Dissolve" || mode == "Color Burn" {
+            c.brush.scattering = scatter_settings(ScatterOptions { enabled: true,count: 4,jitter: 30,
+                both: mode == "Dissolve",spread_axis: 1,count_axis: 2 })
+        }
+        if mode == "Color Burn" {
+            c.brush.colorDynamics = color_settings(ColorOptions { mode: 1,axis: 1 })
+            c.brush.transfer = DabTransfer { enabled: true,opacity: DabControl { jitter: 0.3 },
+                flow: DabControl { control: "penPressure",curve: [[0.0,0.0],[0.4,0.15],[1.0,1.0]] } }
+            c.brush.noise = true
+            c.brush.texture = GrainSettings { enabled: true,eachTip: true,scale: 1.3,
+                depthJitter: DabControl { control: "penPressure",jitter: 0.5,minimum: 0.1 } }
+            c.brush.texture.pattern.procedural.size = 23u32
+        }
+        if mode == "Multiply" { c.brush.spacingEnabled = false }
+        let .Some(grain) = grain_prepare(c) else { assert false }
+        let g = InkDrag { before,grain: move grain,command: c,dirty: false,tone: 0.0f32,swatch: 0xff9c32b3u32 }
+        for x in [1i32,64i32,80i32,155i32,218i32,230i32,241i32,155i32,124i32,64i32,8i32] {
+            let time = if mode == "Multiply" || mode == "Color Burn" { g.command.points.len().to_f64()*19.0 } else { 0.0f64 }
+            g.command.points.push([x.to_f64()+0.5,(x*5%131).to_f64()+0.5,(x%77).to_f64()/77.0,
+                (x%105-48).to_f64(),(x%97-28).to_f64(),(x*11%360).to_f64(),time])
+            assert ink_replay(mut d,mut g,true)
+            for pixel in mut full.layers.layers[0].canvas.pixels { pixel = 0x80667788u32 }
+            assert ink_paint(mut full,g.command,0x9c32b3u32,0xffffffu32).is_some()
+            assert d.layers.layers[0].canvas.pixels == full.layers.layers[0].canvas.pixels
+        }
+    }
+}
+
+test "Brush pattern rejects incomplete grayscale tiles before touching pixels" {
+    let .Some(d) = Document.new(8,8,0x4088aabbu32) else { assert false }
+    let c = InkPaint { op: "paint.stroke",points: [[4.5,4.5]],size: 5.0 }
+    c.brush.texture.enabled = true
+    c.brush.texture.pattern.tile = .Some(GrainBitmap { width: 2u32,height: 1u32,data: .Str { value: "AAA=" } })
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+    assert !d.dirty && d.layers.layers[0].canvas.get_pixel(4,4) == 0x4088aabbu32
+}
+
+test "RGB stroke refuses Behind and Clear on protected transparency without changing pixels" {
+    let .Some(d) = Document.new(8,8,0x4088aabbu32) else { assert false }
+    d.layers.layers[0].protection = 1u32
+    for mode in ["behind","clear"] {
+        let c = InkPaint { op: "paint.stroke",points: [[4.5,4.5]],size: 5.0,mode: mode.clone() }
+        assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+        assert !d.dirty && d.layers.layers[0].canvas.get_pixel(4,4) == 0x4088aabbu32
+    }
+}
+
+test "Path strokes obey inherited locks, keep transparency and preserve the background under the eraser" {
+    let .Some(d) = Document.new(17,11,0xff124173u32) else { assert false }
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    let eraser = PathCommand { op: "path.stroke", tool: "eraser", size: 5.0 }
+    assert d.layers.toggle_lock(0)
+    assert paths_command(mut d,eraser)
+    assert d.layers.layers[0].canvas.get_pixel(3,2) == 0xffffffffu32
+    assert d.layers.add_group("Group") == 1
+    assert d.layers.add("Ink",0x80124173u32) == 2
+    d.layers.layers[2].node.parent_id = d.layers.layers[1].node.id
+    assert d.layers.toggle_lock(1)
+    assert !paths_command(mut d,eraser)
+    assert d.layers.layers[2].canvas.get_pixel(3,2) == 0x80124173u32
+    assert d.layers.toggle_lock(1)
+    d.layers.layers[2].protection = 1u32
+    d.layers.layers[2].locked = true
+    assert paths_command(mut d,eraser)
+    assert d.layers.layers[2].canvas.get_pixel(3,2) == 0x80ffffffu32
+    assert d.layers.toggle_lock(2)
+    assert paths_command(mut d,eraser)
+    assert d.layers.layers[2].canvas.get_pixel(3,2) >> 24 == 0u32
+}
+
+test "Stroke path rejects out-of-budget input before painting and clips edge tiles to the selection" {
+    let .Some(d) = Document.new(131,65,0u32) else { assert false }
+    let vm = VectorMask.new()
+    vm.contours.push(vm_shape(PathPoint { x: 1.0, y: 1.0 },PathPoint { x: 130.0, y: 64.0 },false))
+    vm.contours.push(vm_shape(PathPoint { x: -900000.0, y: 1.0 },PathPoint { x: 900000.0, y: 64.0 },false))
+    assert paths_put(mut d.layers.paths,"",move vm)
+    let old = d.layers.layers[0].canvas.checksum_fnv1a()
+    assert !paths_command(mut d,PathCommand { op: "path.stroke", size: 2.0 })
+    assert !paths_command(mut d,PathCommand { op: "path.stroke", target: "mask" })
+    assert !paths_command(mut d,PathCommand { op: "path.stroke", size: 0.0 })
+    assert !paths_command(mut d,PathCommand { op: "path.stroke", subpaths: .Some([3u64]) })
+    assert d.layers.layers[0].canvas.checksum_fnv1a() == old
+    d.selection.select_rect(63,62,130,64,.Replace)
+    assert paths_command(mut d,PathCommand { op: "path.stroke", size: 12.0, subpaths: .Some([0u64]) })
+    assert d.composite.get_pixel(62,64) == 0u32
+    for x in [63i32,64,127,128,130] { assert d.composite.get_pixel(x,64) == 0xff000000u32 }
+}

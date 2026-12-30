@@ -1,0 +1,138 @@
+namespace openshopblood
+
+// Keep the source stops editable. Only a render-local copy contains samples.
+@derive(Copy)
+priv struct BakePoint {
+    t: f64,
+    mid: f64,
+    v: [f64; 3],
+}
+
+priv fn bake_linear(x: f64) -> f64 {
+    if x <= 0.04045 { x/12.92 } else { std.f64.pow((x+0.055)/1.055,2.4) }
+}
+
+priv fn bake_encode(x: f64) -> f64 {
+    if x <= 0.0031308 { std.num.max(0.0,x*12.92) } else { std.num.min(1.0,1.055*std.f64.pow(x,1.0/2.4)-0.055) }
+}
+
+priv fn bake_space(c: [f32; 4],method: i32) -> [f64; 3] {
+    if method == 0 { return [c[0].to_f64(),c[1].to_f64(),c[2].to_f64()] }
+    let r = bake_linear(c[0].to_f64())
+    let g = bake_linear(c[1].to_f64())
+    let b = bake_linear(c[2].to_f64())
+    if method == 1 { return [r,g,b] }
+    let l = std.f64.pow(0.41222146*r+0.53633255*g+0.051445995*b,1.0/3.0)
+    let m = std.f64.pow(0.2119035*r+0.6806995*g+0.10739696*b,1.0/3.0)
+    let s = std.f64.pow(0.08830246*r+0.28171885*g+0.6299787*b,1.0/3.0)
+    [0.21045426*l+0.7936178*m-0.004072047*s,1.9779985*l-2.4285922*m+0.4505937*s,0.025904037*l+0.78277177*m-0.80867577*s]
+}
+
+priv fn bake_rgb(p: [f64; 3],method: i32) -> [f32; 3] {
+    let v = p
+    if method >= 2 {
+        let l = p[0]+0.39633778*p[1]+0.21580376*p[2]
+        let m = p[0]-0.105561346*p[1]-0.06385417*p[2]
+        let s = p[0]-0.08948418*p[1]-1.2914855*p[2]
+        l = l*l*l; m = m*m*m; s = s*s*s
+        v = [4.0767417*l-3.3077116*m+0.23096994*s,2.6097574*m-1.268438*l-0.34131938*s,
+            1.7076147*s-0.0041960863*l-0.7034186*m]
+    }
+    if method != 0 { for i in 0u64..3u64 { v[i] = bake_encode(v[i]) } }
+    [v[0].to_f32(),v[1].to_f32(),v[2].to_f32()]
+}
+
+priv fn bake_ease(t: f64) -> f64 {
+    let a: [f64; 17] = [0.0,0.0438,0.099,0.1644,0.2303,0.2988,0.3667,0.433,0.4974,0.5642,0.6302,0.6985,0.7656,0.8333,0.8945,0.9517,1.0]
+    let i = std.num.min(15u64,(t*16.0).to_u64())
+    a[i]+(a[i+1u64]-a[i])*(t*16.0-i.to_f64())
+}
+
+priv fn bake_tangent(p: [BakePoint],k: u64,j: u64) -> f64 {
+    let a = p[if k == 0u64 { k } else { k-1u64 }]
+    let b = p[std.num.min(k+1u64,p.len-1u64)]
+    (b.v[j]-a.v[j])/std.num.max(1e-6,b.t-a.t)*(if k == 0u64 || k+1u64 == p.len { 0.5 } else { 1.0 })
+}
+
+priv fn bake_value(p: [BakePoint],i: u64,t: f64,smooth: f64,ease: bool) -> [f64; 3] {
+    if t <= p[0].t { return p[0].v }
+    if t >= p[p.len-1u64].t { return p[p.len-1u64].v }
+    let a = p[i-1u64]
+    let b = p[i]
+    let h = std.num.max(1e-6,b.t-a.t)
+    let u = openshopblood.ramp_math.remap((t-a.t)/h,std.num.min(0.95,std.num.max(0.05,b.mid)))
+    let v = a.v
+    if ease { u = bake_ease(u) }
+    for j in 0u64..3u64 {
+        let x = a.v[j]
+        let y = b.v[j]
+        if ease { v[j] = x+(y-x)*u }
+        else {
+            let value = openshopblood.fill_math.spline(x,y,h*bake_tangent(p,i-1u64,j),h*bake_tangent(p,i,j),u,smooth)
+            v[j] = std.num.max(std.num.min(x,y),std.num.min(std.num.max(x,y),value))
+        }
+    }
+    v
+}
+
+priv fn ramp_stripes(mut g: Ramp) {
+    if g.stops.len() < 2u64 { return }
+    let source = std.mem.replace(mut g.stops,[])
+    for i in 1u64..source.len() {
+        let a = source[i-1u64]
+        g.stops.push(RampStop { t: a.t,color: a.color })
+        g.stops.push(RampStop { t: std.num.max(a.t,source[i].t-0.0001f32),color: a.color })
+    }
+    let last = source[source.len()-1u64]
+    g.stops.push(RampStop { t: std.num.max(0.0f32,last.t-0.0001f32),color: last.color })
+}
+
+priv fn ramp_bake_colors(mut g: Ramp) {
+    let points: Vec<BakePoint> = []
+    for stop in g.stops {
+        points.push(BakePoint { t: stop.t.to_f64(),mid: stop.mid.to_f64(),v: bake_space(ramp_rgba(stop.color),g.method) })
+    }
+    let i = 1u64
+    for k in 0u64..=96u64 {
+        let t = k.to_f64()/96.0
+        while i+1u64 < points.len() && points[i].t < t { i += 1u64 }
+        let c = bake_rgb(bake_value(points,i,t,g.smooth.to_f64(),g.method == 3),g.method)
+        let index = if i >= points.len() || t-points[i-1u64].t <= points[i].t-t { i-1u64 } else { i }
+        g.samples.push([c[0],c[1],c[2],(g.stops[index].color >> 24).to_f32()/255.0f32])
+    }
+}
+
+priv fn ramp_prepare(src: Ramp) -> Ramp {
+    let g = src.clone()
+    if g.method == 4 { ramp_stripes(mut g) }
+    else if g.smooth != 0.0f32 || g.method != 0 { ramp_bake_colors(mut g) }
+    if g.opacity.len() < 2u64 { return g }
+    let custom = false
+    for k in 1u64..g.opacity.len() {
+        if round_to_i32(g.opacity[k].mid.to_f64()*100.0) != 50 { custom = true; break }
+    }
+    let method = if g.method == 4 || (g.method == 3 && custom) { 0 } else { g.method }
+    if !custom && method == 0 && g.smooth == 0.0f32 { return g }
+    let i = 1u64
+    let points: Vec<BakePoint> = []
+    for o in g.opacity {
+        let x = o.alpha.to_f64()
+        let v = match method {
+            1 => bake_linear(x),2 => std.f64.pow(bake_linear(x),1.0/3.0),
+            3 => std.f64.pow(x,2.2/3.0),_ => x,
+        }
+        points.push(BakePoint { t: o.t.to_f64(),mid: o.mid.to_f64(),v: [v,v,v] })
+    }
+    g.opacity.clear()
+    i = 1u64
+    for k in 0u64..=96u64 {
+        let t = k.to_f64()/96.0
+        while i+1u64 < points.len() && points[i].t < t { i += 1u64 }
+        let a = bake_value(points,i,t,g.smooth.to_f64(),method == 3)[0]
+        let alpha = match method {
+            1 => std.f64.pow(a,0.65),2 => std.f64.pow(a,1.95),3 => std.f64.pow(a,3.0/2.2),_ => a,
+        }
+        g.opacity.push(RampOpacity { t: t.to_f32(),alpha: alpha.to_f32() })
+    }
+    g
+}

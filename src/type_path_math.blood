@@ -1,0 +1,9 @@
+namespace openshopblood.type_path_math
+
+pub fn elevate(v_anchor: f64, v_control: f64) -> f64 {
+    (v_anchor + ((2.0 / 3.0) * (v_control - v_anchor)))
+}
+
+pub fn area_term(v_x: f64, v_y: f64, v_next_x: f64, v_next_y: f64) -> f64 {
+    ((v_x * v_next_y) - (v_next_x * v_y))
+}

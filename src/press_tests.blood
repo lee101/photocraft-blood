@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "CMYK process layers preserve hidden ink and independent transparency" {
+    let .Some(d) = Document.new(16,12,0x00ffffffu32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert d.add_layer("Overlay") == 1
+    let .Some(table) = coated_table(true) else { assert false }
+    let top = 0xff00ffffu32
+    d.layers.layers[1].process[0] = top
+    d.layers.layers[1].canvas.pixels[0] = press_display(top,128u32,table)
+    d.layers.layers[1].process[1] = top
+    d.layers.layers[1].canvas.pixels[1] = press_display(top,0u32,table)
+    assert d.refresh_composite() && press_valid(d)
+    assert d.channels.cmyk[0] == 0x807fffffu32 && d.channels.cmyk[1] == 0x00ffffffu32
+    let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    let .Some(copy) = native_psd(bytes,4u32) else { assert false }
+    assert copy.layer_count() == 2 && copy.layers.layers[1].process == d.layers.layers[1].process
+    assert copy.layers.layers[1].canvas.pixels == d.layers.layers[1].canvas.pixels
+    assert copy.composite.pixels == d.composite.pixels && copy.channels.cmyk == d.channels.cmyk
+    assert !cmyk_convert(mut copy,false)
+    copy.layers.layers[1].canvas.pixels[0] ^= 1u32
+    assert !press_valid(copy)
+}
+
+test "CMYK layer opacity survives percent rounding, duplicate and history" {
+    let .Some(d) = Document.new(17,19,0xffffffffu32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert d.add_layer("Process") == 1
+    d.layers.layers[1].process_opacity = 157
+    d.layers.layers[1].opacity_percent = 62
+    let .Some(snap) = Snapshot.from_layers(d.layers) else { assert false }
+    assert d.duplicate_layer(1,"Copy") == 2 && press_valid(d)
+    assert press_opacity(d.layers.layers[2]) == 157u8
+    assert d.layers.set_opacity(2,50)
+    assert press_opacity(d.layers.layers[2]) == 128u8
+    assert snap.apply(mut d.layers) && d.refresh_composite() && press_valid(d)
+    assert d.layer_count() == 2 && press_opacity(d.layers.layers[1]) == 157u8
+    assert d.layers.toggle_visibility(0) && d.refresh_composite()
+    let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    assert bytes[13] == 5u8
+    let .Some(copy) = native_psd(bytes,4u32) else { assert false }
+    assert copy.channels.count() == 0 && copy.composite.pixels[0]>>24 == 0u32
+    assert native_psd(bytes[0u64..bytes.len()-1u64],4u32).is_none()
+}

@@ -1,0 +1,193 @@
+namespace openshopblood
+
+@derive(Copy, Eq)
+priv struct MixDab {
+    timed: bool = false,
+    pressure: f32,
+    measured: bool,
+    tip: StrokeTip,
+    center: PathPoint,
+    rect: [i32; 4],
+    flow: f32,
+    depth: f32,
+    wet: f32,
+    mix: f32,
+    path: f32,
+}
+
+priv struct MixUndo {
+    smear: Vec<[f32; 5]> = [],
+    visible: Vec<[f32; 5]> = [],
+    tones: Vec<ToneCell> = [],
+    index: u64,
+    distance: f32,
+    amount: f32,
+    pickup: Option<[f32; 4]>,
+    pixels: Vec<[f32; 5]>,
+}
+
+priv struct MixWork {
+    smear: Vec<[f32; 5]> = [],
+    focus_all: bool = false,
+    tones: Vec<ToneCell> = [],
+    spatial: Vec<[f32; 5]> = [],
+    tail: Vec<MixUndo> = [],
+    fmt: MixFormat = MixFormat {},
+    original: Vec<[u32; 2]> = [],
+    origins: Vec<[i32; 2]> = [],
+    tiles: std.Map<u64,u64> = std.Map.new<u64,u64>(),
+    dirty: Vec<bool> = [],
+    keys: Vec<u64> = [],
+    previous: Vec<MixDab> = [],
+    carried: PaintSupply = PaintSupply {},
+    pixels: Vec<[f32; 5]>,
+    cover: Vec<f32>,
+    samples: Vec<f32>,
+    stamp: DabTile,
+    layer: u64,
+    locked: bool,
+    opacity: f32 = 1.0f32,
+    native_edges: bool = false,
+    modulation: Vec<f32> = [],
+    distance: f32 = 0.0f32,
+}
+
+priv fn mix_dabs(c: InkPaint,g: BrushGrain,run: StrokeRun,m: AbrMixer) -> Option<Vec<MixDab>> {
+    let seed = c.seed ?? 0u64
+    let tr = c.brush.transfer
+    let wet = dab_axis(tr.wetness,tr.enabled)?
+    let mix = dab_axis(tr.mix,tr.enabled)?
+    let flow = dab_axis(tr.flow,tr.enabled)?
+    let depth = dab_axis(c.brush.texture.depthJitter,g.per_tip)?
+    let posing = pose_varied(c.brush.shapeDynamics)
+    let axis = dab_axis(c.brush.shapeDynamics.roundness,posing)?
+    let sampled = !g.primary.levels.is_empty()
+    let measured = c.brush.wetEdges && !sampled && !c.brush.aliased && !c.brush.pose.enabled && wet_measured(c,run,.Normal,false,false)
+    let wet_sensor = wet.sensor
+    let mix_sensor = mix.sensor
+    let dabs: Vec<MixDab> = []
+    for j in 0u64..run.centers.len() {
+        let p = run.stylus[j]
+        let i = if run.steps.is_empty() { j } else { run.steps[j] }
+        let step = air_step(run.air,i)
+        let factor = if run.sizes.is_empty() { 1.0f32 } else { run.sizes[j] }
+        if run.size_axis.fade && run.size_axis.minimum == 0.0f32 && factor <= 0.0f32 { continue }
+        let diameter = c.size.to_f32()*factor*dab_scale(run.size_axis,seed,j)
+        let tip = round_profile(diameter,c.hardness.to_f32(),c.brush.aliased && !sampled,c.size <= 1.0)
+        tip.pose = if posing { dab_pose(c.brush,axis,run,seed,j,p) }
+            else { tip_pose(c.brush.angle.to_f32(),c.brush.roundness.to_f32(),c.brush.flipX,c.brush.flipY) }
+        if posing || run.size_axis.sensor == 1 { project_pose(mut tip.pose,c.brush,p,sampled,std.num.max(0.00001f32,diameter)) }
+        let center = run.centers[j]
+        let x = std.f64.floor(center.x).to_i32()
+        let y = std.f64.floor(center.y).to_i32()
+        let pad = if c.brush.aliased { std.f32.ceil(tip.radius).to_i32()+1 } else { tip.damage }
+        let rect = [x-pad,y-pad,x+pad+1,y+pad+1]
+        if sampled { rect = tip_box(tip_map(g.primary,tip.radius,tip.pose),center) }
+        else if tip.pose.height > 1.0f32 {
+            let span = tall_bounds(tip)
+            rect = [x-span[0],y-span[1],x+span[0]+1,y+span[1]+1]
+        }
+        wet.sensor = if wet_sensor == 2 && !p.rotated { 0 } else { wet_sensor }
+        mix.sensor = if mix_sensor == 2 && !p.rotated { 0 } else { mix_sensor }
+        let wetness = dab_factor(wet,seed,j,step,p,19u64)
+        let mixing = dab_factor(mix,seed,j,step,p,20u64)
+        dabs.push(MixDab { timed: !run.ticks.is_empty() && run.ticks[i],pressure: p.force,measured,tip,center,rect,path: run.travel[i],wet: m.wet.to_f32()*wetness,mix: m.mix.to_f32()*mixing,
+            flow: c.flow.to_f32()*dab_factor(flow,seed,j,step,p,10u64),depth: g.depth*dab_factor(depth,seed,j,step,p,15u64) })
+    }
+    .Some(move dabs)
+}
+
+priv fn mix_cover(mut work: MixWork,d: MixDab,g: BrushGrain) {
+    let r = d.rect
+    let width = r[2]-r[0]
+    work.stamp.stride = width
+    let n = 0u64
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            work.cover[n] = 0.0f32
+            if g.per_tip { work.samples[n] = grain_at(g,x,y) }
+            if !work.stamp.wet.is_empty() { work.stamp.wet[n] = 0.0f32 }
+            n += 1u64
+        }
+    }
+    let center = d.center
+    if d.tip.mode == 1 {
+        let odd = (2.0f32*d.tip.radius+0.5f32).to_i32()%2 != 0
+        center = PathPoint { x: sampled_snap(center.x,odd),y: sampled_snap(center.y,odd) }
+    }
+    stroke_dab_flow(mut work.cover,r[0],r[1],r[2],r[3],center,d.tip,1.0f32,1.0f32,g,work.samples,d.depth,mut work.stamp,[0.0f32; 4])
+    for j in 0u64..n {
+        let v = work.cover[j]
+        if !work.modulation.is_empty() {
+            let hard = if g.per_tip { grain_mix(g,1.0f32,work.samples[j],d.depth) } else { 1.0f32 }
+            if d.measured { hard = openshopblood.wet_math.tone(std.num.max(0.5f32,v)) }
+            else if !work.stamp.wet.is_empty() {
+                let t = ramp_unit((1.0f32-work.stamp.wet[j]-0.5f32)/0.5f32)
+                hard = openshopblood.wet_math.gain(hard,t)
+            }
+            work.modulation[j] = hard*d.flow
+        }
+        if d.measured { v = openshopblood.wet_math.tone(v) }
+        else if !work.stamp.wet.is_empty() {
+            let t = ramp_unit((1.0f32-work.stamp.wet[j]-0.5f32)/0.5f32)
+            v = openshopblood.wet_math.gain(v,t)
+        }
+        work.cover[j] = v*d.flow
+    }
+}
+
+priv fn mix_local(grid: [ [f32; 5] ],d: MixDab,x: i32,y: i32) -> [f32; 5] {
+    let t = d.tip.pose
+    let dx = x.to_f32()+0.5f32-d.center.x.to_f32()
+    let dy = y.to_f32()+0.5f32-d.center.y.to_f32()
+    if t.skew > 0.0f32 {
+        let shift = (dx*t.px-dy*t.py)*t.skew
+        dx += shift*t.px
+        dy -= shift*t.py
+    }
+    let u = (dx*t.cs-dy*t.sn)/d.tip.radius*t.fx
+    let v = (dx*t.sn+dy*t.cs)/(std.num.max(0.5f32,d.tip.radius*t.ratio)*t.height)*t.fy
+    if u < -1.0f32 || v < -1.0f32 || u >= 1.0f32 || v >= 1.0f32 { return [0.0f32; 5] }
+    let k = ((v+1.0f32)*32.0f32).to_u64()*64u64+((u+1.0f32)*32.0f32).to_u64()
+    if k >= grid.len { return [0.0f32; 5] }
+    grid[k]
+}
+
+priv fn mix_selected(orig: [f32; 5],src: [f32; 5],k: f32,lock: bool) -> [f32; 5] {
+    if k <= 0.0f32 || orig == src { return orig }
+    let out = orig
+    if lock {
+        for i in 0u64..4u64 { out[i] += (src[i]-out[i])*k }
+    } else {
+        out[4] = orig[4]*(1.0f32-k)+src[4]*k
+        for i in 0u64..4u64 { out[i] = openshopblood.mixer_math.selected(orig[i],orig[4],src[i],src[4],k,out[4]) }
+    }
+    out
+}
+
+priv fn mix_visible(d: Document,layer: u64,k: u64,pixel: u32) -> [f32; 4] {
+    mix_visible_to(d,layer,k,pixel,d.layers.layers.len())
+}
+
+priv fn mix_visible_to(d: Document,layer: u64,k: u64,pixel: u32,count: u64) -> [f32; 4] {
+    let out = [0.0f32; 5]
+    for j in 0u64..count {
+        let l = d.layers.layers[j]
+        if !l.visible { continue }
+        let top = ramp_rgba(if j == layer { pixel } else { l.canvas.pixels[k] })
+        let alpha = top[3]*press_strength(l)*(l.fill_alpha.to_f32()/255.0f32)*vm_combined(l,k)
+        if alpha > 0.0f32 { out = press_rgb_over(out,top,alpha,l.blend_mode,true) }
+    }
+    [out[0],out[1],out[2],out[4]]
+}
+
+priv fn mix_sample(doc: Document,w: MixWork,i: u64,x: i32,y: i32,all: bool) -> [f32; 5] {
+    if !all { return w.pixels[i] }
+    let f = 1.0f32
+    if x < 0 || y < 0 || x >= doc.width() || y >= doc.height() {
+        if !w.fmt.stacked && !mix_rgb(w.fmt) { return [0.0f32; 5] }
+        f = mix_edge_weight(doc.selection,x,y)
+    } else if doc.selection.active { f = doc.selection.mask[(y*doc.width()+x).to_u64()].to_f32()/255.0f32 }
+    let raw = mix_output(w,i,f)
+    mix_native(w.fmt,mix_composite(doc,w.fmt,w.layer,x,y,raw))
+}

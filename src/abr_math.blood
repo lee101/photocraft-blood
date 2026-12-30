@@ -1,0 +1,60 @@
+namespace openshopblood.abr_math
+
+pub fn ratio(v_edge: f32) -> f32 {
+    if (v_edge > 2500.0) {
+        (v_edge / 2500.0)
+    } else {
+        1.0
+    }
+}
+
+pub fn density(v_sum: f32, v_count: f32) -> f32 {
+    (((v_sum / v_count) * 65535.0) + 0.5)
+}
+
+pub fn spacing(v_percent: f32) -> f32 {
+    if (v_percent == 0.0) {
+        0.25
+    } else if (v_percent > 1000.0) {
+        10.0
+    } else {
+        (v_percent / 100.0)
+    }
+}
+
+pub fn percent(v_value: f64) -> f64 {
+    (v_value / 100.0)
+}
+
+pub fn tilt(v_value: f64) -> f64 {
+    (v_value * 0.9)
+}
+
+pub fn luma(v_red: f32, v_green: f32, v_blue: f32) -> f32 {
+    (((0.299 * v_red) + (0.587 * v_green)) + (0.114 * v_blue))
+}
+
+pub fn texture_ratio(v_edge: f32) -> f32 {
+    if (v_edge > 1024.0) {
+        (v_edge / 1024.0)
+    } else {
+        1.0
+    }
+}
+
+pub fn texture_scale(v_scale: f32, v_reduction: f32) -> f32 {
+    let v_result = (v_scale * v_reduction)
+    if (v_result > 10.0) {
+        10.0
+    } else {
+        v_result
+    }
+}
+
+pub fn strength(v_minimum: f32, v_end: f32) -> f32 {
+    (v_minimum + ((1.0 - v_minimum) * v_end))
+}
+
+pub fn exported_percent(v_value: f64) -> f64 {
+    (v_value * 100.0)
+}

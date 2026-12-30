@@ -1,0 +1,9 @@
+namespace openshopblood.warp_color
+
+pub fn tap(v_channel: f64, v_wx: f64, v_wy: f64) -> f64 {
+    ((v_channel * v_wx) * v_wy)
+}
+
+pub fn over(v_top: f64, v_bottom: f64, v_keep: f64) -> f64 {
+    (v_top + (v_bottom * v_keep))
+}

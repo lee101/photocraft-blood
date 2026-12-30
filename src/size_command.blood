@@ -1,0 +1,198 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct SizeCommand {
+    op: str,
+    width: Option<f64> = .None,
+    height: Option<f64> = .None,
+    percent: Option<f64> = .None,
+    resolution: Option<f64> = .None,
+    scaleStyles: bool = true,
+    keepPrintSize: bool = false,
+    units: str = "px",
+    resample: str = "bicubic",
+    anchor: str = "center",
+    relative: bool = false,
+    extensionColor: str = "background",
+    noise: i32 = 0,
+}
+
+priv fn size_anchor(i: i32) -> str {
+    let names = ["topLeft","top","topRight","left","center","right","bottomLeft","bottom","bottomRight"]
+    names[i.to_u64()].clone()
+}
+
+priv fn size_color(name: str) -> Option<u32> {
+    match name {
+        "white" => .Some(0xffffffffu32),
+        "background" => .Some(0xffffffffu32),
+        "black" => .Some(0xff000000u32),
+        "foreground" => .Some(0xff000000u32),
+        "gray" => .Some(0xff808080u32),
+        "transparent" => .Some(0u32),
+        _ => .None,
+    }
+}
+
+priv fn size_dimensions(c: SizeCommand,ow: f64,oh: f64,dpi: f64) -> Option<(i32,i32)> {
+    let w = ow
+    let h = oh
+    if c.op == "image.imageSize" {
+        if (c.units != "px" && c.units != "pt") || c.noise < 0 || c.noise > 100 { return .None }
+        let target = c.resolution ?? dpi
+        if target != dpi && (target < 1.0 || target > 30000.0) { return .None }
+        let pw = c.width
+        let ph = c.height
+        if c.units == "pt" && c.resample != "none" {
+            if c.width is .Some(x) {
+                if x <= 0.0 { return .None }
+                pw = .Some(openshopblood.dpi_math.points(x,dpi))
+            }
+            if c.height is .Some(y) {
+                if y <= 0.0 { return .None }
+                ph = .Some(openshopblood.dpi_math.points(y,dpi))
+            }
+        }
+        if c.percent is .Some(pc) {
+            if pc <= 0.0 { return .None }
+            w = ow*pc/100.0
+            h = oh*pc/100.0
+        } else if pw is .Some(x) && ph.is_none() { h = x*oh/ow }
+        else if ph is .Some(y) && pw.is_none() { w = y*ow/oh }
+        else if c.keepPrintSize && pw.is_none() && ph.is_none() && target != dpi {
+            w = openshopblood.dpi_math.print_pixels(ow,target,dpi)
+            h = openshopblood.dpi_math.print_pixels(oh,target,dpi)
+        }
+        w = pw ?? w
+        h = ph ?? h
+        if c.resample == "none" { w = ow; h = oh }
+    } else {
+        if c.units != "px" && c.units != "percent" { return .None }
+        if c.width is .Some(x) {
+            if !c.relative && c.units == "percent" && x <= 0.0 { return .None }
+            w = (if c.relative { ow } else { 0.0 })+(if c.units == "percent" { x*ow/100.0 } else { x })
+        }
+        if c.height is .Some(y) {
+            if !c.relative && c.units == "percent" && y <= 0.0 { return .None }
+            h = (if c.relative { oh } else { 0.0 })+(if c.units == "percent" { y*oh/100.0 } else { y })
+        }
+    }
+    w = std.num.max(1.0,std.f64.round(w))
+    h = std.num.max(1.0,std.f64.round(h))
+    if w > 16384.0 || h > 16384.0 || w*h > PSD_MAX_PIXELS.to_f64() { return .None }
+    .Some((w.to_i32(),h.to_i32()))
+}
+
+priv fn size_supported(d: Document) -> bool {
+    if !rgb_editable(d) || quick_on(d.channels) || d.channels.count() != 0 { return false }
+    for l in d.layers.layers {
+        if l.node.kind == .Smart && l.smart.is_some() { continue }
+        if l.node.kind == .Type && l.type_data.is_some() { continue }
+        if l.node.kind != .Raster && l.node.kind != .Adjustment && l.node.kind != .Group && l.node.kind != .Shape && l.node.kind != .Fill { return false }
+    }
+    true
+}
+
+// TypeSpec stores EngineData lengths in local pixels. A change of ppi
+// expands text space while the inverse layer transform keeps ink stationary.
+// Stage every spec before a metadata-only edit; never clone the raster stack.
+priv fn size_type_resolution(s: LayerStack,dpi: f32) -> Option<Vec<(u64,TypeSpec)>> {
+    let edits: Vec<(u64,TypeSpec)> = []
+    if dpi == s.dpi { return .Some(move edits) }
+    if !(s.dpi > 0.0f32 && dpi > 0.0f32) { return .None }
+    let k = dpi.to_f64()/s.dpi.to_f64()
+    for i in 0u64..s.layers.len() {
+        if s.layers[i].type_data is .Some(old) {
+            let t = old.clone()
+            t.scale_x *= 1.0/k
+            t.scale_y *= 1.0/k
+            t.width = (t.width*k).to_f32().to_f64()
+            t.height = (t.height*k).to_f32().to_f64()
+            t.size = (t.size*k).to_f32().to_f64()
+            t.leading = (t.leading*k).to_f32().to_f64()
+            for m in mut t.marks {
+                m.size = (m.size*k).to_f32().to_f64()
+                m.leading = (m.leading*k).to_f32().to_f64()
+                m.shift = (m.shift.to_f64()*k).to_f32()
+            }
+            if !t.valid() { return .None }
+            edits.push((i,move t))
+        }
+    }
+    .Some(move edits)
+}
+
+priv fn size_command(mut d: Document,c: SizeCommand) -> Option<str> {
+    let ow = d.width()
+    let oh = d.height()
+    let (w,h) = size_dimensions(c,ow.to_f64(),oh.to_f64(),d.layers.dpi.to_f64())?
+    let resize = c.op == "image.imageSize"
+    let dx = 0
+    let dy = 0
+    if !resize {
+        let index = -1
+        for i in 0i32..9i32 { if size_anchor(i) == c.anchor { index = i } }
+        if index < 0 { return .None }
+        dx = (w-ow)*(index%3)/2
+        dy = (h-oh)*(index/3)/2
+    }
+    let reply = if resize { "{\"width\":$w,\"height\":$h}" } else { "{\"width\":$w,\"height\":$h,\"offset\":[$dx,$dy]}" }
+    let dpi = if resize { (c.resolution ?? d.layers.dpi.to_f64()).to_f32() } else { d.layers.dpi }
+    let type_edits = size_type_resolution(d.layers,dpi)?
+    if ow == w && oh == h {
+        if dpi != d.layers.dpi {
+            if !size_supported(d) { return .None }
+            for item in move type_edits { d.layers.layers[item.0].type_data = .Some(item.1) }
+            d.layers.dpi = dpi
+            d.dirty = true
+        }
+        return .Some(reply)
+    }
+    if !size_supported(d) || !stack_fits(d.layers,w,h,0u64) { return .None }
+    let method = size_filter(c.resample)?
+    let noise = if c.resample == "preserveDetails" { c.noise } else { 0 }
+    let color = size_color(c.extensionColor)?
+    let sx = if resize { w.to_f64()/ow.to_f64() } else { 1.0 }
+    let sy = if resize { h.to_f64()/oh.to_f64() } else { 1.0 }
+    let k = openshopblood.style_math.resize_factor(sx,sy).to_f32()
+    let paths = vm_prepare_scaled(d.layers,-1,w,h,sx,sy,dx,dy,[],k,resize)?
+    let book = paths_resize(d.layers.paths,sx,sy,dx,dy)?
+    let stack = d.layers.clone()
+    for item in move type_edits { stack.layers[item.0].type_data = .Some(item.1) }
+    let canvas = size_canvas(ow,oh)
+    let words = 0u64
+    for i in 0u64..stack.layers.len() {
+        let bg = stack.layers[i].node.kind == .Raster && i == 0u64 && (stack.layers[i].protection&5u32) == 5u32
+        if !size_styles(mut stack.layers[i],sx,sy,dx,dy,k,c.scaleStyles) { return .None }
+        if !size_layer(mut stack.layers[i],canvas,w,h,dx,dy,resize,method,bg,color,noise) { return .None }
+        if stack.layers[i].node.kind == .Fill && !size_fill(mut stack.layers[i],stack.patterns,sx,sy,k,resize) { return .None }
+        words += w.to_u64()*h.to_u64()*(1u64+mask_planes(stack.layers[i]))
+        if stack.layers[i].smart is .Some(obj) { words += (obj.fx.mask.len()+3u64)/4u64 }
+        words += stack.layers[i].extent.pixels.len()+(stack.layers[i].extent.alpha.len()+3u64)/4u64+(stack.layers[i].spill.bytes.len()+3u64)/4u64
+        if words > MAX_STACK_PIXELS { return .None }
+    }
+    stack.dpi = dpi
+    stack.width = w
+    stack.height = h
+    stack.paths = move book
+    vm_commit(mut stack,move paths)
+    let comp = Canvas.new(w,h)?
+    let sel = Selection.new(w,h)?
+    let old = std.mem.replace(mut d.layers,move stack)
+    let previous = std.mem.replace(mut d.composite,move comp)
+    d.channels.width = w
+    d.channels.height = h
+    let bg = d.background_color
+    if color == 0u32 && !resize && (w > ow || h > oh) { d.background_color = 0u32 }
+    if !d.refresh_composite() {
+        d.layers = move old
+        d.composite = move previous
+        d.channels.width = ow
+        d.channels.height = oh
+        d.background_color = bg
+        return .None
+    }
+    d.selection = move sel
+    d.dirty = true
+    .Some(reply)
+}

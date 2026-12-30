@@ -1,0 +1,13 @@
+namespace openshopblood.fx_pixel_math
+
+pub fn luma(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.299 * v_r) + (0.587 * v_g)) + (0.114 * v_b))
+}
+
+pub fn variance(v_sum: f32, v_squares: f32) -> f32 {
+    ((v_squares / 9.0) - ((v_sum / 9.0) * (v_sum / 9.0)))
+}
+
+pub fn large_dot(v_cell: f32, v_ink: f32, v_touch: f32, v_corner: f32) -> f32 {
+    (v_cell * (0.5 + (((v_ink - v_touch) / (1.0 - v_touch)) * (v_corner - 0.5))))
+}

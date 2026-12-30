@@ -1,0 +1,54 @@
+namespace openshopblood
+
+priv fn type_active(d: Document) -> bool {
+    let i = d.active_layer()
+    i >= 0 && i < d.layer_count() && d.layers.layers[i.to_u64()].node.kind == .Type
+}
+
+priv fn type_path_menu(mut s: AppState,work: bool) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot save undo"; return }
+    if work { before.selection = .Some(s.doc.selection.clone()) }
+    let op = if work { "type.createWorkPath" } else { "type.convertToShape" }
+    if type_convert(mut s.doc,op,.None).is_none() {
+        s.status = "Cannot convert this type layer. Check locks and outline complexity."
+        return
+    }
+    s.history.record(move before)
+    s.needs_composite = true
+    if work {
+        paths_begin(mut s)
+        s.status = "Work Path created. Save the path to keep it when creating another."
+    } else {
+        s.tool = .Move
+        s.status = "Type converted to shape. Use Layer > Live Shape to edit the fill and stroke."
+    }
+}
+
+priv fn test_ui_type_path(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let t = TypeSpec.new("B8",120.0,434.0,148.0,0xff128474u32)
+    if !s.doc.set_type(-1,t) { return false }
+    let i = s.doc.active_layer().to_u64()
+    let id = s.doc.layers.layers[i].node.id
+    marquee_apply(mut s.doc.selection,MarqueeCommand { x: 92,y: 268,width: 222,height: 160 })
+    let mask = s.doc.selection.mask.clone()
+    handle_mouse_down(mut s,58,12,0u16)
+    handle_mouse_down(mut s,68,249,0u16)
+    if s.file_mode != .Paths || !type_active(s.doc) || s.doc.selection.active { return false }
+    let n = paths_find(s.doc.layers.paths,"")
+    if n < 0 || s.doc.layers.paths.items[n.to_u64()].geometry.contours.len() != 6u64 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/type-path.bmp") { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.selection.active || s.doc.selection.mask != mask || paths_find(s.doc.layers.paths,"") >= 0 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.selection.active || paths_find(s.doc.layers.paths,"") < 0 { return false }
+    handle_mouse_down(mut s,58,12,0u16)
+    handle_mouse_down(mut s,68,273,0u16)
+    if s.doc.layers.layers[i].node.id != id || s.doc.layers.layers[i].shape.is_none() { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !type_active(s.doc) { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    s.doc.layers.layers[i].node.kind == .Shape && s.doc.layers.layers[i].type_data.is_none()
+}

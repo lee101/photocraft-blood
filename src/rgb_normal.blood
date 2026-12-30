@@ -1,0 +1,79 @@
+namespace openshopblood
+
+// Traverse flat rasters a strip at a time. Keep straight samples in float
+// until the last layer; rounding intermediate composites changes soft edges.
+priv fn rgb_normal_stack(s: LayerStack,mut pixels: Vec<u32>,background: u32,output: i32) -> bool {
+    for l in s.layers {
+        if l.node.kind != .Raster || l.node.parent_id != 0 || l.node.clipped || l.node.pass_through
+            || l.blend_mode != .Normal || l.fill_alpha != 255u8 || l.process_fill >= 0 { return false }
+    }
+    let bg = ramp_rgba(background)
+    let span = std.num.min(512u64,pixels.len())
+    let band = Vec.filled(span,bg)
+    let start = 0u64
+    while start < pixels.len() {
+        let count = std.num.min(span,pixels.len()-start)
+        for i in 0u64..count { band[i] = bg }
+        for l in s.layers {
+            if !l.visible || press_opacity(l) == 0u8 { continue }
+            let strength = press_strength(l)
+            let masked = l.has_mask && l.mask_enabled
+            for i in 0u64..count {
+                let k = start+i
+                let pixel = l.canvas.pixels[k]
+                if pixel < 0x01000000u32 { continue }
+                let top = ramp_rgba(pixel)
+                let coverage = if masked { mask_value(l,k) } else { 1.0f32 }
+                let w = top[3]*coverage*strength
+                if w <= 0.0f32 { continue }
+                if w == 1.0f32 { band[i] = top; continue }
+                let base = band[i]
+                let rem = base[3]*(1.0f32-w)
+                let alpha = w+rem
+                let inv = 1.0f32/alpha
+                band[i] = [openshopblood.press_math.normal(base[0],top[0],rem,w,inv),
+                           openshopblood.press_math.normal(base[1],top[1],rem,w,inv),
+                           openshopblood.press_math.normal(base[2],top[2],rem,w,inv),alpha]
+            }
+        }
+        for i in 0u64..count {
+            let p = band[i]
+            if output == 2 {
+                for u in 0u64..3u64 { p[u] = openshopblood.press_math.rgb_matte(p[u],p[3]) }
+            } else if output == 1 {
+                for u in 0u64..3u64 { p[u] *= p[3] }
+            }
+            pixels[start+i] = (ink_byte8(p[3]).to_u32()<<24)|(ink_byte8(p[0]).to_u32()<<16)
+                |(ink_byte8(p[1]).to_u32()<<8)|ink_byte8(p[2]).to_u32()
+        }
+        start += count
+    }
+    true
+}
+
+test "normal strip compositing matches the float tree across masks, hidden layers and partial strips" {
+    let .Some(d) = Document.new(257,9,0u32) else { assert false }
+    assert d.add_layer("Paint") == 1 && d.add_layer("Detail") == 2
+    assert d.layers.add_mask(1,255u8)
+    d.layers.layers[1].opacity_percent = 63
+    d.layers.layers[1].properties.density = 0.7f32
+    for k in 0u64..d.composite.pixels.len() {
+        for j in 0u64..3u64 {
+            d.layers.layers[j].canvas.pixels[k] = ((k*103179323u64+j*371123987u64)&0xffffffffu64).to_u32()
+        }
+        d.layers.layers[1].mask.pixels[k] = (k.to_u32()&255u32)<<24
+    }
+    let full = d.composite.pixels.clone()
+    for bg in [0u32,0x73378121u32,0xff381277u32] {
+        for mode in 0u64..3u64 {
+            let output = mode.to_i32()
+            assert rgb_adjust_render(d.layers,mut full,bg,output,false)
+            assert rgb_normal_stack(d.layers,mut d.composite.pixels,bg,output)
+            assert full == d.composite.pixels
+        }
+        d.layers.layers[2].visible = false
+        d.layers.layers[1].mask_enabled = bg == 0u32
+    }
+    d.layers.layers[1].blend_mode = .Multiply
+    assert !rgb_normal_stack(d.layers,mut full,0u32,0)
+}

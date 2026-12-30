@@ -1,0 +1,21 @@
+namespace openshopblood.outline_math
+
+pub fn cross(v_x: f64, v_y: f64, v_u: f64, v_v: f64) -> f64 {
+    ((v_x * v_v) - (v_y * v_u))
+}
+
+pub fn channel(v_src: f64, v_dst: f64, v_sa: f64, v_da: f64, v_alpha: f64) -> f64 {
+    (((v_src * v_sa) + ((v_dst * v_da) * (1.0 - v_sa))) / v_alpha)
+}
+
+pub fn fit_scale(v_span: f64, v_target: f64, v_before: f64, v_after: f64) -> f64 {
+    let v_fitted = ((v_target - v_before) - v_after)
+    if ((v_span > 1e-9) && (v_fitted > 0.0)) {
+        return (v_fitted / v_span)
+    }
+    1.0
+}
+
+pub fn fit_offset(v_start: f64, v_before: f64, v_lo: f64, v_scale: f64) -> f64 {
+    ((v_start + v_before) - (v_lo * v_scale))
+}

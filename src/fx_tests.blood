@@ -1,0 +1,86 @@
+namespace openshopblood
+
+test "Smart Filters keep source, order, selection mask, shared instances and undo separate" {
+    let .Some(d) = Document.new(16, 12, 0xff224466u32) else { assert false }
+    assert d.smart_convert()
+    assert d.smart_copy(false)
+    d.selection.select_rect(3, 2, 10, 8, .Replace)
+    assert d.apply_filter(.Invert, os_filter_default_params(.Invert))
+    assert d.composite.get_pixel(3, 2) == 0xffddbb99u32 && d.composite.get_pixel(0, 0) == 0xff224466u32
+    d.selection.deselect()
+    let .Some(snap) = Snapshot.from_layers(d.layers) else { assert false }
+    let .Some(fx) = d.fx_stack() else { assert false }
+    fx.items[0].opacity = 50.0
+    fx.items[0].mode = .Multiply
+    assert d.fx_store(move fx)
+    assert d.composite.get_pixel(3, 2) != 0xffddbb99u32
+    assert d.apply_filter(.GaussianBlur, os_filter_default_params(.GaussianBlur))
+    let .Some(fx2) = d.fx_stack() else { assert false }
+    assert fx2.reorder(1u64, 0u64)
+    fx2.items[0].visible = false
+    assert d.fx_store(move fx2)
+    let .Some(psd) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(stack) = psd_decode_layers(psd) else { assert false }
+    let .Some(a) = stack.layers[0].smart else { assert false }
+    let .Some(b) = stack.layers[1].smart else { assert false }
+    assert a.data == b.data && a.fx.items.is_empty() && b.fx.items.len() == 2u64
+    assert !b.fx.items[0].visible && b.fx.items[0].kind == .GaussianBlur
+    assert b.fx.items[1].mode == .Multiply && b.fx.items[1].opacity == 50.0
+    assert b.fx.mask[0] == 0u8 && b.fx.mask[35] == 255u8
+    let .Some(tiff) = tiff_encode_document(d.composite, d.layers, TiffOptions { layered: true, zip: true, transparency: true }) else { assert false }
+    let .Some(copy) = tiff_decode(tiff, true) else { assert false }
+    let .Some(t) = copy.layers[1].smart else { assert false }
+    assert t.fx.mask == b.fx.mask && t.fx.items[1].kind == .Invert
+    assert snap.apply(mut d.layers)
+    let .Some(c) = Canvas.new(16, 12) else { assert false }
+    c.clear(0xff123456u32)
+    let .Ok(bytes) = encode_png(c, true, 0, true) else { assert false }
+    assert d.smart_replace(bytes, "second.png")
+    assert d.composite.get_pixel(3, 2) == 0xffedcba9u32 && d.composite.get_pixel(1, 1) == 0xff123456u32
+    assert d.resize_image(32, 24)
+    assert d.composite.get_pixel(6, 4) == 0xffedcba9u32
+    assert d.translate_active(2, 0)
+    assert d.composite.get_pixel(6, 4) == 0xffedcba9u32
+}
+
+test "Every mapped Smart Filter survives a descriptor round trip" {
+    let fx = SmartFilters.new()
+    let total = 0u64
+    for i in 0i32..OS_FILTER_COUNT {
+        let .Some(f) = os_filter_from_i32(i) else { assert false }
+        if fx_class(f).is_empty() { continue }
+        let p = os_filter_default_params(f)
+        if f == .MotionBlur { p.angle_degrees = -45 }
+        let item = fx_default(f,p)
+        if f == .Displace { item.map_data = FxMap { w:1,h:1,planes:[128u8,128u8] } }
+        item.opacity = 67.0
+        item.mode = .Screen
+        fx.items.push(item)
+        total += 1u64
+        if fx.items.len() == FX_LIMIT {
+            fx_check_stack(fx)
+            fx = SmartFilters.new()
+        }
+    }
+    if !fx.items.is_empty() { fx_check_stack(fx) }
+    assert total == 68u64
+}
+
+priv fn fx_check_stack(fx: SmartFilters) {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    assert fx_write_descriptor(mut out, fx) is .Some(_)
+    let d = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos: 0u64, little: false }
+    let .Some(key) = r.id(d, false) else { assert false }
+    let .Some(kind) = r.id(d, true) else { assert false }
+    assert key == "filterFX" && kind == "Objc"
+    let .Some(back) = fx_read_descriptor(d, mut r) else { assert false }
+    assert r.pos == d.len() && back.items.len() == fx.items.len()
+    for i in 0u64..fx.items.len() {
+        let a = fx.items[i]
+        let b = back.items[i]
+        assert a.kind == b.kind && a.opacity == b.opacity && a.mode == b.mode
+        if a.kind == .MotionBlur { assert b.params.angle_degrees == -45 }
+        if a.kind == .UnsharpMask { assert b.params.amount_percent == 125 && b.params.radius == 3 }
+    }
+}

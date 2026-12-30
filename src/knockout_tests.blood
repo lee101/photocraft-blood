@@ -1,0 +1,56 @@
+namespace openshopblood
+
+test "Knockout PSD rejects unknown modes and preserves protection" {
+    let .Some(s) = LayerStack.new(2, 1, 0xff123456u32) else { assert false }
+    assert s.toggle_lock(0)
+    assert s.add("Hole", 0xffffffffu32) == 1
+    s.layers[1].advanced.knockout = 2u32
+    let .Some(bytes) = psd_encode_layers(s, 0u32) else { assert false }
+    let .Some(copy) = psd_decode_layers(bytes) else { assert false }
+    assert knockout_protected(copy) && copy.layers[1].advanced.knockout == 2u32
+    for p in 0u64..(bytes.len() - 12u64) {
+        if bytes[p] == 107u8 && bytes[p+1] == 110u8 && bytes[p+2] == 107u8 && bytes[p+3] == 111u8 {
+            bytes[p+8] = 3u8
+            break
+        }
+    }
+    assert psd_decode_layers(bytes).is_none()
+}
+
+test "Knockout masks and protected backgrounds agree across tile and group paths" {
+    let .Some(s) = LayerStack.new(513, 1, 0xff0000ffu32) else { assert false }
+    s.layers[0].protection = 5u32
+    assert s.add("Cover", 0xffff0000u32) == 1
+    assert s.add("Hole", 0x80ffffffu32) == 2
+    s.layers[2].advanced.knockout = 2u32
+    s.layers[2].fill_alpha = 0u8
+    assert s.set_opacity(2, 50) && s.add_mask(2, 255u8)
+    assert s.set_mask_pixel(2, 255, 0, 0u8) && s.set_mask_pixel(2, 256, 0, 128u8)
+    let .Some(c) = Canvas.new(513, 1) else { assert false }
+    assert s.composite_checked(mut c, 0u32)
+    assert c.pixels[512] == 0xffbf0040u32 && c.pixels[255] == 0xffff0000u32
+    assert c.pixels[256] == 0xffdf0020u32
+    let flat = c.pixels.clone()
+    assert s.add_group("Empty") == 3
+    assert s.composite_checked(mut c, 0u32)
+    for p in 0u64..flat.len() { assert c.pixels[p] == flat[p] }
+    s.layers[2].transparency_shapes = false
+    assert s.set_opacity(2, 100) && s.composite_checked(mut c, 0u32)
+    assert c.pixels[512] == 0xff0000ffu32 && c.pixels[255] == 0xffff0000u32
+    assert c.pixels[256] == 0xff7f0080u32
+}
+
+test "Knockout adjustment, duplication, snapshots and flattened transparency" {
+    let .Some(d) = Document.new(2, 1, 0xff2266aau32) else { assert false }
+    assert d.layers.add_adjustment("Cut", LayerAdjustment.default(.Levels)) == 1
+    d.layers.layers[1].advanced.knockout = 1u32
+    d.layers.layers[1].fill_alpha = 0u8
+    assert d.layers.add_mask(1, 255u8) && d.layers.set_mask_pixel(1, 1, 0, 0u8)
+    let .Some(snapshot) = Snapshot.from_layers(d.layers) else { assert false }
+    assert d.layers.duplicate(1, "Copy") == 2 && d.layers.layers[2].advanced.knockout == 1u32
+    d.layers.layers[1].advanced.knockout = 0u32
+    assert snapshot.apply(mut d.layers) && d.refresh_composite()
+    assert d.composite.pixels[0] == 0u32 && d.composite.pixels[1] == 0xff2266aau32
+    assert d.flatten() && d.refresh_composite()
+    assert d.composite.pixels[0] == 0u32 && d.composite.pixels[1] == 0xff2266aau32
+}

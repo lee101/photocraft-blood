@@ -1,0 +1,84 @@
+namespace openshopblood
+
+priv fn fx_extrude_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace { item.extrude = FxExtrude {} }
+    if p.type is .Some(key) {
+        if key != "blocks" && key != "pyramids" { return false }
+        item.extrude.pyramids = key == "pyramids"
+    }
+    if p.depthMode is .Some(key) {
+        if key != "random" && key != "levelBased" { return false }
+        item.extrude.level_based = key == "levelBased"
+    }
+    if p.size is .Some(raw) {
+        let size = std.json.decode<f64>(std.json.encode(raw)) catch { _ => return false }
+        let v = std.num.max(2.0,std.num.min(255.0,size))
+        item.radius_px = .Some(v)
+        item.params.radius = type_round(v)
+    }
+    if p.depth is .Some(depth) {
+        let v = std.num.max(1.0,std.num.min(255.0,depth))
+        item.strength = .Some(v)
+        item.params.amount_percent = type_round(v)
+    }
+    item.extrude.solid = p.solidFrontFaces ?? item.extrude.solid
+    item.extrude.mask = p.maskIncompleteBlocks ?? item.extrude.mask
+    fx_valid(item)
+}
+
+priv fn fx_extrude_reply(item: SmartFilter) -> str {
+    let kind = if item.extrude.pyramids { "pyramids" } else { "blocks" }
+    let size = std.json.encode(fx_detail_radius(item).to_f32().to_f64())
+    let depth = std.json.encode(fx_strength(item).to_f32().to_f64())
+    let level = item.extrude.level_based
+    let solid = item.extrude.solid
+    let mask = item.extrude.mask
+    let seed = item.params.seed
+    "{\"filter\":\"extrude\",\"kind\":\"$kind\",\"size\":$size,\"depth\":$depth,\"levelBased\":$level,\"solidFront\":$solid,\"maskIncomplete\":$mask,\"seed\":$seed}"
+}
+
+priv fn fx_write_extrude(mut out: std.bytes.Bytes,item: SmartFilter) {
+    let spec = item.extrude
+    fx_enum(mut out,"ExtT","ExtT",if spec.pyramids { "Pyrm" } else { "Blks" })
+    fx_long(mut out,"ExtS",type_round(fx_detail_radius(item)))
+    fx_long(mut out,"ExtD",type_round(fx_strength(item)))
+    fx_enum(mut out,"ExtR","ExtR",if spec.level_based { "LvlB" } else { "Rndm" })
+    fx_bool(mut out,"ExtF",spec.solid)
+    fx_bool(mut out,"ExtM",spec.mask)
+}
+
+priv fn fx_read_extrude(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 6u64 { return .None }
+    item.params.seed = 0u32
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "ExtT" || key == "ExtR" {
+            if tag != "enum" || r.id(d,false)? != key { return .None }
+            let v = r.id(d,false)?
+            if key == "ExtT" {
+                if v != "Pyrm" && v != "Blks" { return .None }
+                item.extrude.pyramids = v == "Pyrm"
+                seen |= 1u32
+            } else {
+                if v != "LvlB" && v != "Rndm" { return .None }
+                item.extrude.level_based = v == "LvlB"
+                seen |= 2u32
+            }
+        } else if key == "ExtF" || key == "ExtM" {
+            if tag != "bool" { return .None }
+            let v = r.num(d,1u64)? != 0u64
+            if key == "ExtF" { item.extrude.solid = v; seen |= 4u32 }
+            else { item.extrude.mask = v; seen |= 8u32 }
+        } else {
+            if tag != "long" { return .None }
+            let v = fx_read_num(d,mut r,tag)?
+            if key == "ExtS" { item.params.radius = v; seen |= 16u32 }
+            else if key == "ExtD" { item.params.amount_percent = v; seen |= 32u32 }
+            else { return .None }
+        }
+    }
+    if seen != 63u32 { return .None }
+    .Some(())
+}

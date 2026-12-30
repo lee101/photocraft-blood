@@ -1,0 +1,38 @@
+namespace openshopblood
+
+test "Every nonempty 3x3 hard selection visits exactly its exposed pixel edges" {
+    let .Some(sel) = Selection.new(3,3) else { assert false }
+    sel.active = true
+    for bits in 1u64..512u64 {
+        let perimeter = 0u64
+        for i in 0u64..9u64 {
+            sel.mask[i] = if (bits & (1u64 << i)) != 0u64 { 255u8 } else { 0u8 }
+            if sel.mask[i] == 0u8 { continue }
+            perimeter += 4u64
+            if i%3u64 != 0u64 && sel.mask[i-1u64] != 0u8 { perimeter -= 2u64 }
+            if i >= 3u64 && sel.mask[i-3u64] != 0u8 { perimeter -= 2u64 }
+        }
+        let .Some(loops) = trace_loops(sel) else { assert false }
+        let edges = 0u64
+        for points in loops { edges += points.len() }
+        assert edges == perimeter
+        if bits == 17u64 || bits == 20u64 { assert loops.len() == 2u64 }
+    }
+}
+
+test "Make Work Path preserves existing geometry on missing or oversized input" {
+    let .Some(d) = Document.new(130,130,0u32) else { assert false }
+    let cmd = PathCommand { op: "select.toWorkPath" }
+    assert !paths_command(mut d,cmd)
+    d.selection.select_rect(3,5,78,92,.Replace)
+    assert paths_command(mut d,cmd)
+    assert d.layers.paths.items[0].geometry.contours[0].knots.len() == 4u64
+    for i in 0u64..d.selection.mask.len() { d.selection.mask[i] = 127u8 }
+    let .Some(weak) = trace_outline(d.selection,2.0) else { assert false }
+    assert weak.contours.is_empty()
+    for i in 0u64..d.selection.mask.len() {
+        d.selection.mask[i] = if i%2u64 == 0u64 && (i/130u64)%2u64 == 0u64 { 255u8 } else { 0u8 }
+    }
+    assert !paths_command(mut d,cmd)
+    assert d.layers.paths.items[0].geometry.contours[0].knots.len() == 4u64
+}

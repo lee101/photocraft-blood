@@ -1,0 +1,100 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct WarpFace {
+    x: WarpAxis,y: WarpAxis,
+    turned: bool,distance: f64,
+}
+
+@derive(Copy)
+priv struct WarpHit { x: f64,y: f64,face: u32,next: u32 }
+
+priv struct WarpStack {
+    direct: bool = false,
+    heads: Vec<u32> = [],
+    hits: Vec<WarpHit> = [],
+    faces: Vec<WarpFace> = [],
+    bottom: i32 = 0,
+    turned: bool = false,
+    distance: f64 = 0.0,
+}
+
+priv fn warp_area(a: PathPoint,b: PathPoint) -> f64 {
+    openshopblood.warp_math.cross(a.x,a.y,b.x,b.y)
+}
+
+// Along a segment in grid coordinates, the mean Jacobian is a weighted
+// average of triangle Jacobians. If these entry bounds force its determinant
+// positive, no two source points coincide and depth lists are unnecessary.
+priv fn warp_monotone(mesh: WarpGeometry) -> bool {
+    let stride = mesh.n.0.to_u64()+1u64
+    let xx = 1048576.0f64
+    let yy = xx
+    let xy = 0.0f64
+    let yx = 0.0f64
+    for j in 0u64..(mesh.n.1.to_u64()+1u64) {
+        for i in 0u64..stride {
+            let k = j*stride+i
+            let a = mesh.vertices[k].p
+            if i > 0u64 {
+                let u = tr_sub(a,mesh.vertices[k-1u64].p)
+                xx = std.num.min(xx,u.x)
+                yx = std.num.max(yx,std.f64.abs(u.y))
+            }
+            if j > 0u64 {
+                let v = tr_sub(a,mesh.vertices[k-stride].p)
+                yy = std.num.min(yy,v.y)
+                xy = std.num.max(xy,std.f64.abs(v.x))
+            }
+        }
+        if xx <= 0.0 || yy <= 0.0 || xx*yy <= xy*yx+1e-8 { return false }
+    }
+    true
+}
+
+priv fn warp_rank(mut stack: WarpStack,a: WarpVertex,b: WarpVertex,c: WarpVertex,d: WarpVertex) {
+    let placed = warp_area(a.rest,b.rest)+warp_area(b.rest,c.rest)+warp_area(c.rest,d.rest)+warp_area(d.rest,a.rest)
+    stack.turned = placed*(warp_area(a.p,b.p)+warp_area(b.p,c.p)+warp_area(c.p,d.p)+warp_area(d.p,a.p)) < 0.0
+    stack.distance = tr_len(tr_sub(a.p,a.rest))+tr_len(tr_sub(b.p,b.rest))+tr_len(tr_sub(d.p,d.rest))+tr_len(tr_sub(c.p,c.rest))
+}
+
+// Keep a bottom-to-top list only for the current strip. Shared edges replace
+// the same source sample; distinct sheets of a fold must composite instead.
+priv fn warp_insert(mut stack: WarpStack,k: u64,x: f64,y: f64) -> bool {
+    let id = stack.faces.len()-1u64
+    let at = stack.heads[k]
+    let prev = 0u32
+    let depth = 0i32
+    let slot = 0u32
+    while at != 0u32 {
+        let h = stack.hits[at.to_u64()-1u64]
+        if std.f64.hypot(h.x-x,h.y-y) <= 1e-3 {
+            if prev == 0u32 { stack.heads[k] = h.next }
+            else { stack.hits[prev.to_u64()-1u64].next = h.next }
+            slot = at
+            break
+        }
+        depth += 1
+        if depth >= 128 { return false }
+        prev = at
+        at = h.next
+    }
+    at = stack.heads[k]
+    prev = 0u32
+    while at != 0u32 {
+        let h = stack.hits[at.to_u64()-1u64]
+        let f = stack.faces[h.face.to_u64()]
+        if (f.turned && !stack.turned) || (f.turned == stack.turned && f.distance > stack.distance) { break }
+        prev = at
+        at = h.next
+    }
+    let hit = WarpHit { x,y,face: id.to_u32(),next: at }
+    if slot == 0u32 {
+        if stack.hits.len() >= 4194304u64 { return false }
+        stack.hits.push(hit)
+        slot = stack.hits.len().to_u32()
+    } else { stack.hits[slot.to_u64()-1u64] = hit }
+    if prev == 0u32 { stack.heads[k] = slot }
+    else { stack.hits[prev.to_u64()-1u64].next = slot }
+    true
+}

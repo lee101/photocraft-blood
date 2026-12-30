@@ -1,0 +1,45 @@
+namespace openshopblood
+
+test "Tiles scan conversion matches the nine candidate search including clipped tiles and gaps" {
+    let .Some(src) = Canvas.new(67,45) else { assert false }
+    src.gradient_fill(0,0,66,44,0x00ff8044u32,0xff2277f0u32,.Linear)
+    let item = fx_default(.Tiles,os_filter_default_params(.Tiles))
+    item.ink = [1.0,0.0,0.5,0.5]
+    item.paper = [0.0,0.5,0.25,1.0]
+    let b = SelectionBounds { x0:3,y0:5,x1:65,y1:41 }
+    for count in [1i32,3i32,7i32,10i32,35i32,37i32,99i32] {
+        item.params.levels = count
+        for mode in 0i32..4i32 {
+            item.pattern_mode = mode
+            for offset in [1.0f64,8.33,49.5,99.0] {
+                item.strength = .Some(offset)
+                item.params.seed = (count*13+mode).to_u32()
+                let direct = src.clone()
+                let fast = src.clone()
+                fx_tiles_direct(src,mut direct,item,b)
+                fx_tiles(src.pixels,mut fast,item,b)
+                assert fast.pixels == direct.pixels
+            }
+        }
+    }
+}
+
+test "Tiles PSD stores both RGB swatches and integer parameters but not alpha or seed" {
+    let item = fx_default(.Tiles,os_filter_default_params(.Tiles))
+    item.ink = [0.1,0.8,0.0,0.5]
+    item.paper = [0.0,0.2,0.6,0.3]
+    item.strength = .Some(27.5)
+    item.params.seed = 33u32
+    for mode in 0i32..4i32 {
+        item.pattern_mode = mode
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        fx_write_item(mut out,item)
+        let d = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let .Some(back) = fx_read_item(d,mut r) else { assert false }
+        assert back.kind == .Tiles && back.pattern_mode == mode && back.params.levels == 10
+        assert back.params.seed == 0u32 && fx_strength(back) == 28.0
+        assert back.ink[3] == 1.0 && back.paper[3] == 1.0
+        assert back.ink[1] == 0.8 && back.paper[2] == 0.6
+    }
+}

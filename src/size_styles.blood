@@ -1,0 +1,72 @@
+namespace openshopblood
+
+priv fn size_feather(value: f32,k: f32) -> f32 {
+    std.num.max(0.0f32,std.num.min(1000.0f32,value*k))
+}
+
+priv fn size_styles(mut l: Layer,sx: f64,sy: f64,dx: i32,dy: i32,k: f32,scale: bool) -> bool {
+    if l.style.reference is .Some(pt) {
+        l.style.reference = .Some([openshopblood.style_math.reference(pt[0],sx,dx.to_f64()),
+            openshopblood.style_math.reference(pt[1],sy,dy.to_f64())])
+    }
+    if k == 1.0f32 { return true }
+    if l.has_mask { l.properties.feather = size_feather(l.properties.feather,k) }
+    !scale || style_scale(mut l.style,k,.None)
+}
+
+@derive(std.Json)
+priv struct ScaleEffects {
+    layer: Option<i32> = .None,
+    scale: f64 = 100.0,
+}
+
+priv fn style_dimensions(value: f32,k: f32,pct: Option<f64>,lo: f64,hi: f64) -> f32 {
+    if pct is .Some(p) {
+        let rounded = std.f64.floor(openshopblood.style_math.half_up(value.to_f64(),p))
+        return std.num.max(lo,std.num.min(hi,rounded)).to_f32()
+    }
+    value*k
+}
+
+// Only the dedicated Scale Effects command rounds to whole pixels.
+// Image Size retains fractional dimensions, even on disabled effects.
+priv fn style_scale(mut style: LayerStyle,k: f32,pct: Option<f64>) -> bool {
+    for e in mut style.items {
+        if e.shadow != 0 || e.satin {
+            e.distance = style_dimensions(e.distance,k,pct,0.0,if e.satin { 250.0 } else { 30000.0 })
+            if e.distance > 1000000.0f32 { return false }
+        }
+        if e.bevel != 0 {
+            e.relief.soften = style_dimensions(e.relief.soften,k,pct,0.0,1e38)
+            if e.relief.soften > 160.0f32 { return false }
+        }
+        if e.shadow != 0 || e.satin || e.bevel != 0 || e.stroke >= 0 || e.glow != 0 {
+            e.size = style_dimensions(e.size,k,pct,if e.stroke >= 0 { 1.0 } else { 0.0 },250.0)
+            if e.size > (if e.stroke >= 0 { 4096.0f32 } else { 512.0f32 }) { return false }
+        }
+        if e.pattern.clone() is .Some(pt) {
+            pt.scale = std.num.max(0.01f32,std.num.min(10.0f32,pt.scale*k))
+            e.pattern = .Some(move pt)
+        }
+    }
+    true
+}
+
+priv fn style_scalable(style: LayerStyle) -> bool {
+    for e in style.items { if e.enabled { return true } }
+    false
+}
+
+priv fn scale_effects(mut d: Document,c: ScaleEffects) -> bool {
+    let i = match c.layer { .Some(id) => mask_index(d.layers,id),.None => d.active_layer() }
+    if i < 0 || i >= d.layer_count() { return false }
+    let j = i.to_u64()
+    if c.layer.is_none() && !style_scalable(d.layers.layers[j].style) { return false }
+    let pct = std.num.max(1.0,c.scale)
+    if pct == 100.0 { return true }
+    let style = d.layers.layers[j].style.clone()
+    if !style_scale(mut style,(pct/100.0).to_f32(),.Some(pct)) { return false }
+    d.layers.layers[j].style = move style
+    d.dirty = true
+    true
+}

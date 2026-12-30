@@ -1,0 +1,30 @@
+namespace openshopblood.background_math
+
+pub fn weight(v_d: f32, v_tol: f32) -> f32 {
+    if (v_d <= 0.0) {
+        return 1.0
+    }
+    if (v_d >= v_tol) {
+        return 0.0
+    }
+    let v_plateau = if ((v_tol / 20.0) < (8.0 / 255.0)) {
+        (v_tol / 20.0)
+    } else {
+        (8.0 / 255.0)
+    }
+    if (v_d <= v_plateau) {
+        return 1.0
+    }
+    (1.0 - ((v_d - v_plateau) / (v_tol - v_plateau)))
+}
+
+pub fn clean(v_value: f32, v_sample: f32, v_keep: f32) -> f32 {
+    let v_v = ((v_value - (v_sample * (1.0 - v_keep))) / v_keep)
+    if (v_v > 1.0) {
+        return 1.0
+    }
+    if (v_v < 0.0) {
+        return 0.0
+    }
+    v_v
+}

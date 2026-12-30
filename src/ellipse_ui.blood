@@ -1,0 +1,64 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct PoseOptions {
+    ratio: i32 = 100,
+    angle: i32 = 0,
+    turn: i32 = 0,
+    swing: i32 = 0,
+    squeeze: i32 = 0,
+    variation: i32 = 0,
+    floor: i32 = 0,
+    horizontal: i32 = 0,
+    vertical: i32 = 0,
+}
+
+priv fn pose_turn(n: i32) -> str {
+    match n { 3 => "Direction",4 => "Initial direction",5 => "Pen tilt",6 => "Rotation",7 => "Stylus wheel",_ => scatter_axis_label(n) }
+}
+
+priv fn pose_flip(n: i32) -> str {
+    match n { 1 => "On",2 => "Jitter",_ => "Off" }
+}
+
+priv fn pose_label(d: PoseOptions,row: i32) -> str {
+    match row {
+        0 => "Roundness: ${d.ratio}%",
+        1 => "Angle: ${d.angle} degrees",
+        2 => "Angle control: ${pose_turn(d.turn)}",
+        3 => "Angle jitter: ${d.swing}%",
+        4 => "Roundness control: ${pose_turn(if d.squeeze < 3 { d.squeeze } else { d.squeeze+2 })}",
+        5 => "Roundness jitter: ${d.variation}%",
+        6 => "Minimum roundness: ${d.floor}%",
+        7 => "Flip X: ${pose_flip(d.horizontal)}",
+        _ => "Flip Y: ${pose_flip(d.vertical)}",
+    }
+}
+
+priv fn pose_change(mut d: PoseOptions,row: i32,delta: i32,step: i32) {
+    if row == 0 { d.ratio = std.num.max(1,std.num.min(100,d.ratio+step)) }
+    if row == 1 { d.angle = (d.angle+540+step)%360-180 }
+    if row == 2 { d.turn = (d.turn+8+delta)%8 }
+    if row == 3 { d.swing = std.num.max(0,std.num.min(100,d.swing+step)) }
+    if row == 4 { d.squeeze = (d.squeeze+6+delta)%6 }
+    if row == 5 { d.variation = std.num.max(0,std.num.min(100,d.variation+step)) }
+    if row == 6 { d.floor = std.num.max(0,std.num.min(100,d.floor+step)) }
+    if row == 7 { d.horizontal = (d.horizontal+3+delta)%3 }
+    if row == 8 { d.vertical = (d.vertical+3+delta)%3 }
+}
+
+priv fn pose_apply(mut b: PenAxes,d: PoseOptions) {
+    b.roundness = d.ratio.to_f64()/100.0
+    b.angle = d.angle.to_f64()
+    b.flipX = d.horizontal == 1
+    b.flipY = d.vertical == 1
+    if d.turn == 0 && d.squeeze == 0 && d.swing == 0 && d.variation == 0 && d.horizontal != 2 && d.vertical != 2 { return }
+    b.shapeDynamics.enabled = true
+    let axis = match d.turn { 3 => "direction",4 => "initialDirection",5 => "penTilt",6 => "rotation",7 => "stylusWheel",_ => scatter_control(d.turn) }
+    b.shapeDynamics.angle = DabControl { control: axis,jitter: d.swing.to_f64()/100.0,fadeSteps: 64u32 }
+    let round = match d.squeeze { 3 => "penTilt",4 => "rotation",5 => "stylusWheel",_ => scatter_control(d.squeeze) }
+    b.shapeDynamics.roundness = DabControl { control: round,jitter: d.variation.to_f64()/100.0,
+        minimum: d.floor.to_f64()/100.0,fadeSteps: 64u32 }
+    b.shapeDynamics.flipXJitter = d.horizontal == 2
+    b.shapeDynamics.flipYJitter = d.vertical == 2
+}

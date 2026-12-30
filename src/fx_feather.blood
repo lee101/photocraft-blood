@@ -1,0 +1,47 @@
+namespace openshopblood
+
+// Filtering returns floats. Mix before quantizing; interpolating two
+// already packed colors loses precision and leaks RGB from transparent pixels.
+priv fn fx_fade_rgba(old: u32,p: [f32; 4],amount: u8) -> u32 {
+    if amount == 0u8 { return old }
+    if amount == 255u8 { return fx_straight_pack(p) }
+    let a = fx_rgba(old)
+    let k = amount.to_f32()/255.0f32
+    let alpha = openshopblood.fx_blur_math.fade(a[3],p[3],k)
+    let out = [0.0f32,0.0f32,0.0f32,alpha]
+    for j in 0u64..3u64 {
+        out[j] = if a[3] == p[3] { openshopblood.fx_blur_math.fade(a[j],p[j],k) }
+            else { openshopblood.fx_keycolor_math.mix(a[j],p[j],a[3]*(1.0f32-k),p[3]*k,alpha) }
+    }
+    fx_straight_pack(out)
+}
+
+priv fn fx_pack_selected(old: u32,p: [f32; 4],mask: [u8],i: u64) -> u32 {
+    if mask.is_empty() || mask[i] == 255u8 { return size_pack(p,false) }
+    if mask[i] == 0u8 { return old }
+    let v = p
+    if p[3] > 0.0000001f32 { for j in 0u64..3u64 { v[j] /= p[3] } }
+    fx_fade_rgba(old,v,mask[i])
+}
+
+priv fn fx_selected_render(src: [u32],mut c: Canvas,item: SmartFilter,s: Selection) -> bool {
+    let f = item.kind
+    if f == .BoxBlur || f == .GaussianBlur {
+        fx_blur_selected(src,mut c,fx_detail_radius(item).to_f32(),f == .GaussianBlur,s.mask)
+    } else if f == .MotionBlur {
+        fx_motion_apply_selected(src,mut c,item,s.mask)
+    } else if f == .Sharpen || f == .SharpenMore || f == .SharpenEdges || f == .UnsharpMask || f == .HighPass || f == .SmartSharpen {
+        fx_detail_selected(src,mut c,item,s.mask)
+    } else if f == .Median {
+        let r = std.f64.round(fx_detail_radius(item).to_f32().to_f64()).to_i32()
+        fx_rank_render(src,mut c,r,false,0.0f32)
+        for i in 0u64..src.len {
+            if s.mask[i] != 255u8 { c.pixels[i] = fx_fade_rgba(src[i],fx_rgba(c.pixels[i]),s.mask[i]) }
+        }
+    } else if f == .FindEdges {
+        fx_find_edges_selected(src,mut c,s.mask)
+    } else if fx_radial_distort(f) && f != .Ripple {
+        if s.bounds() is .Some(b) { fx_render_radial_distort_selected(src,mut c,b,f,item.distort,s.mask) }
+    } else { return false }
+    true
+}

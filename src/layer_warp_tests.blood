@@ -1,0 +1,40 @@
+namespace openshopblood
+
+test "Warp respects explicit layer IDs and refuses locked or invalid targets without editing" {
+    let .Some(doc) = Document.new(32,32,0u32) else { assert false }
+    assert doc.add_layer("Ink") == 1
+    doc.layers.layers[1].canvas.draw_rect_filled(3,4,22,24,0x88994411u32)
+    let id = doc.layers.layers[1].node.id
+    let before = doc.layers.layers[1].canvas.checksum_fnv1a()
+    assert doc.select_layer(0)
+    let c = OutlineCommand { style: .Some("wave"),layer: .Some(id) }
+    assert doc.set_layer_locked(1,true)
+    assert layer_warp(mut doc,c).is_none()
+    assert doc.set_layer_locked(1,false)
+    assert layer_warp(mut doc,OutlineCommand { style: .Some("arc"),layer: .Some(id),rect: [9.0,1.0,4.0,10.0] }).is_none()
+    assert doc.layers.layers[1].canvas.checksum_fnv1a() == before
+    assert layer_warp(mut doc,c).is_some()
+    assert doc.layers.layers[1].canvas.checksum_fnv1a() != before
+    assert doc.active_layer() == 0 && doc.layers.layers[0].canvas.pixels[100] == 0u32
+}
+
+test "Fold stack replaces shared edges and ranks turned sheets above displaced ones" {
+    let a = WarpAxis { x: 1.0,y: 0.0,n: 1 }
+    let s = WarpStack { heads: [0u32],turned: true,distance: 1.0 }
+    s.faces.push(WarpFace { x: a,y: a,turned: true,distance: 1.0 })
+    assert warp_insert(mut s,0u64,1.0,2.0)
+    s.turned = false
+    s.distance = 90.0
+    s.faces.push(WarpFace { x: a,y: a,turned: false,distance: 90.0 })
+    assert warp_insert(mut s,0u64,3.0,4.0)
+    assert warp_insert(mut s,0u64,3.00001,4.0)
+    assert s.hits.len() == 2u64 && s.heads[0] == 2u32 && s.hits[1].next == 1u32
+}
+
+test "Raster warp interpolates premultiplied samples without transparent color bleed" {
+    let .Some(canvas) = Canvas.new(2,1) else { assert false }
+    canvas.pixels[0] = 0xffff0000u32
+    canvas.pixels[1] = 0x000000ffu32
+    let b = SelectionBounds { x0: 0,y0: 0,x1: 1,y1: 0 }
+    assert warp_pack(warp_rgba_point(canvas,b,1.0,0.5,1)) == 0x80ff0000u32
+}

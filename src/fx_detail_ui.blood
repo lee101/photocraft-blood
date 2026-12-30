@@ -1,0 +1,595 @@
+namespace openshopblood
+
+priv fn test_ui_detail(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(d) = Document.new(320,224,0xff17254au32) else { return false }
+    let .Some(src) = Canvas.new(320,224) else { return false }
+    for i in 0i32..8i32 {
+        let x = 35+34*i
+        let y = 86+6*i
+        let color = if i%2 == 0 { 0xff36cfd3u32 } else { 0xfff16c63u32 }
+        src.draw_rect_filled(x-10,y-42,x+10,y+42,color)
+        src.draw_circle(x,y-42,10,0xffffdb80u32)
+        src.draw_circle(x,y+42,10,color)
+        src.draw_circle(x,y,6,0xffffffffu32)
+    }
+    src.draw_rect_filled(6,6,24,24,0xffff0000u32)
+    let .Ok(png) = encode_png(src,true,0,true) else { return false }
+    if !d.smart_place(png,"Streaks.png",[0.0,0.0,320.0,0.0,320.0,224.0,0.0,224.0]) { return false }
+    if !add_tab(mut s,move d,"") { return false }
+    if !test_ui_matrix(mut s,true) { return false }
+    for row in [18i32,4i32,6i32] {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,row)
+        if row == 4 { handle_mouse_down(mut s,605,35,0u16) }
+    }
+    if fx_count(s) != 3 { return false }
+    handle_mouse_down(mut s,191,35,KMOD_SHIFT)
+    handle_mouse_down(mut s,605,35,0u16)
+    let .Some(fx) = s.doc.fx_stack() else { return false }
+    if fx.items[0].kind != .SharpenMore || fx.items[1].params.angle_degrees != 50
+        || fx.items[2].threshold != 1.0 || fx_detail_radius(fx.items[2]) != 3.1 { return false }
+    let sum = s.doc.composite.checksum_fnv1a()
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(prev) = s.doc.fx_stack() else { return false }
+    if prev.items[2].threshold != 0.0 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != sum || !capture_renderer_bmp(s,"test-artifacts/smart-detail.bmp") { return false }
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,19)
+    handle_mouse_down(mut s,191,35,KMOD_SHIFT)
+    handle_mouse_down(mut s,296,35,0u16)
+    handle_mouse_down(mut s,605,35,KMOD_SHIFT)
+    let .Some(sharp) = s.doc.fx_stack() else { return false }
+    if sharp.items.len() != 4u64 { return false }
+    let f = sharp.items[3]
+    if f.kind != .SmartSharpen || f.reduce_noise != 10.1 || fx_detail_radius(f) != 1.1 || fx_strength(f) != 105.0 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/smart-sharpen.bmp") { return false }
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,21)
+    handle_mouse_down(mut s,191,35,KMOD_SHIFT)
+    handle_mouse_down(mut s,605,35,0u16)
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,20)
+    handle_mouse_down(mut s,191,35,0u16)
+    handle_mouse_down(mut s,296,35,KMOD_SHIFT)
+    handle_mouse_down(mut s,605,35,0u16)
+    handle_mouse_down(mut s,645,35,0u16)
+    handle_mouse_down(mut s,815,35,KMOD_SHIFT)
+    let .Some(stack) = s.doc.fx_stack() else { return false }
+    if stack.items.len() != 6u64 { return false }
+    let surface = stack.items[4]
+    if surface.kind != .SurfaceBlur || fx_detail_radius(surface) != 5.1 || surface.threshold != 16.0 { return false }
+    let radial = stack.items[5]
+    if radial.kind != .RadialBlur || !radial.zoom || radial.params.amount_percent != 11 || radial.quality != 2
+        || !radial.explicit_center || radial.center_x != 0.45 || radial.center_y != 0.51 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(old) = s.doc.fx_stack() else { return false }
+    if old.items[5].center_y != 0.5 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/radial-blur.bmp") { return false }
+    for index in [33i32,34i32,35i32] {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,index)
+        if index == 35 {
+            if s.file_mode != .Displacement || !s.doc.smart_export("test-artifacts/shift-map.png") { return false }
+            s.filename = "test-artifacts/shift-map.png"
+            handle_key(mut s,SDLK_RETURN,0u16)
+        }
+        handle_mouse_down(mut s,191,35,0u16)
+        handle_mouse_down(mut s,232,35,0u16)
+        handle_mouse_down(mut s,605,35,0u16)
+        if index == 34 {
+            handle_mouse_down(mut s,42,35,0u16)
+            let from = app_layout_canvas_to_screen(s.layout,162,112)
+            let to = app_layout_canvas_to_screen(s.layout,200,112)
+            handle_mouse_down(mut s,from.0,from.1,0u16)
+            handle_mouse_move(mut s,to.0,to.1)
+            handle_mouse_up(mut s,to.0,to.1)
+            handle_mouse_down(mut s,705,35,0u16)
+            let .Some(curve) = s.doc.fx_stack() else { return false }
+            if curve.items[7].distort.points.len() != 4u64 || curve.items[7].distort.points[1][1] != 0.25 { return false }
+            render_frame(mut s)
+            if !capture_renderer_bmp(s,"test-artifacts/shear.bmp") { return false }
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+        }
+    }
+    handle_mouse_down(mut s,705,35,0u16)
+    let .Some(dist) = s.doc.fx_stack() else { return false }
+    if dist.items.len() != 9u64 { return false }
+    let zig = dist.items[6].distort
+    let bend = dist.items[7].distort
+    let map = dist.items[8].distort
+    if zig.amount != 11.0 || zig.style != 1 || zig.ridges != 4.0 || bend.wrap || bend.amount != 1.0 { return false }
+    if !map.tile || !map.wrap || map.horizontal != 11.0 || map.vertical != 9.0 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/distort.bmp") { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(prev) = s.doc.fx_stack() else { return false }
+    if prev.items[8].distort.wrap { return false }
+    for index in 36i32..42i32 {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,index)
+        handle_mouse_down(mut s,191,35,0u16)
+        if index == 38 || index >= 40 { handle_mouse_down(mut s,232,35,0u16) }
+    }
+    handle_mouse_down(mut s,705,35,0u16)
+    handle_mouse_down(mut s,605,35,0u16)
+    handle_mouse_down(mut s,705,35,KMOD_SHIFT)
+    let .Some(ellipse) = s.doc.fx_stack() else { return false }
+    if ellipse.items.len() != 15u64 { return false }
+    if ellipse.items[9].distort.amount != 51.0 || ellipse.items[10].distort.amount != 51.0 { return false }
+    if ellipse.items[11].distort.style != 2 || ellipse.items[12].distort.style != 1 || ellipse.items[13].distort.style != 2 { return false }
+    let wave = ellipse.items[14].wave
+    if wave.count != 6 || wave.style != 2 || wave.lo != 10.1 || wave.wrap { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/wave.bmp") { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(undo) = s.doc.fx_stack() else { return false }
+    if undo.items[14].wave.lo != 10.0 { return false }
+    for index in [11i32,42i32,43i32,10i32] {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,index)
+        if index == 11 { for _i in 0..4 { handle_mouse_down(mut s,191,35,0u16) } }
+        if index == 42 { handle_mouse_down(mut s,191,35,KMOD_SHIFT) }
+        if index == 42 || index == 10 { handle_mouse_down(mut s,605,35,0u16) }
+    }
+    handle_mouse_down(mut s,191,35,0u16)
+    handle_mouse_down(mut s,296,35,KMOD_SHIFT)
+    handle_mouse_down(mut s,705,35,0u16)
+    let .Some(noise) = s.doc.fx_stack() else { return false }
+    if noise.items.len() != 19u64 || fx_detail_radius(noise.items[15]) != 5.0 { return false }
+    if fx_detail_radius(noise.items[16]) != 1.1 || noise.items[16].threshold != 1.0 || noise.items[17].kind != .Despeckle { return false }
+    let grain = noise.items[18]
+    if !grain.gaussian_noise || !grain.monochromatic || fx_strength(grain) != 12.6 || grain.params.seed != 1u32 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/noise.bmp") { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(back) = s.doc.fx_stack() else { return false }
+    if back.items[18].params.seed != 0u32 { return false }
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,44)
+    let .Some(edges) = s.doc.fx_stack() else { return false }
+    if edges.items.len() != 20u64 || edges.items[19].kind != .SharpenEdges { return false }
+    for index in 45i32..48i32 {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,index)
+        handle_mouse_down(mut s,191,35,0u16)
+        handle_mouse_down(mut s,232,35,0u16)
+    }
+    handle_mouse_down(mut s,605,35,0u16)
+    let .Some(other) = s.doc.fx_stack() else { return false }
+    if other.items.len() != 23u64 || !other.items[20].disc || !other.items[21].disc { return false }
+    if fx_detail_radius(other.items[20]) != 2.0 || other.items[22].shift_x != 1 || other.items[22].shift_y != -1 || other.items[22].edge_mode != 1 { return false }
+    close_tab(mut s,true)
+    test_ui_other(mut s)
+}
+
+priv fn test_ui_other(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(d) = Document.new(320,224,0xff152237u32) else { return false }
+    d.layers.layers[0].canvas.draw_rect_filled(6,6,24,24,0xffff0000u32)
+    for i in 0i32..12i32 {
+        let x = 18+26*i
+        let y = 79+i*6
+        d.layers.layers[0].canvas.draw_circle(x,y,10,if i%2 == 0 { 0xffff9966u32 } else { 0xff80d4e8u32 })
+    }
+    if !d.refresh_composite() { return false }
+    let sum = d.composite.checksum_fnv1a()
+    if !add_tab(mut s,move d,"") { return false }
+    if !test_ui_matrix(mut s,false) { return false }
+    for index in 45i32..48i32 {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,index)
+        if s.file_mode != .OtherFilter { return false }
+        if index == 47 {
+            handle_key(mut s,SDLK_MINUS,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            handle_key(mut s,SDLK_0+6,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            if s.other_dialog.x != -56 || s.other_dialog.y != 10 { return false }
+        } else {
+            handle_mouse_down(mut s,tone_left(s)+275,tone_top(s)+166,0u16)
+            handle_key(mut s,SDLK_0+4,0u16)
+            handle_key(mut s,46,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            if s.other_dialog.tenths != 45 || s.other_dialog.mode != 1 { return false }
+        }
+        render_frame(mut s)
+        let preview = s.preview_canvas.checksum_fnv1a()
+        if !s.preview_active || preview == sum || s.doc.composite.checksum_fnv1a() != sum { return false }
+        if index == 46 && !capture_renderer_bmp(s,"test-artifacts/maximum.bmp") { return false }
+        if index == 47 && !capture_renderer_bmp(s,"test-artifacts/offset.bmp") { return false }
+        handle_key(mut s,SDLK_SPACE,0u16)
+        render_frame(mut s)
+        if s.preview_active { return false }
+        if index == 45 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_down(mut s,tone_left(s)+249,tone_top(s)+285,0u16)
+            render_frame(mut s)
+            if s.doc.composite.checksum_fnv1a() != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        render_frame(mut s)
+        if s.file_mode != .None || s.doc.composite.checksum_fnv1a() != sum { return false }
+    }
+    close_tab(mut s,true)
+    true
+}
+
+priv fn test_ui_art(mut s: AppState,smart: bool) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let sum = s.doc.composite.checksum_fnv1a()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,71)
+    if s.file_mode != .OtherFilter { return false }
+    handle_mouse_down(mut s,x+156,y+138,0u16)
+    if s.matrix_editor.art_picker != 0 { return false }
+    render_frame(mut s)
+    if !smart && !capture_renderer_bmp(s,"test-artifacts/gallery-picker.bmp") { return false }
+    if smart {
+        for i in ART_CONTE_CRAYON..ART_COUNT { handle_key(mut s,SDLK_LEFT,0u16) }
+        handle_key(mut s,SDLK_RETURN,0u16)
+    } else {
+        handle_mouse_down(mut s,x+280,y+20,0u16)
+        if s.matrix_editor.art_picker != ART_GLASS { return false }
+        render_frame(mut s)
+        handle_mouse_down(mut s,x+54,y+65,0u16)
+        if s.matrix_editor.art[0].style != ART_GLASS { return false }
+        handle_mouse_down(mut s,x+275,y+230,0u16)
+        render_frame(mut s)
+        if s.matrix_editor.art[0].c != 1.0 || !s.preview_active || s.preview_canvas.checksum_fnv1a() == sum { return false }
+        handle_mouse_down(mut s,x+156,y+138,0u16)
+        handle_mouse_down(mut s,x+200,y+99,0u16)
+        if s.matrix_editor.art[0].style != ART_GRAIN { return false }
+        handle_mouse_down(mut s,x+275,y+266,0u16)
+        render_frame(mut s)
+        if s.matrix_editor.art[0].c != 1.0 || !s.preview_active || s.preview_canvas.checksum_fnv1a() == sum { return false }
+        handle_mouse_down(mut s,x+156,y+138,0u16)
+        handle_mouse_down(mut s,x+200,y+329,0u16)
+        if s.matrix_editor.art[0].style != ART_GLOWING_EDGES { return false }
+        handle_mouse_down(mut s,x+275,y+182,0u16)
+        render_frame(mut s)
+        if s.matrix_editor.art[0].a != 3.0 || !s.preview_active || s.preview_canvas.checksum_fnv1a() == sum { return false }
+        handle_mouse_down(mut s,x+156,y+138,0u16)
+        handle_mouse_down(mut s,x+278,y+20,0u16)
+        if s.matrix_editor.art_picker != ART_COLORED_PENCIL { return false }
+        render_frame(mut s)
+        handle_mouse_down(mut s,x+55,y+138,0u16)
+        if s.matrix_editor.art[0].style != ART_PAINT_DAUBS { return false }
+        handle_mouse_down(mut s,x+275,y+266,0u16)
+        render_frame(mut s)
+        if s.matrix_editor.art[0].c != 1.0 || !s.preview_active || s.preview_canvas.checksum_fnv1a() == sum { return false }
+        handle_mouse_down(mut s,x+156,y+138,0u16)
+        handle_mouse_down(mut s,x+200,y+289,0u16)
+        if s.matrix_editor.art[0].style != ART_NEON_GLOW { return false }
+        handle_mouse_down(mut s,x+101,y+180,KMOD_SHIFT)
+        handle_mouse_down(mut s,x+101,y+180,KMOD_SHIFT)
+        handle_mouse_down(mut s,x+139,y+273,0u16)
+        render_frame(mut s)
+        if s.matrix_editor.art[0].a != -5.0 || !s.matrix_editor.art[0].glow.is_some() || !s.preview_active { return false }
+        if !capture_renderer_bmp(s,"test-artifacts/neon-glow.bmp") { return false }
+        handle_mouse_down(mut s,x+257,y+271,0u16)
+        if s.matrix_editor.art[0].glow.is_some() { return false }
+        handle_mouse_down(mut s,x+156,y+138,0u16)
+        handle_mouse_down(mut s,x+54,y+335,0u16)
+        if s.matrix_editor.art[0].style != ART_CUTOUT { return false }
+        handle_mouse_down(mut s,x+275,y+180,0u16)
+        render_frame(mut s)
+        if s.matrix_editor.art[0].a != 5.0 || !s.preview_active || s.preview_canvas.checksum_fnv1a() == sum { return false }
+        handle_mouse_down(mut s,x+156,y+138,0u16)
+        handle_mouse_down(mut s,x+186,y+20,0u16)
+        if s.matrix_editor.art_picker != ART_GLASS { return false }
+        handle_mouse_down(mut s,x+186,y+20,0u16)
+        if s.matrix_editor.art_picker != 0 { return false }
+        handle_mouse_down(mut s,x+202,y+288,0u16)
+    }
+    if s.matrix_editor.art[0].style != ART_CONTE_CRAYON { return false }
+    handle_mouse_down(mut s,x+273,y+207,0u16)
+    handle_mouse_down(mut s,x+157,y+232,0u16)
+    for digit in [1i32,2i32,3i32] { handle_key(mut s,SDLK_0+digit,0u16) }
+    handle_mouse_down(mut s,x+273,y+311,0u16)
+    let effect = s.matrix_editor.art[0]
+    if effect.c != 1.0 || effect.d != 123.0 || effect.seventh != 1.0 { return false }
+    render_frame(mut s)
+    let crayon = s.preview_canvas.checksum_fnv1a()
+    if !s.preview_active || crayon == sum { return false }
+    if !smart && !capture_renderer_bmp(s,"test-artifacts/conte-crayon.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != crayon { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != sum { return false }
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,71)
+    handle_mouse_down(mut s,x+178,y+62,0u16)
+    if s.matrix_editor.art.len() != 2u64 { return false }
+    handle_mouse_down(mut s,x+165,y+181,0u16)
+    handle_key(mut s,SDLK_0+4,0u16)
+    handle_mouse_down(mut s,x+268,y+269,0u16)
+    if s.matrix_editor.art[1].a != 4.0 || s.matrix_editor.art[1].pattern != 1 { return false }
+    handle_mouse_down(mut s,x+107,y+92,0u16)
+    if s.matrix_editor.art[0].pattern != 1 { return false }
+    handle_mouse_down(mut s,x+176,y+92,0u16)
+    handle_mouse_down(mut s,x+40,y+92,0u16)
+    if s.matrix_editor.art[1].visible { return false }
+    handle_mouse_down(mut s,x+40,y+92,0u16)
+    render_frame(mut s)
+    let preview = s.preview_canvas.checksum_fnv1a()
+    if !s.preview_active || preview == sum { return false }
+    if !smart && !capture_renderer_bmp(s,"test-artifacts/filter-gallery.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != preview { return false }
+    if smart {
+        handle_mouse_down(mut s,42,35,0u16)
+        if s.file_mode != .OtherFilter || s.matrix_editor.art.len() != 2u64 { return false }
+        handle_mouse_down(mut s,x+250,y+65,0u16)
+        if s.matrix_editor.art.len() != 1u64 { return false }
+        handle_key(mut s,SDLK_ESCAPE,0u16)
+        let .Some(fx) = s.doc.fx_stack() else { return false }
+        if fx.items[0].art.len() != 2u64 { return false }
+    }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    s.doc.composite.checksum_fnv1a() == sum
+}
+
+priv fn test_ui_matrix(mut s: AppState,smart: bool) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    if !test_ui_art(mut s,smart) { return false }
+    let sum = s.doc.composite.checksum_fnv1a()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    handle_mouse_down(mut s,155,12,0u16)
+    fx_test_click(mut s,51)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(14,14) != 0xffb50000u32 { return false }
+    if smart && fx_count(s) != 1 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != sum { return false }
+    for row in [52i32,53i32,8i32,16i32] {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,row)
+        render_frame(mut s)
+        if smart {
+            let .Some(fx) = s.doc.fx_stack() else { return false }
+            if fx.items.len() != 1u64 || os_filter_to_i32(fx.items[0].kind) != row { return false }
+        }
+        if s.file_mode != .None || s.doc.composite.checksum_fnv1a() == sum { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        render_frame(mut s)
+        if s.doc.composite.checksum_fnv1a() != sum { return false }
+    }
+    for row in [48i32,49i32,50i32,9i32,54i32,55i32,56i32,57i32,7i32,58i32,59i32,60i32,61i32,62i32,14i32,63i32,64i32,65i32,66i32,67i32,68i32,69i32,70i32] {
+        handle_mouse_down(mut s,155,12,0u16)
+        fx_test_click(mut s,row)
+        if s.file_mode != .OtherFilter { return false }
+        if row == 7 {
+            handle_key(mut s,SDLK_MINUS,0u16)
+            handle_key(mut s,SDLK_0+4,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_0+8,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            let relief = fx_matrix_item(s)
+            if fx_detail_radius(relief) != 8.0 || fx_relief_angle(relief) != -45.0 || fx_strength(relief) != 110.0 { return false }
+        } else if row == 58 {
+            handle_mouse_down(mut s,x+269,y+108,0u16)
+            if fx_matrix_item(s).edge_mode != 1 { return false }
+        } else if row == 70 {
+            handle_mouse_down(mut s,x+113,y+287,0u16)
+            if fx_matrix_item(s).key_color.red != fx_swatch(s.fg_rgb)[0] { return false }
+            handle_mouse_down(mut s,x+52,y+385,0u16)
+            handle_mouse_down(mut s,x+162,y+65+3*44,0u16)
+            handle_key(mut s,SDLK_0+1,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            let key = fx_matrix_item(s).key_color
+            if key.clear != 0.15 || key.red != 1.0 { return false }
+        } else if row == 69 {
+            handle_key(mut s,SDLK_0+8,0u16)
+            handle_key(mut s,46,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_DOWN,KMOD_SHIFT)
+            handle_mouse_down(mut s,x+269,y+65+4*44,0u16)
+            let noise = fx_matrix_item(s).denoise
+            if noise.strength != 8.5 || noise.preserveDetails != 50.0 || !noise.removeJpegArtifact { return false }
+        } else if row == 68 {
+            handle_mouse_down(mut s,x+180,y+315,0u16)
+            handle_key(mut s,SDLK_UP,0u16)
+            handle_mouse_down(mut s,x+186,y+280,0u16)
+            handle_key(mut s,SDLK_0+4,0u16)
+            handle_key(mut s,SDLK_0+2,0u16)
+            handle_mouse_down(mut s,x+250,y+280,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_LEFT,0u16)
+            handle_mouse_down(mut s,x+45,y+315,0u16)
+            handle_mouse_down(mut s,x+45,y+280,0u16)
+            let item = fx_matrix_item(s)
+            if item.lamps.lights.len() != 2u64 || item.lamps.texture != "luminance" { return false }
+            if item.lamps.lights[1].kind != "infinite" || item.lamps.lights[1].color[0] != 42.0/255.0 { return false }
+        } else if row == 67 {
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            handle_mouse_down(mut s,x+269,y+65+2*36,0u16)
+            handle_mouse_down(mut s,x+180,y+65+4*36,0u16)
+            handle_key(mut s,SDLK_MINUS,0u16)
+            handle_key(mut s,SDLK_0+8,0u16)
+            handle_key(mut s,46,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            let lamp = fx_matrix_item(s).relight
+            if lamp.angle != 55.0 || lamp.intensity != 41.0 || lamp.warmth != -8.5 || lamp.softness != 35.0 { return false }
+        } else if row == 66 {
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_DOWN,KMOD_SHIFT)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_LEFT,0u16)
+            let flare = fx_matrix_item(s).flare
+            if flare.brightness != 110.0 || flare.x != 0.4 || flare.y != 0.6 || flare.lens != 3 { return false }
+        } else if row >= 63 {
+            handle_mouse_down(mut s,x+100,y+196,0u16)
+            if fx_matrix_item(s).params.seed == 0u32 { return false }
+            handle_key(mut s,SDLK_0+4,0u16)
+            handle_key(mut s,SDLK_0+2,0u16)
+            handle_mouse_down(mut s,x+130,y+241,0u16)
+            if fx_matrix_item(s).params.seed != 42u32 { return false }
+            if row == 65 {
+                handle_key(mut s,SDLK_TAB,0u16)
+                handle_key(mut s,SDLK_0+7,0u16)
+                handle_key(mut s,46,0u16)
+                handle_key(mut s,SDLK_0+5,0u16)
+                handle_key(mut s,SDLK_TAB,0u16)
+                handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+                let fiber = fx_matrix_item(s)
+                if fx_detail_radius(fiber) != 7.5 || fx_strength(fiber) != 14.0 { return false }
+            }
+        } else if row == 14 {
+            handle_key(mut s,SDLK_0+3,0u16)
+            handle_key(mut s,46,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            handle_mouse_down(mut s,x+269,y+65+4*36,0u16)
+            if fx_matrix_item(s).oil.lighting { return false }
+            handle_key(mut s,SDLK_UP,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_MINUS,0u16)
+            handle_key(mut s,SDLK_0+4,0u16)
+            handle_key(mut s,SDLK_0+5,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            let v = fx_matrix_item(s).oil
+            if !v.lighting || v.stylization != 3.5 || v.angle != -45.0 || v.shine != 2.0 { return false }
+        } else if row == 62 {
+            handle_key(mut s,SDLK_0+7,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            for i in 2i32..6i32 { handle_mouse_down(mut s,x+269,y+65+i*36,0u16) }
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_0+9,0u16)
+            let item = fx_matrix_item(s)
+            if fx_detail_radius(item) != 7.0 || fx_strength(item) != 40.0 || item.params.seed != 9u32 ||
+                !item.extrude.pyramids || !item.extrude.level_based || !item.extrude.solid || !item.extrude.mask { return false }
+        } else if row == 61 {
+            handle_key(mut s,SDLK_0+7,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_UP,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_0+9,0u16)
+            handle_mouse_down(mut s,x+130,y+241,0u16)
+            let item = fx_matrix_item(s)
+            if item.params.levels != 7 || fx_strength(item) != 20.0 || item.pattern_mode != 1 ||
+                item.params.seed != 9u32 || fx_tile_color(item.ink) != (s.fg_rgb|0xff000000u32) { return false }
+        } else if row == 59 || row == 60 {
+            handle_key(mut s,SDLK_UP,0u16)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_0+7,0u16)
+            if row == 60 {
+                handle_key(mut s,SDLK_TAB,0u16)
+                handle_key(mut s,SDLK_UP,0u16)
+            }
+            let item = fx_matrix_item(s)
+            if item.params.seed != 7u32 || item.pattern_mode != 1 || item.from_left != (row == 60) { return false }
+        } else if row >= 55 {
+            if row == 56 { handle_key(mut s,SDLK_LEFT,0u16) }
+            else { handle_key(mut s,SDLK_0+9,0u16) }
+            if s.matrix_editor.pixel[0] != 9.0 { return false }
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_0+3,0u16)
+            handle_key(mut s,SDLK_0+7,0u16)
+            if s.matrix_editor.pixel[1] != 37.0 { return false }
+            if row == 57 {
+                handle_mouse_down(mut s,x+176,y+150,0u16)
+                handle_key(mut s,SDLK_0+4,0u16)
+                handle_key(mut s,SDLK_0+2,0u16)
+                if s.matrix_editor.pixel[2] != 42.0 { return false }
+            }
+        } else if row == 9 || row == 54 {
+            handle_key(mut s,SDLK_0+1,0u16)
+            handle_key(mut s,SDLK_0+2,0u16)
+            if s.matrix_editor.pixel[0] != 12.0 { return false }
+            if row == 54 {
+                handle_mouse_down(mut s,x+162,y+108,0u16)
+                handle_key(mut s,SDLK_MINUS,0u16)
+                handle_key(mut s,SDLK_0+4,0u16)
+                handle_key(mut s,SDLK_0+5,0u16)
+                if s.matrix_editor.pixel[1] != -45.0 { return false }
+            }
+        } else if row == 48 {
+            handle_key(mut s,SDLK_0+2,0u16)
+            handle_mouse_down(mut s,x+82,y+138,0u16)
+            handle_key(mut s,SDLK_MINUS,0u16)
+            handle_key(mut s,SDLK_0+1,0u16)
+            handle_mouse_down(mut s,x+241,y+261,0u16)
+            handle_key(mut s,SDLK_0+4,0u16)
+            if s.matrix_editor.value.kernel[11] != -1.0 || s.matrix_editor.value.offset != 4.0 { return false }
+        } else {
+            handle_mouse_down(mut s,x+270,y+125,0u16)
+            if row == 49 && s.matrix_editor.value.output != 2 { return false }
+            if row == 50 && !s.matrix_editor.field.duplicate { return false }
+        }
+        render_frame(mut s)
+        let preview = s.preview_canvas.checksum_fnv1a()
+        if !s.preview_active || preview == sum || s.doc.composite.checksum_fnv1a() != sum { return false }
+        if !smart {
+            let file = match row {
+                7 => "emboss", 58 => "trace-contour", 59 => "diffuse", 60 => "wind", 61 => "tiles", 62 => "extrude", 14 => "oil-paint", 63 => "clouds", 64 => "difference-clouds", 65 => "fibers", 66 => "lens-flare", 67 => "relight", 68 => "lighting-effects", 69 => "reduce-noise", 70 => "color-to-alpha", 9 => "mosaic", 48 => "custom", 49 => "hsb", 50 => "deinterlace",
+                54 => "halftone", 55 => "crystallize", 56 => "mezzotint", _ => "pointillize",
+            }
+            if !capture_renderer_bmp(s,"test-artifacts/$file.bmp") { return false }
+        }
+        handle_key(mut s,SDLK_SPACE,0u16)
+        render_frame(mut s)
+        if s.preview_active { return false }
+        handle_key(mut s,SDLK_RETURN,0u16)
+        render_frame(mut s)
+        if s.doc.composite.checksum_fnv1a() != preview { return false }
+        if smart {
+            handle_mouse_down(mut s,42,35,0u16)
+            if s.file_mode != .OtherFilter || s.matrix_editor.edit != 0 { return false }
+            handle_key(mut s,SDLK_UP,0u16)
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if s.doc.composite.checksum_fnv1a() != preview { return false }
+            handle_mouse_down(mut s,42,35,0u16)
+            if row == 70 { handle_mouse_down(mut s,x+167,y+65+3*44,0u16) }
+            if row == 69 { handle_mouse_down(mut s,x+167,y+65+3*44,0u16) }
+            if row == 68 { handle_mouse_down(mut s,x+120,y+315,0u16); handle_key(mut s,SDLK_TAB,0u16) }
+            if row == 67 { handle_key(mut s,SDLK_TAB,0u16) }
+            if row == 7 || row == 58 { handle_key(mut s,SDLK_TAB,0u16) }
+            handle_key(mut s,SDLK_UP,if row == 7 || row == 14 || row == 66 || row == 67 || row == 68 || row == 69 || row == 70 { KMOD_SHIFT } else { 0u16 })
+            handle_key(mut s,SDLK_RETURN,0u16)
+            render_frame(mut s)
+            if fx_count(s) != 1 || s.doc.composite.checksum_fnv1a() == preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            render_frame(mut s)
+            if s.doc.composite.checksum_fnv1a() != preview { return false }
+        }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        render_frame(mut s)
+        if s.doc.composite.checksum_fnv1a() != sum { return false }
+        if row == 69 || row == 70 {
+            if smart {
+                handle_mouse_down(mut s,155,12,0u16)
+                fx_test_click(mut s,OS_FILTER_COUNT)
+            } else {
+                handle_key(mut s,SDLK_f,KMOD_GUI | KMOD_ALT)
+            }
+            render_frame(mut s)
+            if s.doc.composite.checksum_fnv1a() != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            render_frame(mut s)
+            if s.doc.composite.checksum_fnv1a() != sum { return false }
+        }
+    }
+    true
+}

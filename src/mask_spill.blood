@@ -1,0 +1,203 @@
+namespace openshopblood
+
+// A mask's image outside the canvas is not necessarily uniform. Keep the
+// PSD rectangle only when needed. The live canvas always wins in overlaps.
+pub struct MaskSpill {
+    x: i64 = 0i64,
+    y: i64 = 0i64,
+    w: i64 = 0i64,
+    h: i64 = 0i64,
+    bytes: Vec<u8> = [],
+}
+
+@derive(Copy)
+priv struct MaskBox {
+    x: i64 = 0i64,
+    y: i64 = 0i64,
+    right: i64 = 0i64,
+    bottom: i64 = 0i64,
+}
+
+priv fn spill_include(mut b: MaskBox,x: i64,y: i64) {
+    if b.right == b.x {
+        b = MaskBox { x,y,right: x+1i64,bottom: y+1i64 }
+        return
+    }
+    b.x = std.num.min(b.x,x)
+    b.y = std.num.min(b.y,y)
+    b.right = std.num.max(b.right,x+1i64)
+    b.bottom = std.num.max(b.bottom,y+1i64)
+}
+
+priv fn spill_fits(b: MaskBox) -> bool {
+    let w = b.right-b.x
+    let h = b.bottom-b.y
+    w <= 30000i64 && h <= 30000i64 && w*h <= PSD_MAX_PIXELS.to_i64()
+        && b.x >= -2147483648i64 && b.y >= -2147483648i64
+        && b.right <= 2147483647i64 && b.bottom <= 2147483647i64
+}
+
+priv fn spill_extra(l: Layer,next: MaskSpill) -> u64 {
+    let old = (l.spill.bytes.len()+3u64)/4u64
+    let size = (next.bytes.len()+3u64)/4u64
+    std.num.max(old,size)-old
+}
+
+priv fn spill_allowed(s: LayerStack,a: u64,next: MaskSpill) -> bool {
+    let extra = spill_extra(s.layers[a],next)
+    extra == 0u64 || stack_fits_extra(s,s.width,s.height,0u64,extra)
+}
+
+priv fn spill_get(p: MaskSpill,x: i64,y: i64,fill: u8) -> u8 {
+    let u = x-p.x
+    let v = y-p.y
+    if u < 0i64 || u >= p.w || v < 0i64 || v >= p.h { return fill }
+    p.bytes[(v*p.w+u).to_u64()]
+}
+
+priv fn spill_bounds(p: MaskSpill,src: [u32],w: i64,h: i64,fill: u8) -> MaskBox {
+    let b = MaskBox {}
+    for i in 0u64..p.bytes.len() {
+        if p.bytes[i] == fill { continue }
+        let x = p.x+i.to_i64()%p.w
+        let y = p.y+i.to_i64()/p.w
+        if x < 0i64 || y < 0i64 || x >= w || y >= h { spill_include(mut b,x,y) }
+    }
+    for i in 0u64..src.len {
+        if (src[i]>>24).to_u8() != fill { spill_include(mut b,i.to_i64()%w,i.to_i64()/w) }
+    }
+    b
+}
+
+priv fn spill_rect(l: Layer) -> MaskBox {
+    if !l.has_mask { return MaskBox {} }
+    let w = l.mask.width.to_i64()
+    let h = l.mask.height.to_i64()
+    if l.spill.bytes.is_empty() && l.extent.box.x == l.extent.box.right { return MaskBox { right: w,bottom: h } }
+    spill_bounds(l.spill,l.mask.pixels,w,h,l.mask_default)
+}
+
+priv fn spill_coord(v: i64) -> u32 {
+    if v < 0i64 { (4294967296i64+v).to_u32() } else { v.to_u32() }
+}
+
+priv fn spill_sample(l: Layer,x: i64,y: i64) -> u8 {
+    let w = l.mask.width.to_i64()
+    if x >= 0i64 && y >= 0i64 && x < w && y < l.mask.height.to_i64() {
+        return (l.mask.pixels[(y*w+x).to_u64()]>>24).to_u8()
+    }
+    spill_get(l.spill,x,y,l.mask_default)
+}
+
+priv fn spill_reframe(l: Layer,w: i32,h: i32,dx: i32,dy: i32) -> Option<(Canvas,MaskSpill)> {
+    let b = spill_rect(l)
+    if !spill_fits(b) { return .None }
+    let m = Canvas.new(w,h)?
+    m.clear(mask_color(l.mask_default))
+    let edge = MaskSpill {}
+    let ox = dx.to_i64()
+    let oy = dy.to_i64()
+    let sw = b.right-b.x
+    let sh = b.bottom-b.y
+    for y in b.y..b.bottom {
+        for x in b.x..b.right {
+            let v = spill_sample(l,x,y)
+            if v == l.mask_default { continue }
+            let u = x+ox
+            let t = y+oy
+            if u >= 0i64 && t >= 0i64 && u < w.to_i64() && t < h.to_i64() {
+                m.pixels[(t*w.to_i64()+u).to_u64()] = mask_color(v)
+            } else {
+                if edge.bytes.is_empty() {
+                    if !spill_fits(MaskBox { x: b.x+ox,y: b.y+oy,right: b.right+ox,bottom: b.bottom+oy }) { return .None }
+                    edge = MaskSpill { x: b.x+ox,y: b.y+oy,w: sw,h: sh,bytes: Vec.filled((sw*sh).to_u64(),l.mask_default) }
+                }
+                edge.bytes[((y-b.y)*sw+x-b.x).to_u64()] = v
+            }
+        }
+    }
+    .Some((move m,move edge))
+}
+
+priv fn spill_write(l: Layer,b: MaskBox,mut out: std.bytes.Bytes,mut packed: Vec<u8>) {
+    let row = Vec.filled((b.right-b.x).to_u64(),0u8)
+    let at = out.len()
+    for y in b.y..b.bottom { out.push_u16_be(0u16) }
+    for y in b.y..b.bottom {
+        for x in b.x..b.right {
+            row[(x-b.x).to_u64()] = spill_sample(l,x,y)
+        }
+        packed.clear()
+        pack_bits_row(row,mut packed)
+        out.push_bytes(packed)
+        patch_u16_be(mut out,at+(y-b.y).to_u64()*2u64,packed.len().to_u16())
+    }
+}
+
+priv fn mask_dither(v: u8,c: [f32; 5],w: u8,x: i64,y: i64) -> u8 {
+    let matrix: [f32; 16] = [0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0]
+    let phase = ((y&3i64)*4i64+(x&3i64)).to_u64()
+    let r = ramp_unit(c[0]+(matrix[phase]-7.5f32)/4080.0f32)
+    pixel_mask_gray(v,[r,r,r,0.0f32,1.0f32],w)
+}
+
+// PhotoCraft adjusts whole stored 256px tiles. An absent tile stays at
+// the new default, even if the next tile has a spatially varying result.
+priv fn spill_render(p: MaskSpill,src: [u32],w: i64,h: i64,old: u8,fill: u8,colors: [[f32; 5]],mut pixels: Vec<u32>) -> Option<MaskSpill> {
+    let b = spill_bounds(p,src,w,h,old)
+    if b.x == b.right { return .Some(MaskSpill {}) }
+    b.x &= ~255i64
+    b.y &= ~255i64
+    b.right = (b.right+255i64)&(~255i64)
+    b.bottom = (b.bottom+255i64)&(~255i64)
+    if !spill_fits(b) { return .None }
+    let sw = b.right-b.x
+    let sh = b.bottom-b.y
+    let stride = sw/256i64
+    let active = Vec.filled((stride*(sh/256i64)).to_u64(),false)
+    for i in 0u64..src.len {
+        if (src[i]>>24).to_u8() == old { continue }
+        let x = i.to_i64()%w
+        let y = i.to_i64()/w
+        active[(((y-b.y)/256i64)*stride+(x-b.x)/256i64).to_u64()] = true
+    }
+    for i in 0u64..p.bytes.len() {
+        if p.bytes[i] == old { continue }
+        let x = p.x+i.to_i64()%p.w
+        let y = p.y+i.to_i64()/p.w
+        if x < 0i64 || y < 0i64 || x >= w || y >= h {
+            active[(((y-b.y)/256i64)*stride+(x-b.x)/256i64).to_u64()] = true
+        }
+    }
+    let lut = Vec.filled(4096u64,0u8)
+    for v in 0u64..256u64 {
+        for k in 0u64..16u64 {
+            lut[v*16u64+k] = mask_dither(v.to_u8(),colors[v],255u8,(k%4u64).to_i64(),(k/4u64).to_i64())
+        }
+    }
+    let out = MaskSpill {}
+    for i in 0u64..active.len() {
+        if !active[i] { continue }
+
+        let left = b.x+(i.to_i64()%stride)*256i64
+        let top = b.y+(i.to_i64()/stride)*256i64
+        for y in top..top+256i64 {
+            for x in left..left+256i64 {
+                let phase = ((y&3i64)*4i64+(x&3i64)).to_u64()
+                if x >= 0i64 && x < w && y >= 0i64 && y < h {
+                    let k = (y*w+x).to_u64()
+                    pixels[k] = mask_color(lut[(src[k]>>24).to_u64()*16u64+phase])
+                    continue
+                }
+                let v = spill_get(p,x,y,old)
+                let r = lut[v.to_u64()*16u64+phase]
+                if r == fill { continue }
+                if out.bytes.is_empty() {
+                    out = MaskSpill { x: b.x,y: b.y,w: sw,h: sh,bytes: Vec.filled((sw*sh).to_u64(),fill) }
+                }
+                out.bytes[((y-b.y)*sw+x-b.x).to_u64()] = r
+            }
+        }
+    }
+    .Some(move out)
+}

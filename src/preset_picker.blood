@@ -1,0 +1,62 @@
+namespace openshopblood
+
+// Share the same tip grids and section overrides as the ABR picker. Strip
+// encoded tip data after decoding so an ordinary drag never parses it again.
+priv fn factory_grid(mut lib: AbrLibrary,tip: std.json.Value) -> Option<u64> {
+    let spec = std.json.decode<SampleInput>(std.json.encode(tip)) catch { _ => return .None }
+    let tile = spec.sampled
+    let data = grain_bitmap(tile)?
+    let i = lib.samples.len()
+    lib.samples.push(TipGrid { w: tile.width.to_i32(),h: tile.height.to_i32(),pixels: move data })
+    .Some(i)
+}
+
+priv fn factory_library() -> Option<AbrLibrary> {
+    let lib = AbrLibrary { factory: true }
+    for item in preset_factory() {
+        let b = preset_json(preset_text(item)?)?
+        let p = AbrPreset { name: item.name.clone(),size: item.size.to_i32(),hardness: abr_percent(item.hardness),
+            capture_size: item.capture,spacing: preset_num(b,"spacing").to_f32(),aliased: preset_on(b,"aliased"),
+            angle: preset_num(b,"angle").to_i32(),ratio: abr_percent(preset_num(b,"roundness")),folder: [item.group.clone()] }
+        if item.sampled {
+            p.sample = .Some(factory_grid(mut lib,preset_field(b,"tip")?)?)
+            p.tip_name = item.name.clone()
+            preset_drop(mut b,"tip")
+        }
+        let dual = preset_field(b,"dualBrush")?
+        if preset_field(dual,"tip") is .Some(tip) && tip is .Object { .. } {
+            p.secondary = .Some(factory_grid(mut lib,tip)?)
+            preset_drop(mut dual,"tip")
+            preset_put(mut b,"dualBrush",move dual)
+        }
+        p.settings = std.json.encode(b)
+        lib.presets.push(move p)
+    }
+    .Some(move lib)
+}
+
+priv fn factory_switch(mut s: AppState) -> bool {
+    if !s.abr.factory && s.other_brushes.presets.is_empty() {
+        let .Some(factory) = factory_library() else { return false }
+        s.other_brushes = move factory
+    }
+    let old = std.mem.replace(mut s.abr,AbrLibrary {})
+    s.abr = std.mem.replace(mut s.other_brushes,move old)
+    if s.abr.factory {
+        let size = pen_diameter(s)
+        for p in mut s.abr.presets {
+            if !p.capture_size {
+                let .Some(b) = preset_json(p.settings) else { return false }
+                if !preset_resize(mut b,p.size.to_f64(),size.to_f64()) { return false }
+                p.size = size
+                p.settings = std.json.encode(b)
+            }
+        }
+    }
+    true
+}
+
+priv fn factory_close(mut s: AppState) {
+    if s.abr.factory { let _ = factory_switch(mut s) }
+    s.file_mode = .None
+}

@@ -1,0 +1,43 @@
+namespace openshopblood
+
+test "Untouched Quick Mask distinguishes no selection from select all" {
+    let .Some(d) = Document.new(32,12,0xffffffffu32) else { assert false }
+    let cmd = ChannelCommand { op: "select.editInQuickMaskMode" }
+    assert channel_execute(mut d,cmd).is_some()
+    assert quick_uniform(d.channels.quick.mask,255u8)
+    assert channel_execute(mut d,cmd).is_some()
+    assert !d.selection.active && quick_uniform(d.selection.mask,0u8)
+    d.selection.select_all()
+    assert channel_execute(mut d,cmd).is_some()
+    assert channel_execute(mut d,cmd).is_some()
+    assert d.selection.active && quick_uniform(d.selection.mask,255u8)
+}
+
+test "Quick Mask overlay and painting do not modify the underlying RGB layer" {
+    let .Some(d) = Document.new(32,12,0xffffffffu32) else { assert false }
+    d.selection.select_rect(0,0,7,11,.Replace)
+    let original = d.composite.pixels.clone()
+    assert quick_toggle(mut d.channels,mut d.selection,true).is_some()
+    assert !d.resize_image(4,4) && !d.resize_canvas(4,4,0,0) && !d.crop(1,1,4,4)
+    let shown: Vec<u32> = []
+    quick_screen(d,mut shown)
+    assert shown[0] == 0xffffffffu32 && shown[8] == 0xffff7f7fu32
+    assert ink_paint(mut d,InkPaint { op: "edit.fill",contents: "black" },0u32,0xffffffu32).is_some()
+    assert d.channels.count() == 0 && d.composite.pixels == original && d.layers.layers[0].canvas.pixels == original
+    assert quick_uniform(d.channels.quick.mask,0u8)
+    let .Some(reply) = quick_toggle(mut d.channels,mut d.selection,false) else { assert false }
+    assert reply.contains("noPixels") && !d.selection.active
+}
+
+test "Quick Mask restores all inks without modifying the separations" {
+    let .Some(d) = Document.new(32,12,0xff125482u32) else { assert false }
+    assert ink_convert(mut d)
+    channel_pick(mut d.channels,-1)
+    let .Some(original) = inks_encode(d) else { assert false }
+    assert quick_toggle(mut d.channels,mut d.selection,true).is_some()
+    assert ink_paint(mut d,InkPaint { op: "edit.fill",contents: "gray" },0u32,0xffffffu32).is_some()
+    let .Some(saved) = inks_encode(d) else { assert false }
+    assert original == saved
+    assert quick_toggle(mut d.channels,mut d.selection,false).is_some()
+    assert d.channels.target == -1 && d.channels.all_inks && d.selection.active
+}

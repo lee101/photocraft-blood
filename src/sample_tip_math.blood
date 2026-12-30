@@ -1,0 +1,11 @@
+namespace openshopblood.sample_tip_math
+
+pub fn interpolate(v_a: f32, v_b: f32, v_c: f32, v_d: f32, v_x: f32, v_y: f32) -> f32 {
+    let v_top = (v_a + ((v_b - v_a) * v_x))
+    let v_bottom = (v_c + ((v_d - v_c) * v_x))
+    (v_top + ((v_bottom - v_top) * v_y))
+}
+
+pub fn tent(v_a: f32, v_b: f32, v_c: f32) -> f32 {
+    (((v_a + (2.0 * v_b)) + v_c) * 0.25)
+}

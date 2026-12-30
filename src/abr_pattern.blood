@@ -1,0 +1,145 @@
+namespace openshopblood
+
+priv struct AbrPattern {
+    name: str,
+    id: str,
+    reduction: f32,
+    grid: TipGrid,
+}
+
+priv struct AbrPlane {
+    rect: PsdRect,
+    start: u64,
+    bytes: Vec<u8> = [],
+}
+
+priv fn abr_rle(data: [u8],mut r: PsdCursor,rect: PsdRect) -> Option<Vec<u8>> {
+    let table = PsdCursor { pos: r.pos,end: r.end,bad: false,little: false }
+    let bytes = 0u64
+    for _ in 0..rect.h { bytes += psd_take(data,mut table,2u64).to_u64() }
+    if table.bad || bytes > table.end-table.pos || bytes*64u64 < rect.w.to_u64()*rect.h.to_u64() { return .None }
+    r.end = table.pos+bytes
+    psd_decode_plane(data,mut r,rect,2u64,1u32)
+}
+
+// Keep raw planes in the source file and represent absent margins implicitly.
+priv fn abr_plane_value(data: [u8],p: AbrPlane,x: i32,y: i32,depth: u32) -> f32 {
+    let u = x-p.rect.x
+    let v = y-p.rect.y
+    if u < 0 || v < 0 || u >= p.rect.w || v >= p.rect.h { return 0.0f32 }
+    let i = (v*p.rect.w+u).to_u64()*(depth/8u32).to_u64()
+    if p.bytes.is_empty() { abr_value(data,p.start+i,depth) } else { abr_value(p.bytes,i,depth) }
+}
+
+priv fn abr_value(data: [u8],i: u64,depth: u32) -> f32 {
+    if depth == 8u32 { return data[i].to_f32()/255.0f32 }
+    let hi = data[i].to_u32()*256u32+data[i+1u64].to_u32()
+    if depth == 16u32 { return hi.to_f32()/65535.0f32 }
+    let f = std.f32.from_bits((hi<<16)|(data[i+2u64].to_u32()<<8)|data[i+3u64].to_u32())
+    if f > 0.0f32 { std.num.min(1.0f32,f) } else { 0.0f32 }
+}
+
+priv fn abr_luma(data: [u8],planes: [AbrPlane],mode: u32,palette: u64,depth: u32,x: i32,y: i32) -> f32 {
+    let a = abr_plane_value(data,planes[0],x,y,depth)
+    if mode == 3u32 {
+        return openshopblood.abr_math.luma(a,abr_plane_value(data,planes[1],x,y,depth),abr_plane_value(data,planes[2],x,y,depth))
+    }
+    if mode == 2u32 {
+        let k = palette+3u64*(a*255.0f32+0.5f32).to_u64()
+        return openshopblood.abr_math.luma(data[k].to_f32()/255.0f32,data[k+1u64].to_f32()/255.0f32,data[k+2u64].to_f32()/255.0f32)
+    }
+    // PhotoCraft uses inverted cyan times inverted black for CMYK textures.
+    if mode == 4u32 { return a*abr_plane_value(data,planes[3],x,y,depth) }
+    a
+}
+
+priv fn abr_pattern(data: [u8],mut r: PsdCursor,mut budget: u64) -> Option<AbrPattern> {
+    if psd_take(data,mut r,4u64) != 1u32 { return .None }
+    let mode = psd_take(data,mut r,4u64)
+    let _ = psd_sub(mut r,4u64)
+    let name = abr_unicode(data,mut r,65536u64)?
+    let n = psd_take(data,mut r,1u64).to_u64()
+    let tag = psd_sub(mut r,n)
+    if r.bad { return .None }
+    let id = std.text.from_utf8_lossy(data[tag.pos..tag.end])
+    let palette = r.pos
+    if mode == 2u32 { let _ = psd_sub(mut r,768u64) }
+    let version = psd_take(data,mut r,4u64)
+    if mode == 2u32 && version != 3u32 { version = psd_take(data,mut r,4u64) }
+    if version != 3u32 { return .None }
+    let length = psd_take(data,mut r,4u64).to_u64()
+    let v = psd_sub(mut r,length)
+    if r.bad { return .None }
+    let bounds = psd_bounds(data,mut v)?
+    let w = bounds.w
+    let h = bounds.h
+    let count = psd_take(data,mut v,4u64)
+    if w == 0 || h == 0 || count > 64u32 { return .None }
+    let needed = match mode { 3u32 | 9u32 => 3u64,4u32 => 4u64,_ => 1u64 }
+    let planes: Vec<AbrPlane> = []
+    let depth = 0u32
+    for _ in 0u32..(count+2u32) {
+        if v.pos == v.end { break }
+        if psd_take(data,mut v,4u64) == 0u32 { continue }
+        let size = psd_take(data,mut v,4u64).to_u64()
+        if size == 0u64 { continue }
+        let part = psd_sub(mut v,size)
+        if v.bad || size < 23u64 { return .None }
+        let legacy = psd_take(data,mut part,4u64)&65535u32
+        let rect = psd_bounds(data,mut part)?
+        let bits = psd_take(data,mut part,2u64)
+        let method = psd_take(data,mut part,1u64)
+        if bits != 8u32 && bits != 16u32 && bits != 32u32 && bits != 1u32 { bits = legacy }
+        if part.bad || (bits != 8u32 && bits != 16u32 && bits != 32u32 && bits != 1u32)
+            || (depth != 0u32 && depth != bits) || method > 1u32 { return .None }
+        depth = bits
+        let dx = rect.x.to_i64()-bounds.x.to_i64()
+        let dy = rect.y.to_i64()-bounds.y.to_i64()
+        if dx < 0i64 || dy < 0i64 || dx+rect.w.to_i64() > w.to_i64() || dy+rect.h.to_i64() > h.to_i64() { return .None }
+        let pixels = w.to_u64()*h.to_u64()
+        if pixels > budget { return .None }
+        budget -= pixels
+        let span = PsdRect { x: 0,y: 0,w: (rect.w*bits.to_i32()+7)/8,h: rect.h }
+        let channel = AbrPlane { start: part.pos,rect: PsdRect { x: dx.to_i32(),y: dy.to_i32(),w: rect.w,h: rect.h } }
+        if method == 1u32 { channel.bytes = abr_rle(data,mut part,span)? }
+        else if span.w.to_u64()*span.h.to_u64() > part.end-part.pos { return .None }
+        if planes.len() < needed { planes.push(move channel) }
+    }
+    if v.bad || planes.len() != needed { return .None }
+    if depth == 1u32 || (mode == 2u32 && depth != 8u32) {
+        return .Some(AbrPattern { name,id,reduction: 1.0f32,grid: TipGrid { w: 0,h: 0,pixels: [] } })
+    }
+    let edge = std.num.max(w,h).to_f32()
+    let k = openshopblood.abr_math.texture_ratio(edge)
+    let nx = std.num.max(1,(w.to_f32()/k+0.5f32).to_i32())
+    let ny = std.num.max(1,(h.to_f32()/k+0.5f32).to_i32())
+    let grid = TipGrid { w: nx,h: ny,pixels: Vec.with_capacity((nx*ny).to_u64()) }
+    for y in 0..ny {
+        for x in 0..nx {
+            let sum = 0.0f32
+            let samples = 0i32
+            for yy in (y*h/ny)..((y+1)*h/ny) {
+                for xx in (x*w/nx)..((x+1)*w/nx) {
+                    sum += abr_luma(data,planes,mode,palette,depth,xx,yy)
+                    samples += 1
+                }
+            }
+            let value = openshopblood.abr_math.density(sum,samples.to_f32()).to_u32()
+            grid.pixels.push(value.to_f32()/65535.0f32)
+        }
+    }
+    .Some(AbrPattern { name,id,reduction: edge/std.num.max(nx,ny).to_f32(),grid: move grid })
+}
+
+priv fn abr_patterns(data: [u8],mut r: PsdCursor,mut budget: u64,limit: u64) -> Option<Vec<AbrPattern>> {
+    let tiles: Vec<AbrPattern> = []
+    while r.end-r.pos >= 4u64 {
+        let length = psd_take(data,mut r,4u64).to_u64()
+        if length == 0u64 { break }
+        let entry = psd_sub(mut r,length)
+        if r.bad || tiles.len() >= limit { return .None }
+        tiles.push(abr_pattern(data,mut entry,mut budget)?)
+        r.pos += std.num.min(r.end-r.pos,(4u64-length%4u64)%4u64)
+    }
+    .Some(move tiles)
+}

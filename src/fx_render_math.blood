@@ -1,0 +1,25 @@
+namespace openshopblood.fx_render_math
+
+pub fn ease(v_t: f32) -> f32 {
+    ((v_t * v_t) * (3.0 - (2.0 * v_t)))
+}
+
+pub fn mix(v_a: f32, v_b: f32, v_t: f32) -> f32 {
+    (v_a + ((v_b - v_a) * v_t))
+}
+
+pub fn fiber_x(v_variance: f32) -> f32 {
+    (0.08 + ((v_variance / 64.0) * 0.6))
+}
+
+pub fn fiber_y(v_x: f32, v_variance: f32, v_strength: f32) -> f32 {
+    ((v_x / (2.0 + (v_strength * 1.5))) * (0.5 + (v_variance / 32.0)))
+}
+
+pub fn fiber_level(v_sum: f32, v_norm: f32, v_variance: f32, v_grain: f32) -> f32 {
+    (((((v_sum / v_norm) - 0.5) * (1.6 + (v_variance / 40.0))) + 0.5) + ((v_grain - 0.5) * 0.25))
+}
+
+pub fn cloud_level(v_d: f32, v_h: f32, v_root: f32) -> f32 {
+    (0.5 + ((((0.5 * 2.2) / v_h) * v_d) / v_root))
+}

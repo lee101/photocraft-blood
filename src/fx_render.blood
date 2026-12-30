@@ -1,0 +1,129 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxRenderAxis {
+    frequency: f32 = 0.0f32,
+    wraps: [i32; 8] = [0i32; 8],
+}
+
+priv fn fx_cloud_axis(n: i32,scale: i32) -> FxRenderAxis {
+    let axis = FxRenderAxis { frequency:4.0f32/scale.to_f32() }
+    if n < 2 || ((n&(n-1)) != 0 && n%128 != 0) { return axis }
+    // Fit a whole lattice to multiples of 128 even when scale doesn't divide them.
+    let fitted = n%128 == 0 && (n*4)%scale != 0
+    let cells = std.num.max(2,(n*8+scale)/(2*scale))
+    if fitted { axis.frequency = cells.to_f32()/n.to_f32() }
+    let factor = 1i32
+    for k in 0u64..8u64 {
+        let span = n*4*factor
+        if fitted { axis.wraps[k] = cells*factor }
+        else if span%scale == 0 { axis.wraps[k] = span/scale }
+        factor *= 2
+    }
+    axis
+}
+
+priv fn fx_cloud_hash(x: i32,y: i32,seed: u32) -> f32 {
+    let mask = 0xffffffffu64
+    let ux = (x.to_i64()+4294967296i64).to_u64()&mask
+    let uy = (y.to_i64()+4294967296i64).to_u64()&mask
+    let h = ((ux*0x8da6b343u64)^(uy*0xd8163841u64)^(seed.to_u64()*0xcb1ab31fu64))&mask
+    h = ((h^(h>>13))*0x5bd1e995u64)&mask
+    ((h^(h>>15))&0xffffffu64).to_f32()/16777215.0f32
+}
+
+priv fn fx_render_hash(x: i32,y: i32,seed: u32,fiber: bool) -> f32 {
+    if fiber { fx_hash01(x,y,0u64,seed) } else { fx_cloud_hash(x,y,seed) }
+}
+
+priv fn fx_render_line(mut row: Vec<f32>,start: i32,fx: f32,fy: f32,wx: i32,wy: i32,seed: u32,
+    fiber: bool,amp: f32,cache: bool) {
+    let iy = std.f32.floor(fy).to_i32()
+    let sy = openshopblood.fx_render_math.ease(fy-iy.to_f32())
+    let y0 = if wy > 0 { ((iy%wy)+wy)%wy } else { iy }
+    let y1 = if y0+1 == wy { 0 } else { y0+1 }
+    let last = -2147483647i32
+    let a = 0.0f32
+    let b = 0.0f32
+    let c = 0.0f32
+    let d = 0.0f32
+    for x in 0u64..row.len() {
+        let u = (start+x.to_i32()).to_f32()*fx
+        let ix = std.f32.floor(u).to_i32()
+        let sx = openshopblood.fx_render_math.ease(u-ix.to_f32())
+        // Adjacent cells share a pair of lattice points; large octaves
+        // can skip cells, so only reuse when the unwrapped indices agree.
+        if !cache || ix != last {
+            let x0 = if wx > 0 { ((ix%wx)+wx)%wx } else { ix }
+            let x1 = if x0+1 == wx { 0 } else { x0+1 }
+            if cache && ix == last+1 { a = b; c = d }
+            else {
+                a = fx_render_hash(x0,y0,seed,fiber)
+                c = fx_render_hash(x0,y1,seed,fiber)
+            }
+            b = fx_render_hash(x1,y0,seed,fiber)
+            d = fx_render_hash(x1,y1,seed,fiber)
+            last = ix
+        }
+        let top = openshopblood.fx_render_math.mix(a,b,sx)
+        let bottom = openshopblood.fx_render_math.mix(c,d,sx)
+        row[x] += openshopblood.fx_render_math.mix(top,bottom,sy)*amp
+    }
+}
+
+// A raster selection clips writes, not the lattice. Smart Objects instead
+// anchor the lattice at the bounds of their placed pixels.
+priv fn fx_render_texture(mut c: Canvas,item: SmartFilter,b: SelectionBounds,placed: Option<SelectionBounds>,cache: bool) {
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let frame = placed ?? SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+    let start = b.x0-frame.x0
+    let top = b.y0-frame.y0
+    let width = frame.x1-frame.x0+1
+    let height = frame.y1-frame.y0+1
+    let fiber = item.kind == .Fibers
+    let diff = item.kind == .DifferenceClouds
+    let seed = item.params.seed
+    let variance = fx_detail_radius(item).to_f32()
+    let scale = std.num.max(64,std.num.min(2048,std.num.max(width,height)))
+    let ax = if fiber { FxRenderAxis { frequency:openshopblood.fx_render_math.fiber_x(variance) } } else { fx_cloud_axis(width,scale) }
+    let ay = if fiber { FxRenderAxis { frequency:openshopblood.fx_render_math.fiber_y(ax.frequency,variance,fx_strength(item).to_f32()) } } else { fx_cloud_axis(height,scale) }
+    let row = Vec.filled(w.to_u64(),0.0f32)
+    let grain = Vec.filled(if fiber { w.to_u64() } else { 0u64 },0.0f32)
+    let count = if fiber { 4u64 } else { 8u64 }
+    let contrast = std.f32.sqrt(2.2f32*2.2f32-1.0f32)
+    for y in 0..h {
+        for v in mut row { v = 0.0f32 }
+        let fx = ax.frequency
+        let fy = ay.frequency
+        let amp = 1.0f32
+        let norm = 0.0f32
+        for k in 0u64..count {
+            let s = ((seed.to_u64()+k*(if fiber { 977u64 } else { 7919u64 }))&0xffffffffu64).to_u32()
+            fx_render_line(mut row,start,fx,(y+top).to_f32()*fy,ax.wraps[k],ay.wraps[k],s,fiber,amp,cache)
+            norm += amp
+            amp *= if fiber { 0.55f32 } else { 0.5f32 }
+            fx *= 2.0f32
+            fy *= 2.0f32
+        }
+        if fiber {
+            for v in mut grain { v = 0.0f32 }
+            fx_render_line(mut grain,start,0.9f32,(y+top).to_f32()*ay.frequency*0.25f32,0,0,seed^0x5bd1u32,true,1.0f32,cache)
+        }
+        for x in 0u64..w.to_u64() {
+            let raw = if fiber { openshopblood.fx_render_math.fiber_level(row[x],norm,variance,grain[x]) }
+                else {
+                    let d = (row[x]/norm-0.5f32)*2.0f32*contrast
+                    openshopblood.fx_render_math.cloud_level(d,contrast,std.f32.sqrt(1.0f32+d*d))
+                }
+            let t = std.num.max(0.0f32,std.num.min(1.0f32,raw))
+            let at = ((b.y0+y)*c.width+b.x0).to_u64()+x
+            let rgb = if diff { fx_rgba(c.pixels[at]) } else { [1.0f32; 4] }
+            for k in 0u64..3u64 {
+                let color = openshopblood.fx_render_math.mix(item.ink[k].to_f32(),item.paper[k].to_f32(),t)
+                rgb[k] = if diff { std.f32.abs(rgb[k]-color) } else { color }
+            }
+            c.pixels[at] = fx_straight_pack(rgb)
+        }
+    }
+}

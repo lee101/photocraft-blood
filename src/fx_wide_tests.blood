@@ -1,0 +1,37 @@
+namespace openshopblood
+
+test "Small Gaussian kernels maintain requested variance and symmetry" {
+    for sigma in [0.1f32,0.25f32,0.333f32,0.5f32,0.666f32,0.9f32,0.999f32] {
+        let weights = fx_gaussian_blur_kernel(sigma)
+        assert weights.len() == 7u64
+        let variance = 0.0f32
+        for i in 0i32..7i32 {
+            assert weights[i.to_u64()] == weights[(6-i).to_u64()]
+            variance += weights[i.to_u64()]*((i-3)*(i-3)).to_f32()
+        }
+        assert std.f64.abs((variance-sigma*sigma).to_f64()) < 0.000001
+    }
+}
+
+test "Shape Blur crosses output bands without fading repeated edge coverage" {
+    let .Some(c) = Canvas.new(1024,258) else { assert false }
+    c.clear(0x0000ff00u32)
+    for x in 0..c.width { c.set_pixel_raw(x,256,0xffff0000u32) }
+    let src = c.pixels.clone()
+    let item = fx_default(.ShapeBlur,os_filter_default_params(.ShapeBlur))
+    item.shape = 2
+    item.params.radius = 5
+    assert fx_shape_blur(src,mut c,item)
+    for y in 250i32..258i32 {
+        for x in [0i32,511i32,1023i32] {
+            assert c.get_pixel(x,y) == (if y < 251 { 0u32 } else { 0x17ff0000u32 })
+        }
+    }
+}
+
+test "Box Blur rejects an empty raster without changing it" {
+    let .Some(d) = Document.new(13,7,0u32) else { assert false }
+    let sum = d.composite.checksum_fnv1a()
+    assert !d.apply_filter(.BoxBlur,os_filter_default_params(.BoxBlur))
+    assert sum == d.composite.checksum_fnv1a()
+}

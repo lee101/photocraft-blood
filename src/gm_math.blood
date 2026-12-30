@@ -1,0 +1,25 @@
+namespace openshopblood.gm_math
+
+pub fn lum(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.3 * v_r) + (0.59 * v_g)) + (0.11 * v_b))
+}
+
+pub fn noise(v_a: f32, v_b: f32) -> f32 {
+    (((v_a / 65536.0) - 0.5) + (0.38 * ((v_b / 65536.0) - 0.5)))
+}
+
+pub fn segment(v_x: f32, v_a: f32, v_b: f32, v_start: f32, v_end: f32) -> f32 {
+    (v_a + (((v_b - v_a) * (v_x - v_start)) / (v_end - v_start)))
+}
+
+pub fn spline(v_x: f32, v_y: f32, v_h: f32, v_m: f32, v_n: f32, v_u: f32, v_smooth: f32) -> f32 {
+    let v_u2 = (v_u * v_u)
+    let v_u3 = ((v_u * v_u) * v_u)
+    let v_a = (((2.0 * v_u3) - (3.0 * v_u2)) + 1.0)
+    let v_b = ((v_u3 - (2.0 * v_u2)) + v_u)
+    let v_c = ((3.0 * v_u2) - (2.0 * v_u3))
+    let v_d = (v_u3 - v_u2)
+    let v_linear = (v_x + ((v_y - v_x) * v_u))
+    let v_curve = ((((v_a * v_x) + ((v_b * v_h) * v_m)) + (v_c * v_y)) + ((v_d * v_h) * v_n))
+    (v_linear + ((v_curve - v_linear) * v_smooth))
+}

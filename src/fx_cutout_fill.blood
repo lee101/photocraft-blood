@@ -1,0 +1,123 @@
+namespace openshopblood
+
+priv fn cut_line(mut acc: Vec<f32>,w: i32,h: i32,a: [f32; 2],b: [f32; 2]) {
+    if a[1] == b[1] { return }
+    let dir = if a[1] < b[1] { 1.0f32 } else { -1.0f32 }
+    let p = if dir > 0.0f32 { a } else { b }
+    let q = if dir > 0.0f32 { b } else { a }
+    let slope = (q[0]-p[0])/(q[1]-p[1])
+    let start = std.num.max(0.0f32,p[1])
+    let end = std.num.min(h.to_f32(),q[1])
+    if start >= end { return }
+    for y in start.to_i32()..std.f32.ceil(end).to_i32() {
+        let row = (y*(w+2)).to_u64()
+        let top = std.num.max(y.to_f32(),p[1])
+        let bottom = std.num.min((y+1).to_f32(),q[1])
+        let x = p[0]+(top-p[1])*slope
+        let next = p[0]+(bottom-p[1])*slope
+        let d = (bottom-top)*dir
+        let lo = std.num.max(0.0f32,std.num.min(w.to_f32(),std.num.min(x,next)))
+        let hi = std.num.max(0.0f32,std.num.min(w.to_f32(),std.num.max(x,next)))
+        let i = lo.to_u64()
+        let j = std.f32.ceil(hi).to_u64()
+        if j <= i+1u64 {
+            let m = 0.5f32*(lo+hi)-i.to_f32()
+            acc[row+i] += d-d*m
+            acc[row+i+1u64] += d*m
+        } else {
+            let sx = 1.0f32/(hi-lo)
+            let r = lo-i.to_f32()
+            let a0 = openshopblood.fx_sketch_math.cut_wedge(sx,1.0f32-r)
+            let am = openshopblood.fx_sketch_math.cut_wedge(sx,hi-j.to_f32()+1.0f32)
+            acc[row+i] += d*a0
+            if j == i+2u64 { acc[row+i+1u64] += d*(1.0f32-a0-am) }
+            else {
+                let a1 = sx*(1.5f32-r)
+                acc[row+i+1u64] += d*(a1-a0)
+                for k in i+2u64..j-1u64 { acc[row+k] += d*sx }
+                let a2 = a1+(j-i-3u64).to_f32()*sx
+                acc[row+j-1u64] += d*(1.0f32-a2-am)
+            }
+            acc[row+j] += d*am
+        }
+    }
+}
+
+priv fn cut_clip(mut acc: Vec<f32>,w: i32,h: i32,a: [f32; 2],b: [f32; 2]) {
+    if a[1] == b[1] { return }
+    let width = w.to_f32()
+    let cuts = [0.0f32,1.0f32,1.0f32,1.0f32]
+    let n = 2u64
+    if b[0] != a[0] {
+        for x in [0.0f32,width] {
+            let t = (x-a[0])/(b[0]-a[0])
+            if t > 0.0f32 && t < 1.0f32 {
+                cuts[n-1u64] = t
+                n += 1u64
+            }
+        }
+    }
+    if n == 4u64 && cuts[1] > cuts[2] {
+        let t = cuts[1]
+        cuts[1] = cuts[2]
+        cuts[2] = t
+    }
+    for k in 1u64..n {
+        let p = [a[0]+(b[0]-a[0])*cuts[k-1u64],a[1]+(b[1]-a[1])*cuts[k-1u64]]
+        let q = [a[0]+(b[0]-a[0])*cuts[k],a[1]+(b[1]-a[1])*cuts[k]]
+        let mid = (p[0]+q[0])/2.0f32
+        if mid >= width { continue }
+        if mid < 0.0f32 { p[0] = 0.0f32; q[0] = 0.0f32 }
+        else {
+            p[0] = std.num.max(0.0f32,std.num.min(width,p[0]))
+            q[0] = std.num.max(0.0f32,std.num.min(width,q[0]))
+        }
+        cut_line(mut acc,w,h,p,q)
+    }
+}
+
+// Alpha is supplied by the original layer. Use the fourth scratch slot
+// for coverage so adjacent regions share the same antialiased boundary.
+priv fn cut_render(trace: CutTrace,w: i32,h: i32,ox: f32,oy: f32) -> Vec<[f32; 4]> {
+    let rgb = Vec.filled((w*h).to_u64(),[0.0f32; 4])
+    let acc = Vec.filled(((w+2)*h).to_u64(),0.0f32)
+    for shape in trace.regions {
+        let b = shape.bounds
+        if b[2]+ox <= 0.0f32 || b[0]+ox >= w.to_f32() || b[3]+oy <= 0.0f32 || b[1]+oy >= h.to_f32() { continue }
+        for edge in shape.edges {
+            let cb = edge.bounds
+            if cb[0]+ox >= w.to_f32() || cb[3]+oy <= 0.0f32 || cb[1]+oy >= h.to_f32() { continue }
+            for i in edge.first+1u64..edge.end {
+                let p = trace.points[i-1u64]
+                let q = trace.points[i]
+                let a = [p[0]+ox,p[1]+oy]
+                let z = [q[0]+ox,q[1]+oy]
+                if edge.reverse { cut_clip(mut acc,w,h,z,a) } else { cut_clip(mut acc,w,h,a,z) }
+            }
+        }
+        let y0 = std.num.max(0,std.f32.floor(b[1]+oy).to_i32())
+        let y1 = std.num.min(h,std.f32.ceil(b[3]+oy).to_i32())
+        let xs = std.num.max(0,std.f32.floor(b[0]+ox).to_i32()-1)
+        let right = std.f32.ceil(b[2]+ox).to_i32()
+        let xe = std.num.min(w,right+1)
+        let used = std.num.min(w+2,right+3)
+        for y in y0..y1 {
+            let row = y*(w+2)
+            let sum = 0.0f32
+            for x in xs..xe {
+                sum += acc[(row+x).to_u64()]
+                let cov = std.num.min(1.0f32,std.f32.abs(sum))
+                if cov == 0.0f32 { continue }
+                let i = (y*w+x).to_u64()
+                for k in 0u64..3u64 { rgb[i][k] += shape.color[k]*cov }
+                rgb[i][3] += cov
+            }
+            for x in xs..used { acc[(row+x).to_u64()] = 0.0f32 }
+        }
+    }
+    for p in mut rgb {
+        let weight = p[3]
+        if weight > 0.000001f32 { for k in 0u64..3u64 { p[k] /= weight } }
+    }
+    rgb
+}

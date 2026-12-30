@@ -1,0 +1,67 @@
+namespace openshopblood
+
+test "Stroke Emboss shades a transparent outside stroke but not a disabled one" {
+    let .Some(d) = Document.new(48,48,0u32) else { assert false }
+    for y in 12..36 {
+        for x in 12..36 { d.layers.layers[0].canvas.pixels[y*48+x] = 0xff884466u32 }
+    }
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.bevelEmboss",style: "stroke" })
+    let cmd = OverlayCommand { op: "layer.layerStyle.stroke",position: "outside",size: .Some(8.0f32),opacity: .Some(0.0f32) }
+    assert overlay_command(mut d,cmd) && d.refresh_composite()
+    assert d.composite.pixels[24*48+10] != 0u32
+    cmd.enabled = false
+    assert overlay_command(mut d,cmd) && d.refresh_composite()
+    assert d.composite.pixels[24*48+10] == 0u32
+}
+
+test "Bevel texture retains its own pattern, depth and link across PSD exchange" {
+    let .Some(d) = Document.new(32,32,0u32) else { assert false }
+    assert d.layers.add("Ink",0xff9e5627u32) == 1
+    let cmd = OverlayCommand { op: "layer.layerStyle.bevelEmboss",texture: "Bricks",textureScale: 75.0f32,
+        textureDepth: -125.0f32,textureInvert: true,textureLink: false }
+    assert overlay_command(mut d,cmd)
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.patternOverlay",pattern: "Dots" })
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    let items = stack.layers[1].style.items
+    let .Some(pt) = items[0].pattern else { assert false }
+    let .Some(overlay) = items[1].pattern else { assert false }
+    assert pt.id != overlay.id && pt.scale == 0.75f32 && !pt.link
+    assert items[0].invert && items[0].relief.texture_depth == -1.25f32
+}
+
+test "Bevel shading is cropped, follows light direction and never shades an empty layer" {
+    let .Some(d) = Document.new(513,255,0u32) else { assert false }
+    let cmd = OverlayCommand { op: "layer.layerStyle.bevelEmboss",angle: .Some(0.0f32),useGlobalLight: false }
+    assert overlay_command(mut d,cmd)
+    assert d.refresh_composite() && d.composite.pixels[91*513+252] == 0u32
+    for y in 80..110 {
+        for x in 252..282 { d.layers.layers[0].canvas.pixels[y*513+x] = 0xff808080u32 }
+    }
+    let plan = overlay_prepare(d.layers.layers[0],[],d.layers.light)
+    assert plan.bounded && plan.high.len() == 900u64 && plan.low.len() == 900u64
+    assert d.refresh_composite()
+    let left = d.composite.pixels[91*513+252]
+    let right = d.composite.pixels[91*513+281]
+    assert left < 0xff808080u32 && right > 0xff808080u32
+    cmd.direction = "down"
+    assert overlay_command(mut d,cmd) && d.refresh_composite()
+    assert d.composite.pixels[91*513+252] == right && d.composite.pixels[91*513+281] == left
+}
+
+test "Chisel and layer stroke retain independent settings in PSD" {
+    let .Some(d) = Document.new(33,21,0u32) else { assert false }
+    assert d.layers.add("Ink",0xff9e5627u32) == 1
+    let cmd = OverlayCommand { op: "layer.layerStyle.bevelEmboss",style: "pillow",technique: "chiselSoft",
+        soften: 3.0f32,shadowOpacity: 31.0f32,highlightOpacity: 80.0f32,depth: 220.0f32 }
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.stroke",position: "center" })
+    assert overlay_command(mut d,cmd)
+    cmd.add = true
+    assert !overlay_command(mut d,cmd)
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    let items = stack.layers[1].style.items
+    assert items.len() == 2u64 && items[0].bevel == 4 && items[1].stroke == 1
+    assert items[0].relief.chisel == 2 && items[0].relief.soften == 3.0f32
+    assert items[0].opacity == 0.8f32 && items[0].relief.dark_opacity == 0.31f32 && items[0].relief.depth == 2.2f32
+}

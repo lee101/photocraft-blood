@@ -1,0 +1,853 @@
+namespace openshopblood
+
+priv fn fx_blur_benchmark() -> bool needs { std.sys.Stdio } {
+    let n = 2048u64
+    let r = 64u64
+    let zero = [0.0f32; 4]
+    let src = Vec.filled(n+2u64*r,zero)
+    for i in 0u64..src.len() {
+        for k in 0u64..4u64 { src[i][k] = ((i*31u64+k*73u64)%256u64).to_f32()/256.0f32 }
+    }
+    let kernel = fx_box_kernel(r)
+    let direct = src.clone()
+    let sliding = src.clone()
+    let tmp = Vec.filled(src.len(),zero)
+    let start = std.perf.now_ns()
+    for _row in 0..64 {
+        for i in 0u64..src.len() { direct[i] = src[i] }
+        fx_line(mut direct,mut tmp,n,[r],kernel)
+    }
+    let mid = std.perf.now_ns()
+    for _row in 0..64 {
+        for i in 0u64..src.len() { sliding[i] = src[i] }
+        fx_line(mut sliding,mut tmp,n,[r],[])
+    }
+    let end = std.perf.now_ns()
+    for i in 0u64..n {
+        for k in 0u64..4u64 {
+            if ink_byte8(direct[i][k]) != ink_byte8(sliding[i][k]) { return false }
+        }
+    }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Smart Box Blur 64 px, 64 x 2048 RGBA line, identical bytes: direct $a ms, running sum $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    // Solid margins around a detailed strip, as in a placed object.
+    for i in 0u64..src.len() {
+        if i < 768u64 || i >= 1280u64 { src[i] = [0.13f32,0.25f32,0.5f32,0.75f32] }
+    }
+    let weights = fx_gaussian(20.0f32)
+    let before = std.perf.now_ns()
+    for _row in 0..64 {
+        for i in 0u64..src.len() { direct[i] = src[i] }
+        for i in 0u64..n {
+            let acc = [0.0f32; 4]
+            for j in 0u64..weights.len() {
+                for k in 0u64..4u64 { acc[k] += direct[i+j][k]*weights[j] }
+            }
+            direct[i] = acc
+        }
+    }
+    let split = std.perf.now_ns()
+    for _row in 0..64 {
+        for i in 0u64..src.len() { sliding[i] = src[i] }
+        fx_line(mut sliding,mut tmp,n,[],weights)
+    }
+    let after = std.perf.now_ns()
+    for i in 0u64..n {
+        for k in 0u64..4u64 {
+            if direct[i][k] != sliding[i][k] { return false }
+        }
+    }
+    let scalar = fmt_f64_3((split-before).to_f64()/1000000.0)
+    let grouped = fmt_f64_3((after-split).to_f64()/1000000.0)
+    let timings = "Smart Sharpen 20 px, 64 x 2048 RGBA solid margins, identical floats: scalar $scalar ms, run cache $grouped ms\n"
+    let _ = try { std.sys.Stdio.write_out(timings)?; () } catch { std.sys.IoError { .. } => return false }
+    let .Some(input) = Canvas.new(1024,128) else { return false }
+    let .Some(direct_img) = Canvas.new(1024,128) else { return false }
+    let .Some(out) = Canvas.new(1024,128) else { return false }
+    for i in 0u64..input.pixels.len() {
+        input.pixels[i] = 0xff000000u32 | ((i*173723u64)%16777216u64).to_u32()
+    }
+    let item = SmartFilter { kind: .MotionBlur,params: os_filter_default_params(.MotionBlur),
+        radius_px: .Some(127.0),visible: true,opacity: 100.0,mode: .Normal }
+    item.params.angle_degrees = 0
+    let taps = fx_motion_taps(127.0f32,0,true)
+    let t0 = std.perf.now_ns()
+    fx_motion(input.pixels,mut direct_img,taps)
+    let t1 = std.perf.now_ns()
+    fx_motion_apply(input.pixels,mut out,item)
+    let t2 = std.perf.now_ns()
+    for i in 0u64..input.pixels.len() {
+        let p = fx_rgba(direct_img.pixels[i])
+        let q = fx_rgba(out.pixels[i])
+        for k in 0u64..4u64 {
+            if std.f64.abs((p[k]-q[k]).to_f64()) > 0.00393 { return false }
+        }
+    }
+    let m = fmt_f64_3((t1-t0).to_f64()/1000000.0)
+    let n2 = fmt_f64_3((t2-t1).to_f64()/1000000.0)
+    let report = "Motion Blur 127 px horizontal, 1024 x 128 RGBA, within 1 byte: taps $m ms, sliding $n2 ms\n"
+    let _ = try { std.sys.Stdio.write_out(report)?; () } catch { std.sys.IoError { .. } => return false }
+    let .Some(section) = Canvas.new(160,96) else { return false }
+    let .Some(slow) = Canvas.new(160,96) else { return false }
+    let .Some(fast) = Canvas.new(160,96) else { return false }
+    for i in 0u64..section.pixels.len() {
+        section.pixels[i] = ((i*17372343u64)%4294967296u64).to_u32()
+    }
+    let threshold = 16.0f32/255.0f32*2.5f32
+    let t3 = std.perf.now_ns()
+    fx_surface_direct(section.pixels,mut slow,15,threshold)
+    let t4 = std.perf.now_ns()
+    fx_surface_hist(section.pixels,mut fast,15,threshold,40)
+    let t5 = std.perf.now_ns()
+    for i in 0u64..section.pixels.len() {
+        let p = fx_rgba(slow.pixels[i])
+        let q = fx_rgba(fast.pixels[i])
+        for k in 0u64..4u64 {
+            if std.f64.abs((p[k]-q[k]).to_f64()) > 0.00393 { return false }
+        }
+    }
+    let d = fmt_f64_3((t4-t3).to_f64()/1000000.0)
+    let g = fmt_f64_3((t5-t4).to_f64()/1000000.0)
+    let perf = "Surface Blur 15 px, threshold 16, 160 x 96 RGBA, within 1 byte: direct $d ms, histogram $g ms\n"
+    let _ = try { std.sys.Stdio.write_out(perf)?; () } catch { std.sys.IoError { .. } => return false }
+    let edge = fx_default(.SmartBlur,os_filter_default_params(.SmartBlur))
+    edge.edge_mode = 1
+    let limit = edge.threshold.to_f32()/255.0f32
+    for i in 0u64..input.pixels.len() {
+        let x = i%1024u64
+        let y = i/1024u64
+        input.pixels[i] = 0xff000000u32 | (((x*3u64+y*7u64)%256u64).to_u32()<<16)
+            | (((x/12u64*25u64+y*4u64)%256u64).to_u32()<<8) | ((x*y/64u64)%256u64).to_u32()
+    }
+    let t6 = std.perf.now_ns()
+    for y in 0u64..128u64 {
+        for x in 0u64..1024u64 {
+            let i = y*1024u64+x
+            let center = fx_rgba(input.pixels[i])
+            let right = fx_rgba(input.pixels[y*1024u64+std.num.min(1023u64,x+1u64)])
+            let down = fx_rgba(input.pixels[std.num.min(127u64,y+1u64)*1024u64+x])
+            let far = false
+            for k in 0u64..3u64 {
+                let u = center[k]-right[k]
+                let v = center[k]-down[k]
+                if std.num.max(u,-u) > limit || std.num.max(v,-v) > limit { far = true; break }
+            }
+            direct_img.pixels[i] = if far { 0xffffffffu32 } else { 0xff000000u32 }
+        }
+    }
+    let t7 = std.perf.now_ns()
+    fx_smart_blur(input.pixels,mut out,edge)
+    let t8 = std.perf.now_ns()
+    if direct_img.pixels != out.pixels { return false }
+    let floats = fmt_f64_3((t7-t6).to_f64()/1000000.0)
+    let packed = fmt_f64_3((t8-t7).to_f64()/1000000.0)
+    let line = "Smart Blur Edge Only, 1024 x 128, identical pixels: float $floats ms, packed $packed ms\n"
+    let _ = try { std.sys.Stdio.write_out(line)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_shape_benchmark(section,mut slow,mut fast)
+}
+
+priv fn fx_shape_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let item = fx_default(.ShapeBlur,os_filter_default_params(.ShapeBlur))
+    item.params.radius = 16
+    let start = std.perf.now_ns()
+    let spans = fx_shape_spans(0,16.0f32,16)
+    for y in 0..src.height {
+        for x in 0..src.width {
+            let acc = [0.0f64; 4]
+            let count = 0i32
+            for span in spans {
+                let row = std.num.max(0,std.num.min(src.height-1,y+span.dy))*src.width
+                for i in span.start..span.end {
+                    let u = std.num.max(0,std.num.min(src.width-1,x+i-16))
+                    let p = fx_rgba(src.pixels[(row+u).to_u64()])
+                    for k in 0u64..3u64 { acc[k] += (p[k]*p[3]).to_f64() }
+                    acc[3] += p[3].to_f64()
+                    count += 1
+                }
+            }
+            let p = [0.0f32; 4]
+            for k in 0u64..4u64 { p[k] = (acc[k]/count.to_f64()).to_f32() }
+            slow.pixels[(y*src.width+x).to_u64()] = size_pack(p,false)
+        }
+    }
+    let mid = std.perf.now_ns()
+    if !fx_shape_blur(src.pixels,mut fast,item) { return false }
+    let end = std.perf.now_ns()
+    if fast.pixels != slow.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Shape Blur circle 16 px, 160 x 96 RGBA, identical pixels: direct $a ms, spans $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_lens_benchmark(src,mut slow,mut fast)
+}
+
+priv fn fx_lens_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let item = fx_default(.LensBlur,os_filter_default_params(.LensBlur))
+    let start = std.perf.now_ns()
+    let spans: Vec<FxShapeSpan> = []
+    let count = fx_iris_spans(mut spans,item.lens,15.0f32)
+    for y in 0..src.height {
+        for x in 0..src.width {
+            let acc = [0.0f64; 4]
+            for span in spans {
+                let row = std.num.max(0,std.num.min(src.height-1,y+span.dy))*src.width
+                for i in span.start..span.end {
+                    let u = std.num.max(0,std.num.min(src.width-1,x+i))
+                    let p = fx_lens_premul(src.pixels[(row+u).to_u64()],0.0f32,1.0f32)
+                    for k in 0u64..4u64 { acc[k] += p[k].to_f64() }
+                }
+            }
+            for k in 0u64..4u64 { acc[k] /= count }
+            slow.pixels[(y*src.width+x).to_u64()] = fx_lens_pack(acc,item.lens,x,y)
+        }
+    }
+    let mid = std.perf.now_ns()
+    if !fx_lens_render(src.pixels,mut fast,item) { return false }
+    let end = std.perf.now_ns()
+    if fast.pixels != slow.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Lens Blur hexagon 15 px, 160 x 96 RGBA, identical pixels: direct $a ms, ring $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    if !fx_gallery_benchmark() { return false }
+    fx_path_benchmark(src,mut slow,mut fast)
+}
+
+priv fn fx_path_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let item = fx_default(.PathBlur,os_filter_default_params(.PathBlur))
+    let bounds = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    slow.pixels = src.pixels.clone()
+    fast.pixels = src.pixels.clone()
+    let start = std.perf.now_ns()
+    fx_path_render(src.pixels,mut slow,item.gallery,bounds,false)
+    let mid = std.perf.now_ns()
+    fx_path_render(src.pixels,mut fast,item.gallery,bounds,true)
+    let end = std.perf.now_ns()
+    if fast.pixels != slow.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Path Blur 50 px, 160 x 96 RGBA, identical pixels: general $a ms, axial $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_map_benchmark(src,mut slow,mut fast)
+}
+
+priv fn fx_map_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let .Some(map) = fx_map_from_canvas(src) else { return false }
+    let item = fx_default(.Displace,os_filter_default_params(.Displace))
+    item.map_data = move map
+    item.distort.wrap = true
+    let start = std.perf.now_ns()
+    fx_distort_render(src.pixels,mut slow,item,.None)
+    let mid = std.perf.now_ns()
+    item.distort.tile = true
+    fx_distort_render(src.pixels,mut fast,item,.None)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Displace same-size map, 160 x 96 RGBA, identical pixels: stretch $a ms, tile table $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_wave_benchmark(src,mut slow,mut fast)
+}
+
+priv fn fx_wave_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let v = FxWave { count:64,seed:98765u32 }
+    let bounds = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    let start = std.perf.now_ns()
+    let gens = Vec.filled(64u64,[0.0f32; 4])
+    let tau = 2.0f32*std.f64.PI.to_f32()
+    for i in 0i32..64i32 {
+        gens[i.to_u64()] = [(10.0f32+110.0f32*fx_hash01(i,1,7u64,v.seed))*2.0f32,
+            (5.0f32+30.0f32*fx_hash01(i,2,7u64,v.seed))*0.78125f32,
+            fx_hash01(i,3,7u64,v.seed)*tau,fx_hash01(i,4,7u64,v.seed)*tau]
+    }
+    for y in 0..src.height {
+        for x in 0..src.width {
+            let dx = 0.0f32
+            let dy = 0.0f32
+            let xx = x.to_f32()+0.5f32
+            let yy = y.to_f32()+0.5f32
+            for g in gens {
+                dx += g[1]*fx_wave_shape(0,yy,g[0],g[2])
+                dy += g[1]*fx_wave_shape(0,xx,g[0],g[3])
+            }
+            let sx = fx_wave_coord(xx+dx/64.0f32,0,src.width)
+            let sy = fx_wave_coord(yy+dy/64.0f32,0,src.height)
+            slow.pixels[(y*src.width+x).to_u64()] = fx_remap(src.pixels,src.width,bounds,sx,sy,false)
+        }
+    }
+    let mid = std.perf.now_ns()
+    fx_wave_render(src.pixels,mut fast,bounds,v)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Wave 64 generators, 160 x 96 RGBA, identical pixels: direct $a ms, axis tables $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_rank_benchmark(src,mut slow,mut fast)
+}
+
+// Deliberately rebuild each window rather than sharing the sliding path.
+priv fn fx_rank_direct(src: Canvas,mut c: Canvas,r: i32,square: bool,t: f32) {
+    let bins = Vec.filled(1024u64,0i32)
+    let blocks = Vec.filled(64u64,0i32)
+    let tolerance = if t > 0.0f32 { t/255.0f32+0.000001f32 } else { 0.0f32 }
+    for y in 0..c.height {
+        for x in 0..c.width {
+            for bin in mut bins { bin = 0 }
+            for bin in mut blocks { bin = 0 }
+            let n = 0i32
+            for j in -r..=r {
+                let row = std.num.max(0,std.num.min(c.height-1,y+j))*c.width
+                for i in -r..=r {
+                    if !square && i*i+j*j > r*r+r { continue }
+                    let col = std.num.max(0,std.num.min(c.width-1,x+i))
+                    fx_rank_add(mut bins,mut blocks,src.pixels[(row+col).to_u64()],1)
+                    n += 1
+                }
+            }
+            let k = (y*c.width+x).to_u64()
+            c.pixels[k] = fx_rank_pixel(bins,blocks,n/2,src.pixels[k],tolerance)
+        }
+    }
+}
+
+priv fn fx_rank_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    fx_rank_direct(src,mut slow,12,false,0.0f32)
+    let mid = std.perf.now_ns()
+    fx_rank_render(src.pixels,mut fast,12,false,0.0f32)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Median radius 12, 160 x 96 RGBA, identical pixels: direct $a ms, sliding $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_extreme_benchmark(src,mut slow,mut fast)
+}
+
+priv fn fx_extreme_direct(src: Canvas,mut dest: Canvas,r: i32,disc: bool,maximum: bool) {
+    let w = src.width
+    let h = src.height
+    let flip = if maximum { 0xff000000u32 } else { 0x00ffffffu32 }
+    for y in 0..h {
+        for x in 0..w {
+            let best = [0u32; 4]
+            for j in std.num.max(0,y-r)..=std.num.min(y+r,h-1) {
+                for i in std.num.max(0,x-r)..=std.num.min(x+r,w-1) {
+                    if disc && (i-x)*(i-x)+(j-y)*(j-y) > r*r+r { continue }
+                    let raw = src.pixels[(j*w+i).to_u64()]
+                    let p = raw^flip
+                    if raw>>24 != 0u32 {
+                        best[0] = std.num.max(best[0],p&255u32)
+                        best[1] = std.num.max(best[1],p&0xff00u32)
+                        best[2] = std.num.max(best[2],p&0xff0000u32)
+                    }
+                    best[3] = std.num.max(best[3],p&0xff000000u32)
+                }
+            }
+            let idx = (y*w+x).to_u64()
+            let out = (best[0]|best[1]|best[2]|best[3])^flip
+            dest.pixels[idx] = if out>>24 == 0u32 && src.pixels[idx]>>24 == 0u32 { src.pixels[idx] } else { out }
+        }
+    }
+}
+
+priv fn fx_extreme_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    fx_extreme_direct(src,mut slow,12,false,true)
+    let mid = std.perf.now_ns()
+    fx_extreme_render(src.pixels,mut fast,12,false,true)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Maximum square radius 12, 160 x 96 RGBA, identical pixels: direct $a ms, packed passes $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_custom_benchmark(src,mut slow,mut fast)
+}
+
+priv fn fx_custom_benchmark(src: Canvas,mut slow: Canvas,mut fast: Canvas) -> bool needs { std.sys.Stdio } {
+    let m = fx_matrix_default(.Custom)
+    m.kernel[12] = 5.0
+    for i in [7u64,11u64,13u64,17u64] { m.kernel[i] = -1.0 }
+    let start = std.perf.now_ns()
+    fx_custom_render(src.pixels,mut slow,m,false)
+    let mid = std.perf.now_ns()
+    fx_custom_render(src.pixels,mut fast,m,true)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Custom sharpen 160 x 96 RGBA, identical pixels: dense $a ms, sparse $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_ntsc_benchmark(src)
+}
+
+priv fn fx_ntsc_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let start = std.perf.now_ns()
+    fx_ntsc(mut slow,false)
+    let mid = std.perf.now_ns()
+    fx_ntsc(mut fast,true)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "NTSC Colors 160 x 96 RGBA, identical pixels: direct $a ms, gamma table $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_facet_benchmark(src)
+}
+
+priv fn fx_facet_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let start = std.perf.now_ns()
+    fx_facet(src.pixels,mut slow,false)
+    let mid = std.perf.now_ns()
+    fx_facet(src.pixels,mut fast,true)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Facet 160 x 96 RGBA, identical pixels: direct $a ms, row cache $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_cells_benchmark(src)
+}
+
+priv fn fx_cells_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let item = fx_default(.Crystallize,os_filter_default_params(.Crystallize))
+    let bounds = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    let start = std.perf.now_ns()
+    fx_cells_render(src.pixels,mut slow,item,bounds,false)
+    let mid = std.perf.now_ns()
+    fx_cells_render(src.pixels,mut fast,item,bounds,true)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Crystallize 160 x 96 RGBA, identical pixels: direct $a ms, shared sites $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    fx_edges_benchmark(src) && fx_wind_benchmark(src) && fx_tiles_benchmark(src) && fx_extrude_benchmark(src) && fx_oil_benchmark(src) && fx_texture_benchmark(src) && fx_relight_benchmark() && fx_lighting_benchmark() && fx_denoise_benchmark() && fx_key_benchmark() && fx_art_benchmark() && fx_sketch_benchmark()
+}
+
+priv fn fx_edges_direct(src: Canvas,mut c: Canvas) {
+    for y in 0..src.height {
+        for x in 0..src.width {
+            let at = (y*src.width+x).to_u64()
+            let out = src.pixels[at]&0xff000000u32
+            for s in [16u32,8u32,0u32] {
+                let v = [0.0f32; 9]
+                for dy in -1i32..=1i32 {
+                    for dx in -1i32..=1i32 {
+                        let p = f_sample(src.pixels,src.width,src.height,(x+dx).to_i64(),(y+dy).to_i64())
+                        v[(dy*3+dx+4).to_u64()] = ((p>>s)&255u32).to_f32()/255.0f32
+                    }
+                }
+                let gx = (v[2]+2.0f32*v[5]+v[8])-(v[0]+2.0f32*v[3]+v[6])
+                let gy = (v[6]+2.0f32*v[7]+v[8])-(v[0]+2.0f32*v[1]+v[2])
+                out |= ink_byte8(1.0f32-std.f32.sqrt(gx*gx+gy*gy)).to_u32()<<s
+            }
+            c.pixels[at] = out
+        }
+    }
+}
+
+priv fn fx_edges_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let start = std.perf.now_ns()
+    fx_edges_direct(src,mut slow)
+    let mid = std.perf.now_ns()
+    fx_find_edges(src.pixels,mut fast)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Find Edges 160 x 96 RGBA, identical pixels: direct $a ms, rolling window $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_wind_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let item = fx_default(.Wind,os_filter_default_params(.Wind))
+    item.pattern_mode = 1
+    item.params.seed = 37u32
+    let start = std.perf.now_ns()
+    for y in 0..src.height {
+        for x in 0..src.width {
+            let at = (y*src.width+x).to_u64()
+            let light = fx_relief_light(src.pixels[at])
+            let best = 0.0f32
+            let weight = 0.0f32
+            let hit = at
+            for k in 1..std.num.min(41,src.width-x) {
+                let r = fx_hash01(x+k,y,44u64,item.params.seed)
+                let length = std.num.max(1.0f32,r*r*40.0f32)
+                if k.to_f32() > length { continue }
+                let i = at+k.to_u64()
+                let source = fx_relief_light(src.pixels[i])
+                if (source-fx_relief_light(src.pixels[i-1u64]))*255.0f32 < 0.5f32 { continue }
+                let w = 1.0f32-k.to_f32()/(length+1.0f32)
+                let gain = w*(source-light)
+                if gain > best { best = gain; weight = w; hit = i }
+            }
+            let a = fx_rgba(src.pixels[at])
+            let b = fx_rgba(src.pixels[hit])
+            for k in 0u64..4u64 { a[k] += (b[k]-a[k])*weight }
+            slow.pixels[at] = fx_straight_pack(a)
+        }
+    }
+    let mid = std.perf.now_ns()
+    fx_wind(src.pixels,mut fast,item,SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 })
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Wind Blast 160 x 96 RGBA, identical pixels: direct $a ms, scatter $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_tiles_direct(src: Canvas,mut c: Canvas,item: SmartFilter,b: SelectionBounds) {
+    let w = (b.x1-b.x0+1).to_f32()
+    let h = (b.y1-b.y0+1).to_f32()
+    let size = std.num.max(1.0f32,std.num.min(w,h)/item.params.levels.to_f32())
+    let reach = fx_strength(item).to_f32()/100.0f32*size
+    let seed = item.params.seed
+    for y in b.y0..b.y1+1 {
+        for x in b.x0..b.x1+1 {
+            let at = (y*c.width+x).to_u64()
+            let fx = (x-b.x0).to_f32()+0.5f32
+            let fy = (y-b.y0).to_f32()+0.5f32
+            let gx = std.f32.floor(fx/size).to_i32()
+            let gy = std.f32.floor(fy/size).to_i32()
+            let pixel = match item.pattern_mode {
+                0 => fx_tile_color(item.paper),1 => fx_tile_color(item.ink),
+                2 => src.pixels[at]^0xffffffu32,_ => src.pixels[at],
+            }
+            for cy in gy-1..gy+2 {
+                for cx in gx-1..gx+2 {
+                    if cx < 0 || cy < 0 || cx.to_f32()*size >= w || cy.to_f32()*size >= h { continue }
+                    let ox = (fx_hash01(cx,cy,31u64,seed)*2.0f32-1.0f32)*reach
+                    let oy = (fx_hash01(cx,cy,32u64,seed)*2.0f32-1.0f32)*reach
+                    let u = fx-ox-cx.to_f32()*size
+                    let v = fy-oy-cy.to_f32()*size
+                    if u >= 0.0f32 && v >= 0.0f32 && u < size && v < size {
+                        let sx = std.num.max(b.x0,std.num.min(b.x1,std.f32.floor(x.to_f32()+0.5f32-ox).to_i32()))
+                        let sy = std.num.max(b.y0,std.num.min(b.y1,std.f32.floor(y.to_f32()+0.5f32-oy).to_i32()))
+                        pixel = src.pixels[(sy*src.width+sx).to_u64()]
+                    }
+                }
+            }
+            c.pixels[at] = pixel
+        }
+    }
+}
+
+priv fn fx_tiles_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let item = fx_default(.Tiles,os_filter_default_params(.Tiles))
+    let bounds = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    let start = std.perf.now_ns()
+    fx_tiles_direct(src,mut slow,item,bounds)
+    let mid = std.perf.now_ns()
+    fx_tiles(src.pixels,mut fast,item,bounds)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Tiles 160 x 96 RGBA, identical pixels: direct $a ms, row-major $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_extrude_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let item = fx_default(.Extrude,os_filter_default_params(.Extrude))
+    item.params.radius = 4
+    item.params.amount_percent = 240
+    let bounds = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    let start = std.perf.now_ns()
+    fx_extrude(src.pixels,mut slow,item,bounds,false)
+    let mid = std.perf.now_ns()
+    fx_extrude(src.pixels,mut fast,item,bounds,true)
+    let end = std.perf.now_ns()
+    if slow.pixels != fast.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Extrude 160 x 96 RGBA, identical pixels: box $a ms, scanline $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_oil_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let slow = src.clone()
+    let fast = src.clone()
+    let b = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    let v = FxOil { shine:0.0 }
+    let full = 0.0
+    let skip = 0.0
+    for i in 0..6 {
+        let start = std.perf.now_ns()
+        fx_oil_tile(src.pixels,mut slow,b,v,true)
+        let mid = std.perf.now_ns()
+        fx_oil_render(src.pixels,mut fast,v,b)
+        let end = std.perf.now_ns()
+        if slow.pixels != fast.pixels { return false }
+        if i > 0 {
+            full += (mid-start).to_f64()
+            skip += (end-mid).to_f64()
+        }
+    }
+    let direct = fmt_f64_3(full/5000000.0)
+    let unlit = fmt_f64_3(skip/5000000.0)
+    let msg = "Oil Paint 160 x 96 RGBA, zero shine, identical pixels: full $direct ms, skip relief $unlit ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_texture_benchmark(src: Canvas) -> bool needs { std.sys.Stdio } {
+    let b = SelectionBounds { x0:0,y0:0,x1:src.width-1,y1:src.height-1 }
+    for f in [OsFilter.Clouds,OsFilter.Fibers] {
+        let slow = src.clone()
+        let fast = src.clone()
+        let item = fx_default(f,os_filter_default_params(f))
+        item.params.seed = 0xfffffffdu32
+        let full = 0.0
+        let reuse = 0.0
+        for i in 0..6 {
+            let start = std.perf.now_ns()
+            fx_render_texture(mut slow,item,b,.None,false)
+            let mid = std.perf.now_ns()
+            fx_render_texture(mut fast,item,b,.None,true)
+            let end = std.perf.now_ns()
+            if slow.pixels != fast.pixels { return false }
+            if i > 0 {
+                full += (mid-start).to_f64()
+                reuse += (end-mid).to_f64()
+            }
+        }
+        let name = os_filter_name(f)
+        let direct = fmt_f64_3(full/5000000.0)
+        let cached = fmt_f64_3(reuse/5000000.0)
+        let msg = "Render $name 160 x 96 RGBA, identical pixels: direct $direct ms, cached lattice $cached ms\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+priv fn fx_relight_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(src) = Canvas.new(1280,768) else { return false }
+    src.gradient_fill(0,0,1279,767,0x901420c0u32,0xffab9807u32,.Linear)
+    let frame = SelectionBounds { x0:0,y0:0,x1:1279,y1:767 }
+    let p = FxRelight { warmth:-27.0,softness:80.0 }
+    let tiles = src.clone()
+    let stream = src.clone()
+    let start = std.perf.now_ns()
+    for j in 0i32..3i32 {
+        let b = SelectionBounds { x0:0,x1:1279,y0:j*256,y1:j*256+255 }
+        fx_relight_render(src.pixels,mut tiles,p,frame,b,256)
+    }
+    let mid = std.perf.now_ns()
+    fx_relight_render(src.pixels,mut stream,p,frame,frame,1024)
+    let end = std.perf.now_ns()
+    if tiles.pixels != stream.pixels { return false }
+    let tiled = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let slab = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Render Relight 1280 x 768 RGBA, identical pixels: 256 px tiles $tiled ms, rolling slabs $slab ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_lighting_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(src) = Canvas.new(1280,768) else { return false }
+    src.gradient_fill(0,0,1279,767,0x901420c0u32,0xffab9807u32,.Linear)
+    let b = SelectionBounds { x0:0,y0:0,x1:1279,y1:767 }
+    let p = FxLighting { single:FxLamp { kind:"infinite",angle:-72.5 },metallic:23.5 }
+    let a = src.clone()
+    let c = src.clone()
+    let start = std.perf.now_ns()
+    lamp_pixels(src.pixels,mut a,p,b)
+    let mid = std.perf.now_ns()
+    fx_lighting_render(src.pixels,mut c,p,b)
+    let end = std.perf.now_ns()
+    if a.pixels != c.pixels { return false }
+    let direct = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let table = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Render Lighting Effects 1280 x 768 RGBA, flat infinite light, identical pixels: direct $direct ms, channel table $table ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_denoise_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(src) = Canvas.new(768,512) else { return false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = ((i*123456789u64+5678u64)&0xffffffffu64).to_u32()
+    }
+    let b = SelectionBounds { x0:0,y0:0,x1:767,y1:511 }
+    let p = FxDenoise {}
+    let a = src.clone()
+    let c = src.clone()
+    let start = std.perf.now_ns()
+    fx_denoise_render(src.pixels,mut a,p,b,[],true)
+    let mid = std.perf.now_ns()
+    fx_denoise_render(src.pixels,mut c,p,b,[],false)
+    let end = std.perf.now_ns()
+    if a.pixels != c.pixels { return false }
+    let full = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let tight = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Reduce Noise 768 x 512 RGBA, identical pixels: maximum halo $full ms, adaptive halo $tight ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_key_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(src) = Canvas.new(1024,1024) else { return false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = ((i*123456789u64+5678u64)&0xffffffffu64).to_u32()
+    }
+    let b = SelectionBounds { x0:0,y0:0,x1:1023,y1:1023 }
+    let p = FxKeyColor {}
+    let a = src.clone()
+    let c = src.clone()
+    let start = std.perf.now_ns()
+    fx_key_render(mut a,p,false,b,[],false)
+    let mid = std.perf.now_ns()
+    fx_key_render(mut c,p,false,b,[],true)
+    let end = std.perf.now_ns()
+    if a.pixels != c.pixels { return false }
+    let full = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let tight = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Color to Alpha 1024 x 1024 RGBA, identical pixels: direct $full ms, cached $tight ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_art_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(src) = Canvas.new(1024,1024) else { return false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = ((i*123456789u64+5678u64)&0xffffffffu64).to_u32()
+    }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    p.art = [ArtEffect { pattern:0,a:3.0,b:17.0 }]
+    let a = src.clone()
+    let c = src.clone()
+    let start = std.perf.now_ns()
+    art_render(mut a,p,[],.None,false)
+    let mid = std.perf.now_ns()
+    art_render(mut c,p,[],.None,true)
+    let end = std.perf.now_ns()
+    if a.pixels != c.pixels { return false }
+    let full = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let tight = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Filter Gallery dot screen 1024 x 1024 RGBA, identical pixels: direct $full ms, cached $tight ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_sketch_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(src) = Canvas.new(1024,1024) else { return false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = ((i*123456789u64+5678u64)&0xffffffffu64).to_u32()
+    }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    for id in [ART_TEXTURIZER,ART_GLASS,ART_CRAQUELURE,ART_MOSAIC_TILES,ART_PATCHWORK,ART_STAINED_GLASS,ART_GLOWING_EDGES,ART_PAINT_DAUBS] {
+        p.art = [art_new(id)]
+        if id == ART_TEXTURIZER { p.art[0].a = 3.0 }
+        if id == ART_GLOWING_EDGES { p.art[0].a = 14.0 }
+        if id == ART_PAINT_DAUBS { p.art[0].a = 50.0; p.art[0].c = 3.0 }
+        let a = src.clone()
+        let c = src.clone()
+        let start = std.perf.now_ns()
+        art_render(mut a,p,[],.None,false)
+        let mid = std.perf.now_ns()
+        art_render(mut c,p,[],.None,true)
+        let end = std.perf.now_ns()
+        if a.pixels != c.pixels { return false }
+        let full = fmt_f64_3((mid-start).to_f64()/1000000.0)
+        let tight = fmt_f64_3((end-mid).to_f64()/1000000.0)
+        let label = if id == ART_GLASS { "frosted glass" } else if id == ART_TEXTURIZER { "sandstone" } else { art_name_at(id) }
+        let msg = "Filter Gallery $label 1024 x 1024 RGBA, identical pixels: direct $full ms, cached $tight ms\n"
+        let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    }
+    cut_benchmark()
+}
+
+priv fn cut_benchmark() -> bool needs { std.sys.Stdio } {
+    let rgb = Vec.filled(512u64*512u64,[0.0f32; 4])
+    for y in 0i32..512i32 {
+        for x in 0i32..512i32 {
+            let value = ((x+y)%43).to_f32()/43.0f32
+            rgb[(y*512+x).to_u64()] = [value,x.to_f32()/512.0f32,y.to_f32()/512.0f32,1.0f32]
+        }
+    }
+    let e = art_new(ART_CUTOUT)
+    let direct: Vec<[f32; 4]> = []
+    let start = std.perf.now_ns()
+    for i in 0i32..4i32 {
+        let shape = cut_trace(rgb,512,512,e)
+        let tile = cut_render(shape,256,256,(-256*(i%2)).to_f32(),(-256*(i/2)).to_f32())
+        for p in tile { direct.push(p) }
+    }
+    let mid = std.perf.now_ns()
+    let shape = cut_trace(rgb,512,512,e)
+    let reused: Vec<[f32; 4]> = []
+    for i in 0i32..4i32 {
+        let tile = cut_render(shape,256,256,(-256*(i%2)).to_f32(),(-256*(i/2)).to_f32())
+        for p in tile { reused.push(p) }
+    }
+    let end = std.perf.now_ns()
+    if direct != reused { return false }
+    let full = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let tight = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Filter Gallery Cutout 512 x 512, identical four tiles: retrace $full ms, shared trace $tight ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn fx_gallery_benchmark() -> bool needs { std.sys.Stdio } {
+    let n = 2048u64
+    let radii = fx_box_radii(64.0f32)
+    let reach = radii[0]+radii[1]+radii[2]
+    let line = Vec.filled(n+2u64*reach,[0.0f32; 4])
+    for i in 0u64..line.len() {
+        for k in 0u64..4u64 { line[i][k] = ((i*73u64+k*39u64)%256u64).to_f32()/255.0f32 }
+    }
+    let direct = line.clone()
+    let tmp = line.clone()
+    let length = direct.len()
+    let start = std.perf.now_ns()
+    for r in radii {
+        let width = 2u64*r+1u64
+        let norm = 1.0/width.to_f64()
+        length -= width-1u64
+        for i in 0u64..length {
+            let sum = [0.0f64; 4]
+            for j in 0u64..width {
+                for k in 0u64..4u64 { sum[k] += direct[i+j][k].to_f64() }
+            }
+            for k in 0u64..4u64 { direct[i][k] = (sum[k]*norm).to_f32() }
+        }
+    }
+    let mid = std.perf.now_ns()
+    fx_gallery_line(mut line,mut tmp,n,radii,reach)
+    let end = std.perf.now_ns()
+    for i in 0u64..n {
+        for k in 0u64..4u64 { if line[i][k] != direct[i][k] { return false } }
+    }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Blur Gallery 2048 RGBA samples, sigma 64, identical cascade: direct $a ms, sliding $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}

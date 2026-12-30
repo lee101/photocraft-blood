@@ -1,0 +1,23 @@
+namespace openshopblood.wet_math
+
+pub fn tone(v_v: f32) -> f32 {
+    if (v_v <= 0.5) {
+        (1.5 * v_v)
+    } else {
+        let v_t = ((2.0 * v_v) - 1.0)
+        (0.75 - ((0.16 * v_t) * v_t))
+    }
+}
+
+pub fn gain(v_v: f32, v_t: f32) -> f32 {
+    (v_v * (0.5 + (0.5 * ((v_t * v_t) * (3.0 - (2.0 * v_t))))))
+}
+
+pub fn height(v_v: f32, v_t: f32, v_root: f32) -> f32 {
+    let v_doubled = if (v_v > 0.5) {
+        1.0
+    } else {
+        (2.0 * v_v)
+    }
+    (v_doubled - ((v_t * (1.0 - v_t)) * v_root))
+}

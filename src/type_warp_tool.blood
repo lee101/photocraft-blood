@@ -1,0 +1,102 @@
+namespace openshopblood
+
+priv fn tw_preview(s: AppState,i: u64,t: TypeSpec,w: Option<TextWarp>,move previous: Option<WarpEdit>) -> Option<WarpEdit> {
+    let next = t.clone()
+    next.warp = w.clone()
+    let edit = if previous is .Some(old) { move old } else {
+        WarpEdit { index: i,canvas: Canvas.new(s.doc.width(),s.doc.height())?,
+            preview_cache: .Some(TypeCache.new(t.face)?) }
+    }
+    let cache = std.mem.replace(mut edit.preview_cache,.None)?
+    let flow = next.flow(cache.font)?
+    if !cache.repaint(next,flow,mut edit.canvas) { return .None }
+    edit.type_preview = .Some(move next)
+    edit.preview_cache = .Some(move cache)
+    .Some(move edit)
+}
+
+priv fn type_warp_refresh(mut s: AppState) {
+    let i = s.doc.active_layer().to_u64()
+    let e = s.outline_editor
+    let w = text_warp(e.style,e.text_bend,e.text_h,e.text_v,e.vertical)
+    let axis = if e.vertical { "vertical" } else { "horizontal" }
+    let .Some(t) = s.doc.layers.layers[i].type_data else { return }
+    let changed = std.json.encode(t.warp) != std.json.encode(w)
+    s.preview_active = false
+    let previous = std.mem.replace(mut s.outline_editor.layer_preview,.None)
+    s.outline_editor.valid = !changed
+    s.outline_editor.changed = changed
+    s.needs_composite = true
+    if changed {
+        s.status = "Cannot render Warp Text"
+        let .Some(edit) = tw_preview(s,i,t,w,move previous) else { return }
+        if !warp_show_preview(mut s,move edit) { return }
+        s.outline_editor.valid = true
+    }
+    s.status = "Warp Text   V: $axis   Up/Down: bend   Left/Right: H   Alt+Up/Down: V   Shift: 10"
+}
+
+priv fn type_warp_key(mut s: AppState,key: i32,mods: u16) {
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    let step: f64 = if shift { 10.0 } else { 1.0 }
+    let e = std.mem.replace(mut s.outline_editor,OutlineEditor {})
+    if key == SDLK_w { e.style = (e.style+(if shift { 15 } else { 1 }))%16 }
+    else if key == SDLK_BACKSPACE { e.style = 0 }
+    else if key == SDLK_v { e.vertical = !e.vertical }
+    else if key == SDLK_LEFT || key == SDLK_RIGHT {
+        e.text_h = tw_percent(e.text_h+(if key == SDLK_LEFT { -step } else { step })).to_f64()
+    } else if key == SDLK_UP || key == SDLK_DOWN {
+        let delta = if key == SDLK_DOWN { -step } else { step }
+        if (mods & KMOD_ALT) != 0u16 { e.text_v = tw_percent(e.text_v+delta).to_f64() }
+        else { e.text_bend = tw_percent(e.text_bend+delta).to_f64() }
+    } else { s.outline_editor = move e; return }
+    s.outline_editor = move e
+    type_warp_refresh(mut s)
+}
+
+priv fn test_ui_type_warp(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    s.doc.selection.deselect()
+    s.doc.layers.layers[0].canvas.clear(0u32)
+    let old = s.fg_rgb
+    s.fg_rgb = 0x19354bu32
+    type_start(mut s,170.0,235.0)
+    type_input(mut s,"OpenShop Blood")
+    type_finish(mut s,true)
+    s.fg_rgb = old
+    let i = s.doc.active_layer().to_u64()
+    let orig = s.doc.layers.layers[i].canvas.checksum_fnv1a()
+    handle_mouse_down(mut s,58,12,0u16)
+    handle_mouse_down(mut s,68,489,0u16)
+    if !s.outline_editor.text_mode || !s.preview_active { return false }
+    handle_key(mut s,SDLK_DOWN,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+    handle_key(mut s,SDLK_UP,KMOD_ALT)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/warp-type.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    let changed = s.doc.layers.layers[i].canvas.checksum_fnv1a()
+    if orig == changed { return false }
+    layer_warp_begin(mut s)
+    if s.outline_editor.changed || s.outline_editor.text_bend != 40.0
+        || s.outline_editor.text_h != 10.0 || s.outline_editor.text_v != 1.0 { return false }
+    handle_key(mut s,SDLK_BACKSPACE,0u16)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.layers.layers[i].canvas.checksum_fnv1a() != changed { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[i].canvas.checksum_fnv1a() != orig { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[i].canvas.checksum_fnv1a() != changed { return false }
+    let .Some(t) = s.doc.layers.layers[i].type_data else { return false }
+    let .Some(f) = TypeFont.load(t.face) else { return false }
+    let .Some(flow) = t.flow(f) else { return false }
+    let .Some(grid) = tw_grid(t,f,flow) else { return false }
+    let p = warp_map(grid,grid.x+grid.w*0.5,t.y-18.0)
+    let n = t.text.len()
+    s.clicks = 1u8
+    type_start(mut s,p.x,p.y)
+    if s.doc.active_layer().to_u64() != i { return false }
+    type_input(mut s,"!")
+    type_finish(mut s,true)
+    let .Some(after) = s.doc.layers.layers[i].type_data else { return false }
+    after.warp.is_some() && after.text.len() == n+1u64
+}

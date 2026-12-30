@@ -1,0 +1,62 @@
+namespace openshopblood
+
+priv fn fx_smart_mode(v: i32) -> str {
+    if v == 0 { "normal" } else if v == 1 { "edgeOnly" } else { "overlayEdge" }
+}
+
+priv fn fx_smart_quality(v: i32) -> str {
+    if v == 0 { "low" } else if v == 1 { "medium" } else { "high" }
+}
+
+priv fn fx_smart_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let radius = p.radius ?? (if replace { 3.0 } else { fx_detail_radius(item) })
+    if !std.f64.is_finite(radius) || radius < 0.1 || radius > 100.0 { return false }
+    item.params.radius = type_round(radius)
+    item.radius_px = .Some(radius)
+    item.threshold = p.threshold ?? (if replace { 25.0 } else { item.threshold })
+    if replace { item.quality = 2; item.edge_mode = 0 }
+    if p.quality is .Some(q) {
+        item.quality = match q { "high" => 2, "medium" => 1, "low" => 0, _ => return false }
+    }
+    if p.mode is .Some(m) {
+        item.edge_mode = match m { "normal" => 0, "edgeOnly" => 1, "overlayEdge" => 2, _ => return false }
+    }
+    fx_valid(item)
+}
+
+priv fn fx_write_smart_blur(mut out: std.bytes.Bytes,item: SmartFilter) {
+    for key in ["Rds ","Thsh"] {
+        ty_id(mut out,key)
+        out.push_str("doub")
+        let value = if key == "Rds " { fx_detail_radius(item) } else { item.threshold }
+        out.push_u64_be(value.to_bits())
+    }
+    fx_enum(mut out,"SmBQ","SmBQ",if item.quality == 0 { "SBQL" } else if item.quality == 1 { "SBQM" } else { "SBQH" })
+    fx_enum(mut out,"SmBM","SmBM",if item.edge_mode == 0 { "SBMN" } else if item.edge_mode == 1 { "SBME" } else { "SBMO" })
+}
+
+priv fn fx_read_smart_blur(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 4u64 { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let kind = r.id(d,true)?
+        if kind == "doub" && (key == "Rds " || key == "Thsh") {
+            let v = std.f64.from_bits(r.num(d,8u64)?)
+            if !std.f64.is_finite(v) || v < 0.1 || v > 100.0 { return .None }
+            if key == "Rds " { item.radius_px = .Some(v); item.params.radius = type_round(v); seen |= 1u32 }
+            else { item.threshold = v; seen |= 2u32 }
+        } else if kind == "enum" && r.id(d,false)? == key {
+            let v = r.id(d,false)?
+            if key == "SmBQ" {
+                item.quality = match v { "SBQL" => 0, "SBQM" => 1, "SBQH" => 2, _ => return .None }
+                seen |= 4u32
+            } else if key == "SmBM" {
+                item.edge_mode = match v { "SBMN" => 0, "SBME" => 1, "SBMO" => 2, _ => return .None }
+                seen |= 8u32
+            }
+        }
+    }
+    if seen != 15u32 { return .None }
+    .Some(())
+}

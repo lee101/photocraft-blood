@@ -1,0 +1,227 @@
+namespace openshopblood
+
+priv fn art_replace(e: ArtEffect,id: i32) -> ArtEffect {
+    if id == art_id(e) { return e }
+    let next = art_new(id)
+    next.visible = e.visible
+    next.ink = e.ink
+    next.paper = e.paper
+    next
+}
+
+priv fn art_pick_key(mut s: AppState,key: i32) {
+    let id = s.matrix_editor.art_picker
+    if key == SDLK_ESCAPE { s.matrix_editor.art_picker = -1; return }
+    if key == SDLK_RETURN {
+        let i = s.matrix_editor.page.to_u64()
+        s.matrix_editor.art[i] = art_replace(s.matrix_editor.art[i],id)
+        s.matrix_editor.art_picker = -1
+        fx_matrix_focus(mut s,0)
+        s.other_dialog.pending = true
+        return
+    }
+    let step: i32 = if key == SDLK_UP { -2 } else if key == SDLK_DOWN { 2 }
+        else if key == SDLK_LEFT { -1 } else if key == SDLK_RIGHT || key == SDLK_TAB { 1 } else { 0 }
+    s.matrix_editor.art_picker = (id+step+ART_COUNT)%ART_COUNT
+}
+
+priv fn art_pick_click(mut s: AppState,x: i32,y: i32) {
+    if y >= 6 && y < 40 && x >= 175 && x < 302 {
+        let pages = (ART_COUNT+15)/16
+        let page = s.matrix_editor.art_picker/16
+        let delta = if x < 238 { -1 } else { 1 }
+        s.matrix_editor.art_picker = ((page+pages+delta)%pages)*16
+        return
+    }
+    if y >= 365 { art_pick_key(mut s,if x < 156 { SDLK_ESCAPE } else { SDLK_RETURN }); return }
+    if x < 10 || x >= 302 || y < 48 || y >= 352 { return }
+    let id = (s.matrix_editor.art_picker/16)*16+((y-48)/38)*2+(x-10)/146
+    if id >= ART_COUNT { return }
+    s.matrix_editor.art_picker = id
+    art_pick_key(mut s,SDLK_RETURN)
+}
+
+priv fn art_pick_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let first = (s.matrix_editor.art_picker/16)*16
+    sdl_draw_text(ren,s.font,"Choose effect",x+16,y+15,fg)
+    let page = first/16+1
+    let pages = (ART_COUNT+15)/16
+    sdl_draw_text(ren,s.font,"<    $page / $pages    >",x+180,y+15,0xff65c2ffu32)
+    for i in 0i32..16i32 {
+        let id = first+i
+        if id >= ART_COUNT { break }
+        let left = x+10+(i%2)*146
+        let top = y+48+i/2*38
+        sdl_fill_rect(ren,left,top,142,34,if id == s.matrix_editor.art_picker { 0xff186399u32 } else { 0xff414149u32 })
+        sdl_draw_text(ren,s.font,art_name_at(id),left+6,top+8,fg)
+    }
+    sdl_draw_text(ren,s.font,"Cancel",x+16,y+378,fg)
+    sdl_draw_text(ren,s.font,"Use effect",x+207,y+378,0xff65c2ffu32)
+}
+
+priv fn art_switch(mut s: AppState,action: i32) {
+    let j = s.matrix_editor.page.to_u64()
+    let n = s.matrix_editor.art.len()
+    if j >= n { return }
+    if action == 0 { s.matrix_editor.page = ((j+n-1u64)%n).to_i32() }
+    else if action == 1 { s.matrix_editor.page = ((j+1u64)%n).to_i32() }
+    else if action == 2 && n < 32u64 {
+        s.matrix_editor.art.push(ArtEffect { pattern:0,a:1.0,b:5.0 })
+        s.matrix_editor.page = n.to_i32()
+    } else if action == 3 && n > 1u64 {
+        let _ = s.matrix_editor.art.remove(j) catch { _ => return }
+        s.matrix_editor.page = std.num.min(j,n-2u64).to_i32()
+    } else if action == 4 {
+        s.matrix_editor.art[j].visible = !s.matrix_editor.art[j].visible
+    } else if action == 5 && j > 0u64 {
+        s.matrix_editor.art.swap(j,j-1u64)
+        s.matrix_editor.page -= 1
+    } else if action == 6 && j+1u64 < n {
+        s.matrix_editor.art.swap(j,j+1u64)
+        s.matrix_editor.page += 1
+    } else if action == 7 {
+        s.matrix_editor.ink = fx_swatch(s.fg_rgb)
+        s.matrix_editor.paper = fx_swatch(s.bg_rgb)
+        s.matrix_editor.art[j].ink = .None
+        s.matrix_editor.art[j].paper = .None
+    }
+    fx_matrix_focus(mut s,0)
+    s.other_dialog.pending = true
+}
+
+priv fn art_key(mut s: AppState,key: i32,mods: u16) {
+    let j = s.matrix_editor.page.to_u64()
+    let e = s.matrix_editor.art[j]
+    let field = s.other_dialog.field
+    let id = art_id(e)
+    let fields = art_fields(id)
+    let count = fields.len().to_i32()+1
+    if key == SDLK_TAB {
+        let direction = if mods&KMOD_SHIFT != 0u16 { -1 } else { 1 }
+        fx_matrix_focus(mut s,(field+direction+count)%count)
+        return
+    }
+    let step: i32 = if key == SDLK_LEFT || key == SDLK_DOWN { -1 } else if key == SDLK_RIGHT || key == SDLK_UP { 1 } else { 0 }
+    if field == 0 && step != 0 {
+        e = art_replace(e,(id+ART_COUNT+step)%ART_COUNT)
+    } else if field > 0 && field < count {
+        let i = (field-1).to_u64()
+        let spec = fields[i]
+        let v = art_get(e,i)
+        if step != 0 {
+            if spec.choices.is_empty() { v += step.to_f64()*(if mods&KMOD_SHIFT != 0u16 { 5.0 } else { 1.0 }) }
+            else {
+                let n = spec.choices.len().to_i32()
+                v = ((v.to_i32()+step+n)%n).to_f64()
+            }
+            s.other_dialog.replace = true
+            s.matrix_editor.fraction = -1
+        } else if key >= SDLK_0 && key < SDLK_0+10 {
+            let old = if s.other_dialog.replace { 0 } else { std.num.max(0,s.matrix_editor.fraction) }
+            s.matrix_editor.fraction = std.num.min(9999,old*10+key-SDLK_0)
+            v = s.matrix_editor.fraction.to_f64()
+            s.other_dialog.replace = false
+        } else if key == SDLK_BACKSPACE {
+            s.matrix_editor.fraction = (if s.matrix_editor.fraction < 0 { v.to_i32() } else { s.matrix_editor.fraction })/10
+            v = s.matrix_editor.fraction.to_f64()
+            s.other_dialog.replace = false
+        } else { return }
+        art_set(mut e,i,std.num.max(spec.lo,std.num.min(spec.hi,v)))
+    } else { return }
+    s.matrix_editor.art[j] = e
+    s.other_dialog.pending = true
+}
+
+priv fn art_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    if x < 16 || x >= 296 { return }
+    if y >= 46 && y < 116 && (y-46)%35 < 30 {
+        art_switch(mut s,(y-46)/35*4+(x-16)/70)
+        return
+    }
+    let page = s.matrix_editor.page.to_u64()
+    if s.matrix_editor.art[page].style == ART_NEON_GLOW && y >= 260 && y < 293 && x >= 118 {
+        let v = fx_swatch(if x < 177 { s.fg_rgb } else { s.bg_rgb })
+        s.matrix_editor.art[page].glow = if x >= 232 { .None } else { .Some(ArtColor { red:v[0],green:v[1],blue:v[2],alpha:1.0 }) }
+        s.other_dialog.pending = true
+        return
+    }
+    let n = art_fields(art_id(s.matrix_editor.art[page])).len().to_i32()+1
+    let pitch = if n > 4 { 208/n } else { 43 }
+    let start = if n > 4 { 118 } else { 125 }
+    if y >= start && y < start+n*pitch && (y-start)%pitch < std.num.min(pitch-2,34) {
+        fx_matrix_focus(mut s,(y-start)/pitch)
+        if s.other_dialog.field == 0 && x >= 118 && x < 268 {
+            s.matrix_editor.art_picker = art_id(s.matrix_editor.art[s.matrix_editor.page.to_u64()])
+            return
+        }
+        if x >= 268 || (x >= 94 && x < 118) { art_key(mut s,if x >= 260 { SDLK_UP } else { SDLK_DOWN },mods) }
+    }
+}
+
+priv fn art_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.matrix_editor.page.to_u64()
+    let e = s.matrix_editor.art[j]
+    let index = j+1u64
+    let n = s.matrix_editor.art.len()
+    let fg = 0xfff4f6f9u32
+    let blue = 0xff65c2ffu32
+    let ren = s.renderer
+    sdl_draw_text(ren,s.font,"Effect $index / $n",x+181,y+16,blue)
+    if art_private_stack(s.matrix_editor.art) {
+        sdl_draw_text(ren,s.font,"Private PSD settings",x+128,y+335,blue)
+    }
+    let labels = ["Prev","Next","Add","Delete",if e.visible { "Hide" } else { "Show" },"Earlier","Later","FG/BG"]
+    for i in 0i32..8i32 {
+        let left = x+16+i%4*70
+        let top = y+46+i/4*35
+        sdl_fill_rect(ren,left,top,65,30,if i == 4 && !e.visible { 0xff186399u32 } else { 0xff414149u32 })
+        sdl_draw_text(ren,s.font,labels[i.to_u64()],left+7,top+6,fg)
+    }
+    let id = art_id(e)
+    let fields = art_fields(id)
+    let count = fields.len().to_i32()+1
+    let pitch = if count > 4 { 208/count } else { 43 }
+    let height = std.num.min(pitch-2,34)
+    for i in 0..count {
+        let top = y+(if count > 4 { 118 } else { 125 })+i*pitch
+        let text_y = top+(height-18)/2
+        let heading = "Effect"
+        let label = art_name_at(id)
+        if i > 0 {
+            let k = (i-1).to_u64()
+            let spec = fields[k]
+            heading = spec.label.clone()
+            let value = art_get(e,k)
+            label = if !spec.choices.is_empty() { spec.choices[value.to_u64()].clone() }
+                else if i == s.other_dialog.field && s.matrix_editor.fraction >= 0 && s.matrix_editor.fraction.to_f64() < spec.lo { "${s.matrix_editor.fraction}..." }
+                else if value == std.f64.trunc(value) { "${value.to_i32()}" }
+                else { std.json.encode(value) }
+        }
+        sdl_draw_text(ren,s.font,heading,x+16,text_y,fg)
+        sdl_fill_rect(ren,x+118,top,150,height,0xff1d1f26u32)
+        sdl_draw_rect(ren,x+118,top,150,height,if s.other_dialog.field == i { blue } else { 0xff686b75u32 })
+        sdl_draw_text(ren,s.font,"<",x+103,text_y,blue)
+        sdl_draw_text(ren,s.font,label,x+124,text_y,fg)
+        sdl_draw_text(ren,s.font,">",x+274,text_y,blue)
+    }
+    if id == ART_NEON_GLOW {
+        let v = sketch_color(art_glow_color(e))
+        sdl_draw_text(ren,s.font,"Glow",x+16,y+267,fg)
+        sdl_fill_rect(ren,x+72,y+265,42,22,fx_straight_pack([v[0],v[1],v[2],1.0f32]))
+        sdl_draw_text(ren,s.font,"FG",x+130,y+267,blue)
+        sdl_draw_text(ren,s.font,"BG",x+189,y+267,blue)
+        sdl_draw_text(ren,s.font,"Reset",x+238,y+267,blue)
+    }
+    if count <= 4 && (art_uses_foreground(id) || art_uses_background(id) || id == ART_NEON_GLOW || id == ART_COLORED_PENCIL) {
+        let ink = art_rgba(e.ink,s.matrix_editor.ink)
+        let paper = art_rgba(e.paper,s.matrix_editor.paper)
+        sdl_draw_text(ren,s.font,"Ink / paper",x+16,y+302,fg)
+        for i in 0i32..2i32 {
+            let v = if i == 0 { ink } else { paper }
+            let color = fx_straight_pack([v[0].to_f32(),v[1].to_f32(),v[2].to_f32(),1.0f32])
+            sdl_fill_rect(ren,x+128+66*i,y+300,64,21,color)
+        }
+    }
+}

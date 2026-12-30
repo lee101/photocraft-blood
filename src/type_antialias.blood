@@ -1,0 +1,51 @@
+namespace openshopblood
+
+// Modes 0..4 have the same numbers in Photoshop EngineData.
+// Windows and Windows LCD are distinguished by the TySh enum only.
+priv fn type_aa_name(mode: i32) -> str {
+    match mode {
+        0 => "none",1 => "crisp",2 => "strong",4 => "sharp",
+        5 => "windows",6 => "windowsLcd",_ => "smooth",
+    }
+}
+
+priv fn type_aa_mode(name: str) -> Option<i32> {
+    for k in 0i32..7i32 {
+        if type_aa_name(k) == name { return .Some(k) }
+    }
+    .None
+}
+
+priv fn type_aa_command(op: str) -> Option<i32> {
+    let prefix = "type.antiAlias."
+    if !op.starts_with(prefix) { return .None }
+    type_aa_mode(op[prefix.len()..op.len()])
+}
+
+priv fn type_aa_tag(mode: i32) -> str {
+    match mode {
+        0 => "Anno",1 => "AnCr",2 => "AnSt",4 => "antiAliasSharp",
+        5 => "antiAliasPlatformGray",6 => "antiAliasPlatformLCD",_ => "AnSm",
+    }
+}
+
+priv fn type_aa_read(tag: str) -> i32 {
+    match tag {
+        "Anno" | "antiAliasNone" => 0,
+        "AnCr" | "antiAliasCrisp" => 1,
+        "AnSt" | "antiAliasStrong" => 2,
+        "AnSh" | "antiAliasSharp" => 4,
+        "antiAliasPlatformGray" => 5,
+        "antiAliasPlatformLCD" => 6,
+        _ => 3,
+    }
+}
+
+priv fn type_coverage(sum: f32,mode: i32) -> f32 {
+    let v = std.f32.abs(sum)
+    if v >= 1.0f32 { return 1.0f32 }
+    if mode == 0 { return if v >= 0.5f32 { 1.0f32 } else { 0.0f32 } }
+    if mode == 3 || v == 0.0f32 { return v }
+    let gamma = openshopblood.type_aa_math.coverage_power(mode).to_f32()
+    std.f64.pow(v.to_f64(),gamma.to_f64()).to_f32()
+}

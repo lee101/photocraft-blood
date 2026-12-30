@@ -1,0 +1,176 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct BrushDestination {
+    group: Option<str> = .None,
+    folder: Option<Vec<str>> = .None,
+}
+
+priv fn preset_name_ok(s: str) -> bool {
+    let n = 0i32
+    for i in 0u64..s.len() { if (s.byte(i)&192u8) != 128u8 { n += 1 } }
+    n <= 255
+}
+
+priv fn preset_folder(path: Vec<str>) -> Option<Vec<str>> {
+    if path.len() > 32u64 { return .None }
+    let result: Vec<str> = []
+    for s in path {
+        let name = std.text.trim(s)
+        if name.is_empty() || !preset_name_ok(name) { return .None }
+        result.push(name.clone())
+    }
+    .Some(move result)
+}
+
+priv fn preset_under(p: BrushEntry,group: str,path: Vec<str>) -> bool {
+    if p.group != group || p.folder.len() < path.len() { return false }
+    for i in 0u64..path.len() { if p.folder[i] != path[i] { return false } }
+    true
+}
+
+priv fn preset_move(mut book: BrushLibrary,c: BrushEdit,i: u64) -> Option<str> {
+    let group = book.items[i].group.clone()
+    let before = book.items.len()
+    if c.before is .Some(name) {
+        before = preset_find(book,name,c.beforeOccurrence)?
+        if before == i { return .None }
+        group = book.items[before].group.clone()
+    }
+    if c.group is .Some(g) {
+        if !preset_name_ok(g) { return .None }
+        group = std.text.trim(g).clone()
+    }
+    let path: Vec<str> = []
+    if c.folder is .Some(f) { path = preset_folder(f)? }
+    else if before < book.items.len() { path = book.items[before].folder.clone() }
+    else if book.items[i].group == group { path = book.items[i].folder.clone() }
+    if before < book.items.len() && (group != book.items[before].group || path != book.items[before].folder) { return .None }
+    let item = book.items.remove(i) catch { _ => return .None }
+    if item.group != group || item.folder != path { item.builtin = false }
+    item.group = group.clone()
+    item.folder = path.clone()
+    let pos = book.items.len()
+    if before <= book.items.len() { pos = if before > i { before-1u64 } else { before } }
+    else {
+        let count = 0u64
+        let end = 0u64
+        for j in 0u64..book.items.len() {
+            let p = book.items[j]
+            if p.group != group { continue }
+            if c.index == .Some(count) { pos = j; break }
+            count += 1u64
+            pos = j+1u64
+            if preset_under(p,group,path) { end = pos }
+        }
+        if c.index.is_none() && end != 0u64 { pos = end }
+    }
+    let selected = book.selected
+    if selected == i.to_i32() { book.selected = pos.to_i32() }
+    else {
+        if selected > i.to_i32() { book.selected -= 1 }
+        if book.selected >= pos.to_i32() { book.selected += 1 }
+    }
+    let name = std.json.encode(item.name)
+    let at = 0i32
+    let occurrence = 0i32
+    for j in 0u64..pos {
+        if book.items[j].group == group { at += 1 }
+        if preset_same(item.name,book.items[j].name) { occurrence += 1 }
+    }
+    book.items.insert(pos,move item) catch { _ => return .None }
+    let extra = if occurrence == 0 { "" } else { ",\"occurrence\":$occurrence" }
+    .Some("{\"name\":$name,\"group\":${std.json.encode(group)},\"folder\":${std.json.encode(path)},\"index\":$at$extra}")
+}
+
+// Reorder by original index, not name: multiple user brushes can share a label.
+priv fn preset_order(mut book: BrushLibrary,order: Vec<u64>) {
+    let items: Vec<BrushEntry> = []
+    let selected = -1i32
+    for i in order {
+        if book.selected == i.to_i32() { selected = items.len().to_i32() }
+        items.push(std.mem.replace(mut book.items[i],BrushEntry { name: "" }))
+    }
+    book.items = move items
+    book.selected = selected
+}
+
+priv fn preset_group(mut book: BrushLibrary,c: BrushEdit) -> Option<str> {
+    let group = std.text.trim(c.group?).clone()
+    let path = preset_folder(c.folder.clone() ?? [])?
+    let block: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0u64..book.items.len() {
+        if preset_under(book.items[i],group,path) { block.push(i) } else { rest.push(i) }
+    }
+    if block.is_empty() { return .None }
+    if c.op == "brush.presets.deleteGroup" {
+        preset_order(mut book,rest)
+        return .Some("{\"deleted\":${block.len()},\"count\":${rest.len()}}")
+    }
+    let depth = path.len()
+    let leaf = if depth == 0u64 { group.clone() } else { path[depth-1u64].clone() }
+    let target = group.clone()
+    let prefix = path.clone()
+    let rename = c.op == "brush.presets.renameGroup"
+    if rename {
+        let name = std.text.trim(c.newName)
+        if name.is_empty() || !preset_name_ok(name) { return .None }
+        if depth == 0u64 { target = name.clone() } else { prefix[depth-1u64] = name.clone() }
+    } else if c.into is .Some(dest) {
+        if c.index.is_some() || leaf.is_empty() { return .None }
+        prefix = preset_folder(dest.folder.clone() ?? [])?
+        if dest.group is .Some(g) {
+            target = std.text.trim(g).clone()
+            let exists = false
+            for j in rest { if preset_under(book.items[j],target,prefix) { exists = true; break } }
+            if !exists { return .None }
+            prefix.push(leaf.clone())
+        } else {
+            if depth == 0u64 || !prefix.is_empty() { return .None }
+            target = leaf.clone()
+        }
+    }
+    for i in rest { if preset_under(book.items[i],target,prefix) { return .None } }
+    if c.into.is_some() || (rename && (target != group || path != prefix)) {
+        for i in block {
+            let f = prefix.clone()
+            for j in depth..book.items[i].folder.len() { f.push(book.items[i].folder[j].clone()) }
+            if f.len() > 32u64 { return .None }
+            book.items[i].folder = move f
+            book.items[i].group = target.clone()
+            book.items[i].builtin = false
+        }
+    }
+    let folder = if prefix.is_empty() && c.into.is_none() { "" } else { ",\"folder\":${std.json.encode(prefix)}" }
+    let label = std.json.encode(target)
+    if rename { return .Some("{\"group\":$label$folder}") }
+    let root = prefix.is_empty()
+    let parent = prefix.clone()
+    if !root { let _ = parent.pop() catch { _ => return .None } }
+    let pos = if root { rest.len() } else { block[0] }
+    let siblings: Vec<str> = []
+    let found = false
+    for j in 0u64..rest.len() {
+        let p = book.items[rest[j]]
+        if !root {
+            if !preset_under(p,target,parent) { continue }
+            pos = j+1u64
+            if p.folder.len() == parent.len() { continue }
+        }
+        let k = if root { p.group } else { p.folder[parent.len()] }
+        let seen = false
+        for s in siblings { if s == k { seen = true; break } }
+        if seen { continue }
+        let match_before = if c.before is .Some(v) { k == std.text.trim(v) } else { c.index == .Some(siblings.len()) }
+        if match_before { pos = j; found = true; break }
+        siblings.push(k.clone())
+    }
+    if c.before.is_some() && !found { return .None }
+    let order: Vec<u64> = []
+    for j in 0u64..pos { order.push(rest[j]) }
+    for i in block { order.push(i) }
+    for j in pos..rest.len() { order.push(rest[j]) }
+    preset_order(mut book,order)
+    .Some("{\"group\":$label$folder,\"index\":${siblings.len()}}")
+}

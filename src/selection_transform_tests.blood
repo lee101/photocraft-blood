@@ -1,0 +1,41 @@
+namespace openshopblood
+
+test "Transform Selection rejects unknown options and mistyped warps before editing" {
+    for key in ["scalex","warp","mesh","style"] {
+        let raw = std.json.decode<std.json.Value>("{\"op\":\"select.transformSelection\",\"$key\":7}") catch { _ => { assert false } }
+        assert !outline_options_valid(OutlineCommand {},raw)
+    }
+}
+
+test "Selection translation stores distant masks at their own origin" {
+    let .Some(s) = Selection.new(20,30) else { assert false }
+    s.select_rect(4,6,9,13,.Replace)
+    assert outline_run(mut s,OutlineCommand { x: 250000.0,y: -100000.0 }).is_some()
+    assert s.active && s.bounds().is_none()
+    let .Some(p) = s.outside else { assert false }
+    assert p.data.len() == 48u64
+    assert outline_run(mut s,OutlineCommand { x: -250000.0,y: 100000.0 }).is_some()
+    assert s.outside.is_none()
+    assert s.coverage(4,6) == 255u8 && s.coverage(9,13) == 255u8 && s.coverage(10,13) == 0u8
+}
+
+test "Selection invalid transforms leave the original and pasteboard untouched" {
+    let .Some(s) = Selection.new(20,30) else { assert false }
+    s.select_all()
+    assert outline_run(mut s,OutlineCommand { x: -5.0 }).is_some()
+    assert outline_run(mut s,OutlineCommand { scaleX: 0.0 }).is_none()
+    assert outline_run(mut s,OutlineCommand { scaleX: 90000.0,scaleY: 90000.0 }).is_none()
+    assert s.outside.is_some() && s.coverage(14,15) == 255u8 && s.coverage(15,15) == 0u8
+    s.select_rect(1,1,3,4,.Replace)
+    assert s.outside.is_none()
+    assert outline_run(mut s,OutlineCommand { x: 1.0 }).is_some()
+    assert s.coverage(2,1) == 255u8 && s.coverage(5,1) == 0u8
+}
+
+test "Half pixel selection shift quantizes lifted alpha before flattening" {
+    let .Some(s) = Selection.new(8,8) else { assert false }
+    s.select_rect(2,2,4,4,.Replace)
+    assert outline_run(mut s,OutlineCommand { x: 0.5,y: 0.5 }).is_some()
+    assert s.coverage(2,2) == 64u8 && s.coverage(3,2) == 128u8
+    assert s.coverage(4,4) == 255u8 && s.coverage(5,5) == 64u8
+}

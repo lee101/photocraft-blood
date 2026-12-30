@@ -1,0 +1,41 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct FxRepeatTarget {
+    layer: Option<i32> = .None,
+    target: Option<std.json.Value> = .None,
+}
+
+priv fn fx_run_menu(mut s: AppState,move item: SmartFilter) {
+    if fx_apply_menu(mut s,item) { s.last_filter = .Some(move item) }
+}
+
+priv fn fx_apply_menu(mut s: AppState,item: SmartFilter) -> bool {
+    let f = item.kind
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return false }
+    if f == .ColorToAlpha { before.matte = .Some(s.doc.background_color) }
+    let ok = if fx_is_detail(f) { fx_detail_apply(mut s.doc,item) }
+        else { s.doc.apply_filter(f,item.params) }
+    if !ok { s.status = "Filter unavailable for this layer"; return false }
+    s.history.record(move before)
+    if s.doc.fx_target() is .Some(i) {
+        s.fx = FxPanel.new()
+        s.fx.node = s.doc.layers.layers[i].node.id
+        s.fx.selected = fx_count(s)-1
+        reveal_active_layer(mut s)
+    }
+    s.needs_composite = true
+    s.status = "Applied: ${os_filter_name(f)}"
+    true
+}
+
+priv fn fx_repeat(mut s: AppState) {
+    s.menu = .None
+    if mask_target(s) { s.status = "Select the layer first"; return }
+    // Temporarily detach the settings so replay never clones a displacement map.
+    let last: Option<SmartFilter> = .None
+    std.mem.swap(mut last,mut s.last_filter)
+    if last is .Some(item) { let _ = fx_apply_menu(mut s,item) }
+    else { s.status = "No filter applied yet" }
+    s.last_filter = move last
+}

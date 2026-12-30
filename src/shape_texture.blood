@@ -1,0 +1,117 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct TextureCommand {
+    pattern: str,
+    scale: f32 = 100.0f32,
+}
+
+priv fn shape_texture(value: std.json.Value) -> Option<PatternPlacement> {
+    let cmd = std.json.decode<TextureCommand>(std.json.encode(value)) catch { std.json.Bad { .. } => return .None }
+    if cmd.pattern.is_empty() || !(cmd.scale > 0.0f32 && cmd.scale <= 1000000.0f32) { return .None }
+    .Some(PatternPlacement { id: cmd.pattern,scale: std.num.max(0.000001f32,cmd.scale/100.0f32) })
+}
+
+priv fn textured(sh: ShapeSpec) -> bool {
+    !sh.texture.is_none() || !sh.stroke.texture.is_none()
+}
+
+priv fn texture_stage(mut s: LayerStack,sh: ShapeSpec) -> bool {
+    if !textured(sh) { return true }
+    for source in [sh.texture.clone(),sh.stroke.texture.clone()] {
+        let .Some(pt) = source else { continue }
+        if !pat_find(s.patterns,pt.id).is_none() { continue }
+        let .Some(tile) = pat_builtin(pt.id) else { return false }
+        if !pat_add(mut s,[move tile]) { return false }
+    }
+    true
+}
+
+priv fn texture_unstage(mut s: LayerStack,n: u64) {
+    while s.patterns.len() > n { let _ = s.patterns.pop() catch { std.NotFound { .. } => return } }
+}
+
+priv struct TextureBrush {
+    index: u64,
+    ox: f64,
+    oy: f64,
+    cs: f64,
+    sn: f64,
+    inv: f64,
+    n: i32,
+    blur: Vec<[f32; 4]>,
+    plain: bool,
+    cols: u64 = 0u64,
+    rows: u64 = 0u64,
+    period: Vec<[f32; 4]> = [],
+}
+
+// Shape paint uses clipped control bounds, not a mask frame or a standalone
+// fill's special quarter-turn placement.
+priv fn texture_anchor(vm: VectorMask,w: i32,h: i32) -> [f64; 2] {
+    let x0 = w.to_f64()
+    let y0 = h.to_f64()
+    let x1 = 0.0f64
+    let y1 = 0.0f64
+    for sub in vm.contours {
+        for k in sub.knots {
+            for p in [k.anchor,k.incoming,k.outgoing] {
+                x0 = std.num.min(x0,p.x); y0 = std.num.min(y0,p.y)
+                x1 = std.num.max(x1,p.x); y1 = std.num.max(y1,p.y)
+            }
+        }
+    }
+    x0 = std.num.max(0.0,std.f64.floor(x0))
+    y0 = std.num.max(0.0,std.f64.floor(y0))
+    if x0 >= x1 || y0 >= y1 || x0 >= w.to_f64() || y0 >= h.to_f64() { return [0.0f64,0.0] }
+    [x0,y0]
+}
+
+priv fn texture_brush(source: Option<PatternPlacement>,tiles: [PatternTile],vm: VectorMask,w: i32,h: i32) -> Option<Option<TextureBrush>> {
+    let .Some(pt) = source else { return .Some(.None) }
+    let index = pat_find(tiles,pt.id)?
+    let anchor = if pt.link { texture_anchor(vm,w,h) } else { [0.0f64,0.0] }
+    let ox = anchor[0]+pt.dx.to_f64()
+    let oy = anchor[1]+pt.dy.to_f64()
+    .Some(.Some(texture_at(tiles,index,pt,ox,oy,w,h)))
+}
+
+// Shape and overlay origins differ, but both use the same periodic filter.
+priv fn texture_at(tiles: [PatternTile],index: u64,pt: PatternPlacement,ox: f64,oy: f64,w: i32,h: i32) -> TextureBrush {
+    let a = pt.angle.to_f64()*0.017453292519943295
+    let inv = 1.0/pt.scale.to_f64()
+    let n = 1i32
+    while n < 8 && n.to_f32() < inv.to_f32() { n += 1 }
+    let plain = pt.angle == 0.0f32 && inv == 1.0 && ox == std.f64.floor(ox) && oy == std.f64.floor(oy)
+    let brush = TextureBrush { index,ox,oy,cs: std.f64.cos(a),sn: std.f64.sin(a),inv,n,
+        blur: pat_prefilter(tiles[index].image,inv),plain }
+    if !plain && pat_periodic(inv,pt.angle) {
+        let cols = tiles[index].image.width.to_f64()/inv
+        let rows = tiles[index].image.height.to_f64()/inv
+        // Keep at most 1 MiB of unquantized samples per paint. Coverage
+        // and stroke opacity are applied only after this lookup.
+        if cols == std.f64.floor(cols) && rows == std.f64.floor(rows) &&
+            cols*rows <= 65536.0 && cols*rows*4.0 <= w.to_f64()*h.to_f64() {
+            brush.cols = cols.to_u64()
+            brush.rows = rows.to_u64()
+            for y in 0..rows.to_i32() {
+                for x in 0..cols.to_i32() {
+                    let q = pat_filter(tiles[index].image,brush.blur,x,y,ox,oy,1.0,0.0,inv,n)
+                    brush.period.push(q)
+                }
+            }
+            brush.blur = []
+        }
+    }
+    brush
+}
+
+priv fn texture_pixel(t: TextureBrush,c: Canvas,x: u64,y: u64) -> [f32; 4] {
+    if t.cols > 0u64 { return t.period[(y%t.rows)*t.cols+x%t.cols] }
+    if t.plain {
+        let u = pat_wrap(x.to_i64()-t.ox.to_i64(),c.width.to_i64())
+        let v = pat_wrap(y.to_i64()-t.oy.to_i64(),c.height.to_i64())
+        return ramp_rgba(c.pixels[v*c.width.to_u64()+u])
+    }
+    pat_filter(c,t.blur,x.to_i32(),y.to_i32(),t.ox,t.oy,t.cs,t.sn,t.inv,t.n)
+}

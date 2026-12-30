@@ -1,0 +1,19 @@
+namespace openshopblood.trace_math
+
+pub fn d1(v_a: f64, v_b: f64, v_c: f64, v_d: f64, v_t: f64) -> f64 {
+    let v_mt = (1.0 - v_t)
+    let v_q0 = ((v_b - v_a) * 3.0)
+    let v_q1 = ((v_c - v_b) * 3.0)
+    let v_q2 = ((v_d - v_c) * 3.0)
+    (((v_q0 * (v_mt * v_mt)) + (v_q1 * ((2.0 * v_mt) * v_t))) + (v_q2 * (v_t * v_t)))
+}
+
+pub fn d2(v_a: f64, v_b: f64, v_c: f64, v_d: f64, v_t: f64) -> f64 {
+    let v_r0 = (((v_c - (v_b * 2.0)) + v_a) * 6.0)
+    let v_r1 = (((v_d - (v_c * 2.0)) + v_b) * 6.0)
+    ((v_r0 * (1.0 - v_t)) + (v_r1 * v_t))
+}
+
+pub fn solve(v_r1: f64, v_r2: f64, v_a22: f64, v_a12: f64, v_det: f64) -> f64 {
+    (((v_r1 * v_a22) - (v_r2 * v_a12)) * (1.0 / v_det))
+}

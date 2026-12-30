@@ -1,0 +1,77 @@
+namespace openshopblood
+
+priv fn scale_preview(mut s: AppState,amount: i32,apply: bool) -> bool {
+    let .Some(base) = s.ranges.scale_base else { return false }
+    let style = base.clone()
+    let value = std.num.min(1000,std.num.max(1,amount))
+    let pct = value.to_f64()
+    if (apply || s.effects_preview) && value != 100 {
+        if !style_scale(mut style,(pct/100.0).to_f32(),.Some(pct)) {
+            s.status = "Effect exceeds supported size"
+            return false
+        }
+    }
+    s.ranges.percent = value
+    s.doc.layers.layers[s.doc.active_layer().to_u64()].style = move style
+    s.needs_composite = true
+    true
+}
+
+priv fn scale_finish(mut s: AppState,apply: bool) {
+    if apply && !scale_preview(mut s,s.ranges.percent,true) { return }
+    s.ranges.scale_base = .None
+    ranges_finish(mut s,apply)
+}
+
+priv fn scale_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_ESCAPE || key == SDLK_RETURN { scale_finish(mut s,key == SDLK_RETURN); return }
+    let v = s.ranges.percent
+    let delta = if mods&KMOD_SHIFT != 0u16 { 10 } else { 1 }
+    if key >= SDLK_0 && key < SDLK_0+10 {
+        v = (if s.ranges.replace { 0 } else { v*10 })+key-SDLK_0
+    } else if key == SDLK_BACKSPACE { v /= 10 }
+    else if key == SDLK_UP { v += delta }
+    else if key == SDLK_DOWN { v -= delta }
+    else { return }
+    if scale_preview(mut s,v,false) { s.ranges.replace = false }
+}
+
+priv fn scale_slider(mut s: AppState,x: i32) {
+    let v = std.num.max(0,std.num.min(318,x-31))
+    let _ = scale_preview(mut s,1+(999*v+159)/318,false)
+    s.ranges.replace = true
+}
+
+priv fn scale_click(mut s: AppState,x: i32,y: i32) {
+    if y >= 416 && y < 450 && x >= 150 { scale_finish(mut s,x >= 260); return }
+    if y >= 68 && y < 104 { s.ranges.replace = true }
+    if y >= 119 && y < 151 {
+        s.ranges.dragging = true
+        scale_slider(mut s,x)
+    }
+    if y >= 168 && y < 199 {
+        s.effects_preview = !s.effects_preview
+        if !scale_preview(mut s,s.ranges.percent,false) { s.effects_preview = !s.effects_preview }
+    }
+}
+
+priv fn scale_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let fg = 0xfff1f2f6u32
+    let blue = 0xff5dade2u32
+    let ren = s.renderer
+    sdl_draw_text(ren,s.font,"Scale Layer Effects",x+20,y+16,fg)
+    sdl_draw_text(ren,s.font,"Scale",x+26,y+78,fg)
+    sdl_draw_rect(ren,x+136,y+69,146,34,blue)
+    let value = s.ranges.percent
+    sdl_draw_text(ren,s.font,"$value",x+148,y+78,fg)
+    sdl_draw_text(ren,s.font,"%",x+295,y+78,fg)
+    let pos = (value-1)*318/999
+    sdl_fill_rect(ren,x+31,y+134,318,3,0xff757985u32)
+    sdl_fill_rect(ren,x+31,y+134,pos,3,blue)
+    sdl_fill_rect(ren,x+25+pos,y+125,12,21,blue)
+    sdl_draw_rect(ren,x+26,y+174,16,16,fg)
+    if s.effects_preview { sdl_fill_rect(ren,x+29,y+177,10,10,blue) }
+    sdl_draw_text(ren,s.font,"Preview",x+53,y+173,fg)
+    sdl_draw_text(ren,s.font,"Type 1 to 1000 or drag the slider.",x+26,y+235,fg)
+    sdl_draw_text(ren,s.font,"Up / Down: 1%   Shift: 10%",x+26,y+264,fg)
+}

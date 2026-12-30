@@ -1,0 +1,55 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct TypeKernPair {
+    pub at: u64,
+    pub by: f64,
+}
+
+priv fn kern_mode(raw: std.json.Value) -> Option<(u8,f32)> {
+    if raw is .Str { value: v } {
+        let name = ""
+        for i in 0u64..v.len() {
+            let ch = ascii_lower(v.byte(i))
+            if ch < 97u8 || ch > 122u8 { return .None }
+            let alphabet = "abcdefghijklmnopqrstuvwxyz"
+            let j = ch.to_u64()-97u64
+            name.push(alphabet[j..(j+1u64)])
+        }
+        return match name {
+            "off" => .Some((0u8,0.0f32)),
+            "metrics" => .Some((1u8,0.0f32)),
+            "optical" => .Some((2u8,0.0f32)),
+            _ => .None,
+        }
+    }
+    let v = std.json.decode<f64>(std.json.encode(raw)) catch { _ => return .None }
+    if !(v >= -1000.0 && v <= 10000.0) { return .None }
+    .Some((0u8,v.to_f32()))
+}
+
+priv fn set_kern(mut t: TypeSpec,a: u64,b: u64,mode: u8,value: f32) {
+    let flags = std.mem.replace(mut t.marks,[])
+    if flags.is_empty() { flags = Vec.filled(std.num.max(1u64,mark_count(t.text)),mark_base(t)) }
+    for i in std.num.min(a,flags.len())..std.num.min(b,flags.len()) {
+        flags[i].kern_mode = mode
+        flags[i].kern = value
+    }
+    marks_store(mut t,move flags)
+}
+
+priv fn kern_round(x: f32) -> i32 {
+    if x < 0.0f32 { -type_round(-x.to_f64()) } else { type_round(x.to_f64()) }
+}
+
+priv fn kern_at(mut t: TypeSpec,flow: TypeFlow,at: u64,by: f64) -> bool {
+    if at == 0u64 || at >= flow.glyphs.len() || at >= flow.line_for(at-1u64).end || !(std.f64.abs(by) <= 10000.0) { return false }
+    if flow.glyphs[at].source != at { return false }
+    let start = flow.glyphs[at-1u64].source
+    let a = flow.glyphs[start]
+    let size = style_at(t,start).size.to_f32()
+    let now = kern_round((a.metric*a.hs+a.kern)/size*1000.0f32)
+    let value = std.num.max(-1000.0,std.num.min(10000.0,now.to_f64()+by))
+    set_kern(mut t,start,at,0u8,value.to_f32())
+    true
+}

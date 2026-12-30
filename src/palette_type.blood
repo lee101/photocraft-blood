@@ -1,0 +1,79 @@
+namespace openshopblood
+
+priv struct GlyphPaint {
+    enabled: bool = false,
+    color: u32 = 0u32,
+    pixels: Vec<u32> = [],
+}
+
+priv fn palette_ink(p: PsdPalette,c: u32) -> u32 {
+    if p.bitmap {
+        let v = ramp_rgba(c)
+        let gray = openshopblood.palette_math.gray(v[0],v[1],v[2])
+        return if gray < 0.5f32 { 0xff000000u32 } else { 0xffffffffu32 }
+    }
+    if p.colors.len() == 1u64 && p.transparent == 0 { return 0u32 }
+    p.colors[palette_nearest(p,c | 0xff000000u32)]
+}
+
+priv fn palette_target(stack: LayerStack) -> i32 {
+    let target = -1i32
+    for j in 0..stack.layer_count() {
+        if stack.layers[j.to_u64()].node.kind != .Raster { continue }
+        if target >= 0 || !node_visible(stack,j) || stroke_lock(stack,j).is_none() { return -1 }
+        target = j
+    }
+    target
+}
+
+// The paint uses the old marquee, but the new selection is the entire
+// outline. Quantize once per text color, not once per covered pixel.
+priv fn palette_type(mut d: Document,move t: TypeSpec,remove: i32) -> Option<bool> {
+    if t.vertical || t.width > 0.0 || d.palette.is_none() { return .None }
+    if remove >= 0 && (!d.layers.can_delete(remove) || d.layers.layers[remove.to_u64()].node.kind != .Type) { return .None }
+    let target = palette_target(d.layers)
+    let paint = GlyphPaint { enabled: target >= 0 }
+    if paint.enabled { t.antialias = 0 }
+    let p = type_ink_plane(move t,mut paint)?
+    let b = p.bounds
+    let stride = p.stride
+    let px = p.x
+    let py = p.y
+    let selected = outline_from_plane(d.selection,move p)?
+    if remove >= 0 {
+        if !d.layers.delete(remove) { return .None }
+        if target > remove { target -= 1 }
+    }
+    if target >= 0 {
+        let keep = stroke_lock(d.layers,target) ?? false
+        let w = d.width()
+        let h = d.height()
+        let last = 0u32
+        let ink = 0u32
+        for y in std.num.max(0,b.y0)..std.num.min(h,b.y1+1) {
+            for x in std.num.max(0,b.x0)..std.num.min(w,b.x1+1) {
+                let i = (y*w+x).to_u64()
+                if selected.mask[i] == 0u8 || (d.selection.active && d.selection.mask[i] < 128u8) { continue }
+                let c = if paint.pixels.is_empty() { paint.color } else { paint.pixels[((y-py)*stride+x-px).to_u64()] }
+                if last != c {
+                    if d.palette is .Some(palette) { ink = palette_ink(palette,c) }
+                    last = c
+                }
+                if ink == 0u32 { continue }
+                let alpha = if keep { d.layers.layers[target.to_u64()].canvas.pixels[i] & 0xff000000u32 } else { 0xff000000u32 }
+                if alpha != 0u32 { d.layers.layers[target.to_u64()].canvas.pixels[i] = alpha | (ink & 0xffffffu32) }
+            }
+        }
+        d.dirty = true
+    }
+    d.selection = move selected
+    if remove >= 0 { d.dirty = true }
+    .Some(target >= 0)
+}
+
+priv fn palette_reply(s: Selection,filled: bool) -> str {
+    let .Some(b) = outline_bounds(s) else { return "{\"selected\":false,\"bounds\":null,\"filled\":$filled}" }
+    let coords: Vec<i32> = [b.x0,b.y0,b.x1+1,b.y1+1]
+    let bounds = std.json.encode(coords)
+    "{\"selected\":true,\"bounds\":$bounds,\"filled\":$filled}"
+}

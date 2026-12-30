@@ -1,0 +1,38 @@
+namespace openshopblood
+
+test "Oil Paint preserves coverage and selection boundaries" {
+    let .Some(src) = Canvas.new(43,35) else { assert false }
+    src.gradient_fill(0,0,42,34,0x000033ffu32,0xffe05217u32,.Linear)
+    let b = SelectionBounds { x0:3,y0:1,x1:41,y1:33 }
+    let fast = src.clone()
+    let v = FxOil { scale:0.1,cleanliness:0.9,shine:7.5,stylization:10.0,angle:25.5 }
+    fx_oil_render(src.pixels,mut fast,v,b)
+    assert fast.pixels != src.pixels
+    assert fast.pixels[0] == src.pixels[0]
+    for i in 0u64..src.pixels.len() { assert fast.pixels[i]>>24 == src.pixels[i]>>24 }
+}
+
+test "Oil Paint with zero shine is independent of the bristle field and angle" {
+    let .Some(src) = Canvas.new(37,12) else { assert false }
+    src.gradient_fill(0,0,36,11,0xffe07013u32,0x70004affu32,.Linear)
+    let b = SelectionBounds { x0:0,y0:0,x1:36,y1:11 }
+    let a = src.clone()
+    let c = src.clone()
+    fx_oil_tile(src.pixels,mut a,b,FxOil { shine:0.0 },true)
+    fx_oil_render(src.pixels,mut c,FxOil { shine:0.0,bristleDetail:10.0,angle:120.0 },b)
+    assert a.pixels == c.pixels
+}
+
+test "Oil Paint private stage retains fractional settings and rejects out of range controls" {
+    let item = fx_default(.OilPaint,os_filter_default_params(.OilPaint))
+    item.oil = FxOil { stylization:2.25,scale:3.4,cleanliness:0.7,bristleDetail:5.5,lighting:false,angle:-50.5,shine:6.9 }
+    assert fx_private(item) && fx_valid(item)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut out,item)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert back.kind == .OilPaint && std.json.encode(back.oil) == std.json.encode(item.oil)
+    item.oil.scale = 0.0
+    assert !fx_valid(item)
+}

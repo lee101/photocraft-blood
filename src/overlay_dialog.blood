@@ -1,0 +1,600 @@
+namespace openshopblood
+
+priv fn overlay_equal(a: LayerStyle,b: LayerStyle) -> bool {
+    if a.visible != b.visible || a.items.len() != b.items.len() { return false }
+    for i in 0u64..a.items.len() {
+        let x = a.items[i]
+        let y = b.items[i]
+        if x.bevel != y.bevel || !bevel_equal(x.relief,y.relief) { return false }
+        if !fx_curve_equal(x.curve,y.curve) { return false }
+        if x.glow != y.glow || x.precise != y.precise || x.center != y.center ||
+            x.range != y.range || x.jitter != y.jitter { return false }
+        if x.satin != y.satin || x.invert != y.invert { return false }
+        if x.shadow != y.shadow || x.distance != y.distance || x.angle != y.angle || x.global != y.global ||
+            x.knock != y.knock || x.aa != y.aa || x.noise != y.noise || x.spread != y.spread { return false }
+        if x.stroke != y.stroke || x.size != y.size || x.overprint != y.overprint { return false }
+        if x.pattern.is_none() != y.pattern.is_none() { return false }
+        if x.pattern is .Some(p) {
+            let .Some(q) = y.pattern else { return false }
+            if p.id != q.id || p.link != q.link || p.angle != q.angle || p.scale != q.scale ||
+                p.dx != q.dx || p.dy != q.dy { return false }
+        }
+        if x.gradient.is_none() != y.gradient.is_none() { return false }
+        if x.gradient is .Some(g) {
+            let .Some(h) = y.gradient else { return false }
+            if g.method != h.method || g.style != h.style || g.smooth != h.smooth || g.angle != h.angle ||
+                g.scale != h.scale || g.dx != h.dx || g.dy != h.dy || g.align != h.align ||
+                g.dither != h.dither || g.reverse != h.reverse || g.stops.len() != h.stops.len() ||
+                g.opacity.len() != h.opacity.len() { return false }
+            for k in 0u64..g.stops.len() {
+                if g.stops[k].color != h.stops[k].color || g.stops[k].t != h.stops[k].t || g.stops[k].mid != h.stops[k].mid { return false }
+            }
+            for k in 0u64..g.opacity.len() {
+                if g.opacity[k].alpha != h.opacity[k].alpha || g.opacity[k].t != h.opacity[k].t || g.opacity[k].mid != h.opacity[k].mid { return false }
+            }
+        }
+        if x.color != y.color || x.enabled != y.enabled || x.opacity != y.opacity || x.mode != y.mode { return false }
+    }
+    true
+}
+
+priv fn overlay_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    let j = s.doc.active_layer().to_u64()
+    if !overlay_allowed(s.doc.layers.layers[j]) { return }
+    let style = s.doc.layers.layers[j].style.clone()
+    let n = style.items.len()
+    let i = s.ranges.selected
+    if y >= 5 && y < 36 && x < 200 && style_scalable(style) {
+        s.ranges.scale_base = .Some(move style)
+        s.ranges.dragging = false
+        s.ranges.percent = 100
+        s.ranges.replace = true
+        return
+    }
+    if y >= 416 && x >= 80 {
+        let at = overlay_start(style,4)
+        if at == overlay_start(style,5) {
+            let .Some(effect) = satin_parse(OverlayParams {}) else { return }
+            if !overlay_put(mut style,move effect,false) { return }
+        }
+        s.ranges.selected = at
+        s.ranges.shadow_page = true
+    } else if y >= 416 {
+        let index = edge_end(style)
+        if !overlay_put(mut style,OverlayEffect { stroke: 0,color: 0xff000000u32 },true) { return }
+        s.ranges.selected = index
+    } else if y >= 384 && y < 415 {
+        let inner = x >= 190
+        if (!inner && x >= 106) || x >= 284 {
+            let rank = if inner { 3i32 } else { 8i32 }
+            let at = overlay_start(style,rank)
+            if at == overlay_start(style,rank+1) {
+                let .Some(effect) = glow_parse(OverlayParams {},inner) else { return }
+                if !overlay_put(mut style,move effect,false) { return }
+            }
+            s.ranges.selected = at
+        } else {
+            let .Some(effect) = shadow_parse(OverlayParams {},inner) else { return }
+            let index = if inner { overlay_start(style,3) } else { n }
+            if !overlay_put(mut style,move effect,true) { return }
+            s.ranges.selected = index
+        }
+        s.ranges.shadow_page = true
+    } else if y >= 52 && y < 83 {
+        if x < 82 {
+            let split = overlay_start(style,6)
+            if !overlay_put(mut style,OverlayEffect {},true) { return }
+            s.ranges.selected = split
+        } else if x < 169 {
+            let .Some(g) = overlay_gradient(OverlayParams {},false) else { return }
+            if !overlay_put(mut style,OverlayEffect { gradient: .Some(move g) },true) { return }
+            s.ranges.selected = overlay_start(style,7)-1u64
+        } else if x < 228 {
+            if overlay_start(style,1) == 0u64 {
+                let .Some(effect) = bevel_parse(OverlayParams {}) else { return }
+                if !overlay_put(mut style,move effect,false) { return }
+            }
+            s.ranges.selected = 0u64
+            s.ranges.shadow_page = true
+        } else if x < 290 {
+            let tex = overlay_start(style,7)
+            if tex == overlay_start(style,8) {
+                let key = if s.ranges.tile_count == 0u64 { pat_builtin_name(0u64) } else { s.doc.layers.patterns[0].id.clone() }
+                if !overlay_put(mut style,OverlayEffect { pattern: .Some(PatternPlacement { id: move key }) },true) { return }
+                if !overlay_resolve(mut s.doc.layers,mut style) { s.status = "Cannot load pattern"; return }
+            }
+            s.ranges.selected = tex
+            s.ranges.pattern_page = true
+        } else if overlay_remove(mut style,i) {
+            if i > 0u64 && i == n-1u64 { s.ranges.selected -= 1u64 }
+        }
+    } else if i < n {
+        let c = style.items[i].clone()
+        if y >= 96 && y < 127 {
+            if x < 60 { s.ranges.selected = (i+n-1u64)%n }
+            else if x >= 154 && x < 200 { s.ranges.selected = (i+1u64)%n }
+            else if x >= 290 { style.visible = !style.visible }
+            else if x >= 210 { c.enabled = !c.enabled }
+        } else if c.bevel != 0 && y >= 140 && y < 171 {
+            if x < 154 { s.ranges.shadow_page = true }
+            else { s.ranges.dark = x >= 260 }
+        } else if (c.glow != 0 || c.satin || c.shadow != 0) && y >= 140 && y < 171 {
+            s.ranges.shadow_page = true
+        } else if y >= 140 && y < 171 {
+            if c.stroke >= 0 {
+                if x < 132 {
+                    c.gradient = .None
+                    c.pattern = .None
+                } else if x < 250 {
+                    c.pattern = .None
+                    if c.gradient.is_none() { c.gradient = overlay_gradient(OverlayParams {},true) }
+                } else {
+                    c.gradient = .None
+                    if c.pattern.is_none() {
+                        let key = if s.ranges.tile_count == 0u64 { pat_builtin_name(0u64) } else { s.doc.layers.patterns[0].id.clone() }
+                        c.pattern = .Some(PatternPlacement { id: move key })
+                        style.items[i] = c.clone()
+                        if !overlay_resolve(mut s.doc.layers,mut style) { s.status = "Cannot load pattern"; return }
+                        c = style.items[i].clone()
+                    }
+                }
+            }
+            if !c.pattern.is_none() { s.ranges.pattern_page = true }
+            else if !c.gradient.is_none() {
+                s.ranges.gradient_page = true
+                s.ranges.ramp_tab = 0
+                s.ranges.stop = 0u64
+            } else if c.stroke < 0 && x >= 104 { c.color = 0xff000000u32 | (if x < 236 { s.fg_rgb } else { s.bg_rgb }) }
+        } else if c.stroke >= 0 && y >= 310 && y < 341 {
+            c.stroke = (x-14)/118
+        } else if c.stroke >= 0 && y >= 352 && y < 383 {
+            if x >= 240 { c.overprint = !c.overprint }
+            else if x >= 80 && c.gradient.is_none() && c.pattern.is_none() {
+                c.color = 0xff000000u32 | (if x < 160 { s.fg_rgb } else { s.bg_rgb })
+            }
+        } else if y >= 184 && y < 389 && (y-184)%42 < 31 && x >= 260 {
+            let row = (y-184)/42
+            let dir = if x < 314 { -1 } else { 1 }
+            let delta = if (mods & KMOD_SHIFT) != 0u16 { dir*10 } else { dir }
+            if c.bevel != 0 && s.ranges.dark {
+                if row == 0 { c.relief.dark_mode = blend_mode_from_i32((blend_mode_to_i32(c.relief.dark_mode)+dir+26)%26) }
+                else if row == 1 { c.relief.dark_opacity = ramp_unit(c.relief.dark_opacity+delta.to_f32()/100.0f32) }
+                else {
+                    let shift = ((4-row)*8).to_u32()
+                    let v = ((c.relief.dark >> shift)&255u32).to_i32()
+                    let next = std.num.max(0,std.num.min(255,v+delta)).to_u32()
+                    c.relief.dark = (c.relief.dark & ~(255u32 << shift)) | (next << shift)
+                }
+            } else if row == 0 { c.mode = blend_mode_from_i32((blend_mode_to_i32(c.mode)+dir+26)%26) }
+            else if row == 1 { c.opacity = ramp_unit(c.opacity+delta.to_f32()/100.0f32) }
+            else if c.stroke >= 0 {
+                if row != 2 { return }
+                let step = if (mods & KMOD_ALT) != 0u16 { dir.to_f32()*0.1f32 } else { delta.to_f32() }
+                c.size = ol_ui_step(c.size,step,0.0f32,4096.0f32)
+            } else if c.bevel != 0 || (c.gradient.is_none() && c.pattern.is_none()) {
+                let shift = ((4-row)*8).to_u32()
+                let v = ((c.color >> shift)&255u32).to_i32()
+                let next = std.num.max(0,std.num.min(255,v+delta)).to_u32()
+                c.color = (c.color & ~(255u32 << shift)) | (next << shift)
+            }
+        }
+        style.items[i] = c
+    }
+    s.doc.layers.layers[j].style = move style
+    s.needs_composite = true
+}
+
+priv fn overlay_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.doc.active_layer().to_u64()
+    let fg = 0xfff1f2f6u32
+    shape_button(s,x+150,y+416,104,"Cancel",false)
+    shape_button(s,x+260,y+416,106,"Apply",true)
+    if s.ranges.scale_base.is_some() { scale_draw(s,x,y); return }
+    if s.ranges.curve_page { contour_draw(s,x,y); return }
+    if s.ranges.shadow_page && !s.ranges.pattern_page && !s.ranges.gradient_page {
+        if s.doc.layers.layers[j].style.items[s.ranges.selected].bevel != 0 { bevel_draw(s,x,y) }
+        else if s.doc.layers.layers[j].style.items[s.ranges.selected].glow != 0 { glow_draw(s,x,y) }
+        else { shadow_draw(s,x,y) }
+        return
+    }
+    if s.ranges.pattern_page { overlay_pattern_draw(s,x,y); return }
+    if s.ranges.gradient_page {
+        let .Some(g) = s.doc.layers.layers[j].style.items[s.ranges.selected].gradient else { return }
+        let glow = s.ranges.shadow_page
+        sdl_draw_text(s.renderer,s.font,if glow { "Glow Gradient" } else { "Gradient Overlay" },x+16,y+13,fg)
+        shape_button(s,x+210,y+5,156,if glow { "< Glow" } else { "< Layer Effects" },false)
+        ramp_controls(s,x+39,y-50,g,s.ranges.ramp_tab,s.ranges.stop,true,glow)
+        return
+    }
+    if overlay_allowed(s.doc.layers.layers[j]) && style_scalable(s.doc.layers.layers[j].style) {
+        shape_button(s,x+14,y+5,186,"Scale Effects...",false)
+    } else { sdl_draw_text(s.renderer,s.font,"Layer Effects",x+16,y+13,fg) }
+    shape_button(s,x+210,y+5,156,"< Blending Options",false)
+    if !overlay_allowed(s.doc.layers.layers[j]) {
+        sdl_draw_text(s.renderer,s.font,"Select an unlocked content layer.",x+16,y+60,fg)
+        return
+    }
+    let style = s.doc.layers.layers[j].style
+    let n = style.items.len()
+    let split = overlay_start(style,6)
+    shape_button(s,x+14,y+52,64,"+ Color",split-overlay_start(style,5) < 10u64)
+    let tex = overlay_start(style,7)
+    shape_button(s,x+82,y+52,83,"+ Gradient",tex-split < 10u64)
+    let drops = overlay_start(style,9)
+    let outer = overlay_start(style,8)
+    let inner = overlay_start(style,3)
+    shape_button(s,x+169,y+52,55,"Bevel",overlay_start(style,1) == 0u64)
+    shape_button(s,x+228,y+52,58,if tex == outer { "+ Tile" } else { "Tile >" },tex == outer)
+    shape_button(s,x+14,y+384,89,"Drop Shadow",n-drops < 10u64)
+    shape_button(s,x+106,y+384,81,"Outer Glow",outer == drops)
+    shape_button(s,x+190,y+384,91,"Inner Shadow",inner-edge_end(style) < 10u64)
+    shape_button(s,x+284,y+384,82,"Inner Glow",inner == overlay_start(style,4))
+    shape_button(s,x+14,y+416,62,"Stroke",edge_end(style)-overlay_start(style,1) < 10u64)
+    shape_button(s,x+80,y+416,60,"Satin",overlay_start(style,4) == overlay_start(style,5))
+    if n == 0u64 { return }
+    shape_button(s,x+290,y+52,76,"Remove",false)
+    shape_button(s,x+290,y+96,76,if style.visible { "All on" } else { "All off" },style.visible)
+    let pos = s.ranges.selected+1u64
+    let c = style.items[s.ranges.selected]
+    shape_button(s,x+14,y+96,46,"<",false)
+    sdl_draw_text(s.renderer,s.font,"$pos of $n",x+80,y+103,fg)
+    shape_button(s,x+154,y+96,46,">",false)
+    shape_button(s,x+210,y+96,76,if c.enabled { "On" } else { "Off" },c.enabled)
+    if c.bevel != 0 {
+        shape_button(s,x+14,y+140,136,"Bevel & Emboss >",true)
+        shape_button(s,x+154,y+140,102,"Highlight",!s.ranges.dark)
+        shape_button(s,x+260,y+140,106,"Shadow",s.ranges.dark)
+        sdl_fill_rect(s.renderer,x+235,y+147,16,16,c.color)
+        sdl_fill_rect(s.renderer,x+345,y+147,16,16,c.relief.dark)
+    } else if c.glow != 0 {
+        shape_button(s,x+14,y+140,352,if c.glow == 1 { "Edit Inner Glow >" } else { "Edit Outer Glow >" },true)
+        if c.gradient.is_none() { sdl_fill_rect(s.renderer,x+337,y+147,17,17,c.color) }
+    } else if c.satin || c.shadow != 0 {
+        shape_button(s,x+14,y+140,352,if c.satin { "Edit Satin >" } else if c.shadow == 1 { "Edit Inner Shadow >" } else { "Edit Drop Shadow >" },true)
+        sdl_fill_rect(s.renderer,x+337,y+147,17,17,c.color)
+    } else if c.stroke >= 0 {
+        shape_button(s,x+14,y+140,114,"Solid",c.pattern.is_none() && c.gradient.is_none())
+        shape_button(s,x+132,y+140,114,"Gradient >",!c.gradient.is_none())
+        shape_button(s,x+250,y+140,116,"Pattern >",!c.pattern.is_none())
+        let size = c.size
+        sdl_draw_text(s.renderer,s.font,"Stroke (px)",x+16,y+275,fg)
+        sdl_draw_text(s.renderer,s.font,"$size",x+110,y+275,fg)
+        shape_button(s,x+260,y+268,50,"-",false)
+        shape_button(s,x+314,y+268,52,"+",false)
+        shape_button(s,x+14,y+310,114,"Inside",c.stroke == 0)
+        shape_button(s,x+132,y+310,114,"Center",c.stroke == 1)
+        shape_button(s,x+250,y+310,116,"Outside",c.stroke == 2)
+        if c.pattern.is_none() && c.gradient.is_none() {
+            sdl_fill_rect(s.renderer,x+14,y+352,62,31,c.color)
+            shape_button(s,x+80,y+352,76,"FG",false)
+            shape_button(s,x+160,y+352,76,"BG",false)
+        }
+        shape_button(s,x+240,y+352,126,"Overprint",c.overprint)
+    } else if !c.pattern.is_none() { shape_button(s,x+14,y+140,352,"Edit pattern and placement >",true) }
+    else if c.gradient.is_none() {
+        sdl_fill_rect(s.renderer,x+14,y+140,84,31,c.color)
+        shape_button(s,x+104,y+140,128,"Foreground",false)
+        shape_button(s,x+236,y+140,130,"Background",false)
+    } else { shape_button(s,x+14,y+140,352,"Edit gradient and stops >",true) }
+    let dark = c.bevel != 0 && s.ranges.dark
+    let color = if dark { c.relief.dark } else { c.color }
+    let opacity = if dark { c.relief.dark_opacity } else { c.opacity }
+    let mode = if dark { c.relief.dark_mode } else { c.mode }
+    let labels: [str;5] = ["Mode","Opacity %","Red","Green","Blue"]
+    for row in 0i32..5i32 {
+        if row > 1 && c.bevel == 0 && (c.stroke >= 0 || !c.gradient.is_none() || !c.pattern.is_none()) { break }
+        let top = y+184+42*row
+        let v = if row == 0 { 0u32 } else if row == 1 { (opacity*100.0f32+0.5f32).to_u32() } else { (color >> ((4-row)*8).to_u32())&255u32 }
+        sdl_draw_text(s.renderer,s.font,labels[row.to_u64()],x+16,top+7,fg)
+        sdl_draw_text(s.renderer,s.font,if row == 0 { blend_mode_name(mode) } else { "$v" },x+110,top+7,fg)
+        shape_button(s,x+260,top,50,"-",false)
+        shape_button(s,x+314,top,52,"+",false)
+    }
+}
+
+priv fn test_ui_overlay(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    handle_key(mut s, SDLK_n, KMOD_CTRL | KMOD_SHIFT)
+    if s.doc.layers.add("Ink",0xff235678u32) != 1 { return false }
+    s.doc.layers.layers[1].fill_alpha = 0u8
+    let pos = ranges_xy(s)
+    let x = pos.0
+    let y = pos.1
+    let n = s.history.undo.len()
+    for step in 0..2 {
+        handle_mouse_down(mut s,55,12,0u16)
+        handle_mouse_down(mut s,90,370,0u16)
+        handle_mouse_down(mut s,x+250,y+15,0u16)
+        handle_mouse_down(mut s,x+40,y+62,0u16)
+        handle_mouse_down(mut s,x+335,y+320,KMOD_SHIFT)
+        render_frame(mut s)
+        if s.doc.composite.pixels[0] != 0xffff0a00u32 { return false }
+        if step == 0 {
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if s.doc.layers.layers[1].style.active() || s.history.undo.len() != n { return false }
+        } else {
+            if !capture_renderer_bmp(s,"test-artifacts/overlay.bmp") { return false }
+            handle_key(mut s,SDLK_RETURN,0u16)
+        }
+    }
+    if s.history.undo.len() != n+1u64 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.active() { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if !s.doc.layers.layers[1].style.active() || s.doc.layers.layers[1].canvas.pixels[0] != 0xff235678u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    ranges_begin(mut s)
+    handle_mouse_down(mut s,x+250,y+15,0u16)
+    handle_mouse_down(mut s,x+140,y+62,0u16)
+    handle_mouse_down(mut s,x+150,y+150,0u16)
+    handle_mouse_down(mut s,x+260,y+130,0u16)
+    handle_mouse_down(mut s,x+180,y+58,0u16)
+    handle_mouse_down(mut s,x+88,y+162,0u16)
+    render_frame(mut s)
+    if !s.ranges.gradient_page || !capture_renderer_bmp(s,"test-artifacts/gradient-overlay.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.active() { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let .Some(g) = s.doc.layers.layers[1].style.items[0].gradient else { return false }
+    if g.style != 1 || g.stops.len() != 3u64 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    for step in 0..2 {
+        ranges_begin(mut s)
+        handle_mouse_down(mut s,x+250,y+15,0u16)
+        handle_mouse_down(mut s,x+235,y+62,0u16)
+        handle_mouse_down(mut s,x+300,y+135,0u16)
+        handle_mouse_down(mut s,x+300,y+174,KMOD_SHIFT)
+        handle_mouse_down(mut s,x+300,y+255,KMOD_ALT)
+        handle_mouse_down(mut s,x+90,y+334,0u16)
+        render_frame(mut s)
+        if !s.ranges.pattern_page || s.doc.layers.patterns.len() != 2u64 { return false }
+        if step == 0 {
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if !s.doc.layers.patterns.is_empty() || s.doc.layers.layers[1].style.active() { return false }
+        } else {
+            if !capture_renderer_bmp(s,"test-artifacts/pattern-overlay.bmp") { return false }
+            handle_key(mut s,SDLK_RETURN,0u16)
+        }
+    }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.layers.patterns.is_empty() { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.patterns.len() != 1u64 || s.doc.layers.patterns[0].name != "Diagonal Lines" { return false }
+    let .Some(tile) = s.doc.layers.layers[1].style.items[0].pattern else { return false }
+    if tile.link || tile.scale != 1.1f32 || tile.dx != 0.1f32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    ranges_begin(mut s)
+    handle_mouse_down(mut s,x+250,y+15,0u16)
+    handle_mouse_down(mut s,x+50,y+428,0u16)
+    handle_mouse_down(mut s,x+335,y+280,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+180,y+320,0u16)
+    render_frame(mut s)
+    if s.doc.composite.pixels[0] != 0xff000000u32 || !capture_renderer_bmp(s,"test-artifacts/layer-stroke.bmp") { return false }
+    handle_mouse_down(mut s,x+170,y+150,0u16)
+    handle_mouse_down(mut s,x+100,y+130,0u16)
+    render_frame(mut s)
+    if !s.ranges.gradient_page { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.active() { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let line = s.doc.layers.layers[1].style.items[0]
+    let .Some(burst) = line.gradient else { return false }
+    if burst.style != 5 || line.stroke != 1 || line.size != 11.0f32 { return false }
+    for commit in [false,true] {
+        ranges_begin(mut s)
+        handle_mouse_down(mut s,x+250,y+15,0u16)
+        handle_mouse_down(mut s,x+72,y+15,0u16)
+        if s.ranges.scale_base.is_none() || s.ranges.percent != 100 { return false }
+        handle_key(mut s,SDLK_0+5,0u16)
+        handle_key(mut s,SDLK_0,0u16)
+        if s.doc.layers.layers[1].style.items[0].size != 6.0f32 { return false }
+        render_frame(mut s)
+        if !capture_renderer_bmp(s,"test-artifacts/scale-effects.bmp") { return false }
+        handle_mouse_down(mut s,x+33,y+180,0u16)
+        if s.doc.layers.layers[1].style.items[0].size != 11.0f32 { return false }
+        if commit {
+            handle_key(mut s,SDLK_RETURN,0u16)
+            if s.doc.layers.layers[1].style.items[0].size != 6.0f32 { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            if s.doc.layers.layers[1].style.items[0].size != 11.0f32 { return false }
+            handle_key(mut s,SDLK_y,KMOD_CTRL)
+            if s.doc.layers.layers[1].style.items[0].size != 6.0f32 { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            s.effects_preview = true
+        } else {
+            handle_mouse_down(mut s,x+33,y+180,0u16)
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if s.doc.layers.layers[1].style.items[0].size != 11.0f32 { return false }
+        }
+    }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    ranges_begin(mut s)
+    handle_mouse_down(mut s,x+250,y+15,0u16)
+    handle_mouse_down(mut s,x+80,y+396,0u16)
+    if !s.ranges.shadow_page { return false }
+    handle_mouse_down(mut s,x+305,y+105,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+305,y+145,0u16)
+    handle_mouse_down(mut s,x+305,y+225,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+240,y+320,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/drop-shadow.bmp") { return false }
+    handle_mouse_down(mut s,x+260,y+15,0u16)
+    handle_mouse_down(mut s,x+240,y+396,0u16)
+    handle_mouse_down(mut s,x+305,y+180,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+285,y+355,0u16)
+    handle_mouse_down(mut s,x+90,y+355,0u16)
+    if !s.ranges.curve_page { return false }
+    handle_mouse_down(mut s,x+300,y+55,0u16)
+    if s.doc.layers.layers[1].style.items[0].curve.name != "Cone" { return false }
+    handle_mouse_down(mut s,x+300,y+380,0u16)
+    handle_mouse_down(mut s,x+155,y+164,0u16)
+    handle_mouse_move(mut s,x+190,y+148)
+    handle_mouse_up(mut s,x+190,y+148)
+    handle_mouse_down(mut s,x+70,y+380,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/shadow-contour.bmp") { return false }
+    handle_mouse_down(mut s,x+117,y+430,0u16)
+    if s.file_mode != .SaveContour { return false }
+    s.filename = "test-artifacts/contour.shc"
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.file_mode != .Blending { return false }
+    handle_mouse_down(mut s,x+47,y+430,0u16)
+    if s.file_mode != .LoadContour { return false }
+    s.filename = "test-artifacts/contour.shc"
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.contours.len() != 1u64 || s.file_mode != .Blending { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.active() { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.light.angle != 130.0f32 { return false }
+    let items = s.doc.layers.layers[1].style.items
+    if items.len() != 2u64 || items[0].curve.points.len() != 3u64 || !items[0].aa { return false }
+    let point = items[0].curve.points[1]
+    if !point.corner || point.x != 128.0f32/255.0f32 || point.y != 191.0f32/255.0f32 { return false }
+    if items[0].shadow != 1 || items[0].spread != 0.1f32 ||
+        items[1].shadow != 2 || items[1].size != 17.0f32 || items[1].distance != 4.0f32 || items[1].knock { return false }
+    ranges_begin(mut s)
+    handle_mouse_down(mut s,x+250,y+15,0u16)
+    handle_mouse_down(mut s,x+111,y+430,0u16)
+    if !s.ranges.shadow_page || s.ranges.selected != 1u64 { return false }
+    handle_mouse_down(mut s,x+170,y+320,0u16)
+    handle_mouse_down(mut s,x+305,y+183,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+75,y+355,0u16)
+    handle_mouse_down(mut s,x+329,y+55,0u16)
+    handle_mouse_down(mut s,x+275,y+17,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/satin.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.items.len() != 2u64 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let satin = s.doc.layers.layers[1].style.items[1]
+    if !satin.satin || satin.angle != 100.0f32 || satin.invert || satin.curve.name != "Cone" { return false }
+    if !test_ui_glow(mut s,x,y) || !test_ui_bevel(mut s,x,y) { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}
+
+priv fn overlay_ramp_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    if x < 12 || x >= 290 || y < 98 || y >= 418 || (y-98)%36 >= 31 { return }
+    let row = (y-98)/36
+    if row == 0 {
+        if s.ranges.shadow_page && x < 105 { s.ranges.gradient_page = false; return }
+        s.ranges.ramp_tab = (x-12)/93
+        s.ranges.stop = 0u64
+        return
+    }
+    let j = s.doc.active_layer().to_u64()
+    let k = s.ranges.selected
+    let .Some(g) = s.doc.layers.layers[j].style.items[k].gradient.clone() else { return }
+    let tab = s.ranges.ramp_tab
+    let i = s.ranges.stop
+    if row == 2 && tab != 0 {
+        let n = if tab == 1 { g.stops.len() } else { g.opacity.len() }
+        if n > 0u64 { s.ranges.stop = (i+(if x < 151 { n-1u64 } else { 1u64 }))%n }
+        return
+    }
+    if tab == 1 && row == 3 && x >= 151 && g.stops.len() <= 2u64 { return }
+    let delta = (if x < 250 { -1.0f32 } else { 1.0f32 })*
+        (if (mods & KMOD_SHIFT) != 0u16 { 10.0f32 } else if (mods & KMOD_ALT) != 0u16 { 0.1f32 } else { 1.0f32 })
+    if tab == 0 && row == 2 && s.doc.layers.layers[j].style.items[k].stroke >= 0 {
+        g.style = (g.style+(if x < 151 { 5 } else { 1 }))%6
+    } else if tab == 0 && row == 6 && x >= 209 {
+        g.method = (g.method+(if x < 250 { 4 } else { 1 }))%5
+        g.smooth = 1.0f32
+    } else if !ramp_action(mut g,row,x,delta,tab,mut i,s.fg_rgb,s.bg_rgb) { return }
+    if tab == 0 && row == 5 { g.scale = std.num.max(0.1f32,std.num.min(1.5f32,g.scale)) }
+    s.ranges.stop = i
+    s.doc.layers.layers[j].style.items[k].gradient = .Some(move g)
+    s.needs_composite = true
+}
+
+priv fn overlay_pattern_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    if x < 12 || x >= 290 || y < 124 || y >= 395 || (y-124)%40 >= 31 { return }
+    let row = (y-124)/40
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    if row == 6 {
+        if s.doc.layers.layers[j].style.items[i].bevel == 0 { return }
+        if x < 151 {
+            let v = s.doc.layers.layers[j].style.items[i].invert
+            s.doc.layers.layers[j].style.items[i].invert = !v
+        } else {
+            s.doc.layers.layers[j].style.items[i].pattern = .None
+            s.ranges.pattern_page = false
+        }
+        s.needs_composite = true
+        return
+    }
+    let .Some(pt) = s.doc.layers.layers[j].style.items[i].pattern.clone() else { return }
+    let delta = (if x < 250 { -1.0f32 } else { 1.0f32 })*
+        (if (mods & KMOD_SHIFT) != 0u16 { 10.0f32 } else if (mods & KMOD_ALT) != 0u16 { 0.1f32 } else { 1.0f32 })
+    if row == 0 {
+        let n = s.ranges.tile_count
+        let .Some(current) = pat_find(s.doc.layers.patterns,pt.id) else { return }
+        let names: Vec<str> = []
+        let pos = current
+        for k in 0u64..7u64 {
+            let name = pat_builtin_name(k)
+            if pat_find(s.doc.layers.patterns[0u64..n],name).is_none() {
+                if current >= n && s.doc.layers.patterns[current].name == name { pos = n+names.len() }
+                names.push(move name)
+            }
+        }
+        let step = if x < 151 { -1i64 } else { 1i64 }
+        let next = pat_wrap(pos.to_i64()+step,(n+names.len()).to_i64())
+        pt.id = if next < n { s.doc.layers.patterns[next].id.clone() } else { names[next-n].clone() }
+    } else if row == 5 {
+        if x < 151 { pt.link = !pt.link }
+        else { pt.dx = 0.0f32; pt.dy = 0.0f32 }
+    } else if x < 209 { return }
+    else if row == 1 { pt.scale = ol_ui_step(pt.scale,delta/100.0f32,0.01f32,10.0f32) }
+    else if row == 2 && s.doc.layers.layers[j].style.items[i].bevel != 0 {
+        let v = s.doc.layers.layers[j].style.items[i].relief.texture_depth
+        s.doc.layers.layers[j].style.items[i].relief.texture_depth = ol_ui_step(v*100.0f32,delta,-1000.0f32,1000.0f32)/100.0f32
+        s.needs_composite = true
+        return
+    }
+    else if row == 2 && s.doc.layers.layers[j].style.items[i].stroke < 0 { pt.angle = ol_ui_step(pt.angle,delta,-360.0f32,360.0f32) }
+    else if row == 3 { pt.dx = ol_ui_step(pt.dx,delta,-1e7f32,1e7f32) }
+    else if row == 4 { pt.dy = ol_ui_step(pt.dy,delta,-1e7f32,1e7f32) }
+    let style = s.doc.layers.layers[j].style.clone()
+    style.items[i].pattern = .Some(move pt)
+    if !overlay_resolve(mut s.doc.layers,mut style) { s.status = "Cannot load pattern"; return }
+    s.doc.layers.layers[j].style = move style
+    s.needs_composite = true
+}
+
+priv fn overlay_pattern_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.doc.active_layer().to_u64()
+    let .Some(pt) = s.doc.layers.layers[j].style.items[s.ranges.selected].pattern else { return }
+    let .Some(k) = pat_find(s.doc.layers.patterns,pt.id) else { return }
+    let tile = s.doc.layers.patterns[k]
+    let name = if tile.name.len() > 24u64 { "Custom pattern" } else { tile.name.clone() }
+    let e = s.doc.layers.layers[j].style.items[s.ranges.selected]
+    sdl_draw_text(s.renderer,s.font,if e.bevel != 0 { "Bevel Texture" } else { "Pattern Overlay" },x+16,y+13,0xfff1f2f6u32)
+    shape_button(s,x+210,y+5,156,if e.bevel != 0 { "< Bevel" } else { "< Layer Effects" },false)
+    let left = x+39
+    for v in 0i32..64i32 {
+        for u in 0i32..278i32 {
+            let c = tile.image.get_pixel(u%tile.image.width,v%tile.image.height)
+            let base = if (u/8+v/8)%2 == 0 { 0xffccccccu32 } else { 0xff888888u32 }
+            sdl_fill_rect(s.renderer,left+12+u,y+48+v,1,1,blend_mode_composite(base,c,.Normal))
+        }
+    }
+    shape_button(s,left+12,y+124,278,"<   $name   >",false)
+    ol_stepper(s,left,y+164,"Scale (%)",pt.scale*100.0f32)
+    if e.bevel != 0 { ol_stepper(s,left,y+204,"Depth (%)",e.relief.texture_depth*100.0f32) }
+    else if e.stroke < 0 { ol_stepper(s,left,y+204,"Angle",pt.angle) }
+    ol_stepper(s,left,y+244,"Phase X",pt.dx)
+    ol_stepper(s,left,y+284,"Phase Y",pt.dy)
+    shape_button(s,left+12,y+324,136,"Link to layer",pt.link)
+    shape_button(s,left+154,y+324,136,"Reset phase",false)
+    if e.bevel != 0 {
+        shape_button(s,left+12,y+364,136,"Invert",e.invert)
+        shape_button(s,left+154,y+364,136,"No texture",false)
+    } else { sdl_draw_text(s.renderer,s.font,"Shift: +/-10     Alt: +/-0.1",left+12,y+372,0xffd8dbe3u32) }
+}

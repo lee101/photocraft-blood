@@ -1,0 +1,268 @@
+namespace openshopblood
+
+// Store a bounded, origin-relative plane only when the transformed selection
+// reaches beyond the canvas. Large offsets never allocate the gap to (0,0).
+pub struct OutlinePlane {
+    pub x: i32,
+    pub y: i32,
+    pub stride: i32,
+    pub bounds: SelectionBounds,
+    pub data: Vec<u8>,
+}
+
+priv fn outline_bounds(s: Selection) -> Option<SelectionBounds> {
+    if s.outside is .Some(p) { return .Some(p.bounds) }
+    s.bounds()
+}
+
+priv fn outline_weights(t: f64) -> [f64; 4] {
+    [openshopblood.transform_math.far(1.0+t),openshopblood.transform_math.near(t),
+        openshopblood.transform_math.near(1.0-t),openshopblood.transform_math.far(2.0-t)]
+}
+
+@derive(Copy)
+priv struct OutlineSource {
+    x: i32,y: i32,stride: i32,b: SelectionBounds,
+}
+
+priv fn outline_sample(data: [u8],opacity: [u8],src: OutlineSource,u: f64,v: f64,filter: i32,hard: bool,fx: f64,fy: f64) -> u8 {
+    let b = src.b
+    if !(u >= b.x0.to_f64()-1.0 && u <= b.x1.to_f64()+1.0 && v >= b.y0.to_f64()-1.0 && v <= b.y1.to_f64()+1.0) { return 0u8 }
+    if filter == 0 {
+        let x = std.f64.floor(u+0.5).to_i32()
+        let y = std.f64.floor(v+0.5).to_i32()
+        if x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1 { return 0u8 }
+        return data[((y-src.y)*src.stride+(x-src.x)).to_u64()]
+    }
+    let ix = std.f64.floor(u).to_i32()
+    let iy = std.f64.floor(v).to_i32()
+    let tx = u-ix.to_f64()
+    let ty = v-iy.to_f64()
+    let value: f64 = 0.0
+    let alpha: f64 = 0.0
+    if filter == 1 {
+        for j in 0i32..2i32 {
+            let y = std.num.max(b.y0,std.num.min(b.y1,iy+j))
+            let wy = if j == 0 { 1.0-ty } else { ty }
+            for i in 0i32..2i32 {
+                let x = std.num.max(b.x0,std.num.min(b.x1,ix+i))
+                let wx = if i == 0 { 1.0-tx } else { tx }
+                let p = data[((y-src.y)*src.stride+(x-src.x)).to_u64()]
+                value += (p.to_f32()/255.0f32).to_f64()*wx*wy
+                alpha += wx*wy
+            }
+        }
+    } else {
+        let wx = outline_weights(tx)
+        let wy = outline_weights(ty)
+        for j in 0i32..4i32 {
+            let y = std.num.max(b.y0,std.num.min(b.y1,iy+j-1))
+            for i in 0i32..4i32 {
+                let x = std.num.max(b.x0,std.num.min(b.x1,ix+i-1))
+                let weight = wx[i.to_u64()]*wy[j.to_u64()]
+                let index = ((y-src.y)*src.stride+(x-src.x)).to_u64()
+                let a = if opacity.len == 0u64 { 1.0f32 } else { opacity[index].to_f32()/255.0f32 }
+                value += ((data[index].to_f32()/255.0f32)*a).to_f64()*weight
+                alpha += a.to_f64()*weight
+            }
+        }
+    }
+    if !hard {
+        let dx = std.num.min(u+0.5-b.x0.to_f64(),b.x1.to_f64()+1.0-(u+0.5))
+        let dy = std.num.min(v+0.5-b.y0.to_f64(),b.y1.to_f64()+1.0-(v+0.5))
+        let edge = openshopblood.transform_math.edge(dx,fx)*openshopblood.transform_math.edge(dy,fy)
+        value *= edge
+        alpha *= edge
+    }
+    if alpha <= 0.0 { return 0u8 }
+    // warp_gray quantizes both lifted channels before flattening over zero.
+    let g = (ramp_unit((value/alpha).to_f32())*255.0f32+0.5f32).to_u32()
+    let a = (ramp_unit(alpha.to_f32())*255.0f32+0.5f32).to_u32()
+    ((g*a+127u32)/255u32).to_u8()
+}
+
+priv fn outline_round(x: f64) -> i32 {
+    if x < 0.0 { std.f64.ceil(x-0.5).to_i32() } else { std.f64.floor(x+0.5).to_i32() }
+}
+
+priv fn outline_render(data: [u8],src: OutlineSource,m: [f64; 9],filter: i32) -> Option<OutlinePlane> {
+    let _ = outline_inverse(m)?
+    let b = src.b
+    if (b.x1-b.x0+1).to_u64()*(b.y1-b.y0+1).to_u64() > 67108864u64 { return .None }
+    if m[0] == 1.0 && m[1] == 0.0 && m[3] == 0.0 && m[4] == 1.0 && m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0
+        && std.f64.floor(m[2]) == m[2] && std.f64.floor(m[5]) == m[5] {
+        if std.f64.abs(m[2]) > 2097152.0 || std.f64.abs(m[5]) > 2097152.0 { return .None }
+        let dx = m[2].to_i32()
+        let dy = m[5].to_i32()
+        let shifted = SelectionBounds { x0: b.x0+dx,y0: b.y0+dy,x1: b.x1+dx,y1: b.y1+dy }
+        if shifted.x0 < -1048576 || shifted.y0 < -1048576 || shifted.x1 >= 1048576 || shifted.y1 >= 1048576 { return .None }
+        let w = b.x1-b.x0+1
+        let h = b.y1-b.y0+1
+        let pixels = Vec.filled(w.to_u64()*h.to_u64(),0u8)
+        for y in 0..h {
+            let base = ((b.y0-src.y+y)*src.stride+(b.x0-src.x)).to_u64()
+            let dest = (y*w).to_u64()
+            for i in 0u64..w.to_u64() { pixels[dest+i] = data[base+i] }
+        }
+        return .Some(OutlinePlane { x: shifted.x0,y: shifted.y0,stride: w,bounds: shifted,data: move pixels })
+    }
+    let empty: Vec<u8> = []
+    if filter == 2 && m[6] == 0.0 && m[7] == 0.0 {
+        let scale = outline_factors([m[0],m[1],m[3],m[4]],false)
+        if scale.0 < 1.0 || scale.1 < 1.0 {
+            let axis = m[1] == 0.0 && m[3] == 0.0
+            let cell = outline_reduce(data,src,scale.0,scale.1,axis)
+            let reduced = outline_mul(m,[1.0/scale.0,0.0,0.0,0.0,1.0/scale.1,0.0,0.0,0.0,1.0])
+            return outline_draw(cell.gray,cell.alpha,cell.src,reduced,filter,m,src.b)
+        }
+    }
+    outline_draw(data,empty,src,m,filter,m,src.b)
+}
+
+priv fn outline_draw(data: [u8],opacity: [u8],src: OutlineSource,m: [f64; 9],filter: i32,original: [f64; 9],initial: SelectionBounds) -> Option<OutlinePlane> {
+    let inv = outline_inverse(m)?
+    let b = src.b
+    let left: f64 = 1048576.0
+    let top: f64 = 1048576.0
+    let right: f64 = -1048576.0
+    let bottom: f64 = -1048576.0
+    let sign: f64 = 0.0
+    for x in [b.x0.to_f64(),b.x1.to_f64()+1.0] {
+        for y in [b.y0.to_f64(),b.y1.to_f64()+1.0] {
+            let z = m[6]*x+m[7]*y+m[8]
+            if sign == 0.0 { sign = z }
+            if z*sign <= 0.0 { return .None }
+            let p = outline_point(m,x,y)
+            if !(std.f64.abs(p.0) <= 1048576.0 && std.f64.abs(p.1) <= 1048576.0) { return .None }
+            left = std.num.min(left,p.0)
+            top = std.num.min(top,p.1)
+            right = std.num.max(right,p.0)
+            bottom = std.num.max(bottom,p.1)
+        }
+    }
+    let extent = [left,top,right,bottom]
+    if opacity.len > 0u64 {
+        left = 1048576.0
+        top = 1048576.0
+        right = -1048576.0
+        bottom = -1048576.0
+        for x in [initial.x0.to_f64(),initial.x1.to_f64()+1.0] {
+            for y in [initial.y0.to_f64(),initial.y1.to_f64()+1.0] {
+                let p = outline_point(original,x,y)
+                left = std.num.min(left,p.0)
+                top = std.num.min(top,p.1)
+                right = std.num.max(right,p.0)
+                bottom = std.num.max(bottom,p.1)
+            }
+        }
+    }
+    let axis = m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0
+    let hard = filter != 0 && axis && (std.f64.abs(original[0]/original[8]) != 1.0 || std.f64.abs(original[4]/original[8]) != 1.0)
+    let x0 = if hard { std.f64.floor(left+0.5).to_i32() } else { std.f64.floor(extent[0]).to_i32()-1 }
+    let y0 = if hard { std.f64.floor(top+0.5).to_i32() } else { std.f64.floor(extent[1]).to_i32()-1 }
+    let x1 = if hard { std.f64.floor(right+0.5).to_i32() } else { std.f64.ceil(extent[2]).to_i32()+1 }
+    let y1 = if hard { std.f64.floor(bottom+0.5).to_i32() } else { std.f64.ceil(extent[3]).to_i32()+1 }
+    let w = x1-x0
+    let h = y1-y0
+    if w.to_u64()*h.to_u64() > 67108864u64 { return .None }
+    let keep = filter != 0 && !axis
+    let l = if !keep { x0 } else if outline_round(left) < outline_round(right) { outline_round(left) } else { std.f64.floor(left+1e-6).to_i32() }
+    let r = if !keep { x1 } else if outline_round(left) < outline_round(right) { outline_round(right) } else { std.f64.ceil(right-1e-6).to_i32() }
+    let t = if keep { std.f64.floor(top+1e-6).to_i32() } else { y0 }
+    let d = if keep { std.f64.ceil(bottom-1e-6).to_i32() } else { y1 }
+    let pixels = Vec.filled(w.to_u64()*h.to_u64(),0u8)
+    let bounds = SelectionBounds { x0: x1,y0: y1,x1: x0-1,y1: y0-1 }
+    // Estimate filter support at the centre of each original 256 px tile,
+    // before dropping slivers beyond the rounded rotated bounds.
+    let projective = filter == 2 && (m[6] != 0.0 || m[7] != 0.0)
+    let cache: Vec<OutlineLevel> = []
+    let y = y0
+    while y < y1 {
+        let end_y = std.num.min(y1,(y & -256)+256)
+        let x = x0
+        while x < x1 {
+            let end_x = std.num.min(x1,(x & -256)+256)
+            let mx = (x+end_x).to_f64()*0.5
+            let my = (y+end_y).to_f64()*0.5
+            let o = outline_point(inv,mx,my)
+            let a = outline_point(inv,mx+1.0,my)
+            let c = outline_point(inv,mx,my+1.0)
+            let fx = std.f64.abs(a.0-o.0)+std.f64.abs(c.0-o.0)
+            let fy = std.f64.abs(a.1-o.1)+std.f64.abs(c.1-o.1)
+            if !(fx > 1e-12) { fx = 1.0 }
+            if !(fy > 1e-12) { fy = 1.0 }
+            for j in std.num.max(y,t)..std.num.min(end_y,d) {
+                for i in std.num.max(x,l)..std.num.min(end_x,r) {
+                    let p = outline_point(inv,i.to_f64()+0.5,j.to_f64()+0.5)
+                    let v = if projective {
+                        outline_perspective(data,src,mut cache,m,inv,i.to_f64()+0.5,j.to_f64()+0.5,p.0,p.1)
+                    } else { outline_sample(data,opacity,src,p.0-0.5,p.1-0.5,filter,hard,fx,fy) }
+                    if v == 0u8 { continue }
+                    pixels[((j-y0)*w+(i-x0)).to_u64()] = v
+                    bounds.x0 = std.num.min(bounds.x0,i)
+                    bounds.y0 = std.num.min(bounds.y0,j)
+                    bounds.x1 = std.num.max(bounds.x1,i)
+                    bounds.y1 = std.num.max(bounds.y1,j)
+                }
+            }
+            x = end_x
+        }
+        y = end_y
+    }
+    .Some(OutlinePlane { x: x0,y: y0,stride: w,bounds,data: move pixels })
+}
+
+priv fn outline_transform(s: Selection,m: [f64; 9],filter: i32) -> Option<Selection> {
+    let b = outline_bounds(s)?
+    let p = if s.outside is .Some(old) {
+        outline_render(old.data,OutlineSource { x: old.x,y: old.y,stride: old.stride,b },m,filter)?
+    } else {
+        outline_render(s.mask,OutlineSource { x: 0,y: 0,stride: s.width,b },m,filter)?
+    }
+    outline_from_plane(s,move p)
+}
+
+priv fn outline_from_plane(s: Selection,move p: OutlinePlane) -> Option<Selection> {
+    let out = Selection.new(s.width,s.height)?
+    let box = p.bounds
+    if box.x1 < box.x0 || box.y1 < box.y0 { return .Some(move out) }
+    for y in std.num.max(0,box.y0)..std.num.min(s.height,box.y1+1) {
+        for x in std.num.max(0,box.x0)..std.num.min(s.width,box.x1+1) {
+            out.mask[(y*s.width+x).to_u64()] = p.data[((y-p.y)*p.stride+(x-p.x)).to_u64()]
+        }
+    }
+    out.active = true
+    if box.x0 < 0 || box.y0 < 0 || box.x1 >= s.width || box.y1 >= s.height { out.outside = .Some(move p) }
+    .Some(move out)
+}
+
+priv fn outline_changed(m: [f64; 9]) -> bool {
+    for i in 0u64..9u64 {
+        let goal = if i%4u64 == 0u64 { 1.0 } else { 0.0 }
+        if !std.f64.is_finite(m[i]) || std.f64.abs(m[i]-goal) >= 1e-12 { return true }
+    }
+    false
+}
+
+priv fn outline_run(mut s: Selection,c: OutlineCommand) -> Option<str> {
+    let b = outline_bounds(s)?
+    let filter = if c.interpolation == "nearest" { 0i32 } else if c.interpolation == "bilinear" { 1i32 } else { 2i32 }
+    if outline_is_warp(c) {
+        let grid = warp_grid(c,b)?
+        if grid.points.is_empty() { return .Some("{\"changed\":false}") }
+        let result = warp_selection(s,grid,filter)?
+        return outline_apply(mut s,move result)
+    }
+    let m = outline_matrix(c,b)?
+    if !outline_changed(m) { return .Some("{\"changed\":false,\"selected\":true}") }
+    let result = outline_transform(s,m,filter)?
+    outline_apply(mut s,move result)
+}
+
+priv fn outline_apply(mut s: Selection,move result: Selection) -> Option<str> {
+    s = move result
+    let .Some(q) = outline_bounds(s) else { return .Some("{\"changed\":true,\"selected\":false,\"bounds\":null}") }
+    let dims: Vec<i32> = [q.x0,q.y0,q.x1-q.x0+1,q.y1-q.y0+1]
+    let dimensions = std.json.encode(dims)
+    .Some("{\"changed\":true,\"selected\":true,\"bounds\":$dimensions}")
+}

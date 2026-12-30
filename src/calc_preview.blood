@@ -1,0 +1,64 @@
+namespace openshopblood
+
+// Only the target plane is writable in the desktop Apply Image dialog.
+// Keep every other layer, linked resource and history entry in place.
+// Restore the target before returning, even on a failed composite.
+priv fn calc_apply_picture(mut d: Document,c: CalcCommand,blend: CalcBlend,top: CalcPlane,mask: [f32],channels: bool) -> Option<Vec<u32>> {
+    if quick_on(d.channels) || d.channels.inks || c.target.is_some() { return .None }
+    let shown: Vec<u32> = []
+    let i = d.channels.target
+    if i < 0 && !press_stack(d.layers) && (!d.channels.lab.is_empty() || !d.channels.cmyk.is_empty()) {
+        let overlay = channels && d.channels.eyes != color_bits(d.channels)
+        if channels { for ch in d.channels.items { if ch.shown { overlay = true; break } } }
+        if !overlay && !d.channels.cmyk.is_empty() { return cmyk_apply_picture(d,c,blend,top,mask) }
+        if !overlay { return lab_apply_picture(d,c,blend,top,mask) }
+    }
+    if i >= 0 {
+        if i >= d.channels.count() { return .None }
+        let j = i.to_u64()
+        let original = d.channels.items[j].coverage.mask.clone()
+        let ok = apply_image(mut d,c,blend,top,mask)
+        if ok { channel_screen(d,mut shown) }
+        d.channels.items[j].coverage.mask = move original
+        if !ok { return .None }
+    } else {
+        let j = d.active_layer().to_u64()
+        if j >= d.layers.layers.len() || d.layers.layers[j].node.kind != .Raster { return .None }
+        let canvas = Canvas.new(d.width(),d.height())?
+        let original = d.layers.layers[j].canvas.pixels.clone()
+        let process = d.layers.layers[j].process.clone()
+        let plates = d.channels.cmyk.clone()
+        let native = d.channels.lab.clone()
+        let cached = std.mem.replace(mut d.composite,move canvas)
+        let ok = apply_image(mut d,c,blend,top,mask) && d.refresh_composite()
+        if ok && channels { channel_screen(d,mut shown) }
+        d.layers.layers[j].canvas.pixels = move original
+        d.layers.layers[j].process = move process
+        d.channels.cmyk = move plates
+        d.channels.lab = move native
+        let result = std.mem.replace(mut d.composite,move cached)
+        if !ok { return .None }
+        if shown.is_empty() { shown = result.pixels }
+    }
+    if shown.len() != d.composite.pixels.len() { return .None }
+    .Some(move shown)
+}
+
+priv fn calc_preview_refresh(mut s: AppState) needs { Sdl } {
+    s.calc_panel.pending = false
+    s.calc_picture = []
+    if !s.calc_panel.preview { return }
+    if !calc_ui_run(mut s,true) { s.status = "Preview unavailable: check source, mask, target and size" }
+}
+
+priv fn calc_preview_toggle(mut s: AppState) {
+    s.calc_panel.preview = !s.calc_panel.preview
+    s.calc_panel.pending = true
+}
+
+priv fn calc_close(mut s: AppState) {
+    s.calc_picture = []
+    s.calc_planes = []
+    s.file_mode = .None
+    s.needs_composite = true
+}

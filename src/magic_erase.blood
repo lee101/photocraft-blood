@@ -1,0 +1,217 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct MagicEraseCommand {
+    x: f64,
+    y: f64,
+    opacity: f32 = 100.0f32,
+    tolerance: f32 = 32.0f32,
+    contiguous: bool = true,
+    antiAlias: bool = true,
+    sampleAllLayers: bool = false,
+    target: Option<std.json.Value> = .None,
+}
+
+priv fn magic_fringe(rule: WandTest,p: u32,native: bool) -> u8 {
+    let q = rule.target
+    let alpha = std.num.min(p>>24,q>>24)
+    if alpha == 0u32 { return 0u8 }
+    if alpha < 255u32 || native {
+        let over = std.num.max(0,wand_metric(p,q,alpha < 255u32 || rule.largest)-rule.tol)
+        return ink_byte8((1.0f32-over.to_f32()/216.0f32)*(alpha.to_f32()/255.0f32))
+    }
+    let lo = 0i32
+    let hi = 0i32
+    let sum = 0i32
+    for shift in [0u32,8u32,16u32] {
+        let delta = ((p>>shift)&255u32).to_i32()-((q>>shift)&255u32).to_i32()
+        lo = std.num.min(lo,delta)
+        hi = std.num.max(hi,delta)
+        sum += delta
+    }
+    ink_byte8(openshopblood.magic_math.fringe((hi-lo).to_f32(),wand_diff(sum,0).to_f32(),rule.tol.to_f32()))
+}
+
+priv fn magic_area(s: Selection,c: MagicEraseCommand) -> SelectionBounds {
+    let full = SelectionBounds { x0: 0,y0: 0,x1: s.width-1,y1: s.height-1 }
+    if !s.active || !c.contiguous || c.sampleAllLayers { return full }
+    for v in s.mask { if v != 0u8 && v != 255u8 { return full } }
+    s.bounds() ?? full
+}
+
+priv fn magic_process(p: u32,alpha: u32) -> u32 {
+    let inv = p>>24
+    let out = alpha<<24
+    for shift in [0u32,8u32,16u32] {
+        out |= openshopblood.magic_math.naive((p>>shift)&255u32,inv)<<shift
+    }
+    out
+}
+
+priv fn magic_sample(d: Document,j: u64,b: SelectionBounds,all: bool) -> Vec<u32> {
+    if all && d.channels.cmyk.is_empty() && match_normal_stack(d) { return wand_stack(d) }
+    let w = b.x1-b.x0+1
+    let px = Vec.filled((w*(b.y1-b.y0+1)).to_u64(),0u32)
+    for y in b.y0..=b.y1 {
+        for x in b.x0..=b.x1 {
+            let k = (y*d.width()+x).to_u64()
+            px[((y-b.y0)*w+x-b.x0).to_u64()] = if all {
+                // No ink contributes when the composite has zero coverage.
+                let p = d.composite.pixels[k]
+                if p>>24 == 0u32 { 0u32 } else { p }
+            } else if !d.channels.lab.is_empty() { d.channels.lab[k] }
+                else if !d.channels.cmyk.is_empty() {
+                    let raw = if d.layers.layers[j].process.is_empty() { d.channels.cmyk[k] } else { d.layers.layers[j].process[k] }
+                    magic_process(raw,d.layers.layers[j].canvas.pixels[k]>>24)
+                } else { d.layers.layers[j].canvas.pixels[k] }
+        }
+    }
+    move px
+}
+
+priv fn magic_color(p: u32,bg: [f32; 3],bits: u32,k: f32) -> u32 {
+    let out = p
+    for i in 0i32..3i32 {
+        if (bits&component_bit(i)) == 0u32 { continue }
+        let shift = (16-i*8).to_u32()
+        let a = ((p>>shift)&255u32).to_f32()/255.0f32
+        let b = bg[i.to_u64()]
+        out = (out & ~(255u32<<shift)) | (ink_byte8(a+(b-a)*k).to_u32()<<shift)
+    }
+    out
+}
+
+priv fn magic_match(mut marks: Vec<u8>,old: [u8],px: [u32],w: i32,seed: i32,rule: WandTest,contiguous: bool) -> SelectionBounds {
+    if contiguous { return wand_runs(mut marks,old,px,w,seed,rule,false) }
+    let b = SelectionBounds { x0: w,y0: px.len.to_i32()/w,x1: 0,y1: 0 }
+    for i in 0u64..px.len {
+        if !wand_hit(rule,px[i],0u8) { continue }
+        marks[i] = 255u8
+        let x = i.to_i32()%w
+        b.x0 = std.num.min(b.x0,x)
+        b.x1 = std.num.max(b.x1,x)
+        b.y0 = std.num.min(b.y0,i.to_i32()/w)
+        b.y1 = i.to_i32()/w
+    }
+    b
+}
+
+@derive(std.Json)
+priv struct MagicResult {
+    damage: Vec<i32> = [0i32,0,0,0],
+    erased: bool = false,
+}
+
+priv fn magic_erase(mut d: Document,c: MagicEraseCommand,bg: u32) -> Option<MagicResult> {
+    if !(c.opacity >= 1.0f32 && c.opacity <= 100.0f32 && c.tolerance >= 0.0f32 && c.tolerance <= 255.0f32
+        && std.f64.abs(c.x) < 1e9 && std.f64.abs(c.y) < 1e9) { return .None }
+    let j = component_layer(d)?
+    if d.channels.target >= 0 { return .None }
+    let press = !d.channels.cmyk.is_empty()
+    let lab = !d.channels.lab.is_empty()
+    let native = press || lab || d.channels.gray
+    let flat = press && !press_stack(d.layers)
+    let device = cmyk_brush(press,bg)?
+    if (press && !press_paint_ok(d,device.display)) || (lab && !lab_valid(d)) { return .None }
+    let bits = d.channels.components
+    if c.target is .Some(t) {
+        if t is .Str { value: name } && name == "pixels" { bits = 0u32 }
+        else {
+            let .Object { keys,values } = t else { return .None }
+            if keys.len() != 1u64 || (keys[0] != "color" && keys[0] != "colors") { return .None }
+            bits = ink_color_bits(d,keys[0],values[0])?
+        }
+    }
+    let empty = MagicResult {}
+    let area = magic_area(d.selection,c)
+    let x = std.f64.floor(c.x).to_i32()
+    let y = std.f64.floor(c.y).to_i32()
+    if x < area.x0 || y < area.y0 || x > area.x1 || y > area.y1 { return .Some(empty) }
+    let w = area.x1-area.x0+1
+    let h = area.y1-area.y0+1
+    let seed = (y-area.y0)*w+x-area.x0
+    // For active-layer, full-canvas clicks only the byte mask needs storage.
+    // Each fringe sample is read before that pixel is modified.
+    let direct = !press && w == d.width() && h == d.height() && !c.sampleAllLayers
+    let samples = if direct { [] } else { magic_sample(d,j,area,c.sampleAllLayers) }
+    let target = if !direct { samples[seed.to_u64()] } else if lab { d.channels.lab[seed.to_u64()] }
+        else { d.layers.layers[j].canvas.pixels[seed.to_u64()] }
+    let rule = WandTest { target,tol: (c.tolerance+0.001f32).to_i32(),
+        layer: false,within: false,erase: true,largest: d.channels.gray || ((lab || press) && c.sampleAllLayers) }
+    let marks = Vec.filled((w*h).to_u64(),0u8)
+    let b = if direct && lab { magic_match(mut marks,d.selection.mask,d.channels.lab,w,seed,rule,c.contiguous) }
+        else if direct { magic_match(mut marks,d.selection.mask,d.layers.layers[j].canvas.pixels,w,seed,rule,c.contiguous) }
+        else { magic_match(mut marks,d.selection.mask,samples,w,seed,rule,c.contiguous) }
+    let pad = if c.antiAlias { 1i32 } else { 0i32 }
+    let left = std.num.max(0,b.x0-pad)
+    let top = std.num.max(0,b.y0-pad)
+    let right = std.num.min(w,b.x1+pad+1)
+    let bottom = std.num.min(h,b.y1+pad+1)
+    let promote = bits == 0u32 && j == 0u64 && (d.layers.layers[j].protection == 5u32 || (press && !d.layers.layers[j].process_alpha)) && d.layers.layers[j].node.parent_id == 0
+    let keep = stroke_lock(d.layers,j.to_i32())?
+    let locked = bits != 0u32 || (keep && !promote)
+    let measured = !locked || (!c.sampleAllLayers && rule.target>>24 != 0u32)
+    let amount = if measured && !native { (c.opacity*255.0f32/100.0f32+0.5f32).to_i32().to_f32()/255.0f32 } else { c.opacity/100.0f32 }
+    let rgb = ramp_rgba(bg)
+    let paper = if lab { lab_swatch(rgb) } else if d.channels.gray {
+        let gray = openshopblood.palette_math.gray(rgb[0],rgb[1],rgb[2])
+        [gray,gray,gray]
+    } else { [rgb[0],rgb[1],rgb[2]] }
+    let write = if bits != 0u32 { bits } else { color_bits(d.channels) }
+    if flat && !locked && !stack_fits(d.layers,d.width(),d.height(),1u64) { return .None }
+    let hit = false
+    for row in top..bottom {
+        for col in left..right {
+            let i = row*w+col
+            let k = ((row+area.y0)*d.width()+col+area.x0).to_u64()
+            let sel = if d.selection.active { d.selection.mask[k] } else { 255u8 }
+            if sel == 0u8 { continue }
+            let v = marks[i.to_u64()]
+            if v == 0u8 && c.antiAlias && wand_near(marks,i,w) {
+                let sample = if !direct { samples[i.to_u64()] } else if lab { d.channels.lab[k] }
+                    else { d.layers.layers[j].canvas.pixels[k] }
+                v = magic_fringe(rule,sample,native)
+            }
+            if v == 0u8 { continue }
+            if !hit && press && !locked {
+                if flat { d.layers.layers[j].process = d.channels.cmyk.clone() }
+                d.layers.layers[j].process_alpha = true
+            }
+            hit = true
+            let strength = v.to_f32()/255.0f32*amount*(sel.to_f32()/255.0f32)
+            let p = d.layers.layers[j].canvas.pixels[k]
+            let a = (p>>24).to_f32()/255.0f32*(1.0f32-strength)
+            if press {
+                let alpha = if locked { p>>24 } else { ink_byte8(a).to_u32() }
+                let old = if flat && locked { d.channels.cmyk[k] } else { d.layers.layers[j].process[k] }
+                let out = if locked { cmyk_stroke(old,write,device.inks,strength,0.5f32) }
+                    else if a <= 0.0f32 { 0xffffffffu32 } else { old }
+                if flat && locked { d.channels.cmyk[k] = out } else { d.layers.layers[j].process[k] = out }
+                d.layers.layers[j].canvas.pixels[k] = if out == old { (p&0xffffffu32) | (alpha<<24) }
+                    else { press_display(out,alpha,device.display) }
+                continue
+            }
+            let old = if lab { d.channels.lab[k] } else { p }
+            let out = if locked { magic_color(old,paper,write,strength) }
+                else if a <= 0.0f32 { 0u32 } else { (old&0xffffffu32) | (ink_byte8(a).to_u32()<<24) }
+            if lab {
+                d.channels.lab[k] = out
+                d.layers.layers[j].canvas.pixels[k] = if (old&0xffffffu32) == (out&0xffffffu32) {
+                    (p&0xffffffu32) | (out&0xff000000u32)
+                } else { lab_preview(out,[]) }
+            } else { d.layers.layers[j].canvas.pixels[k] = out }
+        }
+    }
+    if !hit { return .Some(empty) }
+    if !locked { d.layers.layers[j].extent.empty_record = true }
+    if promote {
+        d.layers.layers[j].name = "Layer 0"
+        d.layers.layers[j].protection = 0u32
+        d.layers.layers[j].locked = false
+    }
+    let dx = left+area.x0
+    let dy = top+area.y0
+    let dw = right-left
+    let dh = bottom-top
+    .Some(MagicResult { damage: [dx,dy,dw,dh],erased: true })
+}

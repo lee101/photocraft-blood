@@ -1,0 +1,10 @@
+namespace openshopblood.fx_rank_math
+
+pub fn disc_limit(v_radius: i32, v_dy: i32) -> i32 {
+    (((v_radius * v_radius) + v_radius) - (v_dy * v_dy))
+}
+
+pub fn within(v_old: f32, v_median: f32, v_tolerance: f32) -> bool {
+    let v_delta = ((v_old / 255.0) - (v_median / 255.0))
+    ((v_delta <= v_tolerance) && ((0.0 - v_delta) <= v_tolerance))
+}

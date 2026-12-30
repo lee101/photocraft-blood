@@ -1,0 +1,24 @@
+namespace openshopblood.transform_math
+
+pub fn minor(v_a: f64, v_b: f64, v_c: f64, v_d: f64) -> f64 {
+    ((v_a * v_d) - (v_b * v_c))
+}
+
+pub fn near(v_x: f64) -> f64 {
+    (((((1.25 * v_x) * v_x) * v_x) - ((2.25 * v_x) * v_x)) + 1.0)
+}
+
+pub fn far(v_x: f64) -> f64 {
+    ((0.0 - 0.75) * (((((v_x * v_x) * v_x) - ((5.0 * v_x) * v_x)) + (8.0 * v_x)) - 4.0))
+}
+
+pub fn edge(v_distance: f64, v_extent: f64) -> f64 {
+    let v_v = ((v_distance / v_extent) + 0.5)
+    if (v_v < 0.0) {
+        return 0.0
+    }
+    if (v_v > 1.0) {
+        return 1.0
+    }
+    v_v
+}

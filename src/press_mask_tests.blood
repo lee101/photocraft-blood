@@ -1,0 +1,36 @@
+namespace openshopblood
+
+test "CMYK mask promotion keeps stored background separate from the transparent preview" {
+    let .Some(d) = Document.new(17,12,0x11223344u32) else { assert false }
+    assert cmyk_finish(mut d)
+    let stored = d.channels.cmyk.clone()
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideAll" })
+    assert press_valid(d) && d.layers.layers[0].process_alpha && d.layers.layers[0].process == stored
+    assert d.composite.pixels[0]>>24 == 0u32
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.enabled" })
+    assert d.channels.cmyk == stored && d.composite.pixels[0]>>24 == 255u32
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.apply" })
+    assert !d.layers.layers[0].has_mask && d.layers.layers[0].canvas.pixels[0]>>24 == 0u32
+    assert press_valid(d)
+}
+
+test "Masked CMYK PSD stores four plates, layer alpha and feathered mask independently" {
+    let .Some(d) = Document.new(91,54,0x89176432u32) else { assert false }
+    assert cmyk_finish(mut d) && d.add_layer("Glaze") == 1
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" })
+    for k in 0u64..d.composite.pixels.len() {
+        let luma = ((k/273u64+k%91u64/7u64)*31u64&255u64).to_u8()
+        d.layers.layers[1].mask.pixels[k] = mask_color(luma)
+        d.layers.layers[1].canvas.pixels[k] = 0x89ffffffu32
+    }
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit",density: .Some(60.0),feather: .Some(2.25) })
+    let fast = d.layers.layers[1].soft_mask.clone()
+    press_filter_mask(mut d.layers.layers[1],false)
+    assert fast == d.layers.layers[1].soft_mask && press_valid(d)
+    let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    let .Some(copy) = native_psd(bytes,4u32) else { assert false }
+    assert copy.layers.layers[1].process == d.layers.layers[1].process
+    assert copy.layers.layers[1].canvas.pixels == d.layers.layers[1].canvas.pixels
+    assert copy.layers.layers[1].mask.pixels == d.layers.layers[1].mask.pixels
+    assert copy.composite.pixels == d.composite.pixels && copy.channels.cmyk == d.channels.cmyk
+}

@@ -1,0 +1,219 @@
+namespace openshopblood
+
+priv fn pixel_layer_op(op: str) -> Option<str> {
+    match op {
+        "image.adjustments.brightnessContrast" => .Some("image.adjustments.brightnessContrast"),
+        "image.adjustments.invert" => .Some("layer.newAdjustmentLayer.invert"),
+        "image.adjustments.posterize" => .Some("layer.newAdjustmentLayer.posterize"),
+        "image.adjustments.threshold" => .Some("layer.newAdjustmentLayer.threshold"),
+        "image.adjustments.levels" => .Some("layer.newAdjustmentLayer.levels"),
+        "image.adjustments.curves" => .Some("layer.newAdjustmentLayer.curves"),
+        "image.adjustments.exposure" => .Some("layer.newAdjustmentLayer.exposure"),
+        "image.adjustments.channelMixer" => .Some("layer.newAdjustmentLayer.channelMixer"),
+        "image.adjustments.colorBalance" => .Some("layer.newAdjustmentLayer.colorBalance"),
+        "image.adjustments.selectiveColor" => .Some("layer.newAdjustmentLayer.selectiveColor"),
+        "image.adjustments.photoFilter" => .Some("layer.newAdjustmentLayer.photoFilter"),
+        "image.adjustments.gradientMap" => .Some("layer.newAdjustmentLayer.gradientMap"),
+        "image.adjustments.hueSaturation" => .Some("layer.newAdjustmentLayer.hueSaturation"),
+        "image.adjustments.vibrance" => .Some("layer.newAdjustmentLayer.vibrance"),
+        "image.adjustments.blackWhite" => .Some("layer.newAdjustmentLayer.blackWhite"),
+        _ => .None,
+    }
+}
+
+priv fn pixel_bits(d: Document,target: Option<std.json.Value>) -> Option<u32> {
+    let .Some(value) = target else { return .Some(d.channels.components) }
+    if value is .Str { value: name } && name == "pixels" { return .Some(0u32) }
+    let .Object { keys,values } = value else { return .None }
+    if keys.len() != 1u64 { return .None }
+    let raw = std.json.encode(values[0])
+    if keys[0] == "color" {
+        let i = std.json.decode<i32>(raw) catch { _ => return .None }
+        if i >= 0 && (i < 3 || (i == 3 && !d.channels.cmyk.is_empty())) { return .Some(component_bit(i)) }
+    } else if keys[0] == "colors" {
+        let indices = std.json.decode<Vec<i32>>(raw) catch { _ => return .None }
+        let bits = plane_indices(indices,!d.channels.cmyk.is_empty())
+        if bits != 0u32 { return .Some(bits) }
+    }
+    .None
+}
+
+priv fn pixel_target(d: Document,id: Option<i32>) -> Option<u64> {
+    if (!rgb_editable(d) && d.channels.cmyk.is_empty()) || d.channels.joint >= 0 || quick_on(d.channels) || d.channels.target >= 0 { return .None }
+    let index = d.active_layer()
+    if id is .Some(i) { index = mask_index(d.layers,i) }
+    if index < 0 || index >= d.layer_count() { return .None }
+    let a = index.to_u64()
+    let l = d.layers.layers[a]
+    if stroke_lock(d.layers,index).is_none() { return .None }
+    if !l.visible || l.node.kind != .Raster || (l.protection&2u32) != 0u32 || !l.canvas.is_valid() { return .None }
+    if d.selection.active && (!d.selection.is_valid() || d.selection.mask.len() != l.canvas.pixels.len()) { return .None }
+    for px in l.canvas.pixels { if px>>24 != 0u32 { return .Some(a) } }
+    .None
+}
+
+// Compile the same checked adjustment parameters as a layer, without
+// allocating an image-sized mask or changing the document's layer IDs.
+priv fn pixel_settings(c: PressAdjust) -> Option<Layer> {
+    pixel_mode_settings(c,false)
+}
+
+priv fn pixel_mode_settings(c: PressAdjust,press: bool) -> Option<Layer> {
+    let setup = Document.new(1,1,0xffffffffu32)?
+    if c.op == "image.adjustments.brightnessContrast" {
+        let b = c.brightness ?? 0.0f32
+        let k = c.contrast ?? 0.0f32
+        if b < -150.0f32 || b > 150.0f32 || k < -50.0f32 || k > 100.0f32 { return .None }
+        let layer = setup.layers.layers[0].clone()
+        layer.node.adjustment = LayerAdjustment.default(.BrightnessContrast)
+        layer.node.adjustment.bright = bright_update(BrightSettings {},c)
+        return .Some(move layer)
+    }
+    if c.op == "layer.newAdjustmentLayer.gradientMap" {
+        let l = setup.layers.layers[0].clone()
+        l.node.adjustment = LayerAdjustment.default(.GradientMap)
+        l.gradient_map = gm_update(GradientMap {},c,true)?
+        l.node.rgb_adjust = !press
+        return .Some(move l)
+    }
+    if c.op == "layer.newAdjustmentLayer.vibrance" {
+        if press { return .None }
+        let l = setup.layers.layers[0].clone()
+        l.node.adjustment = LayerAdjustment.default(.Vibrance)
+        l.node.adjustment.vib = vib_update(VibSettings {},c)
+        l.node.adjustment.vib.legacy = true
+        l.node.rgb_adjust = true
+        return .Some(move l)
+    }
+    if press && c.op != "layer.newAdjustmentLayer.threshold" && !cmyk_finish(mut setup) { return .None }
+    if press_adjust_edit(mut setup,c) != 1 { return .None }
+    let l = setup.layers.layers[1].clone()
+    if l.node.adjustment.kind == .BlackWhite {
+        for weight in l.node.adjustment.bw.weights {
+            if weight < -200.0f32 || weight > 300.0f32 { return .None }
+        }
+    }
+    .Some(move l)
+}
+
+priv fn pixel_prepare(mut l: Layer) -> bool {
+    if l.node.adjustment.kind == .BrightnessContrast {
+        l.tones = [PressRow { table: bright_table(l.node.adjustment.bright) }]
+        return true
+    }
+    if l.node.adjustment.kind == .Curves {
+        // Image > Adjustments uses the continuous curve, not the layer's
+        // byte staircase. A non-quantized row uses the same spline sampler.
+        l.tones[0].rgb = false
+        return tone_prepare(mut l.tones,true)
+    }
+    if l.node.adjustment.kind == .Levels {
+        for i in 1u64..5u64 {
+            let channel = tone_levels(l.tones[i].levels,[],false)
+            let combined = tone_levels(l.tones[0].levels,channel,false)
+            l.tones[i].table = move combined
+        }
+    }
+    true
+}
+
+priv fn pixel_render(input: [u32],sel: Selection,settings: Layer,bits: u32,reuse: bool) -> Option<Vec<u32>> {
+    let l = settings.clone()
+    if !pixel_prepare(mut l) { return .None }
+    if reuse && !sel.active && bits == 0u32 && input.len >= 65536u64
+        && l.node.adjustment.kind == .HueSaturation && l.node.adjustment.hs.colorize {
+        let out = Vec.filled(input.len,0u32)
+        hs_packed(input,mut out,l.node.adjustment.hs)
+        return .Some(move out)
+    }
+    let tree = PressTree { rgb: true }
+    press_setup(mut tree,l,1u64,0u64)
+    let kind = l.node.adjustment.kind
+    let blank: Vec<f32> = []
+    let table: Vec<[f32; 5]> = []
+    let full: Vec<u32> = []
+    let scalar = bits != 0u32 && (kind == .BrightnessContrast || kind == .Levels || kind == .Curves || kind == .Exposure
+        || kind == .Threshold || kind == .Posterize || kind == .Invert)
+    if scalar || (reuse && input.len >= 1024u64) {
+        if kind == .HueSaturation && l.node.adjustment.hs.colorize { tree.hue_tables[0] = hs_tints(l.node.adjustment.hs) }
+        if kind == .Vibrance || kind == .PhotoFilter { tree.photo_decode = photo_table() }
+        if scalar || kind == .BrightnessContrast || kind == .Levels || kind == .Curves || kind == .Exposure || kind == .Posterize || kind == .Invert {
+            for i in 0u64..256u64 {
+                let x = i.to_f32()/255.0f32
+                let entry = rgb_adjust_content([x,x,x,0.0f32,1.0f32],l)
+                table.push(entry)
+                // Quantize only the full-coverage path. Edge pixels mix
+                // the floating result through the selection first.
+                let packed = 0u32
+                for k in 0u64..3u64 {
+                    let v = entry[k]
+                    if scalar { v = openshopblood.palette_math.gray(v,v,v) }
+                    let b = if bits == 0u32 || (bits&component_bit(k.to_i32())) != 0u32 { ink_byte8(v).to_u32() } else { i.to_u32() }
+                    packed |= b<<((2u64-k)*8u64).to_u32()
+                }
+                full.push(packed)
+            }
+        }
+    }
+    let out = Vec.filled(input.len,0u32)
+    for i in 0u64..input.len {
+        let px = input[i]
+        let mask = if sel.active { sel.mask[i] } else { 255u8 }
+        if mask == 0u8 || (!scalar && px>>24 == 0u32) { out[i] = px; continue }
+        if reuse && !tree.spatial && i > 0u64 && input[i-1u64] == px && (!sel.active || mask == sel.mask[i-1u64]) {
+            out[i] = out[i-1u64]
+            continue
+        }
+        if mask == 255u8 && !full.is_empty() {
+            out[i] = (px&0xff000000u32)
+                | (full[((px>>16)&255u32).to_u64()]&0xff0000u32)
+                | (full[((px>>8)&255u32).to_u64()]&0xff00u32)
+                | (full[(px&255u32).to_u64()]&255u32)
+            continue
+        }
+        let c = ramp_rgba(px)
+        let v = [c[0],c[1],c[2],0.0f32,c[3]]
+        let r = if kind == .GradientMap { gm_content(v,l.gradient_map,i,sel.width.to_u64()) }
+            else if table.is_empty() { press_adjust_content(v,l,tree,0u64,blank,blank) }
+            else { [table[((px>>16)&255u32).to_u64()][0],table[((px>>8)&255u32).to_u64()][1],table[(px&255u32).to_u64()][2],0.0f32,c[3]] }
+        let w = mask.to_f32()/255.0f32
+        let value = px&0xff000000u32
+        for j in 0u64..3u64 {
+            let shift = ((2u64-j)*8u64).to_u32()
+            if bits != 0u32 && (bits&component_bit(j.to_i32())) == 0u32 {
+                value |= px & (255u32<<shift)
+                continue
+            }
+            let y = openshopblood.press_math.selected(c[j],r[j],w)
+            if scalar { y = openshopblood.palette_math.gray(y,y,y) }
+            value |= ink_byte8(y).to_u32()<<shift
+        }
+        out[i] = value
+    }
+    .Some(move out)
+}
+
+priv fn pixel_command(mut d: Document,c: PressAdjust) -> bool {
+    if c.target is .Some(value) && value is .Str { value: name } && name == "mask" {
+        return pixel_mask_command(mut d,c)
+    }
+    let .Some(a) = pixel_target(d,c.layer) else { return false }
+    let .Some(bits) = pixel_bits(d,c.target) else { return false }
+    if component_single(bits) && c.op == "layer.newAdjustmentLayer.selectiveColor" { return false }
+    if !d.channels.cmyk.is_empty() {
+        let .Some(l) = pixel_mode_settings(c,true) else { return false }
+        let source = ink_source(d,a)
+        if !ink_apply(mut d,a,source,l,bits) { return false }
+        d.dirty = true
+        return true
+    }
+    let .Some(l) = pixel_settings(c) else { return false }
+    let .Some(out) = pixel_render(d.layers.layers[a].canvas.pixels,d.selection,l,bits,true) else { return false }
+    let old = std.mem.replace(mut d.layers.layers[a].canvas.pixels,move out)
+    if !d.refresh_composite() {
+        d.layers.layers[a].canvas.pixels = move old
+        return false
+    }
+    d.dirty = true
+    true
+}

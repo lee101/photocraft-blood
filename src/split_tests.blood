@@ -1,0 +1,51 @@
+namespace openshopblood
+
+test "Invalid merge lists preserve the active Gray tab and all sources" {
+    let .Some(d) = Document.new(20,12,0xff1267dau32) else { assert false }
+    let tabs = BatchTabs {}
+    assert batch_workspace(mut tabs,mut d,WorkspaceCommand { op: "channel.split" }).is_some()
+    let c = WorkspaceCommand { op: "channel.merge",documents: .Some([0,1,1]) }
+    assert batch_workspace(mut tabs,mut d,c).is_none()
+    c.documents = .Some([3,2,1])
+    assert batch_workspace(mut tabs,mut d,c).is_none()
+    c.documents = .Some([1,0])
+    assert batch_workspace(mut tabs,mut d,c).is_none()
+    c.documents = .None
+    c.mode = "unknown"
+    assert batch_workspace(mut tabs,mut d,c).is_none()
+    assert tabs.active == 2 && tabs.slots.len() == 3u64 && d.composite.pixels[0] == 0xffdadadau32
+    assert split_documents(mut d).is_none()
+    c.mode = "rgb"
+    assert batch_workspace(mut tabs,mut d,c).is_some()
+    assert tabs.active == 0 && tabs.slots.len() == 1u64 && d.composite.pixels[0] == 0xff1267dau32
+}
+
+test "Split and merge reject layers, mismatched sizes and non-gray edits" {
+    let .Some(d) = Document.new(20,12,0xff186599u32) else { assert false }
+    let .Some(parts) = split_documents(mut d) else { assert false }
+    assert d.add_layer("Overlay") == 1
+    assert split_documents(mut d).is_none()
+    assert merge_start(parts[0],20u64,3u64).is_none()
+    let .Some(out) = merge_start(parts[0],3u64,3u64) else { assert false }
+    assert parts[1].crop(0,0,10,6)
+    assert parts[1].channels.gray && !merge_plane(mut out,parts[1],1u64,3u64)
+    parts[2].layers.layers[0].canvas.pixels[20] = 0xff123456u32
+    assert gray_encode(parts[2]).is_none() && !merge_plane(mut out,parts[2],2u64,3u64)
+    assert !component_pick(mut parts[0].channels,1u32)
+    assert !ink_convert(mut parts[0])
+}
+
+test "Gray PSD preserves named alpha samples and rejects truncated data and deep samples" {
+    let .Some(d) = Document.new(19,7,0xffae0899u32) else { assert false }
+    let .Some(parts) = split_documents(mut d) else { assert false }
+    assert parts[0].channels.add("Saved") == 0
+    parts[0].channels.items[0].coverage.mask[27] = 197u8
+    let .Some(data) = gray_encode(parts[0]) else { assert false }
+    assert gray_open(data[0u64..data.len()-1u64]).is_none()
+    let .Some(copy) = gray_open(data) else { assert false }
+    assert copy.channels.gray && copy.channels.items[0].name == "Saved"
+    assert copy.composite.pixels == parts[0].composite.pixels
+    assert copy.channels.items[0].coverage.mask == parts[0].channels.items[0].coverage.mask
+    data[23] = 16u8
+    assert gray_open(data).is_none()
+}

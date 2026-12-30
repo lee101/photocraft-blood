@@ -1,0 +1,28 @@
+namespace openshopblood
+
+test "Black & White maps primaries and secondaries independently and keeps alpha" {
+    let colors: Vec<u32> = [0xffff0000u32,0xffffff00u32,0xff00ff00u32,0xff00ffffu32,0xff0000ffu32,0xffff00ffu32,0x75434343u32]
+    bw_pixels(mut colors,BwSettings {})
+    assert colors[0] == 0xff666666u32 && colors[1] == 0xff999999u32
+    assert colors[2] == colors[0] && colors[3] == colors[1]
+    assert colors[4] == 0xff333333u32 && colors[5] == 0xffccccccu32
+    assert colors[6] == 0x75434343u32
+}
+
+test "Layer weights accept out-of-panel values but reject invalid tint" {
+    let p = BwSettings { original: true }
+    assert bw_update(mut p,BwEdit { reds: .Some(999.0),greens: .Some(-1000001.0) })
+    assert p.weights[0] == 999.0f32 && p.weights[2] == -1000000.0f32 && !p.original
+    assert !bw_update(mut p,BwEdit { tintColor: .Some(.Str { value: "invalid" }) })
+    assert bw_read([0u8,0,0,16],false) is .None
+}
+
+test "Auto distinguishes equal-gray primaries and retains defaults for absent colors" {
+    let pts = [bw_point(1.0f32,0.0f32,0.0f32),bw_point(0.0f32,1.0f32,0.0f32)]
+    let w = bw_search(pts,true)
+    assert w == [30.0f32,60.0f32,40.0f32,60.0f32,20.0f32,80.0f32]
+    assert w == bw_search(pts,false)
+    let empty: Vec<BwPoint> = []
+    let defaults = BwSettings {}
+    assert bw_search(empty,true) == defaults.weights
+}

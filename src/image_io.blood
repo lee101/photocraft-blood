@@ -10,6 +10,8 @@ pub enum ImageFormat {
     Ppm,
     Pgm,
     Tga,
+    Tiff,
+    Jpeg,
 }
 
 priv fn io_be32(data: [u8], pos: u64) -> u32 {
@@ -50,6 +52,12 @@ pub fn image_format_from_path(path: str) -> ImageFormat {
     }
     let .Some(d) = dot else { return .Unknown }
     let elen = n - d
+    if (elen == 4u64 || elen == 5u64) && ascii_lower(path.byte(d + 1u64)) == 116u8
+        && ascii_lower(path.byte(d + 2u64)) == 105u8 && ascii_lower(path.byte(d + 3u64)) == 102u8
+        && (elen == 4u64 || ascii_lower(path.byte(d + 4u64)) == 102u8) { return .Tiff }
+    if (elen == 4u64 || elen == 5u64) && ascii_lower(path.byte(d + 1u64)) == 106u8
+        && ascii_lower(path.byte(d + 2u64)) == 112u8 && ascii_lower(path.byte(n - 1u64)) == 103u8
+        && (elen == 4u64 || ascii_lower(path.byte(d + 3u64)) == 101u8) { return .Jpeg }
     if elen == 4u64 {
         let c1 = ascii_lower(path.byte(d + 1u64))
         let c2 = ascii_lower(path.byte(d + 2u64))
@@ -718,6 +726,7 @@ priv fn detect_image_format(data: [u8], path: str) -> ImageFormat {
     if n >= 8u64 && data[0u64] == 0x89u8 && data[1u64] == 80u8 && data[2u64] == 78u8 && data[3u64] == 71u8 {
         return .Png
     }
+    if n >= 2u64 && data[0u64] == 255u8 && data[1u64] == 216u8 { return .Jpeg }
     if n >= 2u64 && data[0u64] == 66u8 && data[1u64] == 77u8 { return .Bmp }
     if n >= 2u64 && data[0u64] == 80u8 && data[1u64] == 54u8 { return .Ppm }
     if n >= 2u64 && data[0u64] == 80u8 && data[1u64] == 53u8 { return .Pgm }
@@ -729,9 +738,19 @@ pub fn canvas_read_image(path: str) -> Result<Canvas, str> needs { std.sys.Fs } 
     let data = std.sys.Fs.read(path) catch { _ => return .Err("cannot open image".clone()) }
     match detect_image_format(data, path) {
         .Png => decode_png(data),
+        .Jpeg => {
+            let .Some(image) = jpeg_decode(data) else { return .Err("unsupported JPEG") }
+            .Ok(image.canvas)
+        },
         .Ppm | .Pgm => decode_pnm(data),
         .Tga => decode_tga(data),
         .Bmp => decode_bmp(data),
+        .Tiff => {
+            let .Some(stack) = tiff_decode(data, false) else { return .Err("unsupported TIFF preview") }
+            let c = Canvas.empty()
+            std.mem.swap(mut c, mut stack.layers[0u64].canvas)
+            .Ok(c)
+        },
         .Unknown => .Err("unknown image format".clone()),
     }
 }
@@ -741,6 +760,10 @@ pub fn canvas_load_image(mut c: Canvas, path: str, background_color: u32) -> Res
         return .Err("invalid destination canvas".clone())
     }
     let loaded = canvas_read_image(path)?
+    canvas_load_pixels(mut c,loaded,background_color)
+}
+
+priv fn canvas_load_pixels(mut c: Canvas,loaded: Canvas,background_color: u32) -> Result<(),str> {
     c.clear(background_color)
     let w = if c.width < loaded.width { c.width } else { loaded.width }
     let h = if c.height < loaded.height { c.height } else { loaded.height }
@@ -782,11 +805,21 @@ pub fn canvas_save_bmp_file(c: Canvas, path: str) -> Result<(), str> needs { std
 
 pub fn canvas_save_image(c: Canvas, path: str) -> Result<(), str> needs { std.sys.Fs } {
     match image_format_from_path(path) {
+        .Jpeg => {
+            let .Some(bytes) = jpeg_encode(c, 90, "baseline") else { return .Err("cannot encode JPEG") }
+            std.sys.Fs.write(path, bytes) catch { _ => return .Err("JPEG write failed") }
+            .Ok(())
+        },
         .Png => canvas_save_png_file(c, path, true, -1),
         .Ppm => canvas_save_pnm_file(c, path, false),
         .Pgm => canvas_save_pnm_file(c, path, true),
         .Tga => canvas_save_tga_file(c, path, true, true),
         .Bmp => canvas_save_bmp_file(c, path),
+        .Tiff => {
+            let .Some(bytes) = tiff_encode(c) else { return .Err("cannot encode TIFF") }
+            std.sys.Fs.write(path, bytes) catch { _ => return .Err("TIFF write failed") }
+            .Ok(())
+        },
         .Unknown => .Err("unsupported output image extension".clone()),
     }
 }

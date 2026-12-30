@@ -1,0 +1,140 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct SmartTap {
+    offset: u64,
+    weight: f32,
+}
+
+// Three 8-bit channels separated by guard bits. Subtraction keeps the
+// guard in each lane exactly when that channel is inside the bound.
+priv const SMART_GUARD: u32 = 0x04020100u32
+
+priv fn fx_lanes(p: u32) -> u32 {
+    (p&255u32)|((p&0xff00u32)<<1)|((p&0xff0000u32)<<2)
+}
+
+priv fn fx_inside(value: u32,lo: u32,hi: u32) -> bool {
+    (((SMART_GUARD|hi)-value)&((SMART_GUARD|value)-lo)&SMART_GUARD) == SMART_GUARD
+}
+
+priv fn fx_smart_bounds(t: f32) -> Vec<[u32; 2]> {
+    let ranges = Vec.filled(256u64,[0u32; 2])
+    // Avoid rounding the threshold to byte levels. Differences of two
+    // normalized bytes at the boundary are not always equal in f32.
+    let lo = 0u32
+    let hi = 0u32
+    for i in 0u32..256u32 {
+        let v = i.to_f32()/255.0f32
+        while v-lo.to_f32()/255.0f32 > t { lo += 1u32 }
+        while hi < 255u32 && (hi+1u32).to_f32()/255.0f32-v <= t { hi += 1u32 }
+        ranges[i.to_u64()] = [lo,hi]
+    }
+    ranges
+}
+
+priv fn fx_smart_limits(bounds: [[u32; 2]],pixel: u32) -> [u32; 2] {
+    let red = bounds[((pixel>>16)&255u32).to_u64()]
+    let green = bounds[((pixel>>8)&255u32).to_u64()]
+    let blue = bounds[(pixel&255u32).to_u64()]
+    [(red[0]<<18)|(green[0]<<9)|blue[0],(red[1]<<18)|(green[1]<<9)|blue[1]]
+}
+
+priv fn fx_smart_blur(src: [u32],mut c: Canvas,item: SmartFilter) {
+    let w = c.width
+    let h = c.height
+    let radius = fx_detail_radius(item).to_f32()
+    let reach = std.f64.ceil(radius.to_f64()).to_i32()
+    let target = if item.quality == 0 { 4i32 } else if item.quality == 1 { 7i32 } else { 12i32 }
+    let stride = (reach+target-1)/target
+    let mix = std.num.min(1.0f32,(radius-0.1f32)/0.9f32)
+    let weight = openshopblood.fx_blur_math.neighbour(mix)
+    let bounds = fx_smart_bounds(item.threshold.to_f32()/255.0f32)
+    if item.edge_mode == 1 {
+        for y in 0..h {
+            let below = std.num.min(h-1,y+1)*w
+            for x in 0..w {
+                let i = (y*w+x).to_u64()
+                let limits = fx_smart_limits(bounds,src[i])
+                let right = fx_lanes(src[(y*w+std.num.min(w-1,x+1)).to_u64()])
+                let down = fx_lanes(src[(below+x).to_u64()])
+                let edge = !fx_inside(right,limits[0],limits[1]) || !fx_inside(down,limits[0],limits[1])
+                c.pixels[i] = (src[i]&0xff000000u32)|(if edge { 0xffffffu32 } else { 0u32 })
+            }
+        }
+        return
+    }
+    let r = reach
+    let strip = std.num.min(w,512)
+    let pitch = strip+2*r
+    let rows = 2*r+1
+    let taps: Vec<SmartTap> = []
+    let dy = -r
+    while dy <= r {
+        let dx = -r
+        while dx <= r {
+            if (dx*dx+dy*dy).to_f32() <= std.num.max(2.0f32,radius*radius+0.5f32) {
+                let offset = ((dy+r)*pitch+dx+r).to_u64()
+                taps.push(SmartTap { offset,weight:if dx == 0 && dy == 0 { 1.0f32 } else { weight } })
+            }
+            dx += stride
+        }
+        dy += stride
+    }
+    // Mirror the row ring to keep each footprint contiguous across wrap.
+    let size = (rows*pitch).to_u64()
+    let packed = Vec.filled(size*2u64,0u32)
+    let colors = Vec.filled(size*2u64,[0.0f32; 4])
+    let left = 0
+    while left < w {
+        let n = std.num.min(strip,w-left)
+        let next = 0
+        for y in 0..h {
+            while next <= y+2*r {
+                let sy = std.num.min(h-1,std.num.max(0,next-r))
+                let row = (next%rows)*pitch
+                for j in 0..(n+2*r) {
+                    let sx = std.num.min(w-1,std.num.max(0,left+j-r))
+                    let p = src[(sy*w+sx).to_u64()]
+                    let k = (row+j).to_u64()
+                    packed[k] = fx_lanes(p)
+                    packed[k+size] = packed[k]
+                    let v = fx_rgba(p)
+                    for b in 0u64..3u64 { v[b] *= v[3] }
+                    colors[k] = v
+                    colors[k+size] = v
+                }
+                next += 1
+            }
+            for x in 0..n {
+                let index = (y*w+left+x).to_u64()
+                let pixel = src[index]
+                let alpha = pixel&0xff000000u32
+                let limits = fx_smart_limits(bounds,pixel)
+                let lo = limits[0]
+                let hi = limits[1]
+                let base = ((y%rows)*pitch+x).to_u64()
+                if item.edge_mode != 0 {
+                    let center = base+(r*pitch+r).to_u64()
+                    if !fx_inside(packed[center+1u64],lo,hi) || !fx_inside(packed[center+pitch.to_u64()],lo,hi) {
+                        c.pixels[index] = alpha|0xffffffu32
+                        continue
+                    }
+                }
+                let sum = [0.0f32; 4]
+                let total = 0.0f32
+                for tap in taps {
+                    let at = base+tap.offset
+                    if !fx_inside(packed[at],lo,hi) { continue }
+                    let v = colors[at]
+                    for k in 0u64..4u64 { sum[k] += v[k]*tap.weight }
+                    total += tap.weight
+                }
+                if total == 0.0f32 { c.pixels[index] = pixel; continue }
+                for k in 0u64..4u64 { sum[k] /= total }
+                c.pixels[index] = alpha|(size_pack(sum,false)&0xffffffu32)
+            }
+        }
+        left += n
+    }
+}

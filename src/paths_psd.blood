@@ -1,0 +1,188 @@
+namespace openshopblood
+
+priv fn paths_pascal(mut out: std.bytes.Bytes, name: str, pad: bool) {
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    if pad && name.len()%2u64 == 0u64 { out.push_byte(0u8) }
+}
+
+priv fn dpi_fixed(dpi: f32) -> u32 {
+    if dpi >= 65536.0f32 { return 0xffffffffu32 }
+    std.f64.round(dpi.to_f64()*65536.0).to_u32()
+}
+
+priv fn psd_resources_write(mut out: std.bytes.Bytes, stack: LayerStack) -> bool {
+    out.push_str("8BIM")
+    out.push_u16_be(1005u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be(16u32)
+    for _axis in 0..2 {
+        out.push_u32_be(dpi_fixed(stack.dpi))
+        out.push_u16_be(1u16)
+        out.push_u16_be(1u16)
+    }
+    paths_write(mut out,stack)
+}
+
+priv fn paths_write(mut out: std.bytes.Bytes, stack: LayerStack) -> bool {
+    if light_custom(stack.light) {
+        for id in [1037u16,1049u16] {
+            out.push_str("8BIM")
+            out.push_u16_be(id)
+            out.push_u16_be(0u16)
+            out.push_u32_be(4u32)
+            let v = if id == 1037u16 { stack.light.angle } else { stack.light.altitude }
+            out.push_u32_be(round_to_i32(v.to_f64()).to_u32())
+        }
+    }
+    let book = stack.paths
+    let index = 2000u16
+    for work in [false,true] {
+        for item in book.items {
+            if work != item.name.is_empty() { continue }
+            if !work && index > 2997u16 || item.name.len() > 255u64 { return false }
+            out.push_str("8BIM")
+            out.push_u16_be(if work { 1025u16 } else { index })
+            if !work { index += 1u16 }
+            paths_pascal(mut out,item.name,true)
+            let pos = out.len()
+            out.push_u32_be(0u32)
+            if !item.raw.is_empty() { out.push_bytes(item.raw) }
+            else if !path_records_write(mut out,item.geometry,stack.width,stack.height,false) { return false }
+            patch_u32_be(mut out,pos,(out.len()-pos-4u64).to_u32())
+            if out.len()%2u64 != 0u64 { out.push_byte(0u8) }
+        }
+    }
+    if !book.clipping.is_empty() {
+        out.push_str("8BIM")
+        out.push_u16_be(2999u16)
+        out.push_u16_be(0u16)
+        out.push_u32_be(book.clipping.len().to_u32()+5u32)
+        paths_pascal(mut out,book.clipping,false)
+        out.push_u32_be((book.flatness*65536.0f32).to_u32())
+        if out.len()%2u64 != 0u64 { out.push_byte(0u8) }
+    }
+    true
+}
+
+priv fn path_name_read(data: [u8], mut r: PsdCursor, padded: bool) -> Option<str> {
+    let n = psd_take(data,mut r,1u64).to_u64()
+    let bytes = psd_sub(mut r,n)
+    if padded && n%2u64 == 0u64 { let _ = psd_take(data,mut r,1u64) }
+    if r.bad { return .None }
+    let text = std.bytes.Bytes.with_capacity(n)
+    text.push_bytes(data[bytes.pos..bytes.end])
+    let name = text.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(name)
+}
+
+priv fn paths_read(data: [u8], w: i32, h: i32) -> Option<ImageResources> {
+    let book = PathBook.new()
+    let dpi = 72.0f32
+    let light = GlobalLight {}
+    let color_count = 256i32
+    let transparent = -1i32
+    let r = PsdCursor { pos: 0u64, end: data.len, little: false, bad: false }
+    let bytes = 0u64
+    while r.pos < r.end {
+        if !psd_tag(data,mut r,"8BIM") { return .None }
+        let id = psd_take(data,mut r,2u64)
+        let saved = id >= 2000u32 && id <= 2997u32
+        let name = ""
+        if saved { name = path_name_read(data,mut r,true)? }
+        else {
+            let n = psd_take(data,mut r,1u64).to_u64()
+            let _ = psd_sub(mut r,n+1u64-n%2u64)
+        }
+        let len = psd_take(data,mut r,4u64).to_u64()
+        let body = psd_sub(mut r,len)
+        if len%2u64 != 0u64 { let _ = psd_take(data,mut r,1u64) }
+        if r.bad { return .None }
+        if id == 1005u32 && len == 16u64 {
+            let x = psd_take(data,mut body,4u64).to_f32()/65536.0f32
+            if x >= 1.0f32 { dpi = x }
+        } else if id == 1046u32 && len >= 2u64 {
+            color_count = std.num.max(1,std.num.min(256,psd_take(data,mut body,2u64).to_i32()))
+        } else if id == 1047u32 && len >= 2u64 {
+            transparent = psd_take(data,mut body,2u64).to_i32()
+        } else if (id == 1037u32 || id == 1049u32) && len == 4u64 {
+            let value = psd_take(data,mut body,4u64).to_i32().to_f32()
+            if id == 1037u32 { light = light_edit(light,LightParams { angle: .Some(value) }) }
+            else { light = light_edit(light,LightParams { altitude: .Some(value) }) }
+        } else if saved || id == 1025u32 {
+            bytes += len
+            if bytes > 16777216u64 || len%26u64 != 0u64 || book.items.len() >= 999u64 { return .None }
+            if saved && name.is_empty() { name = "Path $id" }
+            if paths_find(book,name) >= 0 { return .None }
+            let vm = path_records_read(data,body,w,h,false,0u32)?
+            let raw: Vec<u8> = []
+            for v in data[body.pos..body.end] { raw.push(v) }
+            book.items.push(NamedPath { name, geometry: vm, raw })
+        } else if id == 2999u32 {
+            book.clipping = path_name_read(data,mut body,false)?
+            book.flatness = if body.end-body.pos >= 4u64 { psd_take(data,mut body,4u64).to_f32()/65536.0f32 } else { 0.0f32 }
+        }
+    }
+    if paths_words(book) > 16000000u64 { return .None }
+    .Some(ImageResources { paths: move book,dpi,light,color_count,transparent })
+}
+
+priv fn psd_paths(data: [u8], mut r: PsdCursor, w: i32, h: i32) -> Option<ImageResources> {
+    let color = psd_take(data,mut r,4u64).to_u64()
+    let _ = psd_sub(mut r,color)
+    let size = psd_take(data,mut r,4u64).to_u64()
+    let res = psd_sub(mut r,size)
+    if r.bad { return .None }
+    paths_read(data[res.pos..res.end],w,h)
+}
+
+priv fn paths_names_write(mut out: std.bytes.Bytes, book: PathBook) {
+    let count = 0u32
+    for item in book.items { if !item.name.is_empty() { count += 1u32 } }
+    if count == 0u32 { return }
+    out.push_str("8BIMpths")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(16u32)
+    smart_desc(mut out,"pathsDataClass",1u32)
+    ty_id(mut out,"pathList")
+    out.push_str("VlLs")
+    out.push_u32_be(count)
+    for item in book.items {
+        if item.name.is_empty() { continue }
+        out.push_str("Objc")
+        smart_desc(mut out,"pathInfoClass",1u32)
+        ty_id(mut out,"pathUnicodeName")
+        out.push_str("TEXT")
+        smart_unicode(mut out,item.name)
+    }
+    smart_block_end(mut out,at)
+}
+
+priv fn paths_names_read(data: [u8], little: bool, mut book: PathBook) -> Option<()> {
+    let r = TyReader { pos: 0u64, little }
+    if r.num(data,4u64)? != 16u64 { return .None }
+    let _ = r.text(data)?
+    if r.id(data,false)? != "pathsDataClass" || r.num(data,4u64)? != 1u64
+        || r.id(data,false)? != "pathList" || r.id(data,true)? != "VlLs" { return .None }
+    let count = r.num(data,4u64)?
+    if count > 998u64 { return .None }
+    let ix = 0u64
+    let clip = paths_find(book,book.clipping)
+    for _entry in 0u64..count {
+        if r.id(data,true)? != "Objc" { return .None }
+        let _ = r.text(data)?
+        if r.id(data,false)? != "pathInfoClass" || r.num(data,4u64)? != 1u64
+            || r.id(data,false)? != "pathUnicodeName" || r.id(data,true)? != "TEXT" { return .None }
+        let name = r.text(data)?
+        while ix < book.items.len() && book.items[ix].name.is_empty() { ix += 1u64 }
+        if ix >= book.items.len() || name.is_empty() || name.len() > 255u64 { return .None }
+        if clip == ix.to_i32() { book.clipping = name.clone() }
+        book.items[ix].name = name
+        ix += 1u64
+    }
+    for i in 0u64..book.items.len() {
+        if paths_find(book,book.items[i].name) != i.to_i32() { return .None }
+    }
+    .Some(())
+}

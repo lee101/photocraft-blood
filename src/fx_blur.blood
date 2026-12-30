@@ -1,0 +1,174 @@
+namespace openshopblood
+
+priv fn fx_straight_pack(out: [f32; 4]) -> u32 {
+    (ink_byte8(out[3]).to_u32()<<24)|(ink_byte8(out[0]).to_u32()<<16)|(ink_byte8(out[1]).to_u32()<<8)|ink_byte8(out[2]).to_u32()
+}
+
+priv fn fx_rgba(p: u32) -> [f32; 4] {
+    [((p>>16)&255u32).to_f32()/255.0f32,((p>>8)&255u32).to_f32()/255.0f32,
+        (p&255u32).to_f32()/255.0f32,(p>>24).to_f32()/255.0f32]
+}
+
+priv fn fx_weighted(base: u32,top: u32,mode: BlendMode,w: f32,over: bool) -> u32 {
+    let a = fx_rgba(base)
+    let b = fx_rgba(top)
+    let rgb = working_blend([a[0],a[1],a[2]],b,mode,1.0f32)
+    let c = [0.0f32; 4]
+    if over {
+        let opacity = b[3]*w
+        if opacity <= 0.0f32 { return base }
+        c[3] = opacity+a[3]*(1.0f32-opacity)
+        for k in 0u64..3u64 { c[k] = openshopblood.fx_math.over(a[k],b[k],rgb[k],a[3],opacity) }
+    } else {
+        c[3] = openshopblood.fx_math.coverage(a[3],b[3],w)
+        for k in 0u64..3u64 { c[k] = openshopblood.fx_math.mix(a[k],rgb[k],a[3],b[3],w) }
+    }
+    size_pack(c,false)
+}
+
+priv fn fx_box_kernel(r: u64) -> Vec<f32> {
+    let width = 2u64*r+1u64
+    Vec.filled(width,1.0f32/width.to_f32())
+}
+
+priv fn fx_box_radii(sigma: f32) -> Vec<u64> {
+    let ideal = openshopblood.fx_blur_math.ideal_squared(sigma)
+    let lower = std.f64.sqrt(ideal.to_f64()).to_f32().to_i32()
+    if lower%2 == 0 { lower -= 1 }
+    let count = std.f64.round(openshopblood.fx_blur_math.lower_count(sigma,lower.to_f32()).to_f64()).to_i32()
+    let radii: Vec<u64> = []
+    for j in 0i32..3i32 { radii.push((lower/2+(if j < count { 0 } else { 1 })).to_u64()) }
+    radii
+}
+
+// Below one pixel, solve for the sampled kernel with the requested
+// variance. Fixed support prevents jumps when crossing a third of a pixel.
+priv fn fx_gaussian_blur_kernel(sigma: f32) -> Vec<f32> {
+    if sigma >= 1.0f32 { return fx_gaussian(sigma) }
+    let lo = sigma
+    let hi = sigma+1.0f32
+    for _i in 0..40 {
+        let mid = 0.5f32*(lo+hi)
+        if mid == lo || mid == hi { break }
+        let k = fx_sample_gaussian(mid,3)
+        let variance = 0.0f32
+        for i in 0i32..7i32 { variance += k[i.to_u64()]*((i-3)*(i-3)).to_f32() }
+        if variance < sigma*sigma { lo = mid } else { hi = mid }
+    }
+    fx_sample_gaussian(0.5f32*(lo+hi),3)
+}
+
+// Each pass consumes the outer radius of the line. The ends are repeated
+// only once, before all three boxes, not after each pass.
+priv fn fx_line(mut line: Vec<[f32; 4]>,mut tmp: Vec<[f32; 4]>,n: u64,radii: [u64],kernel: [f32]) {
+    if kernel.len > 0u64 {
+        let i = 0u64
+        let limit = n+kernel.len-1u64
+        let next_check = 0u64
+        while i < n {
+            // A constant input run gives identical weighted sums, including
+            // float roundoff. Never re-scan an overlapping short run.
+            let stop = i+1u64
+            if kernel.len >= 13u64 && i >= next_check {
+                let first = line[i]
+                let end = i+1u64
+                while end < limit {
+                    let p = line[end]
+                    if p[0] != first[0] || p[1] != first[1] || p[2] != first[2] || p[3] != first[3] { break }
+                    end += 1u64
+                }
+                next_check = end
+                if end >= i+kernel.len { stop = end-kernel.len+1u64 }
+            }
+            let acc = [0.0f32; 4]
+            for j in 0u64..kernel.len {
+                for k in 0u64..4u64 { acc[k] += line[i+j][k]*kernel[j] }
+            }
+            while i < stop { line[i] = acc; i += 1u64 }
+        }
+        return
+    }
+    let length = n
+    for r in radii { length += 2u64*r }
+    for r in radii {
+        length -= 2u64*r
+        let width = 2u64*r+1u64
+        let norm = 1.0f32/width.to_f32()
+        let acc = [0.0f32; 4]
+        for j in 0u64..width {
+            for k in 0u64..4u64 { acc[k] += line[j][k] }
+        }
+        for i in 0u64..length {
+            for k in 0u64..4u64 { tmp[i][k] = acc[k]*norm }
+            if i+1u64 < length {
+                for k in 0u64..4u64 { acc[k] = openshopblood.fx_math.slide(acc[k],line[i+width][k],line[i][k]) }
+            }
+        }
+        std.mem.swap(mut line,mut tmp)
+    }
+}
+
+priv fn fx_blur(src: [u32],mut c: Canvas,radius: f32,gauss: bool) {
+    fx_blur_selected(src,mut c,radius,gauss,[])
+}
+
+priv fn fx_blur_selected(src: [u32],mut c: Canvas,radius: f32,gauss: bool,mask: [u8]) {
+    let r = radius.to_u64()
+    let radii: Vec<u64> = []
+    let kernel: Vec<f32> = []
+    if gauss {
+        if radius > 4.0f32 { radii = fx_box_radii(radius) }
+        else { kernel = fx_gaussian_blur_kernel(radius) }
+    } else if r > 4u64 { radii.push(r) }
+    else { kernel = fx_box_kernel(r) }
+    fx_convolve(src,mut c,radii,kernel,.None,mask)
+}
+
+priv fn fx_convolve(src: [u32],mut c: Canvas,radii: [u64],kernel: [f32],detail: Option<SmartFilter>,mask: [u8]) {
+    let w = c.width
+    let h = c.height
+    let reach = kernel.len.to_i32()/2
+    if kernel.len == 0u64 { for r in radii { reach += r.to_i32() } }
+    let zero = [0.0f32; 4]
+    // At most 8 MiB of horizontal results. Columns are contiguous for the
+    // second pass; the input is immutable across strip boundaries.
+    let strip = std.num.max(1,std.num.min(w,524288/h))
+    let plane = Vec.filled((strip*h).to_u64(),zero)
+    let line = Vec.filled((std.num.max(strip,h)+2*reach).to_u64(),zero)
+    let tmp = Vec.filled(line.len(),zero)
+    let left = 0
+    while left < w {
+        let n = std.num.min(w-left,strip)
+        for y in 0..h {
+            // For radii larger than the canvas, most of the halo is
+            // identical. Unpack only the source intersection.
+            let x0 = std.num.max(0,left-reach)
+            let x1 = std.num.min(w,left+n+reach)
+            let start = (x0-left+reach).to_u64()
+            let end = (x1-left+reach).to_u64()
+            for x in x0..x1 {
+                let p = fx_rgba(src[(y*w+x).to_u64()])
+                for k in 0u64..3u64 { p[k] *= p[3] }
+                line[(x-left+reach).to_u64()] = p
+            }
+            for i in 0u64..start { line[i] = line[start] }
+            for i in end..(n+2*reach).to_u64() { line[i] = line[end-1u64] }
+            fx_line(mut line,mut tmp,n.to_u64(),radii,kernel)
+            for x in 0..n { plane[(x*h+y).to_u64()] = line[x.to_u64()] }
+        }
+        for x in 0..n {
+            for j in 0..(h+2*reach) {
+                let y = std.num.max(0,std.num.min(h-1,j-reach))
+                line[j.to_u64()] = plane[(x*h+y).to_u64()]
+            }
+            fx_line(mut line,mut tmp,h.to_u64(),radii,kernel)
+            for y in 0..h {
+                let k = (y*w+left+x).to_u64()
+                let p = line[y.to_u64()]
+                if detail is .Some(item) { c.pixels[k] = fx_detail_pixel(src[k],p,item,if mask.is_empty() { 255u8 } else { mask[k] }) }
+                else { c.pixels[k] = fx_pack_selected(src[k],p,mask,k) }
+            }
+        }
+        left += n
+    }
+}

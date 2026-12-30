@@ -1,0 +1,198 @@
+namespace openshopblood
+
+pub struct SmartDrag {
+    pub corner: i32,
+    pub ox: i32,
+    pub oy: i32,
+    pub source: Canvas,
+    pub quad: Vec<f64>,
+}
+
+priv fn smart_screen(s: AppState, q: [f64], k: u64) -> (i32, i32) {
+    app_layout_canvas_to_screen(s.layout, type_round(q[k]), type_round(q[k + 1u64]))
+}
+
+pub fn smart_overlay(s: AppState) needs { Sdl } {
+    if s.tool != .Move || s.doc.active_layer() < 0 || mask_target(s) { return }
+    let .Some(obj) = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart else { return }
+    let q: [f64] = if s.smart_drag is .Some(drag) { drag.quad } else { obj.quad }
+    let color = if smart_valid(q) { 0xff258cdeu32 } else { 0xffdd4333u32 }
+    for k in 0u64..4u64 {
+        let a = smart_screen(s, q, k * 2u64)
+        let b = smart_screen(s, q, (k * 2u64 + 2u64) % 8u64)
+        sdl_fill_rect(s.renderer, a.0 - 5, a.1 - 5, 11, 11, 0xffffffffu32)
+        sdl_draw_rect(s.renderer, a.0 - 5, a.1 - 5, 11, 11, color)
+        let _ = Sdl.render_draw_line(s.renderer, a.0, a.1, b.0, b.1)
+    }
+}
+
+pub fn smart_begin_drag(mut s: AppState, mx: i32, my: i32) -> bool {
+    if s.tool != .Move || s.doc.active_layer() < 0 || !s.layout.viewport.contains(mx, my) { return false }
+    let i = s.doc.active_layer().to_u64()
+    let .Some(obj) = s.doc.layers.layers[i].smart else { return false }
+    if s.doc.layers.layers[i].locked { s.status = "Smart Object locked"; return true }
+    let corner = -1i32
+    for k in 0u64..4u64 {
+        let p = smart_screen(s, obj.quad, k * 2u64)
+        if mx >= p.0 - 6 && mx <= p.0 + 6 && my >= p.1 - 6 && my <= p.1 + 6 {
+            corner = k.to_i32() * 2
+            break
+        }
+    }
+    if corner < 0 && !s.layout.canvas.contains(mx, my) { return false }
+    let .Some(source) = smart_source(obj.data) else { s.status = "Cannot decode Smart Object"; return true }
+    s.smart_drag = .Some(SmartDrag { corner, ox: mx, oy: my, source, quad: obj.quad.clone() })
+    s.status = "Drag corners for perspective, Esc to cancel"
+    true
+}
+
+pub fn smart_drag_update(mut s: AppState, mx: i32, my: i32, release: bool) {
+    let .Some(drag) = std.mem.replace(mut s.smart_drag, .None) else { return }
+    s.preview_active = false
+    let i = s.doc.active_layer().to_u64()
+    let .Some(obj) = s.doc.layers.layers[i].smart else { return }
+    let dx = type_round((mx - drag.ox).to_f64() * s.doc.width().to_f64() / s.layout.canvas.width.to_f64())
+    let dy = type_round((my - drag.oy).to_f64() * s.doc.height().to_f64() / s.layout.canvas.height.to_f64())
+    drag.quad = obj.quad.clone()
+    if drag.corner < 0 { drag.quad = smart_map_quad(obj.quad, 1.0, 1.0, dx, dy) }
+    else {
+        let k = drag.corner.to_u64()
+        drag.quad[k] += dx.to_f64()
+        drag.quad[k + 1u64] += dy.to_f64()
+    }
+    if release {
+        if dx == 0 && dy == 0 { return }
+        if !smart_valid(drag.quad) { s.status = "Invalid perspective; kept original"; return }
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+        if smart_commit_transform(mut s.doc, drag.quad, drag.source) {
+            s.history.record(move before)
+            s.needs_composite = true
+            s.status = "Smart Object transformed"
+        }
+        return
+    }
+    if smart_draw(drag.source, drag.quad, s.doc.width(), s.doc.height(), obj.warp,obj.interpolation,.None) is .Some(plane) {
+        if !obj.fx.render(mut plane) { return }
+        if !s.preview_canvas.is_valid() {
+            let .Some(preview) = Canvas.new(s.doc.width(), s.doc.height()) else { return }
+            s.preview_canvas = preview
+        }
+        let .Some(paths) = vm_prepare(s.doc.layers,s.doc.active_layer(),s.doc.width(),s.doc.height(),1.0,1.0,0,0,drag.quad) else { return }
+        let .Some(mask) = smart_layer_mask(s.doc.layers.layers[i], drag.quad) else { return }
+        let linked = mask.is_valid()
+        let cached: Vec<f32> = []
+        if linked {
+            std.mem.swap(mut s.doc.layers.layers[i].mask, mut mask)
+            std.mem.swap(mut s.doc.layers.layers[i].soft_mask, mut cached)
+            mask_rebuild(mut s.doc.layers.layers[i])
+        }
+        std.mem.swap(mut s.doc.layers.layers[i].canvas, mut plane)
+        if !paths.is_empty() { std.mem.swap(mut s.doc.layers.layers[i].vector_pixels,mut paths[0].pixels) }
+        s.preview_active = s.doc.layers.composite_checked(mut s.preview_canvas, s.doc.background_color)
+        std.mem.swap(mut s.doc.layers.layers[i].canvas, mut plane)
+        if !paths.is_empty() { std.mem.swap(mut s.doc.layers.layers[i].vector_pixels,mut paths[0].pixels) }
+        if linked {
+            std.mem.swap(mut s.doc.layers.layers[i].mask, mut mask)
+            std.mem.swap(mut s.doc.layers.layers[i].soft_mask, mut cached)
+        }
+    }
+    s.smart_drag = .Some(move drag)
+}
+
+pub fn smart_menu(mut s: AppState, action: i32) needs { std.sys.Fs } {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    let ok = match action {
+        8 => s.doc.smart_convert(),
+        9 => s.doc.smart_copy(true),
+        10 => s.doc.smart_rasterize(),
+        11 => s.doc.smart_file(s.filename, true, []),
+        12 => s.doc.smart_file(s.filename, false, []),
+        _ => false,
+    }
+    if !ok { s.status = "Smart Object action failed; check layer, format and size"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.tool = if action == 10 { .Brush } else { .Move }
+    s.status = if action == 10 { "Rasterized" } else { "Smart Object: drag to move or drag a corner for perspective" }
+}
+
+// Link by document identity rather than tab position or file name. Retain
+// the opened bytes so saving an old child cannot undo a later replacement.
+pub struct ContentsLink {
+    pub parent: u64,
+    pub source: str,
+    pub base: Vec<u8>,
+}
+
+priv fn smart_open_contents(obj: SmartObject) -> Option<Document> {
+    let layers = if obj.data[0] == 56u8 && psd_has_layers(obj.data) {
+        psd_decode_layers(obj.data)?
+    } else if obj.data[0] == 73u8 || obj.data[0] == 77u8 {
+        tiff_decode(obj.data, true)?
+    } else {
+        let c = smart_source(obj.data)?
+        let stack = LayerStack.new(c.width, c.height, 0u32)?
+        stack.layers[0].canvas = c
+        stack
+    }
+    let .Ok(doc) = document_from_stack(move layers) else { return .None }
+    .Some(move doc)
+}
+
+pub fn smart_edit_contents(mut s: AppState) needs { Sdl } {
+    let i = s.doc.active_layer().to_u64()
+    if i >= s.doc.layers.layers.len() { return }
+    let .Some(obj) = s.doc.layers.layers[i].smart else { s.status = "Select a Smart Object"; return }
+    for j in 0u64..s.tabs.len() {
+        if s.tabs[j] is .Some(tab) && tab.contents is .Some(link) && link.parent == s.tab_id && link.source == obj.id {
+            let _ = activate_tab(mut s, j.to_i32())
+            return
+        }
+    }
+    let .Some(doc) = smart_open_contents(obj) else { s.status = "Cannot edit this embedded format"; return }
+    let link = ContentsLink { parent: s.tab_id, source: obj.id.clone(), base: obj.data.clone() }
+    if add_tab(mut s, move doc, "Embedded contents.psd") {
+        s.contents = .Some(move link)
+        s.status = "Editing embedded contents. Ctrl/Cmd+S updates all instances in parent."
+    }
+}
+
+priv fn smart_update_parent(mut parent: EditorTab, link: ContentsLink, bytes: [u8]) -> bool {
+    let original = parent.doc.active_layer()
+    for i in 0u64..parent.doc.layers.layers.len() {
+        if parent.doc.layers.layers[i].smart is .Some(obj) && obj.id == link.source {
+            if obj.data != link.base { return false }
+            let .Some(before) = Snapshot.from_layers(parent.doc.layers) else { return false }
+            let _ = parent.doc.select_layer(i.to_i32())
+            let ok = parent.doc.smart_replace(bytes, "Contents.psd")
+            let _ = parent.doc.select_layer(original)
+            if ok { parent.history.record(move before) }
+            return ok
+        }
+    }
+    false
+}
+
+pub fn smart_save_contents(mut s: AppState) {
+    if !s.doc.dirty { s.status = "Embedded contents unchanged"; return }
+    if s.doc.channels.count() != 0 || s.doc.layers.solo_index != -1 { s.status = "Cannot save channels or solo state"; return }
+    let .Some(bytes) = psd_encode_layers(s.doc.layers, s.doc.background_color) else { s.status = "Cannot encode embedded PSD"; return }
+    let .Some(link) = std.mem.replace(mut s.contents, .None) else { return }
+    let updated = false
+    for j in 0u64..s.tabs.len() {
+        if s.tabs[j] is .Some(tab) && tab.tab_id == link.parent {
+            let .Some(parent) = std.mem.replace(mut s.tabs[j], .None) else { break }
+            updated = smart_update_parent(mut parent, link, bytes)
+            s.tabs[j] = .Some(move parent)
+            break
+        }
+    }
+    if updated {
+        link.base = bytes
+        s.doc.dirty = false
+        s.status = "Embedded contents updated. Save the parent document to persist."
+    } else {
+        s.status = "Source changed, locked or unavailable. Ctrl/Cmd+Shift+S saves a separate PSD."
+    }
+    s.contents = .Some(move link)
+}

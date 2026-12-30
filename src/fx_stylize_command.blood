@@ -1,0 +1,76 @@
+namespace openshopblood
+
+priv fn fx_style_editor(f: OsFilter) -> bool { f == .Emboss || f == .TraceContour }
+
+priv fn fx_relief_angle(item: SmartFilter) -> f64 {
+    item.relief_angle ?? item.params.angle_degrees.to_f64()
+}
+
+priv fn fx_style_valid(item: SmartFilter) -> bool {
+    if item.kind == .TraceContour {
+        return item.threshold >= 0.0 && item.threshold <= 255.0 && (item.edge_mode == 0 || item.edge_mode == 1)
+    }
+    let h = fx_detail_radius(item)
+    let a = fx_strength(item)
+    std.f64.abs(fx_relief_angle(item)) <= 180.0 && h >= 1.0 && h <= 100.0 && a >= 1.0 && a <= 500.0
+}
+
+priv fn fx_style_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if item.kind == .TraceContour {
+        let edge = p.edge ?? (if replace || item.edge_mode == 0 { "lower" } else { "upper" })
+        if edge != "lower" && edge != "upper" { return false }
+        item.edge_mode = if edge == "upper" { 1 } else { 0 }
+        item.threshold = p.level ?? (if replace { 128.0 } else { item.threshold })
+    } else {
+        let angle = p.angle ?? (if replace { 135.0 } else { fx_relief_angle(item) })
+        let height = p.height ?? (if replace { 3.0 } else { fx_detail_radius(item) })
+        let amount = p.amount ?? (if replace { 100.0 } else { fx_strength(item) })
+        item.relief_angle = .Some(angle)
+        item.radius_px = .Some(height)
+        item.strength = .Some(amount)
+        if !fx_style_valid(item) { return false }
+        item.params.angle_degrees = std.f64.round(angle).to_i32()
+        item.params.radius = type_round(height)
+        item.params.amount_percent = type_round(amount)
+    }
+    fx_valid(item)
+}
+
+priv fn fx_style_reply(item: SmartFilter,radius: str,amount: str,level: str) -> str {
+    if item.kind == .TraceContour {
+        let upper = if item.edge_mode == 1 { "true" } else { "false" }
+        return "{\"filter\":\"traceContour\",\"level\":$level,\"upper\":$upper}"
+    }
+    let angle = std.json.encode(fx_relief_angle(item).to_f32().to_f64())
+    "{\"filter\":\"emboss\",\"angle\":$angle,\"height\":$radius,\"amount\":$amount}"
+}
+
+priv fn fx_read_style(d: [u8],mut r: TyReader,mut item: SmartFilter,class: str,n: u64) -> Option<()> {
+    let trace = class == "TrcC"
+    if (trace && n != 2u64) || (!trace && n != 3u64) { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if trace && key == "Edg " && tag == "enum" {
+            if r.id(d,false)? != "CntE" { return .None }
+            let edge = r.id(d,false)?
+            if edge != "Lwr " && edge != "Upr " { return .None }
+            item.edge_mode = if edge == "Upr " { 1 } else { 0 }
+            seen |= 1u32
+        } else {
+            if tag != "long" { return .None }
+            let v = fx_read_num(d,mut r,tag)?
+            if trace {
+                if key != "Lvl " { return .None }
+                item.threshold = v.to_f64()
+                seen |= 2u32
+            } else if key == "Angl" { item.params.angle_degrees = v; seen |= 1u32 }
+            else if key == "Hght" { item.params.radius = v; seen |= 2u32 }
+            else if key == "Amnt" { item.params.amount_percent = v; seen |= 4u32 }
+            else { return .None }
+        }
+    }
+    if seen != (if trace { 3u32 } else { 7u32 }) { return .None }
+    .Some(())
+}

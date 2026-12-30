@@ -1,0 +1,23 @@
+namespace openshopblood
+
+test "Gradient Map dense lookup preserves sample boundaries" {
+    let g = gm_default()
+    assert g.samples.len() == 97u64
+    for i in 0u64..=65535u64 {
+        let v = i.to_f32()/65535.0f32
+        assert gm_at(g.samples,v,false) == gm_sample(g,v)
+    }
+    for p in g.samples { assert gm_at(g.samples,p.t,false) == gm_sample(g,p.t) }
+}
+
+test "Gradient Map dither uses coordinates even on a constant image" {
+    let g = gm_default()
+    let flat = Vec.filled(256u64,0xff818181u32)
+    gm_pixels(mut flat,g,16u64)
+    for v in flat { assert v == flat[0] }
+    g.dither = true
+    gm_pixels(mut flat,g,16u64)
+    let changed = false
+    for v in flat { if v != flat[0] { changed = true } }
+    assert changed
+}

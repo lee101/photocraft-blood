@@ -79,7 +79,7 @@ pub fn run_benchmarks(iterations: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     let _ = try { std.sys.Stdio.write_out(header)?; () } catch { _ => () }
 
     let names: [str; 10] = [
-        "gaussian r4", "box r4", "unsharp r3", "median r2", "oil r4",
+        "gaussian r4", "box r4", "unsharp r3", "legacy median r2", "legacy oil r4",
         "watercolor r2", "gaussian r16", "14-mode composite", "brush stroke", "PSD save/load",
     ]
     let c_checksums: [u32; 10] = [
@@ -100,9 +100,13 @@ pub fn run_benchmarks(iterations: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio }
             if op < 7u64 {
                 let p = os_filter_default_params(filters[op])
                 if op == 6u64 { p.radius = 16 }
-                let _ = c.apply_filter(filters[op], p)
+                // The C checksum is for Watercolor's square RGB median, not PhotoCraft's RGBA disc.
+                if op == 3u64 { watercolor_median(mut c,2) }
+                else if op == 4u64 { c.filter_oil_paint(p.radius,p.levels) }
+                else { let _ = c.apply_filter(filters[op], p) }
             } else if op == 7u64 {
-                for mode in 0..BLEND_MODE_COUNT {
+                // The C reference checksum covers only the original fourteen modes.
+                for mode in 0i32..14i32 {
                     let bm = blend_mode_from_i32(mode)
                     for i in 0u64..n {
                         c.pixels[i] = blend_mode_composite(c.pixels[i], original.pixels[i] ^ 0x005a93c7u32, bm)
@@ -243,5 +247,417 @@ pub fn run_benchmarks(iterations: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         let mp_s = if ms > 0.0 { mp * 1000.0 / ms } else { 0.0 }
         print_bench_row(paint_names[op], ms, mp_s, expected_h, paint_c_checksums[op])
     }
+    0u8
+}
+
+pub fn run_ink_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(512,256,0xffffffffu32) else { return 1u8 }
+    if !ink_convert(mut d) { return 1u8 }
+    let .Some(direct) = Canvas.new(512,256) else { return 1u8 }
+    let .Some(cached) = Canvas.new(512,256) else { return 1u8 }
+    for j in 0u64..3u64 {
+        for k in 0u64..direct.pixel_count() {
+            d.channels.items[j].coverage.mask[k] = ((k*13u64+j*41u64)%256u64).to_u8()
+        }
+    }
+    let start = std.perf.now_ns()
+    for k in 0u64..direct.pixel_count() {
+        let rgb = [1.0f32,1.0f32,1.0f32]
+        for ch in d.channels.items {
+            let v = dot_gain(ch.coverage.mask[k])
+            for j in 0u64..3u64 { rgb[j] = openshopblood.ink_math.print(rgb[j],ch.display[j],ch.solidity,v) }
+        }
+        direct.pixels[k] = 0xff000000u32 | (ink_byte8(rgb[0]).to_u32() << 16)
+            | (ink_byte8(rgb[1]).to_u32() << 8) | ink_byte8(rgb[2]).to_u32()
+    }
+    let middle = std.perf.now_ns()
+    if !ink_preview(d.channels,mut cached) { return 1u8 }
+    let end = std.perf.now_ns()
+    if direct.pixels != cached.pixels { return 1u8 }
+    d.layers.layers[0].canvas.pixels = cached.pixels.clone()
+    let base = d.channels.clone()
+    let c = InkPaint { op: "paint.stroke",points: [[81.5,90.5],[145.5,96.5]],size: 19.0,hardness: 0.45,seed: .Some(73u64) }
+    let tiles: Vec<u64> = []
+    if ink_brush(mut d,c,-1,0.1f32,0u32,0u32,mut tiles,CmykBrush {},0xffffffu32).is_none() || tiles.is_empty() { return 1u8 }
+    if d.layers.layers[0].canvas.pixels == cached.pixels || !ink_valid(d) { return 1u8 }
+    let reset = std.perf.now_ns()
+    for _ in 0..20 { ink_reset_tiles(mut d,base,tiles) }
+    let replay = std.perf.now_ns()
+    if d.layers.layers[0].canvas.pixels != cached.pixels || !ink_valid(d) { return 1u8 }
+    let partial = fmt_f64_3((replay-reset).to_f64()/20000000.0)
+    let slow = fmt_f64_3((middle-start).to_f64()/1000000.0)
+    let fast = fmt_f64_3((end-middle).to_f64()/1000000.0)
+    let msg = "512x256 CMY, identical previews: direct $slow ms, cached strips $fast ms, brush tile reset + reprint $partial ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_quick_benchmark()
+}
+
+priv fn run_quick_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1920,1080,0xff124878u32) else { return 1u8 }
+    if quick_toggle(mut d.channels,mut d.selection,true).is_none() { return 1u8 }
+    d.channels.quick.color = [1.0f32,0.2f32,0.6f32]
+    d.channels.quick.opacity = 0.7f32
+    for k in 0u64..d.composite.pixels.len() {
+        let v = (k%65536u64).to_u32()
+        d.channels.quick.mask[k] = (v>>8).to_u8()
+        d.composite.pixels[k] = 0xff000000u32 | (v&255u32)*0x010101u32
+    }
+    let start = std.perf.now_ns()
+    let direct = d.composite.pixels.clone()
+    for k in 0u64..direct.len() {
+        let a = ((255u8-d.channels.quick.mask[k]).to_f32()*0.7f32+0.5f32).to_u32()
+        direct[k] = quick_over(direct[k],0xff3399u32,a)
+    }
+    let middle = std.perf.now_ns()
+    let shown: Vec<u32> = []
+    quick_screen(d,mut shown)
+    let end = std.perf.now_ns()
+    if direct != shown { return 1u8 }
+    let slow = fmt_f64_3((middle-start).to_f64()/1000000.0)
+    let fast = fmt_f64_3((end-middle).to_f64()/1000000.0)
+    let msg = "1920x1080 Quick Mask, identical overlays: direct $slow ms, packed $fast ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_component_benchmark()
+}
+
+priv fn run_component_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(sel) = Selection.new(1920,1080) else { return 1u8 }
+    let direct = Vec.filled(sel.mask.len(),0u32)
+    for k in 0u64..direct.len() {
+        direct[k] = 0xff000000u32 | ((k*137119u64)&0xffffffu64).to_u32()
+    }
+    let fast = direct.clone()
+    let src = [0.37f32,0.17f32,0.76f32]
+    let start = std.perf.now_ns()
+    for p in mut direct {
+        let r = ((p>>16)&255u32).to_f32()/255.0f32
+        let b = (p&255u32).to_f32()/255.0f32
+        let red = ink_byte8(ink_mix(.Overlay,r,src[0],0.65f32))
+        let blue = ink_byte8(ink_mix(.Overlay,b,src[2],0.65f32))
+        p = (p & 0xff00ff00u32) | (red.to_u32()<<16) | blue.to_u32()
+    }
+    let middle = std.perf.now_ns()
+    component_fill(mut fast,5u32,sel,src,0.65f32,.Overlay,false)
+    let end = std.perf.now_ns()
+    if direct != fast { return 1u8 }
+    let slow = fmt_f64_3((middle-start).to_f64()/1000000.0)
+    let cached = fmt_f64_3((end-middle).to_f64()/1000000.0)
+    let msg = "1920x1080 red + blue Overlay fill, identical pixels: direct $slow ms, table $cached ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    for kind in 0i32..30i32 { if !rgb_replay_benchmark(kind) { return 1u8 } }
+    if !run_healing_benchmark() { return 1u8 }
+    run_spot_benchmark()
+}
+
+priv fn rgb_replay_benchmark(preset: i32) -> bool needs { std.sys.Stdio } {
+    let native: Vec<u32> = []
+    let coverage: Vec<u8> = []
+    let pickup: Option<[f32; 4]> = .None
+    let amount = 0.0f32
+    let times = [0.0f64; 2]
+    let reference: Vec<u32> = []
+    for pass in 0u64..2u64 {
+        let base = if preset == 12 { 0xff414141u32 } else if preset >= 13 { 0xff413291u32 } else { 0x80413291u32 }
+        let .Some(d) = Document.new(1024,256,base) else { return false }
+        if preset >= 24 {
+            for i in 0i32..32i32 { d.layers.layers[0].canvas.draw_rect_filled(i*32,0,i*32+15,255,0xffa94537u32) }
+        }
+        if preset == 12 { d.channels.gray = true }
+        if preset == 13 && !lab_convert(mut d,true) { return false }
+        if preset == 14 && !cmyk_convert(mut d,true) { return false }
+        if preset == 15 && !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" }) { return false }
+        if preset == 16 {
+            if !ink_convert(mut d) { return false }
+            channel_pick(mut d.channels,0)
+        }
+        let .Some(before) = Snapshot.from_layers(d.layers) else { return false }
+        let c = InkPaint { op: "paint.stroke",mode: "Multiply",size: 23.0,hardness: 0.4,seed: .Some(0u64) }
+        if preset == 18 {
+            c = InkPaint { op: "paint.pencil",block: true,erase: true,zoom: 1.0 }
+            if !block_prepare(mut c) { return false }
+        }
+        if preset == 17 {
+            c.op = "paint.pencil"
+            c.size = 5.0
+            if !pencil_prepare(mut c) { return false }
+        }
+        if preset == 1 {
+            c.brush.texture = GrainSettings { enabled: true,eachTip: true,scale: 1.25 }
+            c.brush.noise = true
+        }
+        if preset == 9 { smoothing_apply(mut c,SmoothingOptions { air: true,hz: 60 },1.0) }
+        if preset == 8 {
+            smoothing_apply(mut c,SmoothingOptions { amount: 25,speed: true },1.0)
+        }
+        if preset == 7 {
+            stylus_apply(mut c.brush,StylusOptions { projection: true,scale: 80 })
+            pose_apply(mut c.brush,PoseOptions { ratio: 69,turn: 6 })
+        }
+        if preset == 6 {
+            pose_apply(mut c.brush,PoseOptions { ratio: 45,angle: 27,turn: 3,swing: 33,variation: 30 })
+        }
+        if preset == 5 {
+            c.brush.tip = .Some(std.json.decode<std.json.Value>("{\"sampled\":{\"width\":4,\"height\":3,\"data\":[1,0,0,1,0,0.3,1,0.5,1,0.1,0,1]}}") catch { _ => return false })
+            c.brush.angle = 34.0
+            c.brush.roundness = 0.6
+        }
+        if preset == 4 {
+            c.brush.wetEdges = true
+            c.brush.dualBrush = dual_settings(DualOptions { mode: 1,roundness: 70,angle: 30,count: 2 })
+        }
+        if preset == 3 { c.brush.colorDynamics = color_settings(ColorOptions { mode: 1 }) }
+        if preset == 2 {
+            pen_apply(mut c.brush,4)
+            c.brush.scattering = scatter_settings(ScatterOptions { enabled: true,both: true,count: 5,jitter: 35 })
+        }
+        let prepared = if preset == 10 {
+            c.brush.texture = GrainSettings { enabled: true,eachTip: true,scale: 1.25,contrast: 0.23 }
+            let values = Vec.filled(1048576u64,0.0f32)
+            for k in 0u64..values.len() { values[k] = ((k*157u64+k/1024u64)%256u64).to_f32()/255.0f32 }
+            grain_shade(c.brush.texture,mut values)
+            let paper: Option<TipGrid> = .Some(TipGrid { w: 1024,h: 1024,pixels: move values })
+            grain_checkout(c,mut paper)
+        } else { grain_prepare(c) }
+        let .Some(grain) = move prepared else { return false }
+        let g = InkDrag { before,grain: move grain,command: c,dirty: false,tone: 0.0f32,swatch: 0xffe71879u32 }
+        if preset == 28 || preset == 29 {
+            g.command.op = "paint.cloneStamp"
+            g.command.mode = "normal"
+            g.command.stamp = StampParams { offset: .Some([-15.0,1.0]),rotation: if preset == 29 { 5.0 } else { 0.0 } }
+        } else if preset >= 24 {
+            g.command.op = if preset == 27 { "paint.smudge" } else if preset == 24 { "paint.blur" } else { "paint.sharpen" }
+            g.command.mode = "normal"
+            g.command.protectDetail = preset == 26
+            g.sample_options = .Some(BgSettings {})
+        }
+        if preset == 22 || preset == 23 {
+            g.command.op = if preset == 22 { "paint.dodge" } else { "paint.burn" }
+            g.sample_options = .Some(BgSettings {})
+        }
+        if preset == 21 {
+            g.command.op = "paint.sponge"
+            g.command.mode = "saturate"
+            g.command.flow = 0.5
+            g.sample_options = .Some(BgSettings {})
+        }
+        if preset == 20 {
+            g.command.op = "paint.colorReplacement"
+            g.sample_options = .Some(BgSettings { tolerance: 30.0f32 })
+        }
+        if preset == 19 {
+            g.command.op = "paint.backgroundEraser"
+            g.sample_options = .Some(BgSettings {})
+        }
+        if preset >= 11 && preset <= 16 {
+            g.command.op = "paint.mixerBrush"
+            g.mixing = .Some(AbrMixer {})
+            if preset == 15 { g.command.target = .Some(.Str { value: "mask" }) }
+        }
+        let start = std.perf.now_ns()
+        for i in 0..48 {
+            let x = if i < 32 { i*32 } else { (63-i)*32 }
+            if preset == 9 {
+                let j = i-i%3
+                g.command.points.push([(j*20).to_f64()+0.5,(48+j*7%141).to_f64()+0.5,1.0,0.0,0.0,0.0,(i*50).to_f64(),1.0,0.0])
+            } else if preset == 8 {
+                g.command.points.push([x.to_f64()+0.5,(48+i*7%141).to_f64()+0.5,1.0,0.0,0.0,0.0,(i*19).to_f64(),1.0,0.0])
+            } else if preset == 7 {
+                g.command.points.push([x.to_f64()+0.5,(48+i*7%141).to_f64()+0.5,0.85,45.0,(i*7%120).to_f64()-60.0,(i*19%360).to_f64()])
+            } else { g.command.points.push([x.to_f64()+0.5,(48+i*7%141).to_f64()+0.5]) }
+            if !ink_replay(mut d,mut g,pass == 1u64) { return false }
+        }
+        times[pass] = (std.perf.now_ns()-start).to_f64()/1000000.0
+        if pass == 0u64 {
+            reference = d.layers.layers[0].canvas.pixels.clone()
+            native = if preset == 13 { d.channels.lab.clone() } else { d.channels.cmyk.clone() }
+            if preset == 15 {
+                native = d.layers.layers[0].mask.pixels.clone()
+                coverage = d.layers.layers[0].spill.bytes.clone()
+            }
+            if preset == 16 { coverage = d.channels.items[0].coverage.mask.clone() }
+            pickup = g.result.pickup
+            amount = g.result.amount
+        } else if pickup != g.result.pickup || amount != g.result.amount { return false }
+        else if preset == 13 && d.channels.lab != native { return false }
+        else if preset == 14 && d.channels.cmyk != native { return false }
+        else if preset == 15 && (d.layers.layers[0].mask.pixels != native || d.layers.layers[0].spill.bytes != coverage) { return false }
+        else if preset == 16 && (d.channels.items[0].coverage.mask != coverage || !ink_valid(d)) { return false }
+        else if d.layers.layers[0].canvas.pixels != reference { return false }
+    }
+    let kind = match preset { 1 => "textured ", 2 => "scattered ", 3 => "color-dynamic ", 4 => "wet dual ", 5 => "sampled ", 6 => "elliptical ", 7 => "projected ", 8 => "timed ", 9 => "airbrush ", 10 => "embedded texture ", 11 => "mixer ", 17 => "pencil ", 18 => "block eraser ", 19 => "background eraser ", 20 => "color replacement ", 21 => "sponge ", 22 => "dodge ", 23 => "burn ", 24 => "blur ", 25 => "sharpen ", 26 => "protected sharpen ", 27 => "smudge ", 28 => "clone ",29 => "rotated clone ", _ => "" }
+    let model = match preset { 12 => "mixer Gray", 13 => "mixer Lab", 14 => "mixer CMYK", 15 => "mixer mask", 16 => "mixer ink", _ => "RGB" }
+    let msg = "48 ${kind}${model} brush updates, identical pixels: full ${fmt_f64_3(times[0])} ms, changed tiles ${fmt_f64_3(times[1])} ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { _ => return false }
+    true
+}
+
+priv fn run_spot_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(mask) = Selection.new(1920,1080) else { return 1u8 }
+    mask.select_all()
+    let spot = AlphaChannel { name: "Proof",kind: 2u8,display: [0.6f32,0.15f32,0.9f32],solidity: 0.65f32,coverage: move mask }
+    let direct = Vec.filled(spot.coverage.mask.len(),0u32)
+    for k in 0u64..direct.len() {
+        direct[k] = 0xff000000u32 | ((k*137119u64)&0xffffffu64).to_u32()
+    }
+    let fast = direct.clone()
+    let start = std.perf.now_ns()
+    for k in 0u64..direct.len() {
+        direct[k] = merge_spot_pixel(direct[k],spot.display,spot.solidity,spot.coverage.mask[k])
+    }
+    let middle = std.perf.now_ns()
+    merge_spot_pixels(mut fast,spot)
+    let end = std.perf.now_ns()
+    if direct != fast { return 1u8 }
+    let slow = fmt_f64_3((middle-start).to_f64()/1000000.0)
+    let cached = fmt_f64_3((end-middle).to_f64()/1000000.0)
+    let msg = "1920x1080 solid spot merge, identical pixels: direct $slow ms, table $cached ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_calc_benchmark()
+}
+
+pub fn run_palette_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(image) = Canvas.new(512,256) else { return 1u8 }
+    let p = PsdPalette { bitmap: false }
+    for i in 0u32..256u32 {
+        p.colors.push(0xff000000u32 | (i << 16) | (((37u32*i)%256u32) << 8) | (255u32-i))
+    }
+    for k in 0u64..image.pixel_count() {
+        let color = p.colors[(k/4u64+k/512u64)%256u64]
+        image.pixels[k] = if k%11u64 == 0u64 { color ^ 0x00050203u32 } else { color }
+    }
+    let plain = std.bytes.Bytes.with_capacity(image.pixel_count())
+    let cached = std.bytes.Bytes.with_capacity(image.pixel_count())
+    let start = std.perf.now_ns()
+    for c in image.pixels { plain.push_byte(palette_nearest(p,c).to_u8()) }
+    let middle = std.perf.now_ns()
+    palette_indices(mut cached,p,image)
+    let end = std.perf.now_ns()
+    if std.bytes.Bytes.into_vec(move cached) != std.bytes.Bytes.into_vec(move plain) { return 1u8 }
+    let slow = fmt_f64_3((middle-start).to_f64()/1000000.0)
+    let fast = fmt_f64_3((end-middle).to_f64()/1000000.0)
+    let msg = "512x256 Indexed, 256 colors, identical indices: direct $slow ms, cached $fast ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+pub fn run_type_benchmark() -> u8 needs { std.sys.Stdio } {
+    if type_benchmark(false,false,false,false,false) != 0u8 { return 1u8 }
+    if type_benchmark(true,false,false,false,false) != 0u8 { return 1u8 }
+    if type_benchmark(false,true,false,false,false) != 0u8 { return 1u8 }
+    if type_benchmark(true,true,false,false,false) != 0u8 { return 1u8 }
+    if type_benchmark(false,false,true,false,false) != 0u8 { return 1u8 }
+    if type_benchmark(false,false,false,true,false) != 0u8 { return 1u8 }
+    if type_benchmark(false,false,false,false,true) != 0u8 { return 1u8 }
+    if mixed_layout_benchmark() != 0u8 { return 1u8 }
+    optical_layout_benchmark()
+}
+
+priv fn optical_layout_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(cache) = TypeCache.new(0) else { return 1u8 }
+    let .Some(other) = TypeCache.new(0) else { return 1u8 }
+    let .Some(a) = Canvas.new(768,128) else { return 1u8 }
+    let .Some(b) = Canvas.new(768,128) else { return 1u8 }
+    let t = TypeSpec.new("AVATAR To Wa Café 123",20.0,82.0,44.0,0xff222222u32)
+    set_kern(mut t,0u64,TYPE_MAX_BYTES,2u8,0.0f32)
+    let profiles: Vec<InkProfile> = []
+    let cold = 0u64
+    let warm = 0u64
+    for i in 0i32..41i32 {
+        type_set_metrics(mut t,0u64,TYPE_MAX_BYTES,.Some(36.0+i.to_f64()*0.25),.Some(i),.None)
+        let start = std.perf.now_ns()
+        let .Some(full) = t.flow(cache.font) else { return 1u8 }
+        let mid = std.perf.now_ns()
+        let .Some(reused) = type_reflow(t,other.font,[],move profiles) else { return 1u8 }
+        let end = std.perf.now_ns()
+        if i > 0 { cold += mid-start; warm += end-mid }
+        if !cache.paint(t,full,mut a) || !other.repaint(t,reused,mut b) || a.pixels != b.pixels { return 1u8 }
+        profiles = move reused.profiles
+    }
+    let ms = fmt_f64_3(cold.to_f64()/40000000.0)
+    let fast = fmt_f64_3(warm.to_f64()/40000000.0)
+    let msg = "40 optical layouts, identical pixels: rebuild $ms ms, reuse $fast ms per edit\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+priv fn mixed_layout_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(cache) = TypeCache.new(0) else { return 1u8 }
+    let .Some(other) = TypeCache.new(0) else { return 1u8 }
+    let .Some(a) = Canvas.new(512,128) else { return 1u8 }
+    let .Some(b) = Canvas.new(512,128) else { return 1u8 }
+    let t = TypeSpec.new("Café au lait",20.0,72.0,48.0,0xff222222u32)
+    type_set_font(mut t,2u64,4u64,1,.Some(true))
+    type_set_font(mut t,5u64,8u64,2,.None)
+    let fonts: Vec<TypeFont> = []
+    let cold = 0u64
+    let warm = 0u64
+    for i in 0..41 {
+        t.tracking = i.to_i32()
+        let start = std.perf.now_ns()
+        let .Some(full) = t.flow(cache.font) else { return 1u8 }
+        let mid = std.perf.now_ns()
+        let .Some(reused) = type_flow(t,other.font,move fonts) else { return 1u8 }
+        let end = std.perf.now_ns()
+        if i > 0 { cold += mid-start; warm += end-mid }
+        if !cache.paint(t,full,mut a) || !other.repaint(t,reused,mut b) || a.pixels != b.pixels { return 1u8 }
+        fonts = move reused.fonts
+    }
+    let ms = fmt_f64_3(cold.to_f64()/40000000.0)
+    let fast = fmt_f64_3(warm.to_f64()/40000000.0)
+    let msg = "40 three-face layouts, identical pixels: reload $ms ms, reuse $fast ms per edit\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+priv fn type_benchmark(warped: bool,marked: bool,bold: bool,rotate: bool,scaled: bool) -> u8 needs { std.sys.Stdio } {
+    let .Some(cache) = TypeCache.new(0) else { return 1u8 }
+    let .Some(full) = Canvas.new(3840, 2160) else { return 1u8 }
+    let .Some(dirty) = Canvas.new(3840, 2160) else { return 1u8 }
+    let .Some(other) = TypeCache.new(0) else { return 1u8 }
+    let t = TypeSpec.new("Café au lait", 80.0, 200.0, 48.0, 0xFF222222u32)
+    let slow = 0u64
+    let fast = 0u64
+    for i in 0..41 {
+        t.text = if i % 2 == 0 { "Café au lait" } else { "Café au" }
+        if rotate {
+            t.vertical = true
+            t.marks = []
+            if !type_set_glyph_style(mut t,1u64,6u64,TypeRun { rotateRoman: .Some(true) },0.0) { return 1u8 }
+        }
+        if bold {
+            t.marks = []
+            if !type_set_glyph_style(mut t,0u64,7u64,TypeRun { fauxBold: .Some(true) },0.0) { return 1u8 }
+        }
+        if marked {
+            t.marks = []
+            marks_set(mut t,0u64,4u64,.Some(true),.None)
+            marks_set(mut t,2u64,7u64,.None,.Some(true))
+            if warped {
+                type_set_color(mut t,1u64,5u64,0x80dd3322u32)
+                type_set_color(mut t,3u64,4u64,0xff009966u32)
+            }
+        }
+        if scaled {
+            t.scale_x = 0.75+i.to_f64()/40.0
+            t.scale_y = 1.5-i.to_f64()/50.0
+        }
+        t.x = 80.0 + i.to_f64()
+        if warped { t.warp = text_warp(1,10.0+i.to_f64(),0.0,0.0,false) }
+        let .Some(layout) = t.flow(cache.font) else { return 1u8 }
+        let a = std.perf.now_ns()
+        cache.outlines.clear()
+        if !cache.paint(t, layout, mut full) { return 1u8 }
+        let b = std.perf.now_ns()
+        if !other.repaint(t, layout, mut dirty) { return 1u8 }
+        let c = std.perf.now_ns()
+        if i > 0 { slow += b - a; fast += c - b }
+        if full.pixels != dirty.pixels { std.sys.Stdio.eprintln("Type repaint mismatch"); return 1u8 }
+    }
+    let ms = fmt_f64_3(slow.to_f64() / 40000000.0)
+    let optimized = fmt_f64_3(fast.to_f64() / 40000000.0)
+    let name = if scaled { "scaled type" } else if rotate { "mixed vertical" } else if bold { "faux bold" } else if marked && warped { "three-color Warp Text" } else if marked { "decorated type" }
+        else if warped { "Warp Text" } else { "type" }
+    let msg = "3840x2160, 40 warm $name repaints, identical pixels: full $ms ms, dirty $optimized ms per edit\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
     0u8
 }

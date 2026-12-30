@@ -1,0 +1,49 @@
+namespace openshopblood
+
+test "Type Mask alpha, off-canvas recovery and selection operations" {
+    let .Some(s) = Selection.new(160,100) else { assert false }
+    let t = TypeSpec.new("B8O",12.0,56.0,42.0,0x000000ffu32)
+    let .Some(a) = type_selection(s,t.clone(),"new") else { assert false }
+    t.color = 0xff225566u32
+    t.x -= 250000.0
+    let .Some(b) = type_selection(s,t.clone(),"new") else { assert false }
+    assert b.active && b.bounds().is_none()
+    let .Some(p) = b.outside else { assert false }
+    assert p.data.len() < 8000u64
+    assert outline_run(mut b,OutlineCommand { x: 250000.0 }).is_some()
+    assert a.mask == b.mask
+    t.x += 250000.0
+    let .Some(empty) = type_selection(a,t.clone(),"subtract") else { assert false }
+    assert !empty.active
+    let .Some(same) = type_selection(a,t.clone(),"intersect") else { assert false }
+    assert same.mask == a.mask
+    let .Some(no_prior) = type_selection(s,t.clone(),"intersect") else { assert false }
+    assert !no_prior.active
+    assert type_selection(s,t.clone(),"unknown").is_none()
+}
+
+test "Type Mask validates requests and preserves source layers unless removal is requested" {
+    provide { std.sys.MemFs } {
+        for bad in [r#""layer":999"#,r#""layer":"Background""#,r#""removeLayer":true"#,
+            r#""fillGlyphs":true"#,r#""fillInks":true"#,r#""antialias":"windows""#,r#""operation":"bad""#] {
+            let job = "{\"width\":128,\"height\":96,\"commands\":[{\"op\":\"type.createSelection\",\"text\":\"A\",$bad}]}"
+            assert run_batch_script(job) is .Err(_)
+        }
+        let job = r#"{"width":128,"height":96,"commands":[{"op":"type.create","text":"B","x":32,"y":65},{"op":"type.createSelection","layer":2,"antialias":"none"}]}"#
+        let .Ok(doc) = run_batch_script(job) else { assert false }
+        assert doc.layer_count() == 2 && doc.selection.active
+        for v in doc.selection.mask { assert v == 0u8 || v == 255u8 }
+        let .Some(t) = doc.layers.layers[1].type_data else { assert false }
+        assert t.antialias == 3
+    }
+}
+
+test "Type Mask red overlay uses linear light without tinting solid glyphs" {
+    let shown: Vec<u32> = [0xffffffffu32,0xffdc1e1eu32,0xff112233u32]
+    let ink: Vec<u32> = [0u32,0u32,0xff000000u32]
+    type_mask_tint(mut shown,ink)
+    assert shown[0] == 0xffffbcbcu32 && shown[2] == 0xff112233u32
+    let red = (shown[1] >> 16) & 255u32
+    let green = (shown[1] >> 8) & 255u32
+    assert red >= 236u32 && red <= 240u32 && green >= 17u32 && green <= 21u32
+}

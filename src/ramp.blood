@@ -1,0 +1,221 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct RampStop {
+    pub t: f32,
+    pub color: u32,
+    pub mid: f32 = 0.5f32,
+}
+
+@derive(Copy)
+pub struct RampOpacity {
+    pub mid: f32 = 0.5f32,
+    pub t: f32,
+    pub alpha: f32,
+}
+
+pub struct Ramp {
+    pub method: i32 = 0,
+    pub smooth: f32 = 0.0f32,
+    pub samples: Vec<[f32; 4]> = [],
+    pub stops: Vec<RampStop> = [],
+    pub opacity: Vec<RampOpacity> = [],
+    pub angle: f32 = 90.0f32,
+    pub scale: f32 = 1.0f32,
+    pub ratio: f32 = 1.0f32,
+    pub dx: f32 = 0.0f32,
+    pub dy: f32 = 0.0f32,
+    pub style: i32 = 0,
+    pub reverse: bool = false,
+    pub dither: bool = false,
+    pub align: bool = true,
+}
+
+@derive(std.Json)
+priv struct RampParams {
+    stops: Option<Vec<Vec<std.json.Value>>> = .None,
+    opacityStops: Vec<Vec<f32>> = [],
+    midpoints: Vec<f32> = [],
+    angle: f32 = 90.0f32,
+    scale: f32 = 100.0f32,
+    aspectRatio: f32 = 1.0f32,
+    offset: Vec<f32> = [0.0f32,0.0f32],
+    style: str = "linear",
+    reverse: bool = false,
+    dither: bool = false,
+    align: bool = true,
+}
+
+priv fn ramp_unit(x: f32) -> f32 { std.num.max(0.0f32,std.num.min(1.0f32,x)) }
+
+priv fn ramp_sort(mut g: Ramp) {
+    // Equal locations form hard edges; keep insertion order on ties.
+    for i in 1u64..g.stops.len() {
+        let j = i
+        while j > 0u64 && g.stops[j].t < g.stops[j-1u64].t {
+            g.stops.swap(j,j-1u64)
+            j -= 1u64
+        }
+    }
+    for i in 1u64..g.opacity.len() {
+        let j = i
+        while j > 0u64 && g.opacity[j].t < g.opacity[j-1u64].t {
+            g.opacity.swap(j,j-1u64)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn ramp_parse(v: std.json.Value) -> Option<Ramp> {
+    let p = std.json.decode<RampParams>(std.json.encode(v)) catch { std.json.Bad { .. } => return .None }
+    if p.aspectRatio < 1.0f32 || p.aspectRatio > 20.0f32 || p.offset.len() != 2u64 ||
+        p.opacityStops.len() > 1024u64 || p.midpoints.len() > 1024u64 { return .None }
+    let style = match p.style { "radial" => 1i32,"angle" => 2,"reflected" => 3,"diamond" => 4,_ => 0 }
+    let g = Ramp { angle: p.angle,scale: p.scale/100.0f32,ratio: p.aspectRatio,style,
+        dx: std.num.min(1000.0f32,std.num.max(-1000.0f32,p.offset[0])),
+        dy: std.num.min(1000.0f32,std.num.max(-1000.0f32,p.offset[1])),
+        align: p.align,dither: p.dither,reverse: p.reverse }
+    if p.stops is .Some(stops) {
+        if stops.is_empty() || stops.len() > 1024u64 { return .None }
+        for entry in stops {
+            if entry.len() != 2u64 { return .None }
+            let t = entry[0].as_f64()?
+            if t < 0.0 || t > 1.0 { return .None }
+            let color = paths_color(PathCommand { op: "path.fill", color: .Some(entry[1].clone()) },0u32,0u32)?
+            g.stops.push(RampStop { t: t.to_f32(),color })
+        }
+    } else {
+        g.stops = [RampStop { t: 0.0f32,color: 0xff000000u32 },RampStop { t: 1.0f32,color: 0xffffffffu32 }]
+    }
+    for pair in p.opacityStops {
+        if pair.len() != 2u64 { return .None }
+        g.opacity.push(RampOpacity { t: ramp_unit(pair[0]),alpha: ramp_unit(pair[1]) })
+    }
+    ramp_sort(mut g)
+    for i in 1u64..g.stops.len() {
+        if i <= p.midpoints.len() { g.stops[i].mid = ramp_unit(p.midpoints[i-1u64]) }
+    }
+    .Some(move g)
+}
+
+@derive(Copy)
+priv struct RampFrame {
+    fill_layer: bool = false,
+    cx: f64, cy: f64, angle: f64, c: f64, s: f64, chord: f64, radius: f64,
+}
+
+priv fn ramp_chord(a: f64,w: f64,h: f64) -> f64 {
+    std.num.max(1.0,std.num.min(w/std.num.max(1e-6,std.f64.abs(std.f64.cos(a))),h/std.num.max(1e-6,std.f64.abs(std.f64.sin(a)))))
+}
+
+priv fn ramp_frame(g: Ramp, vm: VectorMask, width: i32, height: i32) -> RampFrame {
+    let x0: f64 = 0.0
+    let y0: f64 = 0.0
+    let x1 = width.to_f64()
+    let y1 = height.to_f64()
+    if g.align {
+        x0 = 1e30; y0 = 1e30; x1 = -1e30; y1 = -1e30
+        for sub in vm.contours {
+            for k in sub.knots {
+                for p in [k.anchor,k.incoming,k.outgoing] {
+                    x0 = std.num.min(p.x,x0); y0 = std.num.min(p.y,y0)
+                    x1 = std.num.max(p.x,x1); y1 = std.num.max(p.y,y1)
+                }
+            }
+        }
+    }
+    ramp_layout(g,x0,y0,x1,y1)
+}
+
+priv fn ramp_layout(g: Ramp,x0: f64,y0: f64,x1: f64,y1: f64) -> RampFrame {
+    ramp_layout_for(g,x0,y0,x1,y1,false)
+}
+
+priv fn ramp_layout_for(g: Ramp,x0: f64,y0: f64,x1: f64,y1: f64,overlay: bool) -> RampFrame {
+    let w = std.num.max(1.0,x1-x0)
+    let h = std.num.max(1.0,y1-y0)
+    let cx = x0+w/2.0+g.dx.to_f64()*w
+    let cy = y0+h/2.0+g.dy.to_f64()*h
+    let rad = 0.017453292519943295
+    let a = g.angle.to_f64()*rad
+    let scale = std.num.max(0.001f32,g.scale).to_f64()
+    // PhotoCraft snaps the end handles, not the angle or the centre.
+    if g.style == 0 || g.style == 3 {
+        let half = ramp_chord(a,w,h)*scale/2.0
+        let dx = std.f64.cos(a)*half
+        let dy = -std.f64.sin(a)*half
+        let ex = std.f64.floor(cx+dx+1e-4)
+        let ey = std.f64.floor(cy+dy+1e-4)
+        let sx = if g.style == 3 { cx } else { std.f64.floor(cx-dx+1e-4) }
+        let sy = if g.style == 3 { cy } else { std.f64.floor(cy-dy+1e-4) }
+        if overlay && g.style == 0 && scale != 1.0 {
+            let hx = std.f64.cos(a)*ramp_chord(a,w,h)/2.0
+            let hy = -std.f64.sin(a)*ramp_chord(a,w,h)/2.0
+            let mx = (std.f64.floor(cx-hx+1e-4)+std.f64.floor(cx+hx+1e-4))/2.0
+            let my = (std.f64.floor(cy-hy+1e-4)+std.f64.floor(cy+hy+1e-4))/2.0
+            let vx = std.f64.trunc((std.f64.floor(cx+hx+1e-4)-mx)*scale)
+            let vy = std.f64.trunc((std.f64.floor(cy+hy+1e-4)-my)*scale)
+            if vx != 0.0 || vy != 0.0 { sx = mx-vx; sy = my-vy; ex = mx+vx; ey = my+vy }
+        }
+        let len = std.f64.hypot(ex-sx,ey-sy)
+        if len >= 0.5 {
+            let angle = std.f64.atan2(sy-ey,ex-sx)
+            let span = if g.style == 3 { len*2.0 } else { len }
+            a = (angle/rad).to_f32().to_f64()*rad
+            scale = std.num.max(0.001f32,(span/ramp_chord(angle,w,h)).to_f32()).to_f64()
+            if g.style == 0 {
+                cx = x0+w/2.0+(g.dx+(((sx+ex)/2.0-cx)/w).to_f32()).to_f64()*w
+                cy = y0+h/2.0+(g.dy+(((sy+ey)/2.0-cy)/h).to_f32()).to_f64()*h
+            }
+        }
+    }
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    RampFrame { cx,cy,angle: a,c,s,chord: ramp_chord(a,w,h)*scale,radius: std.num.max(1.0,vm_norm(c*w,s*h))*scale/2.0 }
+}
+
+priv fn ramp_position(f: RampFrame, g: Ramp, x: f64, y: f64) -> f32 {
+    let dx = x-f.cx
+    let dy = y-f.cy
+    let u = dx*f.c-dy*f.s
+    let v = (dx*f.s+dy*f.c)*g.ratio.to_f64()
+    let corner = 0.5*(f.c-f.s)
+    let t = match g.style {
+        1 => if g.ratio == 1.0f32 { std.f64.hypot(dx,dy)/f.radius } else { std.f64.hypot(u,v)/f.radius },
+        2 => {
+            // PhotoCraft fill layers assign the start ray to the first stop.
+            if f.fill_layer && u >= 0.0 && std.f64.abs(dx*f.s+dy*f.c) <= 1e-5*(std.f64.abs(dx)+std.f64.abs(dy)) {
+                return if g.reverse { 1.0f32 } else { 0.0f32 }
+            }
+            let turn = (f.angle-std.f64.atan2(-dy,dx))/6.283185307179586
+            turn-std.f64.floor(turn)
+        },
+        3 => std.f64.abs((u-corner)/(f.chord/2.0)),
+        4 => (std.f64.abs(u)+std.f64.abs(v))/f.radius,
+        _ => openshopblood.ramp_math.linear(u,corner,f.chord),
+    }
+    ramp_unit((if g.reverse { 1.0-t } else { t }).to_f32())
+}
+
+@derive(std.Json)
+priv struct RampEdit {
+    paint: str,
+    index: u64,
+    color: Vec<f64>,
+}
+
+priv fn ramp_edit(mut sh: ShapeSpec, edit: RampEdit) -> bool {
+    if edit.color.len() != 3u64 { return false }
+    let rgb = 0u32
+    for v in edit.color {
+        if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 { return false }
+        rgb = (rgb << 8) | (v*255.0+0.5).to_u32()
+    }
+    let fill = edit.paint == "fill"
+    if (!fill && edit.paint != "stroke") || (fill && !sh.fill_on) || (!fill && !sh.stroke.enabled) { return false }
+    let .Some(g) = (if fill { sh.ramp.clone() } else { sh.stroke.ramp.clone() }) else { return false }
+    if edit.index >= g.stops.len() { return false }
+    g.stops[edit.index].color = (g.stops[edit.index].color & 0xff000000u32) | rgb
+    if fill { sh.ramp = .Some(move g) } else { sh.stroke.ramp = .Some(move g) }
+    true
+}

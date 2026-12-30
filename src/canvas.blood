@@ -441,6 +441,7 @@ pub fn Canvas.translate(mut c: Canvas, dx: i32, dy: i32, fill_color: u32) {
     }
     let w = c.width
     let h = c.height
+    if dx <= -w || dx >= w || dy <= -h || dy >= h { c.clear(fill_color); return }
     let wu = w.to_u64()
     let copy = Vec.filled(c.pixels.len(), fill_color)
     for y in 0..h {

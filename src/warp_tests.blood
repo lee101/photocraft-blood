@@ -1,0 +1,28 @@
+namespace openshopblood
+
+test "Selection warp rejects malformed geometry before replacing the mask" {
+    let .Some(s) = Selection.new(18,16) else { assert false }
+    s.select_rect(2,3,11,9,.Replace)
+    let original = s.mask.clone()
+    let mesh = WarpMesh { us: [0.0,1.0],vs: [0.0,1.0],points: [] }
+    assert outline_run(mut s,OutlineCommand { mesh: .Some(move mesh) }).is_none()
+    assert outline_run(mut s,OutlineCommand { style: .Some("arc"),rect: [0.0,0.0,0.0,1.0] }).is_none()
+    assert outline_run(mut s,OutlineCommand { style: .Some("cylinder"),values: [1.0,2.0] }).is_none()
+    assert outline_run(mut s,OutlineCommand { style: .Some("warpFlag"),bend: 0.0 }).is_some()
+    assert original == s.mask
+}
+
+test "Selection custom mesh translates soft coverage through the pasteboard" {
+    let .Some(s) = Selection.new(18,16) else { assert false }
+    s.select_rect(2,3,13,11,.Replace)
+    s.mask[59] = 87u8
+    let original = s.mask.clone()
+    let mesh = WarpMesh { us: [0.0,1.0],vs: [0.0,1.0],points: [] }
+    for j in 0i32..4i32 {
+        for i in 0i32..4i32 { mesh.points.push([(i*4-28).to_f64(),(j*3+3).to_f64()]) }
+    }
+    assert outline_run(mut s,OutlineCommand { mesh: .Some(move mesh) }).is_some()
+    assert s.outside.is_some() && s.bounds().is_none()
+    assert outline_run(mut s,OutlineCommand { x: 30.0 }).is_some()
+    assert original == s.mask
+}

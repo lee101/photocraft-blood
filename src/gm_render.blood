@@ -1,0 +1,78 @@
+namespace openshopblood
+
+priv fn gm_noise(k: u64,width: u64) -> f32 {
+    let h = (((k%width)*0x8da6b343u64)^((k/width)*0xd8163841u64)^0x9e3779b9u64)&0xffffffffu64
+    h = ((h^(h>>15))*0x2c1b3c6du64)&0xffffffffu64
+    h ^= h>>12
+    openshopblood.gm_math.noise((h&65535u64).to_f32(),(h>>16).to_f32())
+}
+
+priv fn gm_amp(s: f32) -> f32 {
+    let x: [f32; 8] = [0.0,0.50,1.0,1.45,1.75,2.20,2.454,4.05]
+    let a: [f32; 8] = [0.50,1.425,2.12,2.39,3.60,3.70,3.70,8.29]
+    for j in 1u64..8u64 {
+        if s < x[j] { return openshopblood.gm_math.segment(s,a[j-1u64],a[j],x[j-1u64],x[j]) }
+    }
+    a[7]
+}
+
+// Lower bound keeps the left-hand color at repeated stops. Dense bakes
+// have 97 equally spaced samples, so take a direct index in that case.
+priv fn gm_at(stops: [GmStop],t: f32,dense: bool) -> [f32; 3] {
+    if stops.len == 0u64 { return [t; 3] }
+    if t <= stops[0].t { return stops[0].rgb }
+    let last = stops.len-1u64
+    if t > stops[last].t { return stops[last].rgb }
+    let i = 1u64
+    if dense {
+        i = std.num.min(last,(t*96.0f32).to_i32().to_u64()+1u64)
+        if i > 1u64 && t <= stops[i-1u64].t { i -= 1u64 }
+    } else {
+        let hi = last
+        while i < hi {
+            let mid = (i+hi)/2u64
+            if stops[mid].t < t { i = mid+1u64 } else { hi = mid }
+        }
+    }
+    let a = stops[i-1u64]
+    let b = stops[i]
+    let u = if b.t > a.t { (t-a.t)/(b.t-a.t) } else { 0.0f32 }
+    let c = a.rgb
+    for j in 0u64..3u64 { c[j] += (b.rgb[j]-a.rgb[j])*u }
+    c
+}
+
+priv fn gm_sample(g: GradientMap,t: f32) -> [f32; 3] {
+    if g.samples.is_empty() { gm_at(g.stops,t,false) }
+    else { gm_at(g.samples,t,g.method != 4) }
+}
+
+priv fn gm_color(g: GradientMap,t: f32,k: u64,width: u64) -> [f32; 3] {
+    let v = if g.reverse { 1.0f32-t } else { t }
+    let c = gm_sample(g,v)
+    if !g.dither { return c }
+    let lo = std.num.max(0.0f32,v-1.0f32/255.0f32)
+    let hi = std.num.min(1.0f32,v+1.0f32/255.0f32)
+    let a = gm_sample(g,lo)
+    let b = gm_sample(g,hi)
+    let span = std.num.max(0.000001f32,hi-lo)
+    let slope = 0.0f32
+    for j in 0u64..3u64 { slope = std.num.max(slope,std.f32.abs(b[j]-a[j])/span) }
+    let d = gm_noise(k,width)*gm_amp(slope)/255.0f32
+    for j in 0u64..3u64 { c[j] = ramp_unit(c[j]+d) }
+    c
+}
+
+priv fn gm_content(c: [f32; 5],g: GradientMap,k: u64,width: u64) -> [f32; 5] {
+    if c[4] <= 0.0f32 { return c }
+    let o = gm_color(g,openshopblood.gm_math.lum(c[0],c[1],c[2]),k,std.num.max(1u64,width))
+    [o[0],o[1],o[2],c[3],c[4]]
+}
+
+priv fn gm_pixels(mut pixels: Vec<u32>,g: GradientMap,width: u64) {
+    for k in 0u64..pixels.len() {
+        let c = ramp_rgba(pixels[k])
+        let r = gm_color(g,openshopblood.gm_math.lum(c[0],c[1],c[2]),k,width)
+        pixels[k] = (pixels[k]&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+    }
+}

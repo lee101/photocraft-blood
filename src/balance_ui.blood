@@ -1,0 +1,80 @@
+namespace openshopblood
+
+priv fn balance_drag(mut s: AppState,mx: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let x = std.num.min(256,std.num.max(0,mx-tone_left(s)-28))
+    let i = s.tone_dialog.channel*3u64+s.tone_dialog.control.to_u64()
+    let v = (x*200+128)/256-100
+    if s.doc.layers.layers[a].node.adjustment.balance.values[i] == v { return }
+    s.doc.layers.layers[a].node.adjustment.balance.values[i] = v
+    s.needs_composite = true
+}
+
+priv fn balance_click(mut s: AppState,x: i32,y: i32) {
+    if y >= 38 && y < 68 && x >= 18 && x < 294 {
+        s.tone_dialog.channel = ((x-18)/92).to_u64()
+    } else if x >= 20 && x <= 292 && y >= 80 && y < 284 {
+        s.tone_dialog.control = (y-80)/68
+        s.tone_dialog.dragging = true
+        balance_drag(mut s,x+tone_left(s))
+    } else if x >= 24 && x < 260 && y >= 288 && y < 324 {
+        let a = s.doc.active_layer().to_u64()
+        let enabled = s.doc.layers.layers[a].node.adjustment.balance.preserve
+        s.doc.layers.layers[a].node.adjustment.balance.preserve = !enabled
+        s.needs_composite = true
+    }
+}
+
+priv fn balance_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_TAB {
+        s.tone_dialog.control = (s.tone_dialog.control+1)%3
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let step: i32 = if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if key == SDLK_LEFT { step = -step }
+    let a = s.doc.active_layer().to_u64()
+    let i = s.tone_dialog.channel*3u64+s.tone_dialog.control.to_u64()
+    let v = s.doc.layers.layers[a].node.adjustment.balance.values[i]
+    s.doc.layers.layers[a].node.adjustment.balance.values[i] = balance_limit(v+step)
+    s.needs_composite = true
+}
+
+priv fn balance_draw(s: AppState,b: BalanceSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    let tabs = ["Shadows","Midtones","Highlights"]
+    let low = ["Cyan","Magenta","Yellow"]
+    let high = ["Red","Green","Blue"]
+    let dark = [0xff49cad6u32,0xffed75d1u32,0xffefcf50u32]
+    let light = [0xffef675bu32,0xff68ca78u32,0xff669defu32]
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Color Balance",x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,if rgb_editable(s.doc) { "RGB   /   Live preview" } else { "CMYK   /   Live preview" },x+151,y+10,accent)
+    for i in 0i32..3i32 {
+        let k = i.to_u64()
+        let left = x+18+92*i
+        sdl_fill_rect(ren,left,y+38,90,28,if s.tone_dialog.channel == k { 0xff216398u32 } else { 0xff454752u32 })
+        sdl_draw_text(ren,s.font,tabs[k],left+11,y+43,fg)
+        let v = b.values[s.tone_dialog.channel*3u64+k]
+        let top = y+88+68*i
+        let pos = ((v+100)*256+100)/200
+        let tint = if i == s.tone_dialog.control { accent } else { muted }
+        sdl_draw_text(ren,s.font,low[k],x+28,top,fg)
+        sdl_draw_text(ren,s.font,"$v",x+142,top,tint)
+        sdl_draw_text(ren,s.font,high[k],x+243,top,fg)
+        sdl_fill_rect(ren,x+28,top+32,128,5,dark[k])
+        sdl_fill_rect(ren,x+156,top+32,128,5,light[k])
+        sdl_fill_rect(ren,x+151,top+25,10,19,0xff212229u32)
+        sdl_fill_rect(ren,x+24+pos,top+26,8,17,fg)
+    }
+    sdl_draw_rect(ren,x+28,y+299,14,14,muted)
+    if b.preserve { sdl_fill_rect(ren,x+31,y+302,8,8,accent) }
+    sdl_draw_text(ren,s.font,"Preserve Luminosity",x+52,y+296,fg)
+    sdl_draw_text(ren,s.font,"Tab: next slider    Arrows: fine tune",x+28,y+340,muted)
+}

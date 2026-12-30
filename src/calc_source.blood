@@ -1,0 +1,238 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct CalcSpec {
+    document: Option<i32> = .None,
+    channel: Option<std.json.Value> = .None,
+    layer: Option<std.json.Value> = .None,
+    invert: bool = false,
+}
+
+@derive(std.Json)
+priv struct CalcCommand {
+    op: str,
+    source: CalcSpec = CalcSpec {},
+    source1: CalcSpec = CalcSpec {},
+    source2: CalcSpec = CalcSpec {},
+    mask: Option<std.json.Value> = .None,
+    target: Option<std.json.Value> = .None,
+    blending: str = "multiply",
+    opacity: f64 = 100.0,
+    scale: f64 = 1.0,
+    offset: f64 = 0.0,
+    preserveTransparency: bool = false,
+    result: str = "newChannel",
+    name: str = "",
+}
+
+priv fn calc_parse(raw: std.json.Value,json: str) -> Option<CalcCommand> {
+    let c = std.json.decode<CalcCommand>(json) catch { _ => return .None }
+    let .Object { keys,values } = raw else { return .None }
+    let apply = c.op == "image.applyImage"
+    for k in 0u64..keys.len() {
+        let key = keys[k]
+        if key == "op" || key == "blending" || key == "opacity" || key == "scale" || key == "offset" { continue }
+        if apply && (key == "target" || key == "preserveTransparency") { continue }
+        if !apply && (key == "name" || key == "result") { continue }
+        let valid = false
+        for prefix in ["source","source1","source2","mask"] {
+            if prefix != "mask" && (prefix == "source") != apply { continue }
+            if key == prefix || key == "${prefix}Document" || key == "${prefix}Layer" || key == "${prefix}Channel" || key == "${prefix}Invert" { valid = true; break }
+        }
+        if !valid { return .None }
+    }
+    for prefix in ["source","source1","source2","mask"] {
+        let nested = false
+        let flat = CalcSpec {}
+        for j in 0u64..keys.len() {
+            let key = keys[j]
+            if key == prefix { nested = true; break }
+            if !key.starts_with(prefix) { continue }
+            let v = std.json.encode(values[j])
+            if v == "null" || v == "\"\"" { continue }
+            if key == "${prefix}Document" { flat.document = .Some(std.json.decode<i32>(v) catch { _ => return .None }) }
+            if key == "${prefix}Layer" { flat.layer = .Some(values[j].clone()) }
+            if key == "${prefix}Channel" { flat.channel = .Some(values[j].clone()) }
+            if key == "${prefix}Invert" { flat.invert = std.json.decode<bool>(v) catch { _ => return .None } }
+        }
+        if nested { continue }
+        if prefix == "source" { c.source = move flat }
+        else if prefix == "source1" { c.source1 = move flat }
+        else if prefix == "source2" { c.source2 = move flat }
+        else if flat.channel.is_some() {
+            c.mask = .Some(std.json.decode<std.json.Value>(std.json.encode(flat)) catch { _ => return .None })
+        }
+    }
+    .Some(move c)
+}
+
+priv struct CalcPlane {
+    mono: Vec<f32> = [],
+    rgb: Vec<u32> = [],
+    samples: Vec<[f32; 3]> = [],
+    plates: Vec<u32> = [],
+    tones: Vec<[f32; 4]> = [],
+    press: bool = false,
+    lab: bool = false,
+    inverted: bool = false,
+    gray: bool = false,
+    missing: bool = false,
+}
+
+priv fn calc_layer(d: Document,s: CalcSpec) -> Option<i32> {
+    let .Some(raw) = s.layer else { return .Some(-1) }
+    let text = std.json.encode(raw)
+    if text == "{\"active\":true}" { return .Some(d.active_layer()) }
+    if text == "{\"background\":true}" { return .Some(0) }
+    let name = ""
+    if raw is .Str { value: label } {
+        if label == "merged" || label.is_empty() { return .Some(-1) }
+        name = label.clone()
+    } else if raw is .Object { keys,values } {
+        if keys.len() != 1u64 || keys[0] != "name" { return .None }
+        name = std.json.decode<str>(std.json.encode(values[0])) catch { _ => return .None }
+    } else {
+        let id = std.json.decode<i32>(text) catch { _ => return .None }
+        let i = mask_index(d.layers,id)
+        if i < 0 { return .None }
+        return .Some(i)
+    }
+    for j in 0..d.layer_count() {
+        let i = d.layer_count()-1-j
+        if d.layers.layers[i.to_u64()].name == name { return .Some(i) }
+    }
+    .Some(-2)
+}
+
+priv fn calc_extract(p: [u32],part: i32,mut out: Vec<f32>) {
+    if part >= 0 {
+        let shift = (16-part*8).to_u32()
+        for k in 0u64..out.len() { out[k] = ((p[k]>>shift)&255u32).to_f32()/255.0f32 }
+        return
+    }
+    let linear: Vec<f64> = []
+    for i in 0..256 { linear.push(range_decode(i.to_f32()/255.0f32)) }
+    let last = 0u32
+    let level = 0.0f32
+    for k in 0u64..out.len() {
+        let pixel = p[k]&0xffffffu32
+        if pixel != last {
+            let y = openshopblood.range_math.y(linear[(pixel>>16).to_u64()],linear[((pixel>>8)&255u32).to_u64()],linear[(pixel&255u32).to_u64()])
+            level = std.f64.pow(y.to_f32().to_f64(),1.0/2.2).to_f32()
+            last = pixel
+        }
+        out[k] = level
+    }
+}
+
+priv fn calc_read(mut d: Document,s: CalcSpec,mono: bool,apply: bool) -> Option<CalcPlane> {
+    let lab = !d.channels.lab.is_empty()
+    let press = !d.channels.cmyk.is_empty()
+    if d.palette.is_some() { return .None }
+    let i = calc_layer(d,s)?
+    if i == -2 && !apply { return .None }
+    let ref = s.channel.clone() ?? std.json.Value.Str { value: "composite" }
+    if std.json.encode(ref) == "{\"targeted\":true}" {
+        if d.channels.target < 0 && !component_single(d.channels.components) && !d.channels.gray { return .None }
+        ref = transfer_target(d.channels)?
+    }
+    let text = if ref is .Str { value: name } { name.clone() } else { "" }
+    let part = plane_index(d.channels,.Some(ref.clone()))
+    let alpha = -1i32
+    if ref is .Object { keys,values } {
+        if keys.len() != 1u64 { return .None }
+        if keys[0] == "alpha" { alpha = channel_lookup(d.channels,.Some(values[0].clone()))? }
+        else if keys[0] == "color" {
+            part = plane_index(d.channels,.Some(values[0].clone()))
+            if part < 0 { part = std.json.decode<i32>(std.json.encode(values[0])) catch { _ => return .None } }
+            if part < 0 || part > 3 || (part == 3 && !press) { return .None }
+        } else { return .None }
+    }
+    let plane = CalcPlane { lab,press,gray: d.channels.gray,missing: i == -2 }
+    let n = d.composite.pixels.len()
+    let rgb = (press && (text == "CMYK" || text == "cmyk")) || (!press && !lab && (text == "rgb" || text == "RGB")) || (lab && (text == "lab" || text == "Lab")) || part >= 0
+    let comp = rgb || text == "merged" || text == "composite" || (d.channels.gray && (text == "gray" || text == "Gray"))
+    if comp && press {
+        if !calc_cmyk_read(d,mut plane,part,i,mono,s.invert) { return .None }
+    } else if comp && lab {
+        if !calc_lab_read(d,mut plane,part,i < 0,mono) { return .None }
+        plane.inverted = s.invert
+    } else if comp {
+        if d.channels.inks || (d.channels.gray && rgb && !apply) { return .None }
+        if i < 0 && !d.refresh_composite() { return .None }
+        if i >= 0 && d.layers.layers[i.to_u64()].canvas.pixels.len() != n { return .None }
+        if !mono && part < 0 && !d.channels.gray {
+            plane.rgb = if i < 0 { d.composite.pixels.clone() } else { d.layers.layers[i.to_u64()].canvas.pixels.clone() }
+            plane.inverted = s.invert
+            return .Some(move plane)
+        }
+        plane.mono = Vec.filled(n,0.0f32)
+        if d.channels.gray { part = 0 }
+        if i < 0 { calc_extract(d.composite.pixels,part,mut plane.mono) }
+        else { calc_extract(d.layers.layers[i.to_u64()].canvas.pixels,part,mut plane.mono) }
+        // Merged Gray is rendered as RGB then converted to native tone.
+        // Half-byte Add/Subtract boundaries expose the float round trip.
+        if d.channels.gray && i < 0 {
+            for v in mut plane.mono { v = openshopblood.palette_math.gray(v,v,v) }
+        }
+    } else if vector_reference(s.channel) {
+        let j = if i < 0 { d.active_layer() } else { i }
+        if j < 0 || j >= d.layer_count() { return .None }
+        plane.mono = vector_source(d.layers.layers[j.to_u64()],d.width(),d.height(),false)?
+    } else {
+        plane.mono = Vec.filled(n,0.0f32)
+        if text == "selection" {
+            if d.selection.active { calc_samples(d.selection.mask,mut plane.mono,false) }
+        } else if text == "quickMask" || text == "quick mask" {
+            if d.channels.quick.mask.len() != n { return .None }
+            calc_samples(d.channels.quick.mask,mut plane.mono,false)
+        } else if text == "mask" || text == "layerMask" || text == "transparency" {
+            let j = if i < 0 { d.active_layer() } else { i }
+            if j < 0 || j >= d.layer_count() { return .None }
+            if text == "transparency" && s.layer is .Some(v) && std.json.encode(v) == "\"merged\"" {
+                if apply && !d.channels.cmyk.is_empty() && !d.layers.layers[0].process_alpha { return .None }
+                if press_stack(d.layers) {
+                    if !press_source(d,mut plane,-1,-1,true,false,true) { return .None }
+                } else {
+                    if !d.refresh_composite() { return .None }
+                    for k in 0u64..n { plane.mono[k] = (d.composite.pixels[k]>>24).to_f32()/255.0f32 }
+                }
+            } else {
+                let l = d.layers.layers[j.to_u64()]
+                if text == "transparency" {
+                    if l.canvas.pixels.len() != n { return .None }
+                    for k in 0u64..n { plane.mono[k] = (l.canvas.pixels[k]>>24).to_f32()/255.0f32 }
+                } else {
+                    if !l.has_mask || l.mask.pixels.len() != n { return .None }
+                    for k in 0u64..n { plane.mono[k] = (l.mask.pixels[k]>>24).to_f32()/255.0f32 }
+                }
+            }
+        } else {
+            if alpha < 0 { alpha = channel_lookup(d.channels,.Some(ref.clone()))? }
+            let ch = d.channels.items[alpha.to_u64()]
+            if ch.coverage.mask.len() != n { return .None }
+            calc_samples(ch.coverage.mask,mut plane.mono,ch.kind == 2u8)
+        }
+    }
+    if s.invert { for v in mut plane.mono { v = 1.0f32-v } }
+    .Some(move plane)
+}
+
+priv fn calc_samples(values: [u8],mut out: Vec<f32>,spot: bool) {
+    for k in 0u64..out.len() {
+        let v = values[k].to_f32()/255.0f32
+        out[k] = if spot { 1.0f32-v } else { v }
+    }
+}
+
+priv fn calc_source(mut tabs: BatchTabs,mut d: Document,s: CalcSpec,mono: bool,apply: bool,mask: bool) -> Option<CalcPlane> {
+    let index = s.document ?? tabs.active
+    if index == tabs.active { return calc_read(mut d,s,mono && (!apply || mask || !d.channels.cmyk.is_empty()),apply && !mask) }
+    if index < 0 || index.to_u64() >= tabs.slots.len() { return .None }
+    let other = std.mem.replace(mut tabs.slots[index.to_u64()],.None)?
+    let same = other.width() == d.width() && other.height() == d.height()
+    let plane = if same { calc_read(mut other,s,mono && (!apply || mask || !other.channels.cmyk.is_empty()),apply && !mask) }
+        else if apply && mask { .Some(CalcPlane {}) } else { .None }
+    tabs.slots[index.to_u64()] = .Some(move other)
+    plane
+}

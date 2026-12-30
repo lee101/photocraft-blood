@@ -1,0 +1,50 @@
+namespace openshopblood
+
+test "Shadow maps share a cropped blur for repeated distances but not for different spread" {
+    let .Some(d) = Document.new(512,256,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[64*512+64] = 0xffffffffu32
+    let op = "layer.layerStyle.dropShadow"
+    for distance in [5.0f32,12.0f32,21.0f32] {
+        assert overlay_command(mut d,OverlayCommand { op: op.clone(),add: true,distance: .Some(distance),
+            spread: if distance == 21.0f32 { 50.0f32 } else { 0.0f32 } })
+    }
+    let plan = overlay_prepare(d.layers.layers[0],[],d.layers.light)
+    assert plan.planes.len() == 2u64 && plan.planes[0].len() < 512u64
+    assert plan.shadows[0].plane == plan.shadows[1].plane
+    assert plan.shadows[1].top != plan.shadows[0].top
+    assert d.refresh_composite()
+    assert d.composite.pixels[0] == 0u32 && d.composite.pixels[68*512+67] != 0u32
+}
+
+test "Global Light moves all linked shadows, preserves local angles and survives undo and PSD" {
+    let .Some(d) = Document.new(48,48,0u32) else { assert false }
+    assert d.layers.add("Ink",0u32) == 1
+    d.layers.layers[1].canvas.pixels[24*48+24] = 0xff009933u32
+    let cmd = OverlayCommand { op: "layer.layerStyle.dropShadow",distance: .Some(5.0f32),size: .Some(0.0f32),
+        opacity: .Some(100.0f32),blend: "Normal",angle: .Some(0.0f32) }
+    assert overlay_command(mut d,cmd)
+    let local = cmd.clone()
+    local.add = true
+    local.useGlobalLight = false
+    assert overlay_command(mut d,local)
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.globalLight",angle: .Some(270.0f32),altitude: .Some(110.0f32) })
+    assert d.refresh_composite()
+    assert d.composite.pixels[19*48+24] == 0xff000000u32 && d.composite.pixels[24*48+19] == 0xff000000u32
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    assert stack.light.angle == -90.0f32 && stack.light.altitude == 90.0f32
+    assert before.apply(mut d.layers)
+    assert !light_custom(d.layers.light)
+    assert d.refresh_composite() && d.composite.pixels[19*48+24] == 0u32
+    assert d.composite.pixels[24*48+19] == 0xff000000u32
+}
+
+test "Shadow replacement with an unsupported contour leaves effects and global light unchanged" {
+    let .Some(d) = Document.new(8,8,0u32) else { assert false }
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.innerShadow" })
+    assert !overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.replace",
+        globalLight: .Some(LightParams { angle: .Some(25.0f32) }),
+        effects: .Some([OverlayEntry { kind: "dropShadow",params: OverlayParams { contour: .Some(.Str { value: "Unknown" }) } }]) })
+    assert d.layers.layers[0].style.items[0].shadow == 1 && !light_custom(d.layers.light)
+}

@@ -1,0 +1,156 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct SmartSampling {
+    layer: Option<std.json.Value> = .None,
+    interpolation: str,
+}
+
+priv fn smart_method(name: str) -> i32 {
+    match name {
+        "nearest" | "nearestNeighbor" => 0,
+        "bilinear" => 1,
+        "bicubic" => 2,
+        _ => -1,
+    }
+}
+
+priv fn smart_sampling_target(d: Document,layer: Option<std.json.Value>) -> i32 {
+    let .Some(v) = layer else { return d.active_layer() }
+    let name = ""
+    if v is .Str { value: label } { name = label.clone() }
+    else if v is .Object { keys,values } {
+        if keys.len() != 1u64 || keys[0] != "name" { return -1 }
+        let .Str { value: label } = values[0] else { return -1 }
+        name = label.clone()
+    } else {
+        let id = std.json.decode<i32>(std.json.encode(v)) catch { _ => return -1 }
+        return mask_index(d.layers,id)
+    }
+    let fallback = -1
+    for i in 0..d.layer_count() {
+        let label = d.layers.layers[i.to_u64()].name
+        if label.len() != name.len() { continue }
+        if label == name { fallback = i; continue }
+        if fallback >= 0 && d.layers.layers[fallback.to_u64()].name == name { continue }
+        let same = true
+        for k in 0u64..name.len() {
+            if ascii_lower(name.byte(k)) != ascii_lower(label.byte(k)) { same = false; break }
+        }
+        if same { fallback = i }
+    }
+    fallback
+}
+
+priv fn smart_set_sampling(mut d: Document,i: i32,method: i32) -> bool {
+    if method < 0 || method > 2 || mask_locked(d.layers,i) { return false }
+    let k = i.to_u64()
+    let .Some(obj) = d.layers.layers[k].smart else { return false }
+    if obj.interpolation == method { return true }
+    let .Some(src) = smart_source(obj.data) else { return false }
+    let .Some(c) = smart_draw(src,obj.quad,d.width(),d.height(),obj.warp,method,obj.basis) else { return false }
+    if !obj.fx.render(mut c) { return false }
+    let .Some(updated) = std.mem.replace(mut d.layers.layers[k].smart,.None) else { return false }
+    let old_method = updated.interpolation
+    updated.interpolation = method
+    d.layers.layers[k].smart = .Some(move updated)
+    let old = std.mem.replace(mut d.layers.layers[k].canvas,move c)
+    if !d.refresh_composite() {
+        let .Some(prev) = std.mem.replace(mut d.layers.layers[k].smart,.None) else { return false }
+        prev.interpolation = old_method
+        d.layers.layers[k].smart = .Some(move prev)
+        d.layers.layers[k].canvas = move old
+        let _ = d.refresh_composite()
+        return false
+    }
+    d.layers.layers[k].extent = SizePlane {}
+    d.dirty = true
+    true
+}
+
+priv fn smart_sampling_command(mut d: Document,c: SmartSampling) -> Option<str> {
+    let i = smart_sampling_target(d,c.layer)
+    let method = smart_method(c.interpolation)
+    if !smart_set_sampling(mut d,i,method) { return .None }
+    let id = d.layers.layers[i.to_u64()].node.id
+    let name = if method == 0 { "nearest" } else if method == 1 { "bilinear" } else { "bicubic" }
+    .Some("{\"layer\":$id,\"interpolation\":\"$name\"}")
+}
+
+// For Bilinear, unlike the adaptive cubic, edge coverage uses the
+// inverse map's extent at the centre of each intersected 256 px tile.
+priv fn smart_edge(p: f64,n: i32,foot: f64) -> f64 {
+    let f = if foot > 1e-12 && std.f64.is_finite(foot) { foot } else { 1.0 }
+    let t = openshopblood.smart_interp_math.coverage(std.num.min(p,n.to_f64()-p),f)
+    std.num.max(0.0,std.num.min(1.0,t))
+}
+
+priv fn smart_linear(src: Canvas,u: f64,v: f64,coverage: f64) -> u32 {
+    let x = std.f64.floor(u-0.5).to_i32()
+    let y = std.f64.floor(v-0.5).to_i32()
+    let tx = u-0.5-x.to_f64()
+    let ty = v-0.5-y.to_f64()
+    let acc = [0.0f64,0.0,0.0,0.0]
+    for j in 0i32..2i32 {
+        let row = std.num.max(0,std.num.min(src.height-1,y+j))*src.width
+        let wy = if j == 0 { 1.0-ty } else { ty }
+        for i in 0i32..2i32 {
+            let at = row+std.num.max(0,std.num.min(src.width-1,x+i))
+            let p = warp_unpack(src.pixels[at.to_u64()])
+            let wx = if i == 0 { 1.0-tx } else { tx }
+            for k in 0u64..4u64 { acc[k] = openshopblood.smart_interp_math.add(acc[k],p[k],wx,wy) }
+        }
+    }
+    smart_pixel(acc,coverage)
+}
+
+// For axis-aligned nearest placements each source column repeats across rows.
+priv fn smart_nearest_axis(src: Canvas,mut dst: Canvas,b: AppRect,inv: [f64; 9]) {
+    let cols = Vec.filled(b.width.to_u64(),-1i32)
+    for i in 0..b.width {
+        let u = (inv[0]*((b.x+i).to_f64()+0.5)+inv[2])/inv[8]
+        if u >= 0.0 && u < src.width.to_f64() { cols[i.to_u64()] = u.to_i32() }
+    }
+    for y in b.y..(b.y+b.height) {
+        let v = (inv[4]*(y.to_f64()+0.5)+inv[5])/inv[8]
+        if v < 0.0 || v >= src.height.to_f64() { continue }
+        let row = v.to_u64()*src.width.to_u64()
+        let out = (y*dst.width+b.x).to_u64()
+        for i in 0u64..cols.len() {
+            if cols[i] < 0 { continue }
+            let pixel = src.pixels[row+cols[i].to_u64()]
+            if pixel>>24 != 0u32 { dst.pixels[out+i] = pixel }
+        }
+    }
+}
+
+priv fn smart_direct(src: Canvas,mut dst: Canvas,b: AppRect,frame: AppRect,inv: [f64; 9],method: i32) {
+    for ty in (b.y/256)..((b.y+b.height+255)/256) {
+        for tx in (b.x/256)..((b.x+b.width+255)/256) {
+            let x0 = tx*256
+            let y0 = ty*256
+            let mx = ((std.num.max(frame.x,x0)+std.num.min(frame.x+frame.width,x0+256))).to_f64()/2.0
+            let my = ((std.num.max(frame.y,y0)+std.num.min(frame.y+frame.height,y0+256))).to_f64()/2.0
+            let o = outline_point(inv,mx,my)
+            let a = outline_point(inv,mx+1.0,my)
+            let z = outline_point(inv,mx,my+1.0)
+            let fx = std.f64.abs(a.0-o.0)+std.f64.abs(z.0-o.0)
+            let fy = std.f64.abs(a.1-o.1)+std.f64.abs(z.1-o.1)
+            for y in std.num.max(y0,b.y)..std.num.min(y0+256,b.y+b.height) {
+                for x in std.num.max(x0,b.x)..std.num.min(x0+256,b.x+b.width) {
+                    let .Some(p) = warp_project(inv,x.to_f64()+0.5,y.to_f64()+0.5) else { continue }
+                    let at = (y*dst.width+x).to_u64()
+                    if method == 0 {
+                        if p.x >= 0.0 && p.y >= 0.0 && p.x < src.width.to_f64() && p.y < src.height.to_f64() {
+                            let c = src.pixels[p.y.to_u64()*src.width.to_u64()+p.x.to_u64()]
+                            if c>>24 != 0u32 { dst.pixels[at] = c }
+                        }
+                    } else if p.x >= -0.5 && p.y >= -0.5 && p.x <= src.width.to_f64()+0.5 && p.y <= src.height.to_f64()+0.5 {
+                        let cover = smart_edge(p.x,src.width,fx)*smart_edge(p.y,src.height,fy)
+                        if cover > 0.0 { dst.pixels[at] = smart_linear(src,p.x,p.y,cover) }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,215 @@
+namespace openshopblood
+
+priv fn calc_document(w: i32,h: i32,move values: Selection) -> Option<Document> {
+    let s = ChannelSet.new(w,h)?
+    s.inks = true
+    for v in mut values.mask { v = 255u8-v }
+    s.items.push(AlphaChannel { name: "Alpha 1",coverage: move values,shown: true,kind: 2u8 })
+    let stack = ink_stack(s)?
+    let .Ok(doc) = document_from_stack(move stack) else { return .None }
+    doc.channels = move s
+    doc.dirty = true
+    .Some(move doc)
+}
+
+priv fn calc_run(mut tabs: BatchTabs,mut d: Document,c: CalcCommand) -> Option<str> {
+    if d.palette.is_some() || d.composite.pixels.len() > 33554432u64 { return .None }
+    let blend = calc_blending(c)?
+    let apply = c.op == "image.applyImage"
+    let mask = CalcPlane {}
+    if c.mask is .Some(raw) && std.json.encode(raw) != "false" {
+        let spec = std.json.decode<CalcSpec>(std.json.encode(raw)) catch { _ => return .None }
+        if spec.channel is .Some(v) && std.json.encode(v) != "\"none\"" {
+            mask = calc_source(mut tabs,mut d,spec,true,apply,true)?
+        }
+    }
+    if apply {
+        let target = calc_target(d,c)?
+        let src = calc_source(mut tabs,mut d,c.source,target.alpha >= 0 || target.mask || target.quick,true,false)?
+        if src.missing { return .Some("") }
+        if !apply_image(mut d,c,blend,src,mask.mono) { return .None }
+        d.dirty = true
+        return .Some("")
+    }
+    if c.op != "image.calculations" || (c.result == "newChannel" && !transfer_room(d)) { return .None }
+    let top = calc_source(mut tabs,mut d,c.source1,true,false,false)?
+    let base = calc_source(mut tabs,mut d,c.source2,true,false,false)?
+    calc_result(mut tabs,mut d,c,blend,top,base,mask)
+}
+
+priv fn calc_level(blend: CalcBlend,b: f32,top: f32,mask: f32,ink: bool) -> u8 {
+    let value = openshopblood.calc_math.masked(b,calc_apply(blend,b,top),blend.opacity,mask)
+    if ink { 255u8-ink_byte8(1.0f32-value) } else { ink_byte8(value) }
+}
+
+priv fn calc_values(d: Document,blend: CalcBlend,top: CalcPlane,base: CalcPlane,mask: CalcPlane,ink: bool) -> Option<Selection> {
+    let out = Selection.new(d.width(),d.height())?
+    for k in 0u64..out.mask.len() {
+        let a = if mask.mono.is_empty() { 1.0f32 } else { mask.mono[k] }
+        out.mask[k] = calc_level(blend,base.mono[k],top.mono[k],a,ink)
+    }
+    .Some(move out)
+}
+
+priv fn calc_result(mut tabs: BatchTabs,mut d: Document,c: CalcCommand,blend: CalcBlend,top: CalcPlane,base: CalcPlane,mask: CalcPlane) -> Option<str> {
+    if blend.whole && (top.lab || base.lab || top.press || base.press) { return .None }
+    let out = calc_values(d,blend,top,base,mask,c.result == "newDocument")?
+    if c.result == "selection" {
+        selection_refresh(mut out)
+        d.selection = move out
+        return .Some(if d.selection.active { "{\"selected\":true}" } else { "{\"selected\":false}" })
+    }
+    if c.result == "newDocument" {
+        let doc = calc_document(d.width(),d.height(),move out)?
+        batch_append(mut tabs,mut d,move doc)
+        return .Some("{\"document\":${tabs.active}}")
+    }
+    if c.result != "newChannel" || c.name.len() > 255u64 { return .None }
+    let name = if c.name.is_empty() { channel_name(d.channels,false) } else { c.name.clone() }
+    let ch = AlphaChannel { name,coverage: move out,kind: 1u8,display: [1.0f32,0.0f32,0.0f32],solidity: 0.5f32 }
+    let index = d.channels.count()
+    let _ = transfer_store(mut d,move ch,tabs.active)?
+    channel_pick(mut d.channels,index)
+    .Some("{\"channel\":$index}")
+}
+
+priv struct ApplyTarget {
+    alpha: i32 = -1,
+    bits: u32 = 7u32,
+    isolated: bool = false,
+    quick: bool = false,
+    mask: bool = false,
+}
+
+priv fn calc_target(d: Document,c: CalcCommand) -> Option<ApplyTarget> {
+    let t = ApplyTarget { bits: color_bits(d.channels) }
+    if c.target is .Some(raw) {
+        if raw is .Str { value: name } {
+            if name == "mask" { t.mask = true }
+            else if name == "quickMask" { t.quick = true }
+            else if name != "pixels" { return .None }
+        } else if raw is .Object { keys,values } {
+            if keys.len() != 1u64 { return .None }
+            let value = std.json.encode(values[0])
+            if keys[0] == "channel" { t.alpha = channel_lookup(d.channels,.Some(values[0].clone()))? }
+            else if keys[0] == "color" {
+                let i = std.json.decode<i32>(value) catch { _ => return .None }
+                if i < 0 || i > 3 || (i == 3 && d.channels.cmyk.is_empty()) { return .None }
+                t.isolated = true
+                t.bits = component_bit(i)
+            } else if keys[0] == "colors" {
+                let indices = std.json.decode<Vec<i32>>(value) catch { _ => return .None }
+                t.isolated = true
+                t.bits = plane_indices(indices,!d.channels.cmyk.is_empty())
+                if t.bits == 0u32 { return .None }
+            } else { return .None }
+        } else { return .None }
+    } else if quick_on(d.channels) { t.quick = true }
+    else if d.channels.target >= 0 { t.alpha = d.channels.target }
+    else if component_active(d.channels) { t.isolated = true; t.bits = d.channels.components }
+    if t.quick && !quick_on(d.channels) { return .None }
+    if d.channels.gray && t.bits != 7u32 { return .None }
+    .Some(t)
+}
+
+priv fn calc_weight(sel: Selection,opacity: f32,mask: [f32],k: u64) -> f32 {
+    let v = if mask.len > 0u64 { opacity*mask[k] } else { opacity }
+    if sel.active { v*(sel.mask[k].to_f32()/255.0f32) } else { v }
+}
+
+priv fn calc_rgb(src: CalcPlane,k: u64) -> [f32; 3] {
+    if !src.tones.is_empty() || !src.plates.is_empty() {
+        let v = calc_tones(src,k)
+        return [v[0]*v[3],v[1]*v[3],v[2]*v[3]]
+    }
+    if !src.samples.is_empty() {
+        let v = src.samples[k]
+        return if src.inverted { [1.0f32-v[0],1.0f32-v[1],1.0f32-v[2]] } else { v }
+    }
+    if src.rgb.is_empty() { let v = src.mono[k]; return [v,v,v] }
+    let p = ramp_rgba(src.rgb[k])
+    if src.inverted { [1.0f32-p[0],1.0f32-p[1],1.0f32-p[2]] } else { [p[0],p[1],p[2]] }
+}
+
+priv fn calc_pixel(p: u32,bits: u32,src: [f32; 3],blend: CalcBlend,w: f32,keep: bool,truncate: bool) -> u32 {
+    let base = ramp_rgba(p)
+    let a = base[3]
+    if w <= 0.0f32 || (keep && a <= 0.0f32) { return p }
+    let alpha = if keep { a } else { openshopblood.calc_math.alpha(a,w) }
+    let whole = bits == 7u32 && (blend.mode == .DarkerColor || blend.mode == .LighterColor)
+    let pick = false
+    if whole {
+        let x = openshopblood.calc_math.lum(base[0],base[1],base[2])
+        let y = openshopblood.calc_math.lum(src[0],src[1],src[2])
+        pick = if blend.mode == .DarkerColor { y < x } else { y > x }
+    }
+    let out = (p&0xffffffu32) | (ink_byte8(alpha).to_u32()<<24)
+    for i in 0i32..3i32 {
+        if (component_bit(i)&bits) == 0u32 { continue }
+        let b = base[i.to_u64()]
+        let s = src[i.to_u64()]
+        let mixed = if whole { if pick { s } else { b } } else { calc_apply(blend,b,s) }
+        if truncate && w == 1.0f32 && a == 1.0f32 { mixed = (mixed.to_f64()*255.0+0.001).to_i32().to_f32()/255.0f32 }
+        let v = if keep { openshopblood.calc_math.mix(b,mixed,w) }
+            else { openshopblood.calc_math.over(b,s,mixed,a,w,alpha) }
+        let shift = (16-i*8).to_u32()
+        out = (out & ~(255u32<<shift)) | (ink_byte8(v).to_u32()<<shift)
+    }
+    out
+}
+
+priv fn apply_image(mut d: Document,c: CalcCommand,blend: CalcBlend,src: CalcPlane,mask: [f32]) -> bool {
+    let .Some(t) = calc_target(d,c) else { return false }
+    let n = d.composite.pixels.len()
+    let j = d.active_layer().to_u64()
+    if t.alpha >= 0 || t.quick || t.mask {
+        let index = if t.alpha >= 0 { t.alpha.to_u64() } else { 0u64 }
+        if t.mask && (j >= d.layers.layers.len() || !d.layers.layers[j].has_mask || d.layers.layers[j].mask.pixels.len() != n) { return false }
+        if t.quick && d.channels.quick.mask.len() != n { return false }
+        if t.alpha >= 0 && (index >= d.channels.items.len() || d.channels.items[index].coverage.mask.len() != n) { return false }
+        if d.channels.inks && !ink_valid(d) { return false }
+        let spot = t.alpha >= 0 && d.channels.items[index].kind == 2u8
+        for k in 0u64..n {
+            let w = calc_weight(d.selection,blend.opacity,mask,k)
+            if w <= 0.0f32 { continue }
+            let byte = if t.quick { d.channels.quick.mask[k] } else if t.mask { (d.layers.layers[j].mask.pixels[k]>>24).to_u8() }
+                else { d.channels.items[index].coverage.mask[k] }
+            let old = byte.to_f32()/255.0f32
+            let b = if spot { 1.0f32-old } else { old }
+            let s = if !src.mono.is_empty() { src.mono[k] } else {
+                let v = calc_rgb(src,k)
+                (v[0]+v[1]+v[2])/3.0f32
+            }
+            let v = openshopblood.calc_math.mix(b,calc_apply(blend,b,s),w)
+            let out = ink_byte8(if spot { 1.0f32-v } else { v })
+            if t.quick { d.channels.quick.mask[k] = out }
+            else if t.mask { d.layers.layers[j].mask.pixels[k] = mask_color(out) }
+            else { d.channels.items[index].coverage.mask[k] = out }
+        }
+        if t.mask { mask_rebuild(mut d.layers.layers[j]) }
+        if d.channels.inks { return ink_preview(d.channels,mut d.layers.layers[0].canvas) }
+        return true
+    }
+    let .Some(locked) = stroke_lock(d.layers,d.active_layer()) else { return false }
+    if d.channels.inks || d.layers.layers[j].node.kind != .Raster || d.layers.layers[j].canvas.pixels.len() != n { return false }
+    let background = opaque_background(d)
+    let keep = c.preserveTransparency || locked || background
+    if !d.channels.cmyk.is_empty() { return calc_cmyk_apply(mut d,t,blend,src,mask,keep) }
+    if !d.channels.lab.is_empty() { return calc_lab_apply(mut d,t.bits,blend,src,mask,keep) }
+    let truncate = !src.press && !src.lab && blend.arithmetic != 0 && blend.offset == 0.0f32 && !d.channels.gray && !src.gray && mask.len == 0u64 && !d.selection.active
+    if background && n >= 131072u64 && t.bits == 7u32 && src.rgb.len() == n && mask.len == 0u64 && !d.selection.active
+        && !d.channels.gray && blend.mode != .LighterColor && blend.mode != .DarkerColor {
+        let opaque = true
+        for p in d.layers.layers[j].canvas.pixels { if p < 0xff000000u32 { opaque = false; break } }
+        if opaque { calc_table(mut d.layers.layers[j].canvas.pixels,src,blend,truncate); return true }
+    }
+    for k in 0u64..n {
+        let w = calc_weight(d.selection,blend.opacity,mask,k)
+        if w <= 0.0f32 { continue }
+        let p = d.layers.layers[j].canvas.pixels[k]
+        let top = calc_rgb(src,k)
+        if d.channels.gray { top = [top[0],top[0],top[0]] }
+        d.layers.layers[j].canvas.pixels[k] = calc_pixel(p,t.bits,top,blend,w,keep,truncate)
+    }
+    true
+}

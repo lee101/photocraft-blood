@@ -1,0 +1,134 @@
+namespace openshopblood
+
+// A directed edge in the padded sample grid is identified by its upper/left
+// endpoint and orientation. Row-major seeds match PhotoCraft's sorted keys.
+@derive(Copy, Eq)
+priv struct TraceEdge {
+    pos: u64,
+    vertical: bool,
+}
+
+priv fn trace_point(mask: [u8], stride: u64, edge: TraceEdge, x0: i32, y0: i32) -> PathPoint {
+    let p = edge.pos
+    let a = mask[p].to_f32()/255.0f32
+    let b = mask[p + (if edge.vertical { stride } else { 1u64 })].to_f32()/255.0f32
+    let t = ((0.5f32-a)/(b-a)).to_f64()
+    let x = x0.to_f64()+(p%stride).to_f64()-0.5
+    let y = y0.to_f64()+(p/stride).to_f64()-0.5
+    if edge.vertical { PathPoint { x, y: y+t } } else { PathPoint { x: x+t, y } }
+}
+
+// Flood only components involved in hard saddles. A transparent border
+// guarantees every labelable sample has four neighbors.
+priv fn trace_connected(mask: [u8], stride: u64, mut labels: Vec<u32>, a: u64, b: u64) -> bool {
+    if labels.is_empty() { labels = Vec.filled(mask.len,0u32) }
+    if labels[a] == 0u32 && labels[b] == 0u32 {
+        let id = a.to_u32()
+        labels[a] = id
+        let stack: Vec<u32> = [id]
+        while !stack.is_empty() {
+            let index = stack.pop() catch { std.NotFound { .. } => return false }
+            let p = index.to_u64()
+            for q in [p-1u64,p+1u64,p-stride,p+stride] {
+                if mask[q] >= 128u8 && labels[q] == 0u32 {
+                    labels[q] = id
+                    stack.push(q.to_u32())
+                }
+            }
+        }
+    }
+    labels[a] == labels[b]
+}
+
+priv fn trace_next(mask: [u8], stride: u64, edge: TraceEdge, mut labels: Vec<u32>) -> TraceEdge {
+    let inside = mask[edge.pos] >= 128u8
+    let p = if edge.vertical { if inside { edge.pos } else { edge.pos-1u64 } }
+        else if inside { edge.pos-stride } else { edge.pos }
+    let tl = mask[p]
+    let tr = mask[p+1u64]
+    let br = mask[p+stride+1u64]
+    let bl = mask[p+stride]
+    let cell = (tl >> 7) | ((tr >> 7) << 1) | ((br >> 7) << 2) | ((bl >> 7) << 3)
+    let top = TraceEdge { pos: p, vertical: false }
+    let bottom = TraceEdge { pos: p+stride, vertical: false }
+    let left = TraceEdge { pos: p, vertical: true }
+    let right = TraceEdge { pos: p+1u64, vertical: true }
+    match cell {
+        1u8 | 9u8 | 13u8 => top,
+        2u8 | 3u8 | 11u8 => right,
+        4u8 | 6u8 | 7u8 => bottom,
+        8u8 | 12u8 | 14u8 => left,
+        _ => {
+            let hard = true
+            for v in [tl,tr,br,bl] { if v != 0u8 && v != 255u8 { hard = false } }
+            let joined = if !hard {
+                tl.to_f32()/255.0f32+tr.to_f32()/255.0f32+br.to_f32()/255.0f32+bl.to_f32()/255.0f32 >= 2.0f32
+            } else if cell == 5u8 { trace_connected(mask,stride,mut labels,p,p+stride+1u64) }
+            else { trace_connected(mask,stride,mut labels,p+1u64,p+stride) }
+            if cell == 5u8 {
+                if joined == (edge == left) { bottom } else { top }
+            } else if joined == (edge == top) { left } else { right }
+        },
+    }
+}
+
+priv fn trace_loops(sel: Selection) -> Option<Vec<Vec<PathPoint>>> {
+    let bounds = sel.bounds()?
+    let stride = (bounds.x1-bounds.x0+3).to_u64()
+    let rows = (bounds.y1-bounds.y0+3).to_u64()
+    if stride*rows > MAX_STACK_PIXELS { return .None }
+    let mask = Vec.filled(stride*rows,0u8)
+    for y in 0u64..(rows-2u64) {
+        let from = (y+bounds.y0.to_u64())*sel.width.to_u64()+bounds.x0.to_u64()
+        let dest = (y+1u64)*stride+1u64
+        for x in 0u64..(stride-2u64) { mask[dest+x] = sel.mask[from+x] }
+    }
+    let seen = Vec.filled(mask.len(),0u8)
+    let labels: Vec<u32> = []
+    let loops: Vec<Vec<PathPoint>> = []
+    let edges = 0u64
+    let points: Vec<PathPoint> = []
+    for p in 0u64..(mask.len()-stride) {
+        let changes = ((mask[p] ^ mask[p+1u64]) >> 7) | (((mask[p] ^ mask[p+stride]) >> 7) << 1)
+        if (changes & ~seen[p]) == 0u8 { continue }
+        for bit in [1u8,2u8] {
+            if (changes & bit) == 0u8 || (seen[p] & bit) != 0u8 { continue }
+            let start = TraceEdge { pos: p, vertical: bit == 2u8 }
+            let cur = start
+            points.clear()
+            while true {
+                let flag = if cur.vertical { 2u8 } else { 1u8 }
+                if (seen[cur.pos] & flag) != 0u8 || edges >= 2000000u64 || points.len() >= PATH_LIMIT { return .None }
+                seen[cur.pos] = seen[cur.pos] | flag
+                edges += 1u64
+                points.push(trace_point(mask,stride,cur,bounds.x0,bounds.y0))
+                cur = trace_next(mask,stride,cur,mut labels)
+                if cur == start { break }
+            }
+            if points.len() < 3u64 { continue }
+            if loops.len() >= 4096u64 { return .None }
+            loops.push(std.mem.replace(mut points,[]))
+        }
+    }
+    .Some(move loops)
+}
+
+priv fn trace_fit_loops(loops: [Vec<PathPoint>], tolerance: f64) -> Option<VectorMask> {
+    if !std.f64.is_finite(tolerance) { return .None }
+    let tol = std.num.max(0.5,std.num.min(10.0,tolerance))
+    let vm = VectorMask.new()
+    let knots = 0u64
+    for points in loops {
+        let fit = trace_fit_outline(points,tol)
+        if !vm.contours.is_empty() { fit.op = 0 }
+        knots += fit.knots.len()
+        if knots > 100000u64 || fit.knots.len() > 65535u64 { return .None }
+        vm.contours.push(move fit)
+    }
+    .Some(move vm)
+}
+
+priv fn trace_outline(sel: Selection, tolerance: f64) -> Option<VectorMask> {
+    let loops = trace_loops(sel)?
+    trace_fit_loops(loops,tolerance)
+}

@@ -1,0 +1,119 @@
+namespace openshopblood
+
+// Separate from PSD extra planes. The underlying ink target survives the
+// temporary override, including the distinction between one and all inks.
+pub struct QuickMask {
+    pub mask: Vec<u8> = [],
+    pub unselected: bool = false,
+    pub visible: bool = true,
+    pub kind: u8 = 1u8,
+    pub color: [f32; 3] = [1.0f32,0.0f32,0.0f32],
+    pub opacity: f32 = 0.5f32,
+}
+
+priv fn quick_on(s: ChannelSet) -> bool {
+    !s.quick.mask.is_empty()
+}
+
+priv fn quick_uniform(mask: [u8],value: u8) -> bool {
+    for v in mask { if v != value { return false } }
+    true
+}
+
+priv fn quick_toggle(mut s: ChannelSet,mut sel: Selection,want: bool) -> Option<str> {
+    let reply = if want { "{\"quickMask\":true}" } else { "{\"quickMask\":false}" }
+    if want == quick_on(s) { return .Some(reply) }
+    if want {
+        if (s.items.len()+1u64)*sel.mask.len() > 134217728u64 { return .None }
+        joint_clear(mut s)
+        s.quick.visible = true
+        s.quick.unselected = !sel.active
+        if sel.active {
+            let empty = Vec.filled(sel.mask.len(),0u8)
+            s.quick.mask = std.mem.replace(mut sel.mask,move empty)
+            sel.active = false
+        } else {
+            let value = if s.quick.kind == 1u8 { 255u8 } else { 0u8 }
+            s.quick.mask = Vec.filled(sel.mask.len(),value)
+        }
+        sel.outside = .None
+    } else {
+        if sel.mask.len() != s.quick.mask.len() { return .None }
+        sel.mask = std.mem.replace(mut s.quick.mask,[])
+        if !s.inks { s.target = -1; s.components = 0u32 }
+        if s.quick.unselected && s.quick.kind == 1u8 && quick_uniform(sel.mask,255u8) {
+            sel.deselect()
+        } else {
+            selection_refresh(mut sel)
+            if !sel.active && !s.quick.unselected { return .Some("{\"quickMask\":false,\"noPixels\":true}") }
+        }
+    }
+    .Some(reply)
+}
+
+priv fn quick_json(q: QuickMask) -> str {
+    if q.mask.is_empty() { return "null" }
+    let color = ch_rgb_json(q.color)
+    let opacity = std.json.encode(q.opacity)
+    let visible = std.json.encode(q.visible)
+    let indicates = if q.kind == 1u8 { "maskedAreas" } else { "selectedAreas" }
+    "{\"active\":true,\"color\":$color,\"opacity\":$opacity,\"visible\":$visible,\"indicates\":\"$indicates\"}"
+}
+
+priv fn quick_options(mut q: QuickMask,c: ChannelCommand) -> bool {
+    if c.op == "channel.setVisible" && !q.mask.is_empty() {
+        q.visible = c.visible ?? !q.visible
+        return true
+    }
+    if c.op != "channel.options" { return false }
+    let .Some(kind) = ch_kind(c.indicates,q.kind) else { return false }
+    if kind == 2u8 { return false }
+    if c.color is .Some(raw) {
+        let .Some(p) = type_parse_color(raw) else { return false }
+        let rgb = ramp_rgba(p)
+        q.color = [rgb[0],rgb[1],rgb[2]]
+    }
+    if c.opacity is .Some(alpha) { q.opacity = ch_percent(alpha) }
+    if q.unselected && q.kind == 0u8 && kind == 1u8 && quick_uniform(q.mask,0u8) {
+        for v in mut q.mask { v = 255u8 }
+    }
+    q.kind = kind
+    true
+}
+
+priv fn quick_over(p: u32,color: u32,a: u32) -> u32 {
+    if a == 0u32 { return p }
+    let src = a*255u32
+    let dst = (p>>24)*(255u32-a)
+    let sum = src+dst
+    let out = ((sum+127u32)/255u32)<<24
+    for shift in [0u32,8u32,16u32] {
+        out |= ((((p>>shift)&255u32)*dst+((color>>shift)&255u32)*src+sum/2u32)/sum)<<shift
+    }
+    out
+}
+
+priv fn quick_screen(d: Document,mut shown: Vec<u32>) {
+    let q = d.channels.quick
+    if !q.visible || q.mask.is_empty() || q.mask.len() != d.composite.pixels.len() { return }
+    if shown.is_empty() { shown = d.composite.pixels.clone() }
+    let flip = if q.kind == 1u8 { 255u8 } else { 0u8 }
+    let alpha = [0u32; 256]
+    for j in 0u64..256u64 { alpha[j] = (j.to_f32()*q.opacity+0.5f32).to_u32() }
+    let color = (ink_byte8(q.color[0]).to_u32()<<16) | (ink_byte8(q.color[1]).to_u32()<<8) | ink_byte8(q.color[2]).to_u32()
+    for k in 0u64..shown.len() {
+        let a = alpha[(q.mask[k]^flip).to_u64()]
+        if a == 0u32 { continue }
+        let p = shown[k]
+        if p < 0xff000000u32 {
+            shown[k] = quick_over(p,color,a)
+            continue
+        }
+        // Red and blue occupy separate 16-bit lanes. Round each product
+        // sum / 255 exactly with (t + (t >> 8)) >> 8, t = sum + 128.
+        let rb = 0x00ff00ffu32
+        let t = (p&rb)*(255u32-a)+(color&rb)*a+0x00800080u32
+        let g = ((p>>8)&255u32)*(255u32-a)+((color>>8)&255u32)*a
+        shown[k] = 0xff000000u32 | (((t+((t>>8)&rb))>>8)&rb) | (((g+127u32)/255u32)<<8)
+    }
+}

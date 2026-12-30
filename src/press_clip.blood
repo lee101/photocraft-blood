@@ -1,0 +1,216 @@
+namespace openshopblood
+
+// A visible channel-mixing mode switches the entire stack to floating
+// display RGB. Hidden clipping groups must not change this choice.
+priv fn press_color_stack(s: LayerStack) -> bool {
+    let shown = false
+    for l in s.layers {
+        if !l.node.clipped { shown = l.visible }
+        if !shown || !l.visible { continue }
+        let mode = l.blend_mode
+        if mode == .DarkerColor || mode == .LighterColor || mode == .Hue || mode == .Saturation
+            || mode == .Color || mode == .Luminosity { return true }
+    }
+    false
+}
+
+// Individually clipped separable stacks mix four brightness planes
+// like PhotoCraft's CMY and K stand-ins, not native ink densities.
+priv fn press_split_needed(s: LayerStack) -> bool {
+    let individual = false
+    for l in s.layers {
+        if !l.node.clipped { individual = l.visible && !l.advanced.blend_clipped }
+        else if individual && l.visible { return true }
+    }
+    false
+}
+
+priv fn press_clip_mix(before: [f32; 5],after: [f32; 5],coverage: f32) -> [f32; 5] {
+    if coverage >= 1.0f32 { return after }
+    let a = before[4]
+    let b = after[4]
+    let alpha = a+(b-a)*coverage
+    if alpha <= 0.0f32 { return [0.0f32; 5] }
+    let out = [0.0f32,0.0f32,0.0f32,0.0f32,ramp_unit(alpha)]
+    for i in 0u64..4u64 {
+        out[i] = ramp_unit(openshopblood.press_math.clipped(before[i],after[i],a,b,coverage,alpha))
+    }
+    out
+}
+
+priv fn press_content(p: u32,color: bool,split: bool,display: [f32]) -> [f32; 4] {
+    if split { return ramp_rgba(p) }
+    let ink = ramp_rgba(~p)
+    if !color { return ink }
+    let rgb = coated_rgb(display,ink)
+    [rgb[0],rgb[1],rgb[2],0.0f32]
+}
+
+priv fn press_channel(mode: BlendMode,b: f32,t: f32) -> f32 {
+    // psblend treats almost-white and almost-black as exact at these
+    // discontinuities. Calculations deliberately does not.
+    if mode == .ColorBurn && b >= 0.9999f32 { return 1.0f32 }
+    if mode == .ColorDodge && b <= 0.0001f32 { return 0.0f32 }
+    if mode == .Subtract { return ramp_unit(b-t) }
+    calc_apply(CalcBlend { mode },b,t)
+}
+
+priv fn press_rgb_over(base: [f32; 5],top: [f32; 4],w: f32,mode: BlendMode,rgb8: bool) -> [f32; 5] {
+    let a = base[4]
+    let ao = w+a*(1.0f32-w)
+    let out = [0.0f32,0.0f32,0.0f32,0.0f32,ao]
+    if mode == .Normal {
+        for i in 0u64..4u64 {
+            out[i] = openshopblood.press_math.normal(base[i],top[i],a*(1.0f32-w),w,1.0f32/ao)
+        }
+    } else {
+        let mixed = if rgb8 && (mode == .DarkerColor || mode == .LighterColor) {
+            rgb_extreme([base[0],base[1],base[2],base[3]],top,mode)
+        } else { working_blend([base[0],base[1],base[2]],top,mode,1.0f32) }
+        let black = press_channel(mode,base[3],top[3])
+        out[3] = openshopblood.press_math.display_mix(base[3],top[3],black,a,w,ao)
+        for i in 0u64..3u64 {
+            let v = if rgb8 && mode == .HardMix { rgb_hard_mix(base[i],top[i]) }
+                else if mode == .ColorBurn || mode == .ColorDodge { press_channel(mode,base[i],top[i]) } else { mixed[i] }
+            out[i] = openshopblood.press_math.display_mix(base[i],top[i],v,a,w,ao)
+        }
+    }
+    out
+}
+
+priv fn press_reduced(base: [f32; 5],top: [f32; 4],over: f32,mode: BlendMode,fill: f32,color: bool) -> [f32; 5] {
+    let ab = base[4]
+    let alone = over*fill
+    let ao = ab+(1.0f32-ab)*alone
+    if ao <= 0.0f32 { return [0.0f32; 5] }
+    let wb = ab*(1.0f32-over)/ao
+    let both = ab*over/ao
+    let ws = (1.0f32-ab)*alone/ao
+    let neutral = if mode == .ColorBurn || mode == .LinearBurn { 1.0f32 }
+        else if mode == .VividLight || mode == .LinearLight { 0.5f32 } else { 0.0f32 }
+    let out = [0.0f32,0.0f32,0.0f32,0.0f32,ao]
+    for i in 0u64..4u64 {
+        let b = if color { base[i] } else { 1.0f32-base[i] }
+        let t = if color { top[i] } else { 1.0f32-top[i] }
+        let mix = if mode == .HardMix { fill_channel(mode,b,t,fill) }
+            else { press_channel(mode,b,neutral+(t-neutral)*fill) }
+        out[i] = if color { wb*b+both*mix+ws*t } else { openshopblood.press_math.fill_ink(b,mix,t,wb,both,ws) }
+    }
+    out
+}
+
+priv fn press_composite(base: [f32; 5],top: [f32; 4],l: Layer,k: u64,color: bool) -> [f32; 5] {
+    press_composite_at(base,top,l,k,color,false,(l.canvas.pixels[k]>>24).to_f32()/255.0f32)
+}
+
+priv fn press_composite_at(base: [f32; 5],top: [f32; 4],l: Layer,k: u64,color: bool,rgb8: bool,alpha: f32) -> [f32; 5] {
+    if alpha <= 0.0f32 { return base }
+    let mask = if l.has_mask && l.mask_enabled { mask_value(l,k) } else { 1.0f32 }
+    let width = l.canvas.width.to_u64()
+    let grain = if l.blend_mode == .Dissolve { shadow_grain(k%width,k/width).to_f32() } else { 0.0f32 }
+    press_composite_sample(base,top,l,color,rgb8,alpha,mask,grain)
+}
+
+priv fn press_composite_sample(base: [f32; 5],top: [f32; 4],l: Layer,color: bool,rgb8: bool,alpha: f32,mask: f32,grain: f32) -> [f32; 5] {
+    let mode = l.blend_mode
+    if mask <= 0.0f32 || alpha <= 0.0f32 { return base }
+    let opacity = press_strength(l)
+    let fill = if l.process_fill >= 0 { l.process_fill.to_f32()/100.0f32 } else { l.fill_alpha.to_f32()/255.0f32 }
+    let a = alpha*mask
+    if fill_special(mode) {
+        if !l.transparency_shapes { fill *= alpha; a = mask }
+        if fill < 1.0f32 { return press_reduced(base,top,a*opacity,mode,fill,color) }
+    }
+    let w = a*(opacity*fill)
+    if w <= 0.0f32 { return base }
+    if mode == .Dissolve {
+        if grain >= w { return base }
+        return [top[0],top[1],top[2],top[3],1.0f32]
+    }
+    if color { return press_rgb_over(base,top,w,mode,rgb8) }
+    press_over(base,top,w,mode)
+}
+
+// The preceding composite may be reused only if the entire group,
+// including every effective mask value and the backdrop, repeats.
+priv fn press_repeat(s: LayerStack,first: u64,end: u64,k: u64) -> bool {
+    for j in first..end {
+        let l = s.layers[j]
+        if l.blend_mode == .Dissolve || (!l.process.is_empty() && l.process[k] != l.process[k-1u64])
+            || l.canvas.pixels[k] != l.canvas.pixels[k-1u64] { return false }
+        if l.has_mask && l.mask_enabled && mask_value(l,k) != mask_value(l,k-1u64) { return false }
+    }
+    true
+}
+
+priv fn press_strip(s: LayerStack,start: u64,len: u64,mut band: Vec<[f32; 5]>,color: bool,display: [f32],reuse: bool) {
+    for i in 0u64..len { band[i] = [0.0f32; 5] }
+    let split = !color && press_split_needed(s)
+    let j = 0u64
+    while j < s.layers.len() {
+        let first = j
+        j += 1u64
+        while j < s.layers.len() && s.layers[j].node.clipped { j += 1u64 }
+        let l = s.layers[first]
+        let individual = !l.advanced.blend_clipped && j > first+1u64
+        if !l.visible || (!individual && l.fill_alpha == 0u8) || press_opacity(l) == 0u8 { continue }
+        if s.solo_index >= 0 && (s.solo_index < first.to_i32() || s.solo_index >= j.to_i32()) { continue }
+        // Keep the ordinary ink-only path free of per-pixel group
+        // traversal and percentage conversion.
+        if !color && !split && j == first+1u64 && l.blend_mode != .Dissolve
+            && (!fill_special(l.blend_mode) || (l.fill_alpha == 255u8 && l.transparency_shapes)) {
+            let f = if l.process_fill >= 0 { l.process_fill.to_f32()/100.0f32 } else { l.fill_alpha.to_f32()/255.0f32 }
+            let opacity = press_strength(l)*f
+            for i in 0u64..len {
+                let k = start+i
+                let a = (l.canvas.pixels[k]>>24).to_f32()/255.0f32
+                if l.has_mask && l.mask_enabled { a *= mask_value(l,k) }
+                band[i] = press_over(band[i],ramp_rgba(~l.process[k]),a*opacity,l.blend_mode)
+            }
+            continue
+        }
+        let cache = reuse && (color || j > first+1u64)
+        let prev = [0.0f32; 5]
+        for i in 0u64..len {
+            let k = start+i
+            if cache {
+                if i > 0u64 && press_equal(prev,band[i]) && press_repeat(s,first,j,k) {
+                    band[i] = band[i-1u64]
+                    continue
+                }
+                prev = band[i]
+            }
+            if l.canvas.pixels[k]>>24 == 0u32 { continue }
+            let top = press_content(l.process[k],color,split,display)
+            let cover = 1.0f32
+            if individual {
+                band[i] = press_composite(band[i],top,l,k,color || split)
+                cover = (l.canvas.pixels[k]>>24).to_f32()/255.0f32
+                if l.has_mask && l.mask_enabled { cover *= mask_value(l,k) }
+                cover *= press_strength(l)
+            }
+            // Clipped layers change the base colour as though it were
+            // opaque. Only the base contributes coverage to the stack.
+            for u in (first+1u64)..j {
+                let clip = s.layers[u]
+                if !clip.visible || clip.fill_alpha == 0u8 || press_opacity(clip) == 0u8
+                    || (s.solo_index >= 0 && s.solo_index != u.to_i32()) { continue }
+                let ink = press_content(clip.process[k],color,split,display)
+                if individual {
+                    let after = press_composite(band[i],ink,clip,k,true)
+                    band[i] = press_clip_mix(band[i],after,cover)
+                    continue
+                }
+                let v = press_composite([top[0],top[1],top[2],top[3],1.0f32],ink,clip,k,color || split)
+                top = [v[0],v[1],v[2],v[3]]
+            }
+            if !individual { band[i] = press_composite(band[i],top,l,k,color || split) }
+        }
+    }
+    if split {
+        for i in 0u64..len {
+            if band[i][4] <= 0.0f32 { continue }
+            for u in 0u64..4u64 { band[i][u] = ramp_unit(1.0f32-band[i][u]) }
+        }
+    }
+}

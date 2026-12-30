@@ -1,0 +1,220 @@
+namespace openshopblood
+
+priv fn retouch_op(op: str) -> bool {
+    focus_op(op) || op == "paint.sponge" || op == "paint.dodge" || op == "paint.burn"
+}
+
+@derive(Copy)
+priv struct ToneBrush {
+    timed: bool = false,
+    burn: bool = false,
+    protect: bool = true,
+    alt: bool = false,
+    band: i32 = 1,
+    exposure: f32 = 0.5f32,
+    luma: bool = false,
+    gray: bool = false,
+    single: bool = false,
+    spot: bool = false,
+}
+
+priv fn tone_brush(d: Document,c: InkPaint,w: MixWork) -> ToneBrush {
+    let rgb = mix_rgb(w.fmt)
+    let spot = w.fmt.plane == .Channel && d.channels.items[w.layer].kind == 2u8
+    let gray = w.fmt.gray && (w.fmt.plane == .Color || w.fmt.plane == .Mask)
+    let keep = w.fmt.keep
+    let one = rgb && (keep == press_keep(1u32) || keep == press_keep(2u32) || keep == press_keep(4u32))
+    let band = if c.range == "shadows" { 0 } else if c.range == "highlights" { 2 } else { 1 }
+    let burn = c.op == "paint.burn"
+    let exposure = c.exposure/100.0f32
+    let swapped = burn || std.f32.abs(exposure-0.5f32) < 0.0001f32 || std.f32.abs(exposure-1.0f32) < 0.0001f32
+    ToneBrush { burn,band,exposure,protect: c.protectTones,alt: c.altSwap && rgb && swapped,
+        luma: !rgb || (!burn && keep != 0u32),gray,single: band == 1 && (one || (w.fmt.gray && !gray && !spot)),spot }
+}
+
+priv fn tone_direct(v: f32,e: f32,b: ToneBrush,luma: bool) -> f32 {
+    let u = ramp_unit(v)
+    let x = std.num.max(0.0f32,v)
+    let y = 1.0f32-u
+    if b.burn && !luma {
+        let k = 0.392f32*e
+        if b.band == 0 { return openshopblood.tone_math.shadow_burn(x,y,k) }
+        if b.band == 1 { return x-k*x*y }
+        return x*(1.0f32-k/2.0f32)
+    }
+    if b.band == 1 {
+        let power = if b.burn { 1.0f32+e } else { 1.0f32/(1.0f32+e) }
+        return openshopblood.tone_math.middle(u,std.f32.pow(u,power))
+    }
+    let k = if b.band == 0 { y*y } else { u*u }
+    if b.burn { x-e*k*x } else { x+e*k*y }
+}
+
+priv fn tone_protected(v: f32,e: f32,b: ToneBrush) -> f32 {
+    if v <= 0.0f32 { return v }
+    let u = ramp_unit(v)
+    if b.burn {
+        let share = if b.band == 0 { 0.926f32*std.f32.pow(1.0f32-std.f32.pow(u,1.709f32),4.684f32) }
+            else if b.band == 1 { 0.73f32*std.f32.pow(1.0f32-u,1.276f32)*openshopblood.tone_math.smooth(u,-0.075f32,0.637f32) }
+            else { 0.196f32*openshopblood.tone_math.smooth(u,0.09f32,0.7f32) }
+        return v-e*v*share
+    }
+    let share = if b.band == 0 { 0.459f32*std.f32.pow(1.0f32-std.f32.pow(u,1.747f32),4.8f32) }
+        else if b.band == 1 {
+            let t = ramp_unit((u+0.065f32)/0.684f32)
+            0.709f32*std.f32.pow(1.0f32-u,1.249f32)*t*t*(3.0f32-2.0f32*t)
+        } else {
+            let k = std.f32.pow(u,4.916f32)
+            0.511f32*k/(k+std.f32.pow(0.402f32,4.916f32))
+        }
+    v+e*v*share
+}
+
+priv fn tone_scalar(v: f32,e: f32,b: ToneBrush) -> f32 {
+    let half = std.f32.abs(e-0.5f32) < 0.0001f32
+    if b.protect {
+        if v < 0.0f32 || v >= 1.0f32 { return v }
+        if b.band == 0 { return ramp_unit(v+0.268f32*e*std.f32.pow(1.0f32-v,1.28f32)) }
+        if b.band == 2 { return ramp_unit(v/(1.0f32-0.155f32*e)) }
+        let mid = if b.burn { v-0.236f32*v*std.f32.pow(1.0f32-v,1.15f32) }
+            else { v+0.094f32*std.f32.pow(v,0.2f32)*(1.0f32-v) }
+        if b.gray && b.burn { return mid }
+        let out = v+(mid-v)*(e/0.5f32)
+        return if b.gray { ramp_unit(out) } else { out }
+    }
+    if b.alt {
+        if b.burn {
+            if b.band == 0 { return ramp_unit(1.0f32-(1.0f32-v)/(1.0f32-e/2.0f32)) }
+            if b.band == 1 { return ramp_unit(v-e*v*(1.0f32-v)) }
+        } else if b.band == 0 && (half || std.f32.abs(e-1.0f32) < 0.0001f32) {
+            return v+e/2.0f32*(1.0f32-v)
+        } else if half {
+            if b.band == 1 { return ramp_unit(v+0.298f32*std.f32.pow(v,0.4f32)*std.f32.pow(1.0f32-v,1.09f32)) }
+            return ramp_unit(v/(1.0f32-e/2.0f32))
+        }
+    }
+    tone_direct(v,e,b,false)
+}
+
+priv fn tone_color(c: [f32; 3],e: f32,b: ToneBrush) -> [f32; 3] {
+    let out = c
+    if !b.protect || b.single || (b.gray && (!b.burn || (b.band == 1 && std.f32.abs(e-0.5f32) < 0.0001f32))) {
+        for i in 0u64..3u64 { out[i] = tone_scalar(c[i],e,b) }
+        return out
+    }
+    if b.luma {
+        let l = openshopblood.sponge_math.grey(c[0],c[1],c[2])
+        let next = tone_direct(l,e,b,true)
+        let base = ramp_unit(next)
+        let t = 1.0f32
+        for i in 0u64..3u64 {
+            let v = if l > 1e-6f32 { c[i]*next/l } else { next }
+            if v > 1.0f32 && v-base > 1e-9f32 { t = std.num.min(t,(1.0f32-base)/(v-base)) }
+            if v < 0.0f32 && base-v > 1e-9f32 { t = std.num.min(t,base/(base-v)) }
+            out[i] = v
+        }
+        for i in 0u64..3u64 { out[i] = base+(out[i]-base)*t }
+        return out
+    }
+    let lo = std.num.min(c[0],std.num.min(c[1],c[2]))
+    let hi = std.num.max(c[0],std.num.max(c[1],c[2]))
+    let low = tone_protected(lo,e,b)
+    let high = tone_protected(hi,e,b)
+    let scale = if hi > lo { (high-low)/(hi-lo) } else { 0.0f32 }
+    let white = if b.burn { 1.0f32 } else { std.num.max(high,1.0f32) }
+    for i in 0u64..3u64 { out[i] = (low+(c[i]-lo)*scale)/white }
+    out
+}
+
+// The exposure curve and full-strength bound are evaluated once, not
+// recursively on the already rounded result of the preceding stamp.
+@derive(Copy)
+priv struct ToneCell {
+    now: [f32; 3] = [0.0f32; 3],
+    limit: [f32; 3] = [0.0f32; 3],
+    step: [f32; 3] = [0.0f32; 3],
+    group: f32 = 0.0f32,
+    id: i32 = -1,
+    again: bool = false,
+}
+
+priv fn tone_seed_cell(f: MixFormat,p: [f32; 5],b: ToneBrush) -> ToneCell {
+    let v = mix_rgba(f,p)
+    let now = if b.spot { [1.0f32-v[0]; 3] } else { [v[0],v[1],v[2]] }
+    let toned = tone_color(now,b.exposure,b)
+    let limit = tone_color(now,1.0f32,b)
+    let step = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let d = toned[i]-now[i]
+        let full = limit[i]-now[i]
+        if d == 0.0f32 { continue }
+        if d*full > 0.0f32 && std.f32.abs(d) < std.f32.abs(full) { step[i] = d/full }
+        else { step[i] = 1.0f32; limit[i] = toned[i] }
+    }
+    ToneCell { now,limit,step }
+}
+
+priv fn tone_deposit(mut w: MixWork,b: ToneBrush,count: u64,id: i32) {
+    let least = if b.protect && !b.burn && !b.gray && !b.single { b.exposure } else { 0.0f32 }
+    let tracked = !w.tones.is_empty()
+    let previous = [0xffffffffu32; 2]
+    let seed = ToneCell {}
+    for i in 0u64..count {
+        let add = ramp_unit(w.cover[i])
+        if add <= 0.0f32 { continue }
+        let key = w.keys[i]
+        let cell = if tracked { w.tones[key] } else { ToneCell {} }
+        let held = b.timed && !b.burn && cell.id >= 0
+        if cell.id < 0 {
+            // Reuse curve evaluations across flat runs, including solid fills.
+            if previous != w.original[key] {
+                previous = w.original[key]
+                seed = tone_seed_cell(w.fmt,w.pixels[key],b)
+            }
+            cell = seed
+        }
+        else if cell.id != id { cell.again = true }
+        let before = if cell.id == id { cell.group } else { 0.0f32 }
+        cell.id = id
+        cell.group = before+add*(1.0f32-before)
+        let old = cell.now
+        if held {
+            // Clock deposits can push Dodge past the ordinary drag limit.
+            let target = tone_color(old,b.exposure,b)
+            let bound = b.protect && b.band == 2 && !b.gray && !b.single
+            let start = [0.0f32; 3]
+            let full = [0.0f32; 3]
+            if bound {
+                let rgb = mix_rgba(w.fmt,mix_unpack(w.fmt,w.original[key]))
+                start = [rgb[0],rgb[1],rgb[2]]
+                full = tone_color(start,1.0f32,ToneBrush { band: 2 })
+            }
+            for ch in 0u64..3u64 {
+                let delta = (target[ch]-old[ch])*add
+                if delta == 0.0f32 { continue }
+                let left = cell.limit[ch]-old[ch]
+                let v = old[ch]+delta
+                if bound {
+                    v = if full[ch] < start[ch] { std.num.max(full[ch],std.num.min(start[ch],v)) }
+                        else { std.num.max(start[ch],std.num.min(1.0f32,v)) }
+                }
+                cell.now[ch] = v
+                if delta*left <= 0.0f32 || std.f32.abs(delta) > std.f32.abs(left) { cell.limit[ch] = v }
+            }
+        } else {
+            for ch in 0u64..3u64 {
+                if old[ch] == cell.limit[ch] { continue }
+                let step = if cell.again { std.num.max(least,cell.step[ch]) } else { cell.step[ch] }
+                let share = openshopblood.tone_math.build_share(step,add,before,cell.group)
+                let value = old[ch]+(cell.limit[ch]-old[ch])*share
+                cell.now[ch] = if share >= 1.0f32 || (cell.again && share > 0.0f32 && std.f32.abs(cell.limit[ch]-value) < 0.00001f32) { cell.limit[ch] } else { value }
+            }
+        }
+        if tracked { w.tones[key] = cell }
+        if cell.now != old {
+            let out = mix_native(w.fmt,[cell.now[0],cell.now[1],cell.now[2],w.pixels[key][4]])
+            if b.spot { out[0] = 1.0f32-out[0] }
+            w.pixels[key] = out
+        }
+    }
+}

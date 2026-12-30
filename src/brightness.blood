@@ -1,0 +1,110 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct BrightSettings {
+    brightness: f32 = 0.0f32,
+    contrast: f32 = 0.0f32,
+    legacy: bool = false,
+    original: bool = false,
+}
+
+priv struct BrightRoll {
+    slope: f32,
+    end: f32,
+    start: f32,
+    alpha: f32,
+    hermite: bool,
+    ease: f32,
+}
+
+priv fn bright_roll(b: f32) -> BrightRoll {
+    let knee = 126.0f32/255.0f32
+    let slope = photo_power(1.375f32,b/50.0f32)
+    let end = 1.0f32/(1.0f32+0.084f32*b)
+    let start = knee/slope
+    let sec = (1.0f32-knee)/(1.0f32-start)
+    let alpha = slope/sec
+    let beta = end/sec
+    BrightRoll { slope,end,start,alpha,hermite: alpha*alpha+beta*beta <= 9.0f32,
+        ease: ramp_unit((b-109.5f32)/40.5f32) }
+}
+
+priv fn bright_limit(x: f32) -> f32 {
+    let s = 2.585f32
+    let c = 0.131f32
+    let d = 0.4f32/255.0f32
+    let left = 52.0f32/255.0f32
+    let right = 168.0f32/255.0f32
+    if x <= left { return s*x }
+    let e = std.f32.exp((1.0f32-std.num.max(right,x))/c)
+    let y = 1.0f32-d*(e-1.0f32)
+    if x >= right { return std.num.min(y,1.0f32) }
+    let h = right-left
+    openshopblood.press_math.light_hermite((x-left)/h,h,s*left,y,s,d/c*e)
+}
+
+priv fn bright_raised(x: f32,r: BrightRoll) -> f32 {
+    let knee = 126.0f32/255.0f32
+    let y = std.num.min(knee,r.slope*x)
+    if x > r.start {
+        let h = 1.0f32-r.start
+        let t = ramp_unit((x-r.start)/h)
+        if r.hermite { y = openshopblood.press_math.light_hermite(t,h,knee,1.0f32,r.slope,r.end) }
+        else if t == 1.0f32 { y = 1.0f32 }
+        else { y = 1.0f32-(1.0f32-knee)*photo_power(1.0f32-t,r.alpha) }
+        y = ramp_unit(y)
+    }
+    if r.ease == 0.0f32 { return y }
+    let target = bright_limit(x)
+    let held = std.num.min(target,y)
+    ramp_unit(held+r.ease*(target-held))
+}
+
+priv fn bright_legacy(p: BrightSettings,v: f32,pivot: f32) -> f32 {
+    let b = p.brightness/255.0f32
+    let k = std.num.min(99.0f32,p.contrast)/100.0f32
+    if k >= 0.0f32 {
+        return ramp_unit(openshopblood.press_math.legacy_line(v,b,1.0f32/(1.0f32-k),pivot,0.0f32))
+    }
+    ramp_unit(openshopblood.press_math.legacy_line(v,0.0f32,1.0f32+k,pivot,b))
+}
+
+priv fn bright_table(p: BrightSettings) -> Vec<f32> {
+    let out = Vec.filled(4096u64,0.0f32)
+    let roll = bright_roll(std.f32.abs(p.brightness))
+    // Walk two adjacent samples of the 4x inverse grid instead of storing it.
+    let j = 0u64
+    let lo = 0.0f32
+    let hi = if p.brightness < 0.0f32 { bright_raised(1.0f32/16383.0f32,roll) } else { 0.0f32 }
+    for i in 0u64..4096u64 {
+        let x = i.to_f32()/4095.0f32
+        if p.legacy {
+            out[i] = bright_legacy(p,x,1.0f32-128.0f32/255.0f32)
+            continue
+        }
+        let v = x
+        if p.brightness > 0.0f32 { v = bright_raised(x,roll) }
+        else if p.brightness < 0.0f32 {
+            while j < 16382u64 && hi < x {
+                j += 1u64
+                lo = hi
+                hi = bright_raised((j+1u64).to_f32()/16383.0f32,roll)
+            }
+            let f = if hi > lo { ramp_unit((x-lo)/(hi-lo)) } else { 0.0f32 }
+            v = ramp_unit(j.to_f32()/16383.0f32+f/16383.0f32)
+        }
+        let k = p.contrast/128.0f32
+        if k != 0.0f32 {
+            v = if v <= 0.5f32 { openshopblood.press_math.contrast_half(v*2.0f32,k) }
+                else { 1.0f32-openshopblood.press_math.contrast_half((1.0f32-v)*2.0f32,k) }
+        }
+        out[i] = ramp_unit(v)
+    }
+    out
+}
+
+priv fn bright_value(l: Layer,x: f32) -> f32 {
+    let p = l.node.adjustment.bright
+    if p.legacy { return bright_legacy(p,x,128.0f32/255.0f32) }
+    tone_lookup(l.tones[0].table,x)
+}

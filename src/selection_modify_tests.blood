@@ -1,0 +1,50 @@
+namespace openshopblood
+
+test "Odd expansion cuts corners and invalid Modify keeps the original" {
+    let .Some(s) = Selection.new(11,11) else { assert false }
+    s.select_rect(5,5,5,5,.Replace)
+    assert !selection_modify(mut s,ModifyCommand { op: "select.modify.expand", radius: 501.0f32 })
+    assert s.coverage(5,5) == 255u8 && s.coverage(6,5) == 0u8
+    assert s.grow(3)
+    assert s.coverage(7,8) == 255u8 && s.coverage(8,8) == 0u8
+}
+
+test "Canvas bounds distinguish edge extension from deselection on tiny images" {
+    let .Some(s) = Selection.new(1,1) else { assert false }
+    s.select_all()
+    assert s.shrink(500)
+    s.feather(1000)
+    assert s.active && s.mask[0] == 255u8
+    assert selection_modify(mut s,ModifyCommand { op: "select.modify.feather", radius: 1000.0f32, applyAtCanvasBounds: true })
+    assert !s.active && s.mask[0] == 0u8
+    assert !s.grow(1)
+}
+
+test "Rolling soft median agrees with full windows including repeated edge values" {
+    let a = Vec.filled(77u64,0u8)
+    for i in 0u64..77u64 { a[i] = ((i*i*97u64+33u64)%256u64).to_u8() }
+    for bounds in [true,false] {
+        for r in [1i32,3i32,13i32] {
+            let out = a.clone()
+            modify_median(mut out,11,7,r,bounds)
+            for y in 0i32..7i32 {
+                for x in 0i32..11i32 {
+                    let v = out[(y*11+x).to_u64()]
+                    let below = 0i32
+                    let above = 0i32
+                    for j in y-r..=y+r {
+                        for i in x-r..=x+r {
+                            let outside = i < 0 || j < 0 || i >= 11 || j >= 7
+                            let index = std.num.min(6,std.num.max(0,j))*11+std.num.min(10,std.num.max(0,i))
+                            let sample = if bounds && outside { 0u8 } else { a[index.to_u64()] }
+                            if sample < v { below += 1 }
+                            if sample > v { above += 1 }
+                        }
+                    }
+                    let half = (2*r+1)*(2*r+1)/2
+                    assert below <= half && above <= half
+                }
+            }
+        }
+    }
+}

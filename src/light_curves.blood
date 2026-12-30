@@ -1,0 +1,82 @@
+namespace openshopblood
+
+priv fn lt_interval(xs: [f32],x: f32) -> u64 {
+    let i = 0u64
+    while i+2u64 < xs.len && x > xs[i+1u64] { i += 1u64 }
+    i
+}
+
+priv fn lt_knot(rows: [f32],n: u64,k: u64,x: f32) -> f32 {
+    let p = std.num.max(0.0f32,std.num.min((n-1u64).to_f32(),x))
+    let i = std.num.min(p.to_u64(),n-2u64)
+    let j = k*n+i
+    openshopblood.light_math.mix(rows[j],rows[j+1u64],p-i.to_f32())
+}
+
+priv fn lt_log(x: f32) -> f32 { std.f64.log2(x.to_f64()).to_f32() }
+priv fn lt_exp(x: f32) -> f32 { std.f64.exp2(x.to_f64()).to_f32() }
+
+priv fn lt_interp(xs: [f32],rows: [f32],x: f32) -> Vec<f32> {
+    let i = lt_interval(xs,x)
+    let t = (x-xs[i])/(xs[i+1u64]-xs[i])
+    let out = Vec.filled(65u64,0.0f32)
+    for k in 0u64..65u64 {
+        let j = i*65u64+k
+        let a = rows[j]/10000.0f32
+        let b = rows[j+65u64]/10000.0f32
+        out[k] = if t <= 0.0f32 { a } else if t >= 1.0f32 { b }
+            else if a > 0.000001f32 && b > 0.000001f32 { lt_exp(openshopblood.light_math.local(lt_log(a),lt_log(b),t)) }
+            else { openshopblood.light_math.local(a,b,t) }
+    }
+    out
+}
+
+priv fn lt_at(row: [f32],v: f32) -> f32 {
+    if v <= 0.0f32 { return v }
+    if v >= 1.0f32 { return photo_linear(row[64])+(v-1.0f32) }
+    photo_linear(lt_knot(row,65u64,0u64,photo_gamma(v)*64.0f32))
+}
+
+priv fn lt_luma(c: [f32; 3]) -> f32 {
+    openshopblood.light_math.luma(c[0],c[1],c[2])
+}
+
+priv fn lt_level(c: [f32; 3]) -> f32 {
+    lt_log(std.num.max(0.0f32,lt_luma(c))+1.0f32/65536.0f32)
+}
+
+priv fn lt_curve(c: [f32; 3],row: [f32],channels: bool) -> [f32; 3] {
+    if !channels {
+        let lum = lt_luma(c)
+        if lum <= 0.0000001f32 { return c }
+        let k = lt_at(row,lum)/lum
+        return [c[0]*k,c[1]*k,c[2]*k]
+    }
+    if c[0] == c[1] && c[1] == c[2] { return [lt_at(row,c[0]); 3] }
+    let forward = [0.529345f32,0.330072f32,0.140580f32,0.098374f32,0.873461f32,0.028167f32,0.016883f32,0.117672f32,0.865444f32]
+    let back = [2.034078f32,-0.727334f32,-0.306739f32,-0.228813f32,1.231731f32,-0.002920f32,-0.008570f32,-0.153286f32,1.161857f32]
+    let p = [photo_dot(forward,0u64,c),photo_dot(forward,3u64,c),photo_dot(forward,6u64,c)]
+    let lo = std.num.min(p[0],std.num.min(p[1],p[2]))
+    let hi = std.num.max(p[0],std.num.max(p[1],p[2]))
+    let a = lt_at(row,lo)
+    let b = lt_at(row,hi)
+    for k in 0u64..3u64 { p[k] = if hi <= lo { a } else { openshopblood.light_math.hue(p[k],lo,hi,a,b) } }
+    [photo_dot(back,0u64,p),photo_dot(back,3u64,p),photo_dot(back,6u64,p)]
+}
+
+priv fn lt_moved(c: [f32; 3],d: f32,color: f32) -> [f32; 3] {
+    let gain = lt_exp(d)
+    let e = color*d
+    let l = lt_luma(c)
+    if e != 0.0f32 && l > 0.000001f32 && c[0] >= 0.0f32 && c[1] >= 0.0f32 && c[2] >= 0.0f32 {
+        let power = lt_exp(-e)
+        let o = [0.0f32; 3]
+        for k in 0u64..3u64 { if c[k] > 0.0f32 { o[k] = l*photo_power(c[k]/l,power) } }
+        let lum = lt_luma(o)
+        if lum > 0.000000001f32 {
+            for k in 0u64..3u64 { o[k] = o[k]*l*gain/lum }
+            return o
+        }
+    }
+    [c[0]*gain,c[1]*gain,c[2]*gain]
+}

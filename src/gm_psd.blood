@@ -1,0 +1,93 @@
+namespace openshopblood
+
+priv fn gm_read(data: [u8],mut r: PsdCursor) -> Option<GradientMap> {
+    let version = psd_take(data,mut r,2u64)
+    if version != 1u32 && version != 3u32 { return .None }
+    let g = GradientMap {}
+    g.reverse = psd_take(data,mut r,1u64) != 0u32
+    g.dither = psd_take(data,mut r,1u64) != 0u32
+    if version == 3u32 {
+        if r.end-r.pos < 4u64 { return .None }
+        if psd_key(data,r,"Lnr ") { g.method = 1 }
+        if psd_key(data,r,"Perc") { g.method = 2 }
+        if psd_key(data,r,"Smoo") { g.method = 3 }
+        r.pos += 4u64
+    }
+    let units = psd_take(data,mut r,4u64).to_u64()
+    let _ = psd_sub(mut r,units*2u64)
+    let n = psd_take(data,mut r,2u64).to_u64()
+    if r.bad || n < 2u64 || n > 2048u64 || r.end-r.pos < n*20u64 { return .None }
+    for _ in 0u64..n {
+        let t = ramp_unit(psd_take(data,mut r,4u64).to_f32()/4096.0f32)
+        let mid = psd_take(data,mut r,4u64).to_f32()/100.0f32
+        let space = psd_take(data,mut r,2u64)
+        let c = [0.0f32; 3]
+        for j in 0u64..3u64 { c[j] = psd_take(data,mut r,2u64).to_f32()/65535.0f32 }
+        let _ = psd_sub(mut r,4u64)
+        if space == 8u32 { c = [ramp_unit(c[0]*65535.0f32/10000.0f32); 3] }
+        else if space != 0u32 { return .None }
+        g.stops.push(GmStop { t,mid,rgb: c })
+    }
+    let opacity = psd_take(data,mut r,2u64).to_u64()
+    let _ = psd_sub(mut r,opacity*10u64+2u64)
+    g.smooth = ramp_unit(psd_take(data,mut r,2u64).to_f32()/4096.0f32)
+    if r.bad { return .None }
+    gm_sort(mut g.stops)
+    gm_bake(mut g)
+    g.original = !r.little
+    .Some(move g)
+}
+
+priv fn gm_write(g: GradientMap,raw: [u8],mut out: std.bytes.Bytes) {
+    out.push_str("8BIMgrdm")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    let v3 = g.method >= 1 && g.method <= 3
+    if g.original && raw.len >= 4u64 { out.push_bytes(raw[0u64..2u64]) }
+    else { out.push_u16_be(if v3 { 3u16 } else { 1u16 }) }
+    out.push_byte(if g.reverse { 1u8 } else { 0u8 })
+    out.push_byte(if g.dither { 1u8 } else { 0u8 })
+    if g.original && raw.len >= 4u64 {
+        out.push_bytes(raw[4u64..raw.len])
+        smart_block_end(mut out,at)
+        return
+    }
+    if v3 { out.push_str(if g.method == 1 { "Lnr " } else if g.method == 2 { "Perc" } else { "Smoo" }) }
+    out.push_u32_be(7u32)
+    for c in [67u16,117,115,116,111,109,0] { out.push_u16_be(c) }
+    if g.method == 4 { gm_write_stops(g.samples,0.0f32,mut out) }
+    else { gm_write_stops(g.stops,g.smooth,mut out) }
+    smart_block_end(mut out,at)
+}
+
+priv fn gm_write_stops(stops: [GmStop],smooth: f32,mut out: std.bytes.Bytes) {
+    let times: Vec<f32> = []
+    for stop in stops { times.push(stop.t) }
+    let pos = ramp_locations(times)
+    out.push_u16_be(stops.len.to_u16())
+    for i in 0u64..stops.len {
+        let a = stops[i]
+        out.push_u32_be(pos[i].to_u32())
+        out.push_u32_be(if i == 0u64 { 50u32 } else { std.f32.round(a.mid*100.0f32).to_u32() })
+        out.push_u16_be(0u16)
+        for v in a.rgb { out.push_u16_be(std.f32.round(ramp_unit(v)*65535.0f32).to_u16()) }
+        out.push_u32_be(0u32)
+    }
+    out.push_u16_be(2u16)
+    for t in [0u32,4096u32] {
+        out.push_u32_be(t)
+        out.push_u32_be(50u32)
+        out.push_u16_be(255u16)
+    }
+    out.push_u16_be(2u16)
+    out.push_u16_be(std.f32.round(smooth*4096.0f32).to_u16())
+    out.push_u16_be(32u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(2048u32)
+    out.push_u16_be(3u16)
+    for _ in 0..4 { out.push_u16_be(0u16) }
+    for _ in 0..4 { out.push_u16_be(32768u16) }
+    out.push_u16_be(0u16)
+}

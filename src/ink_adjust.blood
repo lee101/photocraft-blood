@@ -1,0 +1,111 @@
+namespace openshopblood
+
+priv fn ink_source(d: Document,a: u64) -> Vec<u32> {
+    if press_stack(d.layers) { return d.layers.layers[a].process.clone() }
+    d.channels.cmyk.clone()
+}
+
+priv fn ink_scalar(l: Layer,channel: u64,tone: f32) -> f32 {
+    if l.node.adjustment.kind == .BrightnessContrast { return bright_value(l,tone) }
+    if !l.tones.is_empty() { return tone_lookup(l.tones[channel+1u64].table,tone) }
+    if l.node.adjustment.kind == .Threshold {
+        return if ink_byte8(tone).to_i32() >= l.node.adjustment.values[0] { 1.0f32 } else { 0.0f32 }
+    }
+    press_tone(l.node.adjustment,tone)
+}
+
+priv fn ink_pixel_render(input: [u32],pixels: [u32],sel: Selection,settings: Layer,bits: u32,display: [f32],fast: bool) -> Option<Vec<u32>> {
+    if input.len != pixels.len { return .None }
+    let kind = settings.node.adjustment.kind
+    // For fully covered, separable operations one packed ramp supplies all four LUTs.
+    if fast && input.len >= 1024u64 && !sel.active && (kind == .Posterize || kind == .Invert
+            || kind == .BrightnessContrast || kind == .ColorBalance || (bits != 0u32 && (!settings.tones.is_empty() || kind == .Threshold))) {
+        let ramp: Vec<u32> = []
+        for j in 0u32..256u32 { ramp.push(j*0x01010101u32) }
+        let lut = ink_pixel_render(ramp,ramp,sel,settings,bits,display,false)?
+        let packed = Vec.filled(input.len,0u32)
+        for i in 0u64..input.len {
+            let px = input[i]
+            packed[i] = (lut[(px>>24).to_u64()]&0xff000000u32)
+                | (lut[((px>>16)&255u32).to_u64()]&0xff0000u32)
+                | (lut[((px>>8)&255u32).to_u64()]&0xff00u32)
+                | (lut[(px&255u32).to_u64()]&255u32)
+        }
+        return .Some(move packed)
+    }
+    let l = settings.clone()
+    if !pixel_prepare(mut l) { return .None }
+    let scalar = bits != 0u32 && (!l.tones.is_empty() || kind == .Invert || kind == .Posterize || kind == .Threshold)
+    let tree = PressTree { color: !scalar && kind != .BrightnessContrast && !l.tones.is_empty() }
+    press_setup(mut tree,l,1u64,0u64)
+    let separate: Vec<f32> = []
+    if tree.color { separate = coated_table(false)? }
+    let keep = if bits == 0u32 { 0u32 } else { press_keep(bits) }
+    let out = Vec.filled(input.len,0u32)
+    for i in 0u64..input.len {
+        let px = input[i]
+        let mask = if sel.active { sel.mask[i] } else { 255u8 }
+        if mask == 0u8 && !tree.color { out[i] = px; continue }
+        if !tree.spatial && i > 0u64 && input[i-1u64] == px && (!sel.active || mask == sel.mask[i-1u64])
+                && (!tree.color || pixels[i]>>24 == pixels[i-1u64]>>24) {
+            out[i] = out[i-1u64]
+            continue
+        }
+        let w = mask.to_f32()/255.0f32
+        let c = ramp_rgba(~px)
+        let inks = c
+        if scalar {
+            let tones = ramp_rgba(px)
+            for j in 0u64..4u64 {
+                let v = openshopblood.press_math.selected(tones[j],ink_scalar(l,j,tones[j]),w)
+                inks[j] = openshopblood.palette_math.gray(v,v,v)
+            }
+            out[i] = (px&keep) | ((~cmyk_pack(inks))&(~keep))
+            continue
+        }
+        if tree.color {
+            let rgb = coated_rgb(display,c)
+            let base = [rgb[0],rgb[1],rgb[2],0.0f32,(pixels[i]>>24).to_f32()/255.0f32]
+            let result = if kind == .GradientMap { gm_content(base,l.gradient_map,i,sel.width.to_u64()) }
+                else { press_adjust_content(base,l,tree,0u64,display,separate) }
+            for j in 0u64..3u64 { rgb[j] = openshopblood.press_math.selected(rgb[j],result[j],w) }
+            inks = coated_inks(separate,rgb)
+        } else {
+            let result = [0.0f32,0.0f32,0.0f32,0.0f32,1.0f32]
+            if kind == .BrightnessContrast {
+                for j in 0u64..4u64 { result[j] = 1.0f32-tone_lookup(l.tones[0].table,1.0f32-c[j]) }
+            } else if kind == .Threshold {
+                let y = openshopblood.press_math.ink_luma(c[0],c[1],c[2],c[3])
+                if ink_byte8(y).to_i32() < l.node.adjustment.values[0] { result[3] = 1.0f32 }
+            } else {
+                result = press_adjust_content([c[0],c[1],c[2],c[3],1.0f32],l,tree,0u64,display,separate)
+            }
+            for j in 0u64..4u64 {
+                inks[j] = if kind == .ColorBalance || kind == .HueSaturation { c[j]+(result[j]-c[j])*w }
+                    else { openshopblood.press_math.selected(c[j],result[j],w) }
+            }
+        }
+        out[i] = (px&keep) | (cmyk_pack(inks)&(~keep))
+    }
+    .Some(move out)
+}
+
+priv fn ink_apply(mut d: Document,a: u64,source: [u32],l: Layer,bits: u32) -> bool {
+    let .Some(display) = coated_table(true) else { return false }
+    if !press_paint_ok(d,display) { return false }
+    let .Some(out) = ink_pixel_render(source,d.layers.layers[a].canvas.pixels,d.selection,l,bits,display,true) else { return false }
+    let stack = press_stack(d.layers)
+    let preview = d.layers.layers[a].canvas.pixels.clone()
+    for i in 0u64..out.len() {
+        if i > 0u64 && out[i] == out[i-1u64] {
+            preview[i] = (preview[i]&0xff000000u32) | (preview[i-1u64]&0xffffffu32)
+        } else { preview[i] = press_display(out[i],preview[i]>>24,display) }
+    }
+    let old = std.mem.replace(mut d.layers.layers[a].canvas.pixels,move preview)
+    let raw = if stack { std.mem.replace(mut d.layers.layers[a].process,move out) }
+        else { std.mem.replace(mut d.channels.cmyk,move out) }
+    if d.refresh_composite() { return true }
+    d.layers.layers[a].canvas.pixels = move old
+    if stack { d.layers.layers[a].process = move raw } else { d.channels.cmyk = move raw }
+    false
+}

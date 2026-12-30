@@ -1,0 +1,215 @@
+namespace openshopblood
+
+// Folders and adjustment layers carry the CMYK alpha marker, but have no stored colour planes.
+priv fn press_folder(l: Layer) -> bool {
+    l.node.kind == .Group && l.process_alpha
+}
+
+priv fn press_virtual(l: Layer) -> bool {
+    l.process_alpha && (l.node.kind == .Group || l.node.kind == .Adjustment)
+}
+
+priv fn press_node(l: Layer) -> bool {
+    press_virtual(l) || !l.process.is_empty()
+}
+
+priv fn press_stack(s: LayerStack) -> bool {
+    for l in s.layers { if press_node(l) { return true } }
+    false
+}
+
+priv fn press_opacity(l: Layer) -> u8 {
+    if l.process_strength >= 0.0f32 { return ink_byte8(l.process_strength) }
+    let byte = l.process_opacity
+    if byte >= 0 && byte <= 255 && (byte*100+127)/255 == l.opacity_percent { return byte.to_u8() }
+    ((l.opacity_percent*255+50)/100).to_u8()
+}
+
+priv fn press_strength(l: Layer) -> f32 {
+    if l.process_strength >= 0.0f32 { return l.process_strength }
+    if l.process_opacity < 0 { return l.opacity_percent.to_f32()/100.0f32 }
+    press_opacity(l).to_f32()/255.0f32
+}
+
+priv fn press_supported(l: Layer,n: u64) -> bool {
+    if press_virtual(l) {
+        if l.node.kind == .Adjustment {
+            let adj = l.node.adjustment
+            let tone = adj.kind == .Levels || adj.kind == .Curves
+            if tone {
+                if l.tones.len() != 5u64 { return false }
+                for j in 1u64..5u64 { if l.tones[j].table.len() != 4096u64 { return false } }
+            }
+            if l.node.pass_through || (!tone && adj.kind != .BrightnessContrast && adj.kind != .BlackWhite && adj.kind != .GradientMap && adj.kind != .HueSaturation && adj.kind != .Vibrance && adj.kind != .PhotoFilter && adj.kind != .SelectiveColor && adj.kind != .ColorBalance && adj.kind != .ChannelMixer && adj.kind != .Invert && adj.kind != .Posterize)
+                || (adj.kind == .Posterize && (adj.values[0] < 2 || adj.values[0] > 255)) { return false }
+        }
+        if !l.process.is_empty() || (l.node.pass_through && l.blend_mode != .Normal) { return false }
+    } else if l.process.len() != n || l.node.kind != .Raster || l.node.pass_through { return false }
+    if l.canvas.pixels.len() != n || l.vector.is_some()
+        || (l.has_mask && (!l.mask.is_valid() || l.mask.width != l.canvas.width || l.mask.height != l.canvas.height))
+        || l.style.active() || l.advanced.active() || l.advanced.knockout != 0u32 { return false }
+    working_fill_mode(l.blend_mode,true)
+}
+
+priv fn press_display(p: u32,a: u32,table: [f32]) -> u32 {
+    (coated_display(table,p)&0xffffffu32) | (a<<24)
+}
+
+priv fn press_install(mut s: LayerStack,table: [f32]) -> bool {
+    let n = s.width.to_u64()*s.height.to_u64()
+    for l in mut s.layers {
+        if !press_supported(l,n) { return false }
+        if press_virtual(l) { continue }
+        let rgb = 0u32
+        for k in 0u64..n {
+            if k == 0u64 || l.process[k] != l.process[k-1u64] { rgb = coated_display(table,l.process[k])&0xffffffu32 }
+            l.canvas.pixels[k] = rgb | (l.canvas.pixels[k]&0xff000000u32)
+        }
+    }
+    true
+}
+
+priv fn press_valid(d: Document) -> bool {
+    let .Some(table) = coated_table(true) else { return false }
+    press_matches(d,table)
+}
+
+priv fn press_matches(d: Document,table: [f32]) -> bool {
+    let n = d.composite.pixels.len()
+    for l in d.layers.layers {
+        if !press_supported(l,n) { return false }
+        if press_virtual(l) { continue }
+        let rgb = 0u32
+        for k in 0u64..n {
+            let px = l.canvas.pixels[k]
+            if !l.process_alpha && px>>24 != 255u32 { return false }
+            if k == 0u64 || l.process[k] != l.process[k-1u64] { rgb = coated_display(table,l.process[k])&0xffffffu32 }
+            if (px&0xffffffu32) != rgb { return false }
+        }
+    }
+    true
+}
+
+priv fn press_over(base: [f32; 5],ink: [f32; 4],coverage: f32,mode: BlendMode) -> [f32; 5] {
+    if coverage <= 0.0f32 { return base }
+    let ab = base[4]
+    let remaining = ab*(1.0f32-coverage)
+    let ao = coverage+remaining
+    let out = [ink[0],ink[1],ink[2],ink[3],ao]
+    if ab <= 0.0f32 { return out }
+    if mode == .Normal {
+        if remaining <= 0.0f32 { return out }
+        let inv = 1.0f32/ao
+        for i in 0u64..4u64 {
+            if base[i] != ink[i] { out[i] = openshopblood.press_math.normal(base[i],ink[i],remaining,coverage,inv) }
+        }
+    } else {
+        let wb = remaining/ao
+        let ws = (1.0f32-ab)*coverage/ao
+        let both = coverage*ab/ao
+        for i in 0u64..4u64 {
+            let b = 1.0f32-base[i]
+            let t = 1.0f32-ink[i]
+            let mix = press_channel(mode,b,t)
+            let mixed = if mix == t { ink[i] } else if mix == b { base[i] } else { 1.0f32-mix }
+            out[i] = openshopblood.press_math.blend(base[i],ink[i],mixed,wb,ws,both)
+        }
+    }
+    out
+}
+
+// Blend straight ink in bounded strips. Only the merged PSD preview
+// is matted; the document and layer records keep unassociated samples.
+priv fn press_render(s: LayerStack,mut plates: Vec<u32>,mut screen: Vec<u32>,matte: bool) -> bool {
+    press_bands(s,mut plates,mut screen,matte,true)
+}
+
+priv fn press_equal(v: [f32; 5],previous: [f32; 5]) -> bool {
+    v[0] == previous[0] && v[1] == previous[1] && v[2] == previous[2] && v[3] == previous[3] && v[4] == previous[4]
+}
+
+priv fn press_bands(s: LayerStack,mut plates: Vec<u32>,mut screen: Vec<u32>,matte: bool,reuse: bool) -> bool {
+    press_output(s,mut plates,mut screen,matte,reuse,false)
+}
+
+// Layered TIFF takes its IFD from the PSD exporter's inverted float samples.
+// Quantize after inversion (and optional matting), not before.
+priv fn press_output(s: LayerStack,mut plates: Vec<u32>,mut screen: Vec<u32>,matte: bool,reuse: bool,tiff: bool) -> bool {
+    let n = s.width.to_u64()*s.height.to_u64()
+    if n == 0u64 || (!tiff && screen.len() != n) || s.layers.is_empty() { return false }
+    for l in s.layers { if !press_supported(l,n) { return false } }
+    let .Some(tree) = press_tree(s) else { return false }
+    let color = tree.color || !tree.ink_steps.is_empty()
+    let separate: Vec<f32> = []
+    if color {
+        let .Some(grid) = coated_table(false) else { return false }
+        separate = move grid
+    }
+    let table: Vec<f32> = []
+    if (!matte && !tiff) || color {
+        let .Some(grid) = coated_table(true) else { return false }
+        table = move grid
+    }
+    if plates.len() != n { plates = Vec.filled(n,0u32) }
+    let span = std.num.min(n,4096u64)
+    let band = Vec.filled(span,[0.0f32; 5])
+    let start = 0u64
+    let previous = [0.0f32; 5]
+    while start < n {
+        let len = std.num.min(span,n-start)
+        if tree.first.is_empty() { press_strip(s,start,len,mut band,color,table,reuse) }
+        else { press_group_strip(s,tree,start,len,mut band,table,separate,reuse) }
+        for i in 0u64..len {
+            let v = band[i]
+            let k = start+i
+            if reuse && k > 0u64 && press_equal(v,previous) {
+                plates[k] = plates[k-1u64]
+                if !tiff { screen[k] = screen[k-1u64] }
+                continue
+            }
+            previous = v
+            let a = ink_byte8(v[4]).to_u32()
+            let ink = if color { coated_inks(separate,[v[0],v[1],v[2]]) } else { [v[0],v[1],v[2],v[3]] }
+            if matte || tiff {
+                let m = [0.0f32; 4]
+                let weight = if matte { v[4] } else { 1.0f32 }
+                for j in 0u64..4u64 { m[j] = openshopblood.press_math.matted(ink[j],weight) }
+                plates[k] = ~cmyk_pack(m)
+                if !tiff { screen[k] = a<<24 }
+            } else {
+                plates[k] = cmyk_pack(ink)
+                let rgb = if color { [v[0],v[1],v[2]] } else { coated_rgb(table,ink) }
+                screen[k] = (a<<24) | (ink_byte8(rgb[0]).to_u32()<<16) | (ink_byte8(rgb[1]).to_u32()<<8) | ink_byte8(rgb[2]).to_u32()
+            }
+        }
+        start += len
+    }
+    true
+}
+
+priv fn press_new(mut d: Document,name: str,duplicate: i32) -> i32 {
+    let n = d.composite.pixels.len()
+    if n == 0u64 || (d.layers.layers.len()+1u64)*2u64+1u64 > MAX_STACK_PIXELS/n { return -1 }
+    let flat = !press_stack(d.layers)
+    if !stack_fits(d.layers,d.width(),d.height(),if flat { 3u64 } else { 2u64 }) { return -1 }
+    if (flat && !cmyk_valid(d)) || (!flat && !press_valid(d)) { return -1 }
+    let active = d.active_layer()
+    if active < 0 || active >= d.layer_count() { return -1 }
+    let node = d.layers.layers[active.to_u64()].node
+    let inside = node.kind == .Group && node.expanded
+    let parent = if inside { node.id } else { node.parent_id }
+    let slot = if inside { active } else { active+1 }
+    let index = if duplicate < 0 { d.layers.insert(slot,name,0x00ffffffu32) } else { d.layers.duplicate(duplicate,name) }
+    if index < 0 { return -1 }
+    if flat { d.layers.layers[0].process = d.channels.cmyk.clone() }
+    let i = index.to_u64()
+    if duplicate < 0 {
+        d.layers.layers[i].node.parent_id = parent
+        d.layers.layers[i].process = Vec.filled(n,0xffffffffu32)
+    }
+    else if flat { d.layers.layers[i].process = d.channels.cmyk.clone() }
+    d.layers.layers[i].process_alpha = true
+    if !d.refresh_composite() { return -1 }
+    d.dirty = true
+    index
+}

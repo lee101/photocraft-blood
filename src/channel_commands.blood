@@ -1,0 +1,384 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct ChannelCommand {
+    op: str,
+    on: Option<bool> = .None,
+    colors: Option<Vec<i32>> = .None,
+    extend: bool = false,
+    channel: Option<std.json.Value> = .None,
+    name: Option<str> = .None,
+    to: Option<i32> = .None,
+    opacity: Option<f64> = .None,
+    solidity: Option<f64> = .None,
+    color: Option<std.json.Value> = .None,
+    indicates: str = "",
+    fill: str = "",
+    fromSelection: bool = true,
+    invert: bool = false,
+    visible: Option<bool> = .None,
+    operation: str = "new",
+    document: Option<std.json.Value> = .None,
+    layer: Option<std.json.Value> = .None,
+}
+
+priv fn channel_lookup(s: ChannelSet,value: Option<std.json.Value>) -> Option<i32> {
+    let v = value?
+    if v is .Str { value: text } {
+        if text == "targeted" && s.target >= 0 { return .Some(s.target) }
+        for i in 0..s.count() { if s.items[i.to_u64()].name == text { return .Some(i) } }
+        return .None
+    }
+    let i = std.json.decode<i32>(std.json.encode(v)) catch { _ => return .None }
+    if i < 0 || i >= s.count() { return .None }
+    .Some(i)
+}
+
+priv fn ch_number(text: str,start: u64) -> i32 {
+    if start >= text.len() { return -1 }
+    let n = 0i32
+    for k in start..text.len() {
+        let v = text.byte(k)
+        if v < 48u8 || v > 57u8 || n > 100000000 { return -1 }
+        n = n*10+v.to_i32()-48
+    }
+    n
+}
+
+priv fn channel_name(s: ChannelSet,spot: bool) -> str {
+    let prefix = if spot { "Spot Color " } else { "Alpha " }
+    let highest = 0i32
+    for ch in s.items {
+        if !ch.name.starts_with(prefix) { continue }
+        if spot && (ch.kind != 2u8 || ch.name.starts_with("Spot Color 0")) { continue }
+        highest = std.num.max(highest,ch_number(ch.name,prefix.len()))
+    }
+    let next = highest+1
+    for i in 0..(s.count()+2) {
+        let n = if i == 0 { next } else { i }
+        let candidate = "$prefix$n"
+        let free = true
+        for ch in s.items { if ch.name == candidate { free = false; break } }
+        if free { return candidate }
+    }
+    ""
+}
+
+priv fn ch_copy_name(s: ChannelSet,name: str) -> str {
+    let end = name.len()
+    for i in 0u64..name.len() {
+        if name.byte(i) != 32u8 || !name[i..name.len()].starts_with(" copy") { continue }
+        if i+5u64 == name.len() || (name.byte(i+5u64) == 32u8 && ch_number(name,i+6u64) >= 0) { end = i }
+    }
+    let base = name[0u64..end]
+    for i in 1..(s.count()+2) {
+        let candidate = if i == 1 { "$base copy" } else { "$base copy $i" }
+        let free = true
+        for ch in s.items { if ch.name == candidate { free = false; break } }
+        if free { return candidate }
+    }
+    ""
+}
+
+priv fn ch_percent(v: f64) -> f32 {
+    std.num.max(0.0f32,std.num.min(1.0f32,v.to_f32()/100.0f32))
+}
+
+priv fn ch_kind(k: str,default_kind: u8) -> Option<u8> {
+    match k {
+        "" => .Some(default_kind),
+        "spot" => .Some(2u8),
+        "masked" | "maskedAreas" => .Some(1u8),
+        "selected" | "selectedAreas" => .Some(0u8),
+        _ => .None,
+    }
+}
+
+priv fn channel_pick(mut s: ChannelSet,index: i32) {
+    s.target = if s.inks && s.count() == 1 { 0 } else { index }
+    s.joint = -1
+    s.components = 0u32
+    s.eyes = if s.target < 0 { color_bits(s) } else { 0u32 }
+    s.all_inks = s.inks && s.target < 0
+    for j in 0..s.count() {
+        s.items[j.to_u64()].shown = j == s.target || (s.all_inks && s.items[j.to_u64()].kind == 2u8)
+    }
+}
+
+priv fn ch_combine(a: u8,b: u8,op: str,spot: bool) -> u8 {
+    let x = a.to_f32()/255.0f32
+    let y = b.to_f32()/255.0f32
+    if op == "add" { return if spot { std.num.max(a,b) } else { ink_byte8(openshopblood.channel_math.add(x,y)) } }
+    if op == "subtract" { return if spot { if a > b { a-b } else { 0u8 } } else { ink_byte8(openshopblood.channel_math.subtract(x,y)) } }
+    if op == "intersect" { return if spot { std.num.min(a,b) } else { ink_byte8(openshopblood.channel_math.intersect(x,y)) } }
+    b
+}
+
+priv fn channel_load(mut sel: Selection,ch: AlphaChannel,op: str,invert: bool) -> str {
+    channel_load_samples(mut sel,ch.coverage.mask,op,(ch.kind != 1u8) != invert)
+}
+
+priv fn channel_load_samples(mut sel: Selection,mask: [u8],op: str,invert: bool) -> str {
+    let flip = if invert { 255u8 } else { 0u8 }
+    for k in 0u64..sel.mask.len() {
+        let sample = mask[k] ^ flip
+        sel.mask[k] = if sel.active { ch_combine(sel.mask[k],sample,op,false) } else { sample }
+    }
+    selection_refresh(mut sel)
+    if !sel.active { return "{\"selected\":false}" }
+    if selection_weak(sel) { return "{\"selected\":true,\"noPixelsAbove50Percent\":true}" }
+    "{\"selected\":true}"
+}
+
+priv fn channel_create(mut s: ChannelSet,sel: Selection,c: ChannelCommand,rgb: [f32; 3],save: bool,di: i32) -> Option<str> {
+    let spot = c.op == "channel.newSpot"
+    let kind = if spot { 2u8 } else { ch_kind(c.indicates,1u8)? }
+    if kind == 2u8 && !spot { return .None }
+    if (s.items.len()+1u64)*sel.mask.len() > 134217728u64 || s.items.len() >= CHANNELS_MAX { return .None }
+    let name = c.name.clone() ?? ""
+    if name.is_empty() || (save && name.starts_with("Alpha ") && ch_number(name,6u64) >= 0 && !name.starts_with("Alpha 0")) {
+        name = channel_name(s,spot)
+    }
+    if name.len() > 255u64 { return .None }
+    let index = s.add("Channel")
+    if index < 0 { return .None }
+    let i = index.to_u64()
+    s.items[i].name = name.clone()
+    s.items[i].kind = kind
+    s.items[i].display = rgb
+    s.items[i].solidity = if spot { ch_percent(c.solidity ?? 0.0) } else { ch_percent(c.opacity ?? 50.0) }
+    s.items[i].shown = spot
+    let from = save || (spot && c.fromSelection) || c.fill == "selection"
+    let white = c.fill == "white" || (!from && kind == 0u8 && c.fill != "black")
+    let flip = if kind == 0u8 { 255u8 } else { 0u8 }
+    if from || white {
+        for k in 0u64..sel.mask.len() {
+            let sample = if sel.active { sel.mask[k] } else { 0u8 }
+            s.items[i].coverage.mask[k] = if from { sample ^ flip } else { 255u8 }
+        }
+    }
+    if save {
+        let label = std.json.encode(name)
+        return .Some("{\"channel\":$index,\"name\":$label,\"document\":$di}")
+    }
+    if !spot { channel_pick(mut s,index) }
+    .Some("{\"channel\":$index}")
+}
+
+priv fn channel_remove(mut s: ChannelSet,i: i32) -> bool {
+    if s.inks && s.count() <= 1 { return false }
+    let visible = s.items[i.to_u64()].shown
+    if !s.remove(i) { return false }
+    if s.joint == i { joint_clear(mut s) }
+    else if s.joint > i { s.joint -= 1 }
+    if s.target > i { s.target -= 1 }
+    else if s.target == i {
+        s.target = -1
+        if s.inks {
+            for j in 0..s.count() {
+                if s.items[j.to_u64()].kind == 2u8 {
+                    s.target = j
+                    if j >= i { break }
+                }
+            }
+            if s.target < 0 { s.target = std.num.min(i,s.count()-1) }
+            if visible { s.items[s.target.to_u64()].shown = true }
+        } else { s.eyes = color_bits(s) }
+    }
+    if s.inks && s.count() == 1 { channel_pick(mut s,0) }
+    true
+}
+
+priv fn channel_change(mut s: ChannelSet,sel: Selection,c: ChannelCommand,i: i32,save: bool,di: i32) -> Option<str> {
+    let op = c.op
+    let color = if c.color is .Some(raw) { type_parse_color(raw)? } else { 0xffff0000u32 }
+    let values = ramp_rgba(color)
+    let rgb = [values[0],values[1],values[2]]
+    if op == "channel.new" || op == "channel.newSpot" || (save && (i < 0 || c.operation == "new")) {
+        return channel_create(mut s,sel,c,rgb,save,di)
+    }
+    if i < 0 || i >= s.count() { return .None }
+    let j = i.to_u64()
+    let name = c.name.clone() ?? ""
+    if name.len() > 255u64 { return .None }
+    if save {
+        let flip = if s.items[j].kind == 0u8 { 255u8 } else { 0u8 }
+        let spot = s.items[j].kind == 2u8
+        for k in 0u64..sel.mask.len() {
+            let a = s.items[j].coverage.mask[k] ^ flip
+            s.items[j].coverage.mask[k] = ch_combine(a,sel.mask[k],c.operation,spot) ^ flip
+        }
+        if !name.is_empty() { s.items[j].name = name.clone() }
+        let label = std.json.encode(s.items[j].name)
+        return .Some("{\"channel\":$i,\"name\":$label,\"document\":$di}")
+    }
+    if op == "channel.rename" {
+        if name.is_empty() { return .None }
+        s.items[j].name = name.clone()
+    } else if op == "channel.delete" {
+        if !channel_remove(mut s,i) { return .None }
+    } else if op == "channel.move" {
+        let to = std.num.min(s.count()-1,c.to?)
+        if to < 0 || !s.reorder(i,to) { return .None }
+        if s.joint == i { s.joint = to }
+        else if s.joint > i && s.joint <= to { s.joint -= 1 }
+        else if s.joint < i && s.joint >= to { s.joint += 1 }
+        if s.target == i { s.target = to }
+        else if s.target > i && s.target <= to { s.target -= 1 }
+        else if s.target < i && s.target >= to { s.target += 1 }
+        return .Some("{\"channel\":$to}")
+    } else if op == "channel.options" {
+        let old = s.items[j].kind
+        let kind = ch_kind(c.indicates,old)?
+        if !name.is_empty() { s.items[j].name = name.clone() }
+        else if c.name.is_some() && old != 2u8 {
+            let label = channel_name(s,false)
+            s.items[j].name = move label
+        }
+        if old != kind {
+            for v in mut s.items[j].coverage.mask { v = 255u8-v }
+            if kind == 2u8 {
+                s.items[j].saved_color = s.items[j].display
+                s.items[j].saved_opacity = s.items[j].solidity
+                s.items[j].saved_kind = old
+                s.items[j].solidity = 0.0f32
+            } else if old == 2u8 {
+                s.items[j].display = s.items[j].saved_color
+                s.items[j].solidity = s.items[j].saved_opacity
+            }
+            if kind == 2u8 && s.joint == i { joint_clear(mut s) }
+            s.items[j].kind = kind
+        }
+        if c.color.is_some() { s.items[j].display = rgb }
+        if kind == 2u8 && c.solidity is .Some(sol) { s.items[j].solidity = ch_percent(sol) }
+        else if c.indicates != "spot" && c.opacity is .Some(alpha) { s.items[j].solidity = ch_percent(alpha) }
+        return .Some(channel_list(s))
+    } else if op == "channel.setVisible" {
+        s.items[j].shown = (s.inks && s.count() == 1) || (c.visible ?? !s.items[j].shown)
+        let any = false
+        for row in s.items { if row.shown { any = true } }
+        if !any && s.eyes == 0u32 { s.eyes = color_bits(s) }
+        return .Some(channel_list(s))
+    } else { return .None }
+    .Some("null")
+}
+
+priv fn ch_rgb_json(c: [f32; 3]) -> str {
+    let values: Vec<f32> = [c[0],c[1],c[2]]
+    std.json.encode(values)
+}
+
+priv fn channel_list(s: ChannelSet) -> str {
+    let show = std.json.encode(s.eyes == color_bits(s))
+    let black = std.json.encode((s.eyes&8u32) != 0u32)
+    let red = std.json.encode((s.eyes&1u32) != 0u32)
+    let green = std.json.encode((s.eyes&2u32) != 0u32)
+    let blue = std.json.encode((s.eyes&4u32) != 0u32)
+    let colors = "[{\"name\":\"Red\",\"visible\":$red},{\"name\":\"Green\",\"visible\":$green},{\"name\":\"Blue\",\"visible\":$blue}]"
+    let composite = if !s.cmyk.is_empty() { "CMYK" } else if !s.lab.is_empty() { "Lab" } else if s.gray { "Gray" } else { "RGB" }
+    if !s.cmyk.is_empty() { colors = "[{\"name\":\"Cyan\",\"visible\":$red},{\"name\":\"Magenta\",\"visible\":$green},{\"name\":\"Yellow\",\"visible\":$blue},{\"name\":\"Black\",\"visible\":$black}]" }
+    if !s.lab.is_empty() { colors = "[{\"name\":\"Lightness\",\"visible\":$red},{\"name\":\"a\",\"visible\":$green},{\"name\":\"b\",\"visible\":$blue}]" }
+    if s.gray { colors = "[{\"name\":\"Gray\",\"visible\":$show}]" }
+    let selected = "null"
+    let target = "{\"kind\":\"composite\"}"
+    let index = if s.all_inks { 0 } else { s.target }
+    let quick = quick_json(s.quick)
+    if !quick_on(s) && index >= 0 { target = "{\"kind\":\"alpha\",\"index\":$index}" }
+    let joint = if s.joint >= 0 { std.json.encode(s.joint) } else { "null" }
+    if component_active(s) && s.components != color_bits(s) {
+        let parts: Vec<i32> = []
+        for j in 0i32..4i32 { if (s.components&component_bit(j)) != 0u32 { parts.push(j) } }
+        let first = component_first(s.components)
+        target = "{\"kind\":\"color\",\"index\":$first}"
+        selected = std.json.encode(parts)
+    }
+    let rows = ""
+    for i in 0..s.count() {
+        let ch = s.items[i.to_u64()]
+        let label = std.json.encode(ch.name)
+        let visible = std.json.encode(ch.shown)
+        let spot = ch.kind == 2u8
+        let color = ch_rgb_json(if spot { ch.saved_color } else { ch.display })
+        let alpha = std.json.encode(if spot { ch.saved_opacity } else { ch.solidity })
+        let kind = if spot { ch.saved_kind } else { ch.kind }
+        let indicates = if kind == 0u8 { "selectedAreas" } else { "maskedAreas" }
+        let ink = "null"
+        if spot {
+            let rgb = ch_rgb_json(ch.display)
+            let solidity = std.json.encode(ch.solidity)
+            ink = "{\"color\":$rgb,\"solidity\":$solidity}"
+        }
+        if i > 0 { rows.push(",") }
+        rows.push("{\"index\":$i,\"name\":$label,\"visible\":$visible,\"spot\":$ink,\"color\":$color,\"opacity\":$alpha,\"indicates\":\"$indicates\"}")
+    }
+    "{\"composite\":\"$composite\",\"colors\":$colors,\"alpha\":[$rows],\"quickMask\":$quick,\"target\":$target,\"selectedColors\":$selected,\"jointAlpha\":$joint,\"compositeVisible\":$show,\"layerMaskView\":null}"
+}
+
+priv fn channel_execute(mut d: Document,c: ChannelCommand) -> Option<str> {
+    if transfer_index(c,0)? != 0 { return .None }
+    channel_local(mut d,c,0)
+}
+
+priv fn channel_local(mut d: Document,c: ChannelCommand,di: i32) -> Option<str> {
+    if d.palette.is_some() { return .None }
+    if c.op == "channel.duplicate" {
+        if !transfer_room(d) { return .None }
+        let copy = transfer_plane(mut d,c,true)?
+        return transfer_store(mut d,move copy,di)
+    }
+    if d.channels.joint >= 0 && !joint_background(d) { joint_clear(mut d.channels) }
+    if c.op == "channel.list" { return .Some(channel_list(d.channels)) }
+    if c.op == "select.editInQuickMaskMode" {
+        let want = c.on ?? !quick_on(d.channels)
+        return quick_toggle(mut d.channels,mut d.selection,want)
+    }
+    if c.channel is .Some(v) && std.json.encode(v) == "\"quickMask\"" {
+        if quick_on(d.channels) && c.op == "select.loadSelection" {
+            if c.operation != "new" && c.operation != "replace" && c.operation != "add"
+                && c.operation != "subtract" && c.operation != "intersect" { return .None }
+            if d.channels.quick.mask.len() != d.selection.mask.len() { return .None }
+            return .Some(channel_load_samples(mut d.selection,d.channels.quick.mask,c.operation,c.invert))
+        }
+        if !quick_options(mut d.channels.quick,c) { return .None }
+        return .Some(channel_list(d.channels))
+    }
+    if quick_on(d.channels) { return .None }
+    if c.op == "channel.mergeSpot" { if d.channels.gray || !d.channels.cmyk.is_empty() || !d.channels.lab.is_empty() { return .None }; return merge_spot(mut d,c) }
+    let save = c.op == "select.saveSelection"
+    let load = c.op == "select.loadSelection"
+    if (save || load) && !transfer_operation(c.operation) { return .None }
+    if !d.channels.inks {
+        let part = plane_index(d.channels,c.channel)
+        if d.channels.gray && part >= 0 { return .None }
+        let toggle = c.op == "channel.toggleColors"
+        let all = if c.channel is .Some(v) { std.json.encode(v) == "\"composite\"" } else { false }
+        if toggle || (c.op == "channel.setVisible" && (all || part >= 0)) {
+            let bits = if toggle || all { color_bits(d.channels) } else { component_bit(part) }
+            component_visible(mut d.channels,bits,c.visible,toggle)
+            return .Some(channel_list(d.channels))
+        }
+    }
+    if load {
+        if vector_reference(c.channel) {
+            let plane = vector_load_plane(d,c,d.selection.active)?
+            return .Some(vector_load(mut d.selection,plane,c))
+        }
+        if transfer_number(d.channels,c) is .Some(i) {
+            return .Some(channel_load(mut d.selection,d.channels.items[i.to_u64()],c.operation,c.invert))
+        }
+        let plane = transfer_plane(mut d,c,true)?
+        return .Some(channel_load(mut d.selection,plane,c.operation,c.invert))
+    }
+    let i = -1i32
+    if c.channel is .Some(value) {
+        if !(save && std.json.encode(value) == "\"new\"") { i = channel_lookup(d.channels,c.channel)? }
+    } else if c.op == "channel.delete" { i = d.channels.target }
+    if save && !d.selection.active { return .None }
+    if d.channels.inks && !ink_valid(d) { return .None }
+    let reply = channel_change(mut d.channels,d.selection,c,i,save,di)?
+    if c.op != "channel.setVisible" {
+        d.dirty = true
+        if d.channels.inks && !ink_preview(d.channels,mut d.layers.layers[0].canvas) { return .None }
+    }
+    .Some(reply)
+}

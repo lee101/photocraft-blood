@@ -1,0 +1,40 @@
+namespace openshopblood
+
+test "Legacy adjustment layers cut at 127, not the destructive command pivot" {
+    let p = BrightSettings { contrast: 100.0f32,legacy: true }
+    for rgb in [true,false] {
+        assert bright_layer_value(p,126.0f32/255.0f32,rgb) == 0.0f32
+        assert bright_layer_value(p,127.0f32/255.0f32,rgb) == 1.0f32
+    }
+    let q = BrightSettings { brightness: 9.0f32,contrast: -100.0f32,legacy: true }
+    assert ink_byte8(bright_layer_value(q,0.0f32,true)) == 136u8
+    assert ink_byte8(bright_layer_value(q,1.0f32,false)) == 136u8
+}
+
+test "Editing a reopened brightness layer replaces both PSD blocks and retains omitted sliders" {
+    let .Some(d) = Document.new(4,3,0xff913552u32) else { assert false }
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.brightnessContrast",
+        brightness: .Some(124.0f32),contrast: .Some(-34.0f32) }) == 1
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    let .Ok(copy) = document_from_stack(move stack) else { assert false }
+    assert copy.layers.layers[1].node.adjustment.bright.original
+    assert copy.composite.pixels == d.composite.pixels
+    assert press_adjust_edit(mut copy,PressAdjust { op: "layer.setAdjustment",legacy: .Some(true) }) == 1
+    let .Some(changed) = psd_encode_layers(copy.layers,copy.background_color) else { assert false }
+    let .Some(reopened) = psd_decode_layers(changed) else { assert false }
+    let p = reopened.layers[1].node.adjustment.bright
+    assert p.brightness == 100.0f32 && p.contrast == -34.0f32 && p.legacy
+}
+
+test "Extended Light descriptor cannot silently become a two-slider adjustment" {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_u32_be(16u32)
+    smart_desc(mut out,"null",3u32)
+    for key in ["Brgh","Cntr","brightnessMode"] {
+        ty_id(mut out,key)
+        out.push_str("long")
+        out.push_u32_be(1u32)
+    }
+    assert bright_descriptor(out.view_of(),false).is_none()
+}

@@ -1,0 +1,46 @@
+namespace openshopblood
+
+test "Image adjustments preserve unselected pixels, layer IDs and alpha" {
+    let .Some(d) = Document.new(4,1,0xff100040u32) else { assert false }
+    let id = d.layers.layers[0].node.id
+    assert d.add_layer("Top") == 1
+    d.layers.layers[0].canvas.pixels[1] = 0x80324419u32
+    d.layers.layers[0].canvas.pixels[2] = 0x00441409u32
+    d.selection.active = true
+    d.selection.mask = [0u8,255,255,128]
+    assert pixel_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.invert",layer: .Some(id) })
+    assert d.active_layer() == 1 && d.layer_count() == 2 && d.selection.active
+    assert d.layers.layers[0].node.id == id && d.layers.layers[0].node.kind == .Raster
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff100040u32
+    assert d.layers.layers[0].canvas.pixels[1] == 0x80cdbbe6u32
+    assert d.layers.layers[0].canvas.pixels[2] == 0x00441409u32
+    assert d.layers.layers[0].canvas.pixels[3] == 0xff808080u32
+}
+
+test "Invalid raster edits never fall through to a different target" {
+    let .Some(d) = Document.new(2,1,0xff134562u32) else { assert false }
+    let before = d.layers.layers[0].canvas.pixels.clone()
+    let bw = BwEdit { reds: .Some(999.0) }
+    assert !pixel_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.blackWhite",bw: .Some(move bw) })
+    assert !pixel_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.invert",layer: .Some(440) })
+    assert !pixel_mask_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.invert" })
+    assert component_pick(mut d.channels,1u32)
+    assert !pixel_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.selectiveColor" })
+    d.layers.layers[0].visible = false
+    assert !pixel_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.threshold" })
+    assert d.layers.layers[0].canvas.pixels == before && !d.dirty
+}
+
+test "Exposure lookup handles fractional coverage and repeated pixels without caching the wrong mask" {
+    let .Some(s) = Selection.new(2048,1) else { assert false }
+    let input = Vec.filled(2048u64,0u32)
+    s.active = true
+    for i in 0u64..2048u64 {
+        input[i] = 0x80000000u32 | ((i/8u64).to_u32()*0x010101u32)
+        s.mask[i] = if i%8u64 < 3u64 { 255u8 } else { (i%256u64).to_u8() }
+    }
+    let .Some(l) = pixel_settings(PressAdjust { op: "layer.newAdjustmentLayer.exposure",gamma: .Some(1.67f32) }) else { assert false }
+    let .Some(a) = pixel_render(input,s,l,0u32,true) else { assert false }
+    let .Some(b) = pixel_render(input,s,l,0u32,false) else { assert false }
+    assert a == b && a != input
+}

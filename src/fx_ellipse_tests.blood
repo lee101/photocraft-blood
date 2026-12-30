@@ -1,0 +1,52 @@
+namespace openshopblood
+
+test "Wave stores signed lengths but limits rendering and preserves the full seed" {
+    let v = FxWave { count:999,lo:-10.0,hi:1234.0,style:2,wrap:false,seed:4294967295u32 }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    fx_write_wave(mut out,v)
+    let data = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let read = fx_default(.Wave,os_filter_default_params(.Wave))
+    assert fx_read_wave(data,mut r,mut read,10u64).is_some()
+    assert read.wave.count == 64 && read.wave.seed == v.seed && !read.wave.wrap && read.wave.style == 2
+    assert read.wave.lo == v.lo && read.wave.hi == v.hi
+    let effective = fx_wave_effective(read.wave)
+    assert effective.lo == 1.0 && effective.hi == 999.0
+    let bad = data.clone()
+    for i in 0u64..(bad.len()-12u64) {
+        if bad[i] == 83u8 && bad[i+1u64] == 99u8 && bad[i+2u64] == 108u8 {
+            bad[i+11u64] = 28u8
+            break
+        }
+    }
+    r.pos = 0u64
+    assert fx_read_wave(bad,mut r,mut read,10u64).is_none()
+}
+
+test "Wave guards the first centre and wraps across either seam" {
+    assert fx_wave_coord(10.499999f32,10,8) == 10.5f32
+    assert fx_wave_coord(10.25f32,10,8) == 18.25f32
+    assert fx_wave_coord(18.5f32,10,8) == 10.5f32
+    assert fx_wave_coord(-6.0f32,10,8) == 18.0f32
+}
+
+test "Polar seam points to the right edge of the selection" {
+    let .Some(c) = Canvas.new(12,10) else { assert false }
+    for y in 0i32..10i32 { for x in 0i32..12i32 { c.set_pixel_raw(x,y,0xff000000u32|x.to_u32()) } }
+    let src = c.pixels.clone()
+    let b = SelectionBounds { x0:2,x1:9,y0:1,y1:8 }
+    fx_render_radial_distort(src,mut c,b,.PolarCoordinates,FxDistort {})
+    assert c.get_pixel(6,1) == 0xff000009u32
+    assert c.get_pixel(6,5) == 0xff000006u32
+    assert c.get_pixel(1,1) == 0xff000001u32
+}
+
+test "Spherize keeps both edges on a long thin strip" {
+    let .Some(c) = Canvas.new(75,2) else { assert false }
+    for i in 0u64..150u64 { c.pixels[i] = 0xff000000u32|i.to_u32() }
+    let src = c.pixels.clone()
+    for mode in [0i32,2i32] {
+        fx_render_radial_distort(src,mut c,SelectionBounds { x0:0,x1:74,y0:0,y1:1 },.Spherize,FxDistort { amount:100.0,style:mode })
+        assert src == c.pixels
+    }
+}

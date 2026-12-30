@@ -1,0 +1,43 @@
+namespace openshopblood
+
+test "Relight preserves alpha, skips hidden RGB and is independent of slab size" {
+    let .Some(src) = Canvas.new(257,135) else { assert false }
+    src.gradient_fill(0,0,256,134,0x180422aau32,0xff900055u32,.Linear)
+    src.draw_rect_filled(80,10,95,105,0x00ff0044u32)
+    let b = SelectionBounds { x0:0,y0:0,x1:256,y1:134 }
+    let a = src.clone()
+    let c = src.clone()
+    let p = FxRelight { angle:-33.25,warmth:75.4,softness:100.0 }
+    fx_relight_render(src.pixels,mut a,p,b,b,17)
+    fx_relight_render(src.pixels,mut c,p,b,b,1024)
+    assert a.pixels == c.pixels && a.pixels != src.pixels
+    for j in 0u64..src.pixels.len() {
+        assert src.pixels[j]>>24 == a.pixels[j]>>24
+        if src.pixels[j]>>24 == 0u32 { assert a.pixels[j] == src.pixels[j] }
+    }
+}
+
+test "Relight handles one row, zero intensity and a single lit pixel" {
+    let .Some(src) = Canvas.new(17,1) else { assert false }
+    src.pixels[8] = 0x40808080u32
+    let b = SelectionBounds { x0:0,y0:0,x1:16,y1:0 }
+    let c = src.clone()
+    fx_relight_render(src.pixels,mut c,FxRelight { intensity:0.0,ambient:0.0 },b,b,3)
+    assert c.pixels == src.pixels
+    fx_relight_render(src.pixels,mut c,FxRelight { intensity:100.0,elevation:90.0,ambient:0.0 },b,b,3)
+    assert c.pixels[8] == 0x40ffffffu32 && c.pixels[7] == 0u32
+}
+
+test "Relight private settings retain signed fractional values" {
+    let item = fx_default(.Relight,os_filter_default_params(.Relight))
+    item.relight = FxRelight { angle:-75.5,elevation:14.25,intensity:52.75,ambient:38.5,warmth:-82.9,softness:87.25 }
+    assert fx_private(item) && fx_valid(item)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut out,item)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert back.kind == .Relight && std.json.encode(back.relight) == std.json.encode(item.relight)
+    item.relight.softness = 0.0
+    assert !fx_valid(item)
+}

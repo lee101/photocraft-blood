@@ -1,0 +1,310 @@
+namespace openshopblood
+
+priv fn run_press_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0x00ffffffu32) else { return 1u8 }
+    if !cmyk_finish(mut d) || d.add_layer("Overlay") != 1 { return 1u8 }
+    d.layers.layers[1].blend_mode = .Multiply
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[1].process[k] = (((k/16u64)*137119u64)&0xffffffffu64).to_u32()
+        d.layers.layers[1].canvas.pixels[k] = 0x80000000u32
+    }
+    let .Some(table) = coated_table(true) else { return 1u8 }
+    if !press_install(mut d.layers,table) { return 1u8 }
+    let plates = d.channels.cmyk.clone()
+    let pixels = d.composite.pixels.clone()
+    let a = std.perf.now_ns()
+    if !press_bands(d.layers,mut plates,mut pixels,false,false) { return 1u8 }
+    let b = std.perf.now_ns()
+    if !d.refresh_composite() { return 1u8 }
+    let end = std.perf.now_ns()
+    if plates != d.channels.cmyk || pixels != d.composite.pixels { return 1u8 }
+    let direct = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let reuse = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1024x1024 two CMYK layers, 16-pixel runs, identical plates and preview: direct $direct ms, cached $reuse ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    let plain = CalcPlane {}
+    let cached = CalcPlane {}
+    let t = std.perf.now_ns()
+    if !press_merged(d.layers,mut plain,-1,true,false,false,table,false) { return 1u8 }
+    let mid = std.perf.now_ns()
+    if !press_merged(d.layers,mut cached,-1,true,false,false,table,true) { return 1u8 }
+    let finish = std.perf.now_ns()
+    for k in 0u64..plates.len() {
+        for j in 0u64..4u64 {
+            if plain.tones[k][j] != cached.tones[k][j] { return 1u8 }
+        }
+    }
+    let uncached = fmt_f64_3((mid-t).to_f64()/1000000.0)
+    let fast = fmt_f64_3((finish-mid).to_f64()/1000000.0)
+    let timing = "1024x1024 merged Apply Image, 16-pixel runs, identical floating tones: direct $uncached ms, cached $fast ms\n"
+    let _ = try { std.sys.Stdio.write_out(timing)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    if !d.layers.add_mask(1,255u8) { return 1u8 }
+    for k in 0u64..plates.len() {
+        let x = k%1024u64
+        let y = k/1024u64
+        if x >= 138u64 && x < 914u64 && y >= 126u64 && y < 865u64 { d.layers.layers[1].mask.pixels[k] = 0u32 }
+    }
+    d.layers.layers[1].properties.feather = 12.0f32
+    let begin = std.perf.now_ns()
+    press_filter_mask(mut d.layers.layers[1],false)
+    let direct_end = std.perf.now_ns()
+    let coverage = d.layers.layers[1].soft_mask.clone()
+    let restart = std.perf.now_ns()
+    mask_rebuild(mut d.layers.layers[1])
+    let stop = std.perf.now_ns()
+    if d.layers.layers[1].soft_mask != coverage { return 1u8 }
+    let full = fmt_f64_3((direct_end-begin).to_f64()/1000000.0)
+    let repeated = fmt_f64_3((stop-restart).to_f64()/1000000.0)
+    let mask_msg = "1024x1024 CMYK rectangle, 12px feather, identical mask: direct $full ms, repeated lines $repeated ms\n"
+    let _ = try { std.sys.Stdio.write_out(mask_msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    if d.add_layer("Clipped") != 2 { return 1u8 }
+    d.layers.layers[2].process = d.layers.layers[1].process.clone()
+    d.layers.layers[2].canvas.pixels = d.layers.layers[1].canvas.pixels.clone()
+    d.layers.layers[2].node.clipped = true
+    d.layers.layers[2].blend_mode = .Color
+    let t0 = std.perf.now_ns()
+    if !press_bands(d.layers,mut plates,mut pixels,false,false) { return 1u8 }
+    let t1 = std.perf.now_ns()
+    if !d.refresh_composite() { return 1u8 }
+    let t2 = std.perf.now_ns()
+    if plates != d.channels.cmyk || pixels != d.composite.pixels { return 1u8 }
+    let raw = fmt_f64_3((t1-t0).to_f64()/1000000.0)
+    let runs = fmt_f64_3((t2-t1).to_f64()/1000000.0)
+    let clip_msg = "1024x1024 clipped Color, feathered base, 16-pixel runs, identical plates and preview: direct $raw ms, cached $runs ms\n"
+    let _ = try { std.sys.Stdio.write_out(clip_msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    let folder = d.layers.add_group("Ink")
+    if folder != 3 { return 1u8 }
+    d.layers.layers[3].process_alpha = true
+    d.layers.layers[3].node.pass_through = true
+    d.layers.layers[3].opacity_percent = 65
+    d.layers.layers[1].node.parent_id = d.layers.layers[3].node.id
+    d.layers.layers[2].node.parent_id = d.layers.layers[3].node.id
+    let g0 = std.perf.now_ns()
+    if !press_bands(d.layers,mut plates,mut pixels,false,false) { return 1u8 }
+    let g1 = std.perf.now_ns()
+    if !d.refresh_composite() { return 1u8 }
+    let g2 = std.perf.now_ns()
+    if plates != d.channels.cmyk || pixels != d.composite.pixels { return 1u8 }
+    let unc = fmt_f64_3((g1-g0).to_f64()/1000000.0)
+    let opt = fmt_f64_3((g2-g1).to_f64()/1000000.0)
+    let group_msg = "1024x1024 pass-through folder at 65%, clipped Color, feathered base, 16-pixel runs, identical plates and preview: direct $unc ms, cached $opt ms\n"
+    let _ = try { std.sys.Stdio.write_out(group_msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.posterize",levels: 7 }) != 3 { return 1u8 }
+    let p0 = std.perf.now_ns()
+    if !press_bands(d.layers,mut plates,mut pixels,false,false) { return 1u8 }
+    let p1 = std.perf.now_ns()
+    if !d.refresh_composite() { return 1u8 }
+    let p2 = std.perf.now_ns()
+    if plates != d.channels.cmyk || pixels != d.composite.pixels { return 1u8 }
+    let plain = fmt_f64_3((p1-p0).to_f64()/1000000.0)
+    let cached = fmt_f64_3((p2-p1).to_f64()/1000000.0)
+    let msg_post = "1024x1024 Posterize over clipped Color in pass-through CMYK folder, 16-pixel runs, identical plates and preview: direct $plain ms, cached $cached ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg_post)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    let rows = tone_rows()
+    let full_start = std.perf.now_ns()
+    for i in 0i32..80i32 {
+        rows[4].curve.points[1].y = (255-i).to_f32()/255.0f32
+        if !tone_prepare(mut rows,true) { return 1u8 }
+    }
+    let full_end = std.perf.now_ns()
+    let reference = rows.clone()
+    let single_start = std.perf.now_ns()
+    for i in 0i32..80i32 {
+        rows[4].curve.points[1].y = (255-i).to_f32()/255.0f32
+        if !tone_refresh(mut rows,true,4u64) { return 1u8 }
+    }
+    let single_end = std.perf.now_ns()
+    for j in 0u64..5u64 { if reference[j].table != rows[j].table { return 1u8 } }
+    let all_ms = fmt_f64_3((full_end-full_start).to_f64()/1000000.0)
+    let one_ms = fmt_f64_3((single_end-single_start).to_f64()/1000000.0)
+    let msg_curve = "80 Black curve table edits, identical final tables: all channels $all_ms ms, changed channel $one_ms ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg_curve)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    if !normal_benchmark() { return 1u8 }
+    if rgb_adjust_benchmark() != 0u8 { return 1u8 }
+    let hue = HueEdit { hue: .Some(283.0f32),saturation: .Some(58.0f32),lightness: .Some(-19.0f32),colorize: .Some(true) }
+    let .Some(tint) = pixel_settings(PressAdjust { op: "layer.newAdjustmentLayer.hueSaturation",hs: .Some(move hue) }) else { return 1u8 }
+    if !fx_blur_benchmark() { return 1u8 }
+    if !size_benchmark() { return 1u8 }
+    if !gm_benchmark() { return 1u8 }
+    if !pixel_table_benchmark(tint,"Hue/Saturation (Colorize)") { return 1u8 }
+    if !rgb_table_benchmark(.HueSaturation) { return 1u8 }
+    if !rgb_table_benchmark(.Vibrance) { return 1u8 }
+    if !rgb_table_benchmark(.Light) { return 1u8 }
+    if !rgb_table_benchmark(.BrightnessContrast) { return 1u8 }
+    if !rgb_table_benchmark(.Exposure) { return 1u8 }
+    if !rgb_table_benchmark(.PhotoFilter) { return 1u8 }
+    if !bright_benchmark() || !ink_pixel_benchmark() || !pixel_benchmark() { return 1u8 }
+    if !bw_benchmark() { return 1u8 }
+    if !rgb_table_benchmark(.ColorBalance) { return 1u8 }
+    0u8
+}
+
+priv fn ink_pixel_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(l) = pixel_mode_settings(PressAdjust { op: "layer.newAdjustmentLayer.posterize",levels: 7 },true) else { return false }
+    let .Some(display) = coated_table(true) else { return false }
+    let pixels = Vec.filled(1048576u64,0u32)
+    for k in 0u64..pixels.len() { pixels[k] = ((k*137119u64)&0xffffffffu64).to_u32() }
+    let sel = Selection.empty()
+    let start = std.perf.now_ns()
+    let .Some(direct) = ink_pixel_render(pixels,pixels,sel,l,0u32,display,false) else { return false }
+    let mid = std.perf.now_ns()
+    let .Some(fast) = ink_pixel_render(pixels,pixels,sel,l,0u32,display,true) else { return false }
+    let end = std.perf.now_ns()
+    if direct != fast { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "1024x1024 CMYK Image Posterize, unique plate tuples, identical edits: direct $a ms, packed table $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn bright_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(l) = pixel_settings(PressAdjust { op: "image.adjustments.brightnessContrast",
+        brightness: .Some(-64.0f32),contrast: .Some(32.0f32) }) else { return false }
+    pixel_table_benchmark(l,"Brightness/Contrast")
+}
+
+priv fn pixel_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(l) = pixel_settings(PressAdjust { op: "layer.newAdjustmentLayer.exposure",
+        exposure: .Some(-0.7f32),offset: .Some(0.03f32),gamma: .Some(1.35f32) }) else { return false }
+    pixel_table_benchmark(l,"Exposure")
+}
+
+priv fn pixel_table_benchmark(l: Layer,label: str) -> bool needs { std.sys.Stdio } {
+    let pixels = Vec.filled(1048576u64,0u32)
+    for k in 0u64..pixels.len() { pixels[k] = 0xff000000u32 | ((k*137119u64)&0xffffffu64).to_u32() }
+    let sel = Selection.empty()
+    let start = std.perf.now_ns()
+    let .Some(direct) = pixel_render(pixels,sel,l,0u32,false) else { return false }
+    let mid = std.perf.now_ns()
+    let .Some(fast) = pixel_render(pixels,sel,l,0u32,true) else { return false }
+    let end = std.perf.now_ns()
+    if direct != fast { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "1024x1024 Image $label, unique opaque pixels, identical edits: direct $a ms, packed table $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn bw_benchmark() -> bool needs { std.sys.Stdio } {
+    let points: Vec<BwPoint> = []
+    for k in 0u64..65536u64 {
+        let c = range_color(((k*137119u64)&0xffffffu64).to_u32())
+        points.push(bw_point(c[0],c[1],c[2]))
+    }
+    let start = std.perf.now_ns()
+    let direct = bw_search(points,false)
+    let mid = std.perf.now_ns()
+    let cached = bw_search(points,true)
+    let end = std.perf.now_ns()
+    if direct != cached { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "65536 RGB samples, identical Black & White Auto weights: direct $a ms, fixed bins $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn rgb_table_benchmark(filter: LayerAdjustmentKind) -> bool needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0xff010101u32) else { return false }
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[0].canvas.pixels[k] = 0xff000000u32 | (((k*137119u64)&0xffffffu64).to_u32())
+    }
+    let kind = if filter == .HueSaturation { "Hue/Saturation layer (Colorize)" } else if filter == .Vibrance { "Vibrance layer" } else if filter == .Light { "Light layer" } else if filter == .BrightnessContrast { "Brightness/Contrast layer" } else if filter == .PhotoFilter { "Photo Filter" } else if filter == .ColorBalance { "Color Balance" } else { "Exposure" }
+    if filter == .HueSaturation {
+        let params = HueEdit { hue: .Some(283.0f32),saturation: .Some(58.0f32),lightness: .Some(-19.0f32),colorize: .Some(true) }
+        if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.hueSaturation",hs: .Some(move params) }) != 1 { return false }
+    } else if filter == .Vibrance {
+        let p = VibEdit { vibrance: .Some(66.0f32),saturation: .Some(-27.0f32) }
+        if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.vibrance",vib: .Some(move p) }) != 1 { return false }
+    } else if filter == .Light {
+        let p = LightEdit { op: "layer.newAdjustmentLayer.light",exposure: .Some(-0.7f32),contrast: .Some(-36.0f32),
+            highlights: .Some(-58.0f32),shadows: .Some(79.0f32),whites: .Some(64.0f32),blacks: .Some(-33.0f32) }
+        if press_adjust_edit(mut d,PressAdjust { op: p.op.clone(),light: .Some(move p) }) != 1 { return false }
+    } else if filter == .BrightnessContrast {
+        if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.brightnessContrast",
+            brightness: .Some(37.0f32),contrast: .Some(29.0f32),legacy: .Some(true) }) != 1 { return false }
+    } else if filter == .PhotoFilter {
+        if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.photoFilter" }) != 1 { return false }
+    } else if filter == .ColorBalance {
+        let midtones: Vec<f32> = [74.0f32,-54.0f32,28.0f32]
+        if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.colorBalance",midtones: .Some(move midtones) }) != 1 { return false }
+    } else if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.exposure",
+        exposure: .Some(-0.7f32),offset: .Some(0.03f32),gamma: .Some(1.35f32) }) != 1 { return false }
+    let direct = d.composite.pixels.clone()
+    let start = std.perf.now_ns()
+    if !rgb_adjust_render(d.layers,mut direct,0u32,0,false) { return false }
+    let mid = std.perf.now_ns()
+    if !d.refresh_composite() { return false }
+    let end = std.perf.now_ns()
+    if direct != d.composite.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "1024x1024 RGB $kind, unique opaque pixels, identical preview: direct $a ms, byte table $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn normal_benchmark() -> bool needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0u32) else { return false }
+    if d.add_layer("Paint") != 1 { return false }
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[0].canvas.pixels[k] = ((k*103179323u64)&0xffffffffu64).to_u32()
+        d.layers.layers[1].canvas.pixels[k] = ((k*371123987u64)&0xffffffffu64).to_u32()
+    }
+    let direct = d.composite.pixels.clone()
+    let start = std.perf.now_ns()
+    if !rgb_adjust_render(d.layers,mut direct,0u32,0,false) { return false }
+    let mid = std.perf.now_ns()
+    if !d.refresh_composite() { return false }
+    let end = std.perf.now_ns()
+    if direct != d.composite.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "1024x1024 Normal translucent raster pair, identical preview: tree $a ms, strips $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn rgb_adjust_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0xff834723u32) else { return 1u8 }
+    if d.add_layer("RGB") != 1 { return 1u8 }
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[1].canvas.pixels[k] = 0x80000000u32 | (((k/16u64)*137119u64)&0xffffffu64).to_u32()
+    }
+    if press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.levels",gamma: .Some(1.5f32) }) != 2 { return 1u8 }
+    let direct = d.composite.pixels.clone()
+    let start = std.perf.now_ns()
+    if !rgb_adjust_render(d.layers,mut direct,0u32,0,false) { return 1u8 }
+    let mid = std.perf.now_ns()
+    if !d.refresh_composite() { return 1u8 }
+    let end = std.perf.now_ns()
+    if direct != d.composite.pixels { return 1u8 }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "1024x1024 RGB Levels over two layers, 16-pixel runs, identical preview: direct $a ms, cached $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+priv fn gm_benchmark() -> bool needs { std.sys.Stdio } {
+    let g = gm_default()
+    let values = Vec.filled(1048576u64,[0.0f32; 3])
+    let indexed = values.clone()
+    let start = std.perf.now_ns()
+    for i in 0u64..values.len() {
+        values[i] = gm_at(g.samples,((i*137119u64)&0xffffffu64).to_f32()/16777215.0f32,false)
+    }
+    let mid = std.perf.now_ns()
+    for i in 0u64..values.len() {
+        indexed[i] = gm_at(g.samples,((i*137119u64)&0xffffffu64).to_f32()/16777215.0f32,true)
+    }
+    let end = std.perf.now_ns()
+    if values != indexed { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let b = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Gradient Map, 1048576 identical RGB samples: binary search $a ms, indexed $b ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}

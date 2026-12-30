@@ -1,0 +1,21 @@
+namespace openshopblood.warp_math
+
+pub fn cube(v_t: f64) -> f64 {
+    ((v_t * v_t) * v_t)
+}
+
+pub fn inner(v_a: f64, v_b: f64) -> f64 {
+    (((3.0 * v_a) * v_a) * v_b)
+}
+
+pub fn blend(v_a: f64, v_b: f64, v_t: f64) -> f64 {
+    (v_a + ((v_b - v_a) * v_t))
+}
+
+pub fn cross(v_ax: f64, v_ay: f64, v_bx: f64, v_by: f64) -> f64 {
+    ((v_ax * v_by) - (v_bx * v_ay))
+}
+
+pub fn triangle(v_a: f64, v_b: f64, v_c: f64, v_u: f64, v_v: f64) -> f64 {
+    (((((1.0 - v_u) - v_v) * v_a) + (v_u * v_b)) + (v_v * v_c))
+}

@@ -1,0 +1,65 @@
+namespace openshopblood
+
+test "Wand averages can reject the click; Replace and Intersect clear an empty result" {
+    let .Some(s) = Selection.new(3,1) else { assert false }
+    let px = [0xff000000u32,0xffffffffu32,0xff000000u32]
+    s.select_all()
+    assert wand_mask(mut s,px,WandCommand { x: 1.0,sampleSize: 3 },true)
+    assert !s.active
+    s.select_rect(0,0,0,0,.Replace)
+    assert wand_mask(mut s,px,WandCommand { x: 1.0,mode: "subtract" },true)
+    assert s.mask[0] == 255u8
+    assert wand_mask(mut s,px,WandCommand { x: 1.0,mode: "intersect" },true)
+    assert !s.active
+    assert !wand_mask(mut s,px,WandCommand { sampleSize: 7 },true)
+}
+
+test "Wand compares opposing changes, and ignores nonzero alpha only on the active layer" {
+    let .Some(s) = Selection.new(3,1) else { assert false }
+    let px = [0xff808080u32,0x14808080u32,0xff907080u32]
+    let c = WandCommand { tolerance: 16.0f32,antiAlias: false,contiguous: false }
+    assert wand_mask(mut s,px,c,true)
+    assert s.mask[1] == 255u8 && s.mask[2] == 0u8
+    assert wand_mask(mut s,px,c,false)
+    assert s.mask[1] == 0u8
+    assert openshopblood.wand_math.pair(7,8,8,8) == 2
+}
+
+test "Wand refuses populated group without editing; outside Replace still deselects" {
+    let .Some(d) = Document.new(8,8,0u32) else { assert false }
+    let g = d.add_group("Group")
+    assert g >= 0 && d.move_into_group(0,g)
+    for i in 0..d.layer_count() {
+        if d.layers.layers[i.to_u64()].node.kind == .Group { assert d.select_layer(i) }
+    }
+    let s = d.selection.clone()
+    s.select_all()
+    assert !wand_selection(d,mut s,WandCommand {})
+    assert s.active && s.mask[0] == 255u8
+    assert wand_selection(d,mut s,WandCommand { x: -0.1 })
+    assert !s.active
+}
+
+test "Wand fringe spans agree with an independent eight-neighbor check on every 3x3 pattern" {
+    let .Some(s) = Selection.new(3,3) else { assert false }
+    let px = Vec.filled(9u64,0xff111111u32)
+    for bits in 0u32..512u32 {
+        for i in 0u64..9u64 {
+            px[i] = if (bits & (1u32<<i.to_u32())) != 0u32 { 0xff111111u32 } else { 0xff595959u32 }
+        }
+        let c = WandCommand { x: 1.0,y: 1.0,tolerance: 0.0f32,antiAlias: false }
+        assert wand_mask(mut s,px,c,true)
+        let core = s.mask.clone()
+        c.antiAlias = true
+        assert wand_mask(mut s,px,c,true)
+        for i in 0u64..9u64 {
+            let around = false
+            for j in 0u64..9u64 {
+                if core[j] == 0u8 { continue }
+                if wand_diff(i.to_i32()/3,j.to_i32()/3) <= 1 && wand_diff(i.to_i32()%3,j.to_i32()%3) <= 1 { around = true }
+            }
+            let expected = if !around { 0u8 } else if px[i] == px[4] { 255u8 } else { 170u8 }
+            assert s.mask[i] == expected
+        }
+    }
+}

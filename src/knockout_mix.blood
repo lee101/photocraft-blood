@@ -1,0 +1,6 @@
+namespace openshopblood.knockout_mix
+
+pub fn mix(v_source: u64, v_target: u64, v_shape: u64, v_opacity: u64) -> u64 {
+    let v_weight = (v_shape * v_opacity)
+    ((((v_source * (25500 - v_weight)) + (v_target * v_weight)) + 12750) / 25500)
+}

@@ -1,0 +1,63 @@
+namespace openshopblood
+
+test "Vector channel sources retain fractional path coverage without display effects" {
+    let .Some(d) = Document.new(8,8,0xff225577u32) else { assert false }
+    let vm = vm_test_rect()
+    vm.properties.density = 0.32f32
+    vm.properties.feather = 2.0f32
+    vm.enabled = false
+    vm.inverted = true
+    assert vm_install(mut d,0,move vm)
+    let spec = CalcSpec { channel: .Some(.Str { value: "vectorMask" }) }
+    let .Some(src) = calc_read(mut d,spec,true,false) else { assert false }
+    assert src.mono[0] == 1.0f32 && src.mono[17] == 0.625f32 && src.mono[27] == 0.0f32
+    assert vm_value(d.layers.layers[0],27u64) == 1.0f32
+    spec.invert = true
+    let .Some(opposite) = calc_read(mut d,spec,true,false) else { assert false }
+    assert opposite.mono[17] == 0.375f32 && opposite.mono[27] == 1.0f32
+    assert d.add_layer("No path") == 1
+    assert calc_read(mut d,spec,true,false).is_none()
+    spec.layer = .Some(.Str { value: "Background" })
+    assert calc_read(mut d,spec,true,false).is_some()
+}
+
+test "Calculations preview equals the new document ink tone without committing" {
+    let .Some(d) = Document.new(256,1,0u32) else { assert false }
+    let top = CalcPlane {}
+    let base = CalcPlane {}
+    let mask = CalcPlane {}
+    for i in 0..256 {
+        top.mono.push(i.to_f32()/255.0f32)
+        base.mono.push((255-i).to_f32()/255.0f32)
+        mask.mono.push((i%17).to_f32()/16.0f32)
+    }
+    for i in 0i32..23i32 {
+        let cmd = CalcCommand { op: "image.calculations",blending: calc_mode_label(i),result: "newDocument",opacity: 50.0 }
+        let .Some(blend) = calc_blending(cmd) else { assert false }
+        let preview = calc_gray_picture(blend,top,base,mask)
+        let .Some(values) = calc_values(d,blend,top,base,mask,true) else { assert false }
+        let .Some(doc) = calc_document(256,1,move values) else { assert false }
+        for k in 0u64..256u64 {
+            let level = 255u32-doc.channels.items[0].coverage.mask[k].to_u32()
+            assert preview[k] == openshopblood.channel_math.gray_pixel(level)
+        }
+    }
+    assert !d.dirty && d.channels.count() == 0 && !d.selection.active
+}
+
+test "Apply preview restores alpha, layer and composite even if locked" {
+    let .Some(d) = Document.new(16,15,0xff113399u32) else { assert false }
+    let c = CalcCommand { op: "image.applyImage" }
+    let top = CalcPlane { mono: Vec.filled(240u64,0.0f32) }
+    let blend = CalcBlend { mode: .Normal }
+    let original = d.composite.pixels.clone()
+    let .Some(shown) = calc_apply_picture(mut d,c,blend,top,[],false) else { assert false }
+    assert shown[0] == 0xff000000u32 && d.composite.pixels == original && d.layers.layers[0].canvas.pixels == original
+    d.layers.layers[0].locked = true
+    d.layers.layers[0].protection = 2u32
+    assert calc_apply_picture(mut d,c,blend,top,[],false).is_none()
+    assert d.composite.pixels == original && d.layers.layers[0].canvas.pixels == original && !d.dirty
+    assert channel_execute(mut d,ChannelCommand { op: "channel.new",fill: "white" }).is_some()
+    let .Some(gray) = calc_apply_picture(mut d,c,blend,top,[],true) else { assert false }
+    assert gray[0] == 0xff000000u32 && quick_uniform(d.channels.items[0].coverage.mask,255u8)
+}

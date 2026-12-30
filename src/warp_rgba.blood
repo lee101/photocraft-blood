@@ -1,0 +1,135 @@
+namespace openshopblood
+
+priv fn warp_unpack(p: u32) -> [f64; 4] {
+    let a = (p >> 24).to_f32()/255.0f32
+    [( (p & 255u32).to_f32()/255.0f32*a).to_f64(),
+     (((p >> 8) & 255u32).to_f32()/255.0f32*a).to_f64(),
+     (((p >> 16) & 255u32).to_f32()/255.0f32*a).to_f64(),a.to_f64()]
+}
+
+priv fn warp_byte(v: f64) -> u32 {
+    (ramp_unit(v.to_f32())*255.0f32+0.5f32).to_u32()
+}
+
+priv fn warp_pack(c: [f64; 4]) -> u32 {
+    if c[3] <= 1e-6 { return 0u32 }
+    (warp_byte(c[3]) << 24) | (warp_byte(c[2]/c[3]) << 16) | (warp_byte(c[1]/c[3]) << 8) | warp_byte(c[0]/c[3])
+}
+
+priv fn warp_over(top: [f64; 4],bottom: [f64; 4]) -> [f64; 4] {
+    let keep = 1.0-std.num.max(0.0,std.num.min(1.0,top[3]))
+    let c = top
+    for i in 0u64..4u64 { c[i] = openshopblood.warp_color.over(top[i],bottom[i],keep) }
+    c
+}
+
+priv fn warp_texel(canvas: Canvas,b: SelectionBounds,x: i32,y: i32) -> u32 {
+    if x < 0 || x >= canvas.width || y < 0 || y >= canvas.height || x < b.x0 || y < b.y0 || x > b.x1 || y > b.y1 { return 0u32 }
+    canvas.pixels[(y*canvas.width+x).to_u64()]
+}
+
+priv fn warp_rgba_point(canvas: Canvas,b: SelectionBounds,x: f64,y: f64,filter: i32) -> [f64; 4] {
+    if filter == 0 { return warp_unpack(warp_texel(canvas,b,std.f64.floor(x).to_i32(),std.f64.floor(y).to_i32())) }
+    let u = x-0.5
+    let v = y-0.5
+    let ix = std.f64.floor(u).to_i32()
+    let iy = std.f64.floor(v).to_i32()
+    let tx = u-ix.to_f64()
+    let ty = v-iy.to_f64()
+    if ix >= 0 && iy >= 0 && ix+1 < canvas.width && iy+1 < canvas.height
+        && ix >= b.x0 && iy >= b.y0 && ix < b.x1 && iy < b.y1 {
+        let k = (iy*canvas.width+ix).to_u64()
+        let l = k+canvas.width.to_u64()
+        let p = canvas.pixels[k]
+        if p == canvas.pixels[k+1u64] && p == canvas.pixels[l] && p == canvas.pixels[l+1u64] { return warp_unpack(p) }
+        let tl = warp_unpack(p)
+        let tr = warp_unpack(canvas.pixels[k+1u64])
+        let bl = warp_unpack(canvas.pixels[l])
+        let br = warp_unpack(canvas.pixels[l+1u64])
+        let value = [0.0f64,0.0f64,0.0f64,0.0f64]
+        for i in 0u64..4u64 {
+            value[i] = openshopblood.warp_color.tap(tl[i],1.0-tx,1.0-ty)
+                +openshopblood.warp_color.tap(tr[i],tx,1.0-ty)
+                +openshopblood.warp_color.tap(bl[i],1.0-tx,ty)
+                +openshopblood.warp_color.tap(br[i],tx,ty)
+        }
+        return value
+    }
+    let wx = [1.0-tx,tx]
+    let wy = [1.0-ty,ty]
+    let sum = [0.0f64,0.0f64,0.0f64,0.0f64]
+    for j in 0i32..2i32 {
+        for i in 0i32..2i32 {
+            let w = wx[i.to_u64()]*wy[j.to_u64()]
+            if w == 0.0 { continue }
+            let color = warp_unpack(warp_texel(canvas,b,ix+i,iy+j))
+            for k in 0u64..4u64 {
+                sum[k] += openshopblood.warp_color.tap(color[k],wx[i.to_u64()],wy[j.to_u64()])
+            }
+        }
+    }
+    sum
+}
+
+priv fn warp_rgba_sample(canvas: Canvas,b: SelectionBounds,h: WarpHit,f: WarpFace,filter: i32) -> [f64; 4] {
+    let count = f.x.n*f.y.n
+    if count == 1 || filter == 0 { return warp_rgba_point(canvas,b,h.x,h.y,filter) }
+    let sum = [0.0f64,0.0f64,0.0f64,0.0f64]
+    for j in 0i32..f.y.n {
+        let t = (j.to_f64()+0.5)/f.y.n.to_f64()-0.5
+        for i in 0i32..f.x.n {
+            let s = (i.to_f64()+0.5)/f.x.n.to_f64()-0.5
+            let p = warp_rgba_point(canvas,b,h.x+s*f.x.x+t*f.y.x,h.y+s*f.x.y+t*f.y.y,1)
+            for k in 0u64..4u64 { sum[k] += p[k] }
+        }
+    }
+    let scale = 1.0/count.to_f64()
+    for k in 0u64..4u64 { sum[k] *= scale }
+    sum
+}
+
+priv fn warp_rgba(canvas: Canvas,mut dest: Canvas,b: SelectionBounds,mesh: WarpGeometry,filter: i32) -> bool {
+    let left = std.num.max(0,std.f64.floor(mesh.left).to_i32()-1)
+    let right = std.num.min(dest.width,std.f64.ceil(mesh.right).to_i32()+1)
+    let top = std.num.max(0,std.f64.floor(mesh.top).to_i32()-1)
+    let bottom = std.num.min(dest.height,std.f64.ceil(mesh.bottom).to_i32()+1)
+    if right <= left || bottom <= top { return true }
+    let w = right-left
+    let direct = warp_monotone(mesh)
+    let rows = if direct { bottom-top } else { std.num.max(1,524288/w) }
+    let src = OutlineSource { x: 0,y: 0,stride: canvas.width,b }
+    let budget = w.to_u64()*(bottom-top).to_u64()*256u64+65536u64
+    while top < bottom {
+        let end = std.num.min(top+rows,bottom)
+        let stack = WarpStack { direct,heads: Vec.filled((end-top).to_u64()*w.to_u64(),0u32),bottom: end }
+        if !direct { stack.hits = Vec.with_capacity(std.num.min(524288u64,stack.heads.len())) }
+        let plane = OutlinePlane { x: left,y: top,stride: w,bounds: b,data: [] }
+        let empty: Vec<u8> = []
+        if !warp_scan(mesh,mut plane,mut stack,mut budget,empty,canvas,src,filter) { return false }
+        for y in top..end {
+            for x in left..right {
+                let at = stack.heads[((y-top)*w+x-left).to_u64()]
+                if at == 0u32 { continue }
+                let k = (y*dest.width+x).to_u64()
+                let old = dest.pixels[k]
+                if direct {
+                    dest.pixels[k] = if old == 0u32 { at } else { warp_pack(warp_over(warp_unpack(at),warp_unpack(old))) }
+                    continue
+                }
+                let first = stack.hits[at.to_u64()-1u64]
+                let color = warp_rgba_sample(canvas,b,first,stack.faces[first.face.to_u64()],filter)
+                at = first.next
+                while at != 0u32 {
+                    let h = stack.hits[at.to_u64()-1u64]
+                    let p = warp_rgba_sample(canvas,b,h,stack.faces[h.face.to_u64()],filter)
+                    color = warp_over(p,color)
+                    at = h.next
+                }
+                let p = warp_pack(color)
+                dest.pixels[k] = if old == 0u32 { p } else { warp_pack(warp_over(warp_unpack(p),warp_unpack(old))) }
+            }
+        }
+        top = end
+    }
+    true
+}

@@ -1,0 +1,51 @@
+namespace openshopblood
+
+priv fn fx_write_wave(mut out: std.bytes.Bytes,v: FxWave) {
+    fx_enum(mut out,"Wvtp","Wvtp",if v.style == 1 { "WvTr" } else if v.style == 2 { "WvSq" } else { "WvSn" })
+    fx_long(mut out,"NmbG",std.num.min(v.count,64))
+    fx_long(mut out,"WLMn",std.f64.round(v.lo).to_i32())
+    fx_long(mut out,"WLMx",std.f64.round(v.hi).to_i32())
+    fx_long(mut out,"AmMn",std.f64.round(v.min_amp).to_i32())
+    fx_long(mut out,"AmMx",std.f64.round(v.max_amp).to_i32())
+    fx_long(mut out,"SclH",100)
+    fx_long(mut out,"SclV",100)
+    fx_enum(mut out,"UndA","UndA",if v.wrap { "WrpA" } else { "RptE" })
+    ty_id(mut out,"RndS")
+    out.push_str("long")
+    out.push_u32_be(v.seed)
+}
+
+priv fn fx_read_wave(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 10u64 { return .None }
+    let v = FxWave {}
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if tag == "enum" && r.id(d,false)? == key {
+            let code = r.id(d,false)?
+            if key == "Wvtp" {
+                v.style = match code { "WvSn" => 0, "WvTr" => 1, "WvSq" => 2, _ => return .None }
+                seen |= 1u32
+            } else if key == "UndA" && (code == "WrpA" || code == "RptE") {
+                v.wrap = code == "WrpA"
+                seen |= 2u32
+            } else { return .None }
+        } else if tag == "long" {
+            let raw = r.num(d,4u64)?
+            let number = if raw >= 2147483648u64 { raw.to_f64()-4294967296.0 } else { raw.to_f64() }
+            if key == "RndS" { v.seed = raw.to_u32(); seen |= 4u32 }
+            else if key == "NmbG" && raw <= 64u64 { v.count = raw.to_i32(); seen |= 8u32 }
+            else if key == "WLMn" { v.lo = number; seen |= 16u32 }
+            else if key == "WLMx" { v.hi = number; seen |= 32u32 }
+            else if key == "AmMn" { v.min_amp = number; seen |= 64u32 }
+            else if key == "AmMx" { v.max_amp = number; seen |= 128u32 }
+            else if key == "SclH" && raw == 100u64 { seen |= 256u32 }
+            else if key == "SclV" && raw == 100u64 { seen |= 512u32 }
+            else { return .None }
+        } else { return .None }
+    }
+    if seen != 1023u32 || !fx_wave_valid(v) { return .None }
+    item.wave = v
+    .Some(())
+}

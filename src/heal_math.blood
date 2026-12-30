@@ -1,0 +1,13 @@
+namespace openshopblood.heal_math
+
+pub fn relax(v_value: f32, v_sum: f32, v_count: f32, v_omega: f32) -> f32 {
+    (v_omega * ((v_sum / v_count) - v_value))
+}
+
+pub fn neighbors(v_left: f32, v_right: f32, v_up: f32, v_down: f32) -> f32 {
+    (((v_left + v_right) + v_up) + v_down)
+}
+
+pub fn correction(v_dst: f32, v_src: f32) -> f32 {
+    (v_dst - v_src)
+}

@@ -1,0 +1,58 @@
+namespace openshopblood
+
+test "Blend If inclusive ramps, crossed halves, channel restrictions and missing backdrop" {
+    let a = BlendOptions.new()
+    a.ranges[0] = 0x00008ca0u32
+    assert a.apply(0xff000000u32, 0xff989898u32, 0xffffffffu32) == 0xff6d6d6du32
+    a.ranges[0] = BLEND_FULL
+    a.ranges[2] = 0x2030ffffu32
+    assert a.apply(0xff000000u32, 0xff200000u32, 0xffffffffu32) == 0xff0f0f0fu32
+    a.ranges[2] = 0x30502040u32
+    assert a.apply(0xff000000u32, 0xff300000u32, 0xffffffffu32) == 0xff040404u32
+    assert !blend_range_valid(0x40308090u32) && !blend_range_valid(0x0010ff90u32)
+    a.ranges[2] = BLEND_FULL
+    a.ranges[1] = 0xffffffffu32
+    assert a.apply(0u32, 0xff204080u32, 0xff204080u32) == 0xff204080u32
+    a.ranges[1] = BLEND_FULL
+    a.excluded = 5u32
+    assert a.apply(0x80400020u32, 0xffcc4488u32, 0xffcc4488u32) == 0xff804440u32
+}
+
+test "Blend If evaluates pass through group colour alone and stops opaque tile culling" {
+    let .Some(s) = LayerStack.new(300, 2, 0xff808080u32) else { assert false }
+    assert s.add("Red", 0xffff0000u32) == 1
+    s.layers[1].advanced.ranges[1] = 0x8181ffffu32
+    let .Some(c) = Canvas.new(300, 2) else { assert false }
+    assert s.composite_checked(mut c, 0u32)
+    assert c.pixels[0] == 0xff808080u32 && c.pixels[599] == 0xff808080u32
+    s.layers[1].advanced = BlendOptions.new()
+    let g = s.add_group("Group")
+    assert s.move_into(1, g)
+    assert s.set_blend_mode(1, .Multiply)
+    assert s.set_pass_through(g, true)
+    s.layers[g.to_u64()].advanced.ranges[2] = 0xc8c8ffffu32
+    assert s.composite_checked(mut c, 0u32)
+    assert c.pixels[0] == 0xff800000u32
+    s.layers[g.to_u64()].advanced.ranges[3] = 0x8181ffffu32
+    assert s.composite_checked(mut c, 0u32)
+    assert c.pixels[0] == 0xff808080u32
+}
+
+test "Individual clipping uses masked base coverage independent of fill and survives duplication" {
+    let .Some(s) = LayerStack.new(3, 1, 0xff000000u32) else { assert false }
+    assert s.add("Base", 0x80ffffffu32) == 1
+    assert s.add_mask(1, 255u8) && s.set_mask_pixel(1, 1, 0, 0u8)
+    assert s.set_opacity(1, 50)
+    s.layers[1].fill_alpha = 0u8
+    s.layers[1].advanced.blend_clipped = false
+    assert s.add("Clipped", 0xffffffffu32) == 2
+    assert s.set_clipping(2, true)
+    let .Some(c) = Canvas.new(3, 1) else { assert false }
+    assert s.composite_checked(mut c, 0u32)
+    assert c.pixels[0] == 0xff404040u32 && c.pixels[1] == 0xff000000u32
+    s.layers[2].advanced.excluded = 1u32
+    assert s.composite_checked(mut c, 0u32)
+    assert c.pixels[0] == 0xff004040u32
+    assert s.duplicate(2, "Copy") == 3 && s.layers[3].advanced.excluded == 1u32
+    assert clip_opaque(0xffffffffu32, 0xffffffffu32, .Screen, 255u32) == 0xffffffffu32
+}

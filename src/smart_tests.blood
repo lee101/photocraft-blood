@@ -1,0 +1,87 @@
+namespace openshopblood
+
+test "Smart Objects share an embedded source, not a placement, and independent copies detach" {
+    let .Some(d) = Document.new(40, 30, 0xffffffffu32) else { assert false }
+    let .Some(c) = Canvas.new(8, 6) else { assert false }
+    c.clear(0xffaa0044u32)
+    let .Ok(bytes) = encode_png(c, true, 0, true) else { assert false }
+    let q: Vec<f64> = [1.0, 2.0, 9.0, 2.0, 9.0, 8.0, 1.0, 8.0]
+    assert d.smart_place(bytes.clone(), "café.png", q)
+    assert d.composite.get_pixel(1, 2) == 0xffaa0044u32
+    assert !d.invert_active_rgb()
+    assert d.smart_copy(false)
+    assert d.translate_active(12, 0)
+    assert d.smart_copy(true)
+    assert d.translate_active(12, 0)
+    let .Some(snap) = Snapshot.from_layers(d.layers) else { assert false }
+    assert d.select_layer(1)
+    c.clear(0xff00aa22u32)
+    let .Ok(other) = encode_png(c, true, 0, true) else { assert false }
+    d.layers.layers[2].locked = true
+    assert !d.smart_replace(other, "new.png")
+    assert d.layers.layers[1].canvas.get_pixel(1, 2) == 0xffaa0044u32
+    d.layers.layers[2].locked = false
+    assert d.smart_replace(other, "new.png")
+    assert d.composite.get_pixel(1, 2) == 0xff00aa22u32
+    assert d.composite.get_pixel(13, 2) == 0xff00aa22u32
+    assert d.composite.get_pixel(25, 2) == 0xffaa0044u32
+    let .Some(psd) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(again) = psd_decode_layers(psd) else { assert false }
+    let .Some(a) = again.layers[1].smart else { assert false }
+    let .Some(b) = again.layers[2].smart else { assert false }
+    let .Some(independent) = again.layers[3].smart else { assert false }
+    assert a.id == b.id && b.id != independent.id && a.quad != b.quad && a.quad == q
+    assert a.placed != b.placed && a.placed != independent.placed
+    assert a.data == other && independent.data == bytes && independent.name == "café.png"
+    let .Some(tif) = tiff_encode_document(d.composite, d.layers, TiffOptions { layered: true, zip: true, transparency: true }) else { assert false }
+    let .Some(layers) = tiff_decode(tif, true) else { assert false }
+    let .Some(embedded) = layers.layers[3].smart else { assert false }
+    assert embedded.data == bytes && embedded.id == independent.id
+    assert d.smart_rasterize() && d.invert_active_rgb()
+    assert snap.apply(mut d.layers)
+    let .Some(restored) = d.layers.layers[1].smart else { assert false }
+    assert restored.data == bytes
+}
+
+test "Projective transforms use original pixels, protect alpha and reject invalid quads" {
+    let .Some(d) = Document.new(16, 12, 0u32) else { assert false }
+    d.layers.layers[0].canvas.clear(0x00ff0000u32)
+    d.layers.layers[0].canvas.set_pixel_raw(1, 0, 0xff0000ffu32)
+    let original = d.layers.layers[0].canvas.checksum_fnv1a()
+    assert d.smart_convert()
+    let bad: Vec<f64> = [0.0, 0.0, 16.0, 12.0, 16.0, 0.0, 0.0, 12.0]
+    assert !d.smart_transform(bad)
+    let perspective: Vec<f64> = [1.0, 1.0, 15.0, 0.0, 13.0, 10.0, 0.0, 12.0]
+    assert d.smart_transform(perspective)
+    let shifted: Vec<f64> = [0.5, 0.0, 16.5, 0.0, 16.5, 12.0, 0.5, 12.0]
+    assert d.smart_transform(shifted)
+    // Half-pixel Keys (-0.75) tap: 0.59375, not the bilinear 0.5.
+    assert d.layers.layers[0].canvas.get_pixel(1, 0) == 0x970000ffu32
+    let identity: Vec<f64> = [0.0, 0.0, 16.0, 0.0, 16.0, 12.0, 0.0, 12.0]
+    assert d.smart_transform(identity)
+    assert d.layers.layers[0].canvas.checksum_fnv1a() == original
+    assert d.resize_image(32, 36)
+    let .Some(obj) = d.layers.layers[0].smart else { assert false }
+    assert obj.width == 16 && obj.height == 12 && obj.quad[4] == 32.0 && obj.quad[5] == 36.0
+    assert d.resize_image(16, 12)
+    assert d.layers.layers[0].canvas.checksum_fnv1a() == original
+}
+
+test "Pasting a stale Smart Object never aliases changed contents or breaks PSD saving" {
+    let .Some(d) = Document.new(20, 20, 0xff223344u32) else { assert false }
+    assert d.smart_convert()
+    let .Some(clip) = d.layers.copy_tree(0) else { assert false }
+    let .Some(c) = Canvas.new(10, 10) else { assert false }
+    c.clear(0xff102030u32)
+    let .Ok(bytes) = encode_png(c, true, 0, true) else { assert false }
+    assert d.smart_replace(bytes, "other.png")
+    assert d.layers.paste_tree(clip)
+    let .Some(first) = d.layers.layers[0].smart else { assert false }
+    let .Some(second) = d.layers.layers[1].smart else { assert false }
+    assert first.id != second.id && first.placed != second.placed
+    let .Some(file) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(reopened) = psd_decode_layers(file) else { assert false }
+    let .Some(a) = reopened.layers[0].smart else { assert false }
+    let .Some(b) = reopened.layers[1].smart else { assert false }
+    assert a.data != b.data && a.placed == first.placed && b.placed == second.placed
+}

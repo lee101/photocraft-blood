@@ -1,0 +1,17 @@
+namespace openshopblood.fx_extrude_math
+
+pub fn level(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((v_r + v_g) + v_b) / 3.0)
+}
+
+pub fn offset(v_depth: f32, v_height: f32, v_diagonal: f32) -> f32 {
+    (((v_depth * 0.25) * v_height) / v_diagonal)
+}
+
+pub fn peak(v_height: f32, v_depth: f32, v_side: f32) -> f32 {
+    (((v_height * v_depth) / 255.0) * v_side)
+}
+
+pub fn light(v_normal: f32, v_half: f32, v_norm: f32) -> f32 {
+    (((v_half * 0.70710677) - (v_normal * 0.5)) / v_norm)
+}

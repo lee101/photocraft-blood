@@ -1,0 +1,69 @@
+namespace openshopblood
+
+priv fn lut_index(n: u64, r: u64, g: u64, b: u64) -> u64 {
+    let pos = openshopblood.crates_engine_core_src_cmd_file_cmds_export.lattice_pos(n, n * n, n, b * n + r, g)
+    pos.1 * n * n + pos.0
+}
+
+priv fn lut_level(v: u64, n: u64) -> u32 {
+    ((255u64 * v + (n - 1u64) / 2u64) / (n - 1u64)).to_u32()
+}
+
+pub fn Canvas.lut_chart(mut c: Canvas) -> bool {
+    if c.height < 2 || c.height > 64 || c.width != c.height * c.height || !c.is_valid() { return false }
+    let n = c.height.to_u64()
+    for b in 0u64..n {
+        for g in 0u64..n {
+            for r in 0u64..n {
+                c.pixels[lut_index(n, r, g, b)] = 0xFF000000u32 | (lut_level(r, n) << 16) | (lut_level(g, n) << 8) | lut_level(b, n)
+            }
+        }
+    }
+    true
+}
+
+priv fn cube_level(v: u32) -> str {
+    if v == 255u32 { return "1.000000" }
+    let digits = 1000000u32 + (v * 1000000u32 + 127u32) / 255u32
+    let s = "$digits"
+    "0.${s[1u64..]}"
+}
+
+pub fn Canvas.encode_cube(c: Canvas) -> Result<Vec<u8>, str> {
+    if c.height < 2 || c.height > 64 || c.width != c.height * c.height || !c.is_valid() {
+        return .Err("expected an N*N by N LUT chart, N=2..64".clone())
+    }
+    let n = c.height.to_u64()
+    let out = std.bytes.Bytes.with_capacity(32u64 + 27u64 * c.pixel_count())
+    out.push_str("LUT_3D_SIZE $n\n")
+    let levels: Vec<str> = []
+    for i in 0u32..256u32 { levels.push(cube_level(i)) }
+    for b in 0u64..n {
+        for g in 0u64..n {
+            for r in 0u64..n {
+                let p = c.pixels[lut_index(n, r, g, b)]
+                out.push_str(levels[((p >> 16) & 255u32).to_u64()])
+                out.push_byte(32u8)
+                out.push_str(levels[((p >> 8) & 255u32).to_u64()])
+                out.push_byte(32u8)
+                out.push_str(levels[(p & 255u32).to_u64()])
+                out.push_byte(10u8)
+            }
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+test "LUT primaries and chart dimensions" {
+    let .Some(c) = Canvas.new(4, 2) else { assert false }
+    assert c.lut_chart()
+    assert c.pixels[1u64] == 0xFFFF0000u32
+    assert c.pixels[2u64] == 0xFF0000FFu32
+    assert c.pixels[4u64] == 0xFF00FF00u32
+    assert c.pixels[7u64] == 0xFFFFFFFFu32
+    assert cube_level(1u32) == "0.003922"
+    assert cube_level(128u32) == "0.501961"
+    let .Some(bad) = Canvas.new(3, 2) else { assert false }
+    assert !bad.lut_chart()
+    assert bad.encode_cube() is .Err(_)
+}

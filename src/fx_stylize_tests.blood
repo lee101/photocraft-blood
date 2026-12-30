@@ -1,0 +1,65 @@
+namespace openshopblood
+
+test "Solarize flips 128 but not 127, preserving the alpha byte" {
+    let .Some(c) = Canvas.new(256,1) else { assert false }
+    for i in 0u64..256u64 {
+        c.pixels[i] = 0x73000000u32|(i.to_u32()<<16)|((255u32-i.to_u32())<<8)|128u32
+    }
+    assert c.apply_filter(.Solarize,os_filter_default_params(.Solarize))
+    for i in 0u64..256u64 {
+        let v = std.num.min(i,255u64-i).to_u32()
+        assert c.pixels[i] == (0x7300007fu32|(v<<16)|(v<<8))
+    }
+}
+
+test "Trace Contour Upper marks white on the high side but ignores transparent neighbors" {
+    let .Some(c) = Canvas.new(4,1) else { assert false }
+    let src = [0xffffffffu32,0xffbbbbbbu32,0x00000000u32,0xffffffffu32]
+    let item = fx_default(.TraceContour,os_filter_default_params(.TraceContour))
+    item.edge_mode = 1
+    fx_contour(src,mut c,item,SelectionBounds { x0:0,y0:0,x1:3,y1:0 })
+    assert c.pixels[0] == 0xff000000u32
+    assert c.pixels[1] == 0xffffffffu32
+    assert c.pixels[3] == 0xffffffffu32
+}
+
+test "Trace Contour reads across the selection boundary without editing outside it" {
+    let .Some(d) = Document.new(3,1,0xffeeeeeeu32) else { assert false }
+    d.layers.layers[0].canvas.pixels[0] = 0xff003366u32
+    d.selection.select_rect(1,0,1,0,.Replace)
+    assert fx_detail_command(mut d,.TraceContour,FxDetailArgs {}).is_some()
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff003366u32
+    assert d.layers.layers[0].canvas.pixels[1] == 0xff000000u32
+    assert d.layers.layers[0].canvas.pixels[2] == 0xffeeeeeeu32
+}
+
+test "Rolling Sobel matches normalized RGB including thin borders and a 60 level step" {
+    for w in [1i32,2i32,256i32] {
+        let .Some(src) = Canvas.new(w,128) else { assert false }
+        for i in 0u64..src.pixels.len() {
+            src.pixels[i] = ((i*11223347u64+i*i*731u64)&0xffffffffu64).to_u32()
+        }
+        let direct = src.clone()
+        let fast = src.clone()
+        fx_edges_direct(src,mut direct)
+        fx_find_edges(src.pixels,mut fast)
+        assert fast.pixels == direct.pixels
+    }
+    let .Some(c) = Canvas.new(2,1) else { assert false }
+    let src = [0x59000000u32,0xff3c0000u32]
+    fx_find_edges(src,mut c)
+    assert c.pixels[0] == 0x590fffffu32
+}
+
+test "Emboss stores the full angle height and amount, rounded only at PSD export" {
+    let item = fx_default(.Emboss,os_filter_default_params(.Emboss))
+    let p = FxDetailArgs { angle:.Some(-40.5),height:.Some(11.7),amount:.Some(312.25) }
+    assert fx_style_update(mut item,p,true)
+    assert fx_relief_angle(item) == -40.5 && fx_detail_radius(item) == 11.7 && fx_strength(item) == 312.25
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut out,item)
+    let d = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(d,mut r) else { assert false }
+    assert fx_relief_angle(back) == -41.0 && fx_detail_radius(back) == 12.0 && fx_strength(back) == 312.0
+}

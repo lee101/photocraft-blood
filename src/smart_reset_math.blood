@@ -1,0 +1,5 @@
+namespace openshopblood.smart_reset_math
+
+pub fn origin(v_a: f64, v_b: f64, v_c: f64, v_d: f64, v_size: f64) -> f64 {
+    (((((v_a + v_b) + v_c) + v_d) / 4.0) - (v_size / 2.0))
+}

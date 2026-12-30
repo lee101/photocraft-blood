@@ -1,0 +1,53 @@
+namespace openshopblood
+
+priv fn tw_grid(t: TypeSpec,f: TypeFont,flow: TypeFlow) -> Option<WarpGrid> {
+    let w = t.warp?
+    if w.flat() || flow.glyphs.is_empty() { return .None }
+    type_warp_grid(t,f,flow,w)
+}
+
+// Find the nearest patch first: starting Newton at the pointer can land
+// outside the text, especially with steep arcs or folded presets.
+priv fn tw_pointer(t: TypeSpec,f: TypeFont,flow: TypeFlow,px: f64,py: f64) -> PathPoint {
+    let x = openshopblood.type_size_math.local(px,t.x,t.scale_x)
+    let y = openshopblood.type_size_math.local(py,t.y,t.scale_y)
+    let .Some(g) = tw_grid(t,f,flow) else { return PathPoint { x,y } }
+    let best = 1e30
+    let p = pt_zero()
+    for i in 0..=8 {
+        for j in 0..=8 {
+            let a = g.x+g.w*i.to_f64()/8.0
+            let b = g.y+g.h*j.to_f64()/8.0
+            let q = warp_map(g,a,b)
+            let d = (x-q.x)*(x-q.x)+(y-q.y)*(y-q.y)
+            if d < best { best = d; p = PathPoint { x: a,y: b } }
+        }
+    }
+    for _i in 0..10 {
+        let a = warp_map(g,p.x,p.y)
+        let dx = x-a.x
+        let dy = y-a.y
+        if dx*dx+dy*dy < 0.0001 { break }
+        let b = warp_map(g,p.x+0.01,p.y)
+        let c = warp_map(g,p.x,p.y+0.01)
+        let det = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+        if std.f64.abs(det) < 1e-12 { return PathPoint { x: -1e12,y: -1e12 } }
+        p.x += 0.01*(dx*(c.y-a.y)-dy*(c.x-a.x))/det
+        p.y += 0.01*(dy*(b.x-a.x)-dx*(b.y-a.y))/det
+        if std.f64.abs(p.x-g.x) > g.w*4.0 || std.f64.abs(p.y-g.y) > g.h*4.0 { break }
+    }
+    p
+}
+
+priv fn tw_mark(s: AppState,t: TypeSpec,g: WarpGrid,x: f64,y: f64,w: f64,h: f64) needs { Sdl } {
+    let _ = Sdl.set_draw_color(s.renderer,37u8,149u8,232u8,255u8)
+    let last = (0i32,0i32)
+    for i in 0..=12 {
+        let u = i.to_f64()/12.0
+        let p = type_place(t,warp_map(g,x+w*u,y+h*u))
+        if !(std.f64.abs(p.x) < 1000000.0 && std.f64.abs(p.y) < 1000000.0) { return }
+        let next = app_layout_canvas_to_screen(s.layout,type_round(p.x),type_round(p.y))
+        if i > 0 { let _ = Sdl.render_draw_line(s.renderer,last.0,last.1,next.0,next.1) }
+        last = next
+    }
+}

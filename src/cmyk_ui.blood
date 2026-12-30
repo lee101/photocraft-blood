@@ -1,0 +1,91 @@
+namespace openshopblood
+
+priv fn cmyk_ui(mut s: AppState,to_press: bool) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.channels_change = .Some(s.doc.channels.clone())
+    if !cmyk_convert(mut s.doc,to_press) { s.status = "Requires one opaque sRGB or coated CMYK raster"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = if to_press { "Coated CMYK: choose plates in Channels or paint all four" } else { "Converted coated CMYK to sRGB" }
+}
+
+priv fn test_ui_cmyk(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    let n = s.tabs.len()
+    let .Some(seed) = Document.new(240,160,0xff001f3eu32) else { return false }
+    if !add_tab(mut s,move seed,"") { return false }
+    handle_mouse_down(mut s,14,12,0u16)
+    handle_mouse_down(mut s,30,294,0u16)
+    if !cmyk_valid(s.doc) { return false }
+    if !test_native_magic_ui(mut s,true) { return false }
+    if !test_ui_ink_adjust(mut s) { return false }
+    if !test_ui_press_layers(mut s) { return false }
+    let plates = s.doc.channels.cmyk.clone()
+    channel_panel_toggle(mut s)
+    let left = s.layout.right_panel.x
+    let w = s.layout.right_panel.width
+    handle_mouse_down(mut s,left+4*(w/5)+26,371,0u16)
+    if s.doc.channels.components != 8u32 || s.doc.channels.eyes != 8u32 { return false }
+    render_frame(mut s)
+    if !test_ui_cmyk_paint(mut s) { return false }
+    handle_mouse_down(mut s,left+26,371,0u16)
+    if s.doc.channels.eyes != 15u32 || !test_ui_cmyk_calc(mut s) { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/cmyk.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/cmyk.psd") else { return false }
+    let .Ok(reopened) = Document.open("test-artifacts/cmyk.psd") else { return false }
+    if reopened.channels.cmyk != plates { return false }
+    let x = left+w-95
+    handle_mouse_down(mut s,x,252,0u16)
+    if s.tabs.len() != n+5u64 || !s.doc.channels.gray { return false }
+    handle_mouse_down(mut s,x,252,KMOD_ALT)
+    if s.tabs.len() != n+6u64 || s.doc.channels.cmyk != plates || s.doc.composite.pixels != reopened.composite.pixels { return false }
+    handle_mouse_down(mut s,14,12,0u16)
+    handle_mouse_down(mut s,30,154,0u16)
+    if !s.doc.channels.cmyk.is_empty() { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !cmyk_valid(s.doc) || s.doc.channels.cmyk != plates { return false }
+    channel_panel_toggle(mut s)
+    for _i in 0..6 { close_tab(mut s,true) }
+    s.tabs.len() == n
+}
+
+priv fn test_ui_cmyk_paint(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    let fg = s.fg_rgb
+    let pixels = s.doc.channels.cmyk.clone()
+    let tool = s.tool
+    s.tool = .Brush
+    s.fg_rgb = 0xffffffu32
+    handle_key(mut s,SDLK_BACKSPACE,KMOD_ALT)
+    if !cmyk_valid(s.doc) || s.doc.channels.cmyk[0] != (pixels[0] | 0xff000000u32) { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if pixels != s.doc.channels.cmyk || !cmyk_valid(s.doc) || s.doc.channels.components != 8u32 { return false }
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,18,22)
+    let b = app_layout_canvas_to_screen(s.layout,110,125)
+    let c = app_layout_canvas_to_screen(s.layout,203,39)
+    for cancel in [true,false] {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        handle_mouse_move(mut s,c.0,c.1)
+        if s.ink_drag.is_none() || pixels == s.doc.channels.cmyk || !cmyk_valid(s.doc) { return false }
+        for k in 0u64..pixels.len() {
+            if ((pixels[k]^s.doc.channels.cmyk[k]) & 0xffffffu32) != 0u32 { return false }
+        }
+        if cancel {
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if s.ink_drag.is_some() || pixels != s.doc.channels.cmyk || !cmyk_valid(s.doc) { return false }
+        } else { handle_mouse_up(mut s,c.0,c.1) }
+    }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/cmyk-paint.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/cmyk-paint.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/cmyk-paint.psd") else { return false }
+    if copy.channels.cmyk != s.doc.channels.cmyk || copy.composite.pixels != s.doc.composite.pixels { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/cmyk-paint.tif") else { return false }
+    let .Ok(tif) = Document.open("test-artifacts/cmyk-paint.tif") else { return false }
+    if tif.channels.cmyk != s.doc.channels.cmyk || tif.composite.pixels != s.doc.composite.pixels { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    s.tool = tool
+    s.fg_rgb = fg
+    pixels == s.doc.channels.cmyk && cmyk_valid(s.doc)
+}

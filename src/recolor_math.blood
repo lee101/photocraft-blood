@@ -1,0 +1,33 @@
+namespace openshopblood.recolor_math
+
+pub fn extra(v_before: f32, v_ahead: f32) -> f32 {
+    let v_step = if (v_ahead < 0.0) {
+        (0.0 - v_ahead)
+    } else {
+        v_ahead
+    }
+    let v_slope = if (v_before < 0.0) {
+        (0.0 - v_before)
+    } else {
+        v_before
+    }
+    let v_delta = if ((v_before * v_ahead) > 0.0) {
+        (v_step - v_slope)
+    } else {
+        v_step
+    }
+    if (v_delta > (5.01 / 255.0)) {
+        return v_delta
+    }
+    0.0
+}
+
+pub fn edge_weight(v_distance: f32, v_tol: f32, v_full: f32) -> f32 {
+    if (v_distance > v_tol) {
+        return 0.0
+    }
+    if (v_distance <= v_full) {
+        return 1.0
+    }
+    (1.0 - ((v_distance - v_full) / (v_tol - v_full)))
+}

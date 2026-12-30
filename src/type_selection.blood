@@ -1,0 +1,147 @@
+namespace openshopblood
+
+priv fn mask_ink_box(edges: [TwEdge]) -> Option<AppRect> {
+    let x = 100000000.0
+    let y = x
+    let r = -x
+    let b = -x
+    for e in edges {
+        x = std.num.min(x,std.num.min(e.a.x,e.b.x))
+        y = std.num.min(y,std.num.min(e.a.y,e.b.y))
+        r = std.num.max(r,std.num.max(e.a.x,e.b.x))
+        b = std.num.max(b,std.num.max(e.a.y,e.b.y))
+    }
+    if !(x >= -100000000.0 && y >= -100000000.0 && r <= 100000000.0 && b <= 100000000.0) { return .None }
+    let left = std.f64.floor(x).to_i32()-1
+    let top = std.f64.floor(y).to_i32()-1
+    .Some(AppRect { x: left,y: top,width: std.f64.ceil(r).to_i32()+1-left,height: std.f64.ceil(b).to_i32()+1-top })
+}
+
+priv fn mask_expand(mut b: SelectionBounds,x: i32,y: i32) {
+    b.x0 = std.num.min(b.x0,x)
+    b.y0 = std.num.min(b.y0,y)
+    b.x1 = std.num.max(b.x1,x)
+    b.y1 = std.num.max(b.y1,y)
+}
+
+priv fn mask_empty_box() -> SelectionBounds {
+    SelectionBounds { x0: 100000001i32,y0: 100000001i32,x1: -100000001i32,y1: -100000001i32 }
+}
+
+// Rasterize relative to the ink, not the canvas. Even a wholly off-canvas
+// word can be moved back into view with Transform Selection.
+priv fn type_ink_plane(move t: TypeSpec,mut paint: GlyphPaint) -> Option<OutlinePlane> {
+    if !t.valid() { return .None }
+    t.color = t.color | 0xff000000u32
+    for m in mut t.marks { m.color = m.color | 0xff000000u32 }
+    let cache = TypeCache.new(t.face)?
+    let flow = t.flow(cache.font)?
+    let grid = WarpGrid { x: 0.0,y: 0.0,w: 1.0,h: 1.0 }
+    if t.warp is .Some(w) && !w.flat() { grid = type_warp_grid(t,cache.font,flow,w)? }
+    let passes: Vec<TypePass> = []
+    if !type_passes(mut cache,t,flow,mut passes,grid) { return .None }
+    let b = mask_empty_box()
+    let work = 0u64
+    for pass in passes {
+        if pass.edges.is_empty() { continue }
+        let box = mask_ink_box(pass.edges)?
+        work += box.width.to_u64()*box.height.to_u64()
+        if work > 268435456u64 { return .None }
+        mask_expand(mut b,box.x,box.y)
+        mask_expand(mut b,box.x+box.width-1,box.y+box.height-1)
+    }
+    let width = std.num.max(0,b.x1-b.x0+1)
+    let area = width.to_u64()*std.num.max(0,b.y1-b.y0+1).to_u64()
+    if area > 33554432u64 { return .None }
+    let out = OutlinePlane { x: b.x0,y: b.y0,stride: width,bounds: mask_empty_box(),data: Vec.filled(area,0u8) }
+    let mixed: Vec<f32> = []
+    if paint.enabled && passes.len() > 1u64 { paint.pixels = Vec.filled(area,0u32) }
+    if !paint.enabled && passes.len() > 1u64 { mixed = Vec.filled(area,0.0f32) }
+    for pass in passes {
+        if pass.edges.is_empty() { continue }
+        let scan = mask_ink_box(pass.edges)?
+        paint.color = pass.color
+        let acc = Vec.filled(scan.width.to_u64()*scan.height.to_u64()+2u64,0.0f32)
+        for edge in pass.edges { tw_area(mut acc,scan,edge) }
+        let sum = 0.0f32
+        for y in 0..scan.height {
+            let base = ((y+scan.y-b.y0)*width+scan.x-b.x0).to_u64()
+            for x in 0..scan.width {
+                sum += acc[(y*scan.width+x).to_u64()]
+                let alpha = type_coverage(sum,t.antialias)
+                if alpha <= 0.0f32 { continue }
+                let k = base+x.to_u64()
+                if !mixed.is_empty() {
+                    alpha = openshopblood.type_mask_math.over(mixed[k],alpha)
+                    mixed[k] = alpha
+                }
+                let v = openshopblood.type_mask_math.byte_level(alpha).to_u8()
+                if v == 0u8 { continue }
+                out.data[k] = v
+                if !paint.pixels.is_empty() { paint.pixels[k] = pass.color }
+                mask_expand(mut out.bounds,scan.x+x,scan.y+y)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn mask_merge_plane(old: [u8],ox: i32,oy: i32,stride: i32,a: SelectionBounds,p: OutlinePlane,mode: i32) -> Option<OutlinePlane> {
+    let b = a
+    if mode == 1 && p.bounds.x0 <= p.bounds.x1 {
+        mask_expand(mut b,p.bounds.x0,p.bounds.y0)
+        mask_expand(mut b,p.bounds.x1,p.bounds.y1)
+    }
+    if mode == 3 {
+        b.x0 = std.num.max(a.x0,p.bounds.x0)
+        b.y0 = std.num.max(a.y0,p.bounds.y0)
+        b.x1 = std.num.min(a.x1,p.bounds.x1)
+        b.y1 = std.num.min(a.y1,p.bounds.y1)
+    }
+    let width = std.num.max(0,b.x1-b.x0+1)
+    let height = std.num.max(0,b.y1-b.y0+1)
+    let area = width.to_u64()*height.to_u64()
+    if area > 67108864u64 { return .None }
+    let out = OutlinePlane { x: b.x0,y: b.y0,stride: width,bounds: mask_empty_box(),data: Vec.filled(area,0u8) }
+    if area == 0u64 { return .Some(move out) }
+    for y in b.y0..(b.y1+1) {
+        for x in b.x0..(b.x1+1) {
+            let prior = if x >= a.x0 && x <= a.x1 && y >= a.y0 && y <= a.y1 {
+                old[((y-oy)*stride+x-ox).to_u64()]
+            } else { 0u8 }
+            let ink = if x >= p.bounds.x0 && x <= p.bounds.x1 && y >= p.bounds.y0 && y <= p.bounds.y1 {
+                p.data[((y-p.y)*p.stride+x-p.x).to_u64()]
+            } else { 0u8 }
+            let v = selection_combine(prior,ink,mode)
+            if v == 0u8 { continue }
+            out.data[((y-b.y0)*width+x-b.x0).to_u64()] = v
+            mask_expand(mut out.bounds,x,y)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn type_selection(s: Selection,move t: TypeSpec,operation: str) -> Option<Selection> {
+    let paint = GlyphPaint {}
+    let p = type_ink_plane(move t,mut paint)?
+    mask_combine_plane(s,move p,operation)
+}
+
+priv fn mask_combine_plane(s: Selection,move p: OutlinePlane,operation: str) -> Option<Selection> {
+    let mode = match operation {
+        "new" | "replace" => 0i32,"add" => 1i32,"subtract" => 2i32,"intersect" => 3i32,_ => return .None,
+    }
+    if mode == 0 || (mode == 1 && !s.active) { return outline_from_plane(s,move p) }
+    let .Some(a) = outline_bounds(s) else { return Selection.new(s.width,s.height) }
+    let merged = if s.outside is .Some(old) {
+        mask_merge_plane(old.data,old.x,old.y,old.stride,a,p,mode)?
+    } else { mask_merge_plane(s.mask,0,0,s.width,a,p,mode)? }
+    outline_from_plane(s,move merged)
+}
+
+priv fn type_mask_reply(s: Selection) -> str {
+    let .Some(b) = outline_bounds(s) else { return "{\"selected\":false,\"bounds\":null}" }
+    let coords: Vec<i32> = [b.x0,b.y0,b.x1+1,b.y1+1]
+    let bounds = std.json.encode(coords)
+    "{\"selected\":true,\"bounds\":$bounds}"
+}

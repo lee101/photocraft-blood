@@ -1,0 +1,148 @@
+namespace openshopblood
+
+priv fn proof_label(profile: i32) -> str {
+    match profile {
+        0 => "Coated CMYK",1 => "sRGB",2 => "Display P3",3 => "Adobe RGB compatible",4 => "ProPhoto compatible",
+        5 => "Linear sRGB",6 => "Rec. 2020",7 => "Gray gamma 2.2",8 => "sGray",_ => "Lab D50",
+    }
+}
+
+priv fn proof_sim_name(kind: i32) -> str {
+    match kind {
+        1 => "Cyan",2 => "Magenta",3 => "Yellow",4 => "Black",5 => "CMY plates",
+        6 => "Mac RGB 1.8",7 => "Protanopia",8 => "Deuteranopia",_ => "Profile",
+    }
+}
+
+priv fn proof_toggle(mut s: AppState) {
+    s.doc.proof.enabled = !s.doc.proof.enabled
+    s.proof_dirty = true
+    let name = if s.doc.proof.kind == 0 { proof_label(s.doc.proof.profile) } else { proof_sim_name(s.doc.proof.kind) }
+    s.status = if s.doc.proof.enabled { "Proof Colors: $name" } else { "Proof Colors off" }
+}
+
+priv fn proof_begin(mut s: AppState) {
+    s.draft_proof = s.doc.proof
+    s.draft_proof.enabled = true
+    s.file_mode = .Proof
+    s.proof_dirty = true
+    s.status = "Preview only. Apply changes the view, not the document pixels."
+}
+
+priv fn proof_pick(mut v: ProofView,kind: i32) {
+    v.kind = kind
+    if kind >= 1 && kind <= 5 { v.profile = 0 }
+    v.enabled = true
+}
+
+priv fn proof_key(mut s: AppState,key: i32,mods: u16) {
+    let v = s.draft_proof
+    let backwards = (mods & KMOD_SHIFT) != 0u16
+    if key == SDLK_ESCAPE || key == SDLK_RETURN {
+        if key == SDLK_RETURN {
+            v.enabled = true
+            s.doc.proof = v
+            s.status = "Proof Colors on"
+        } else { s.status = "Proof Setup cancelled" }
+        s.file_mode = .None
+    } else if key == SDLK_SPACE { v.enabled = !v.enabled }
+    else if key == SDLK_LEFT || key == SDLK_RIGHT {
+        v.profile = (v.profile+(if key == SDLK_LEFT { 9i32 } else { 1i32 }))%10
+        proof_pick(mut v,0)
+    } else if key == SDLK_TAB {
+        let next = (v.kind+(if backwards { 8i32 } else { 1i32 }))%9
+        proof_pick(mut v,next)
+    } else if key == SDLK_i || key == SDLK_b || key == SDLK_p {
+        if key == SDLK_i { v.flags = v.flags-v.flags%4+(v.flags+(if backwards { 3i32 } else { 1i32 }))%4 }
+        else if key == SDLK_b { v.flags = v.flags^4 }
+        else { v.flags = v.flags^8 }
+        proof_pick(mut v,0)
+    } else { return }
+    s.draft_proof = v
+    s.proof_dirty = true
+}
+
+priv fn proof_click(mut s: AppState,mx: i32,y: i32,mods: u16) {
+    let x = mx-paths_panel_x(s)
+    if x < 12 || x >= 290 { return }
+    if y >= 86 && y < 117 {
+        if x >= 56 && x < 246 {
+            proof_pick(mut s.draft_proof,0)
+            s.proof_dirty = true
+        } else { proof_key(mut s,if x < 56 { SDLK_LEFT } else { SDLK_RIGHT },mods) }
+    } else if y >= 124 && y < 155 { proof_key(mut s,SDLK_i,mods) }
+    else if y >= 162 && y < 193 { proof_key(mut s,if x < 151 { SDLK_b } else { SDLK_p },mods) }
+    else if y >= 225 && y < 370 && (y-225)%38 < 31 {
+        let kind = 1+(y-225)/38*2+(if x < 151 { 0i32 } else { 1i32 })
+        proof_pick(mut s.draft_proof,kind)
+        s.proof_dirty = true
+    } else if y >= 382 && y < 413 { proof_key(mut s,SDLK_SPACE,mods) }
+    else if y >= 425 && y < 456 { proof_key(mut s,if x < 151 { SDLK_ESCAPE } else { SDLK_RETURN },mods) }
+}
+
+priv fn proof_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = paths_panel_x(s)
+    let v = s.draft_proof
+    let fg = 0xfff6f8ffu32
+    sdl_fill_rect(s.renderer,x+4,55,302,417,0xff17181cu32)
+    sdl_fill_rect(s.renderer,x,51,302,417,0xff30313au32)
+    sdl_draw_rect(s.renderer,x,51,302,417,0xff666973u32)
+    sdl_draw_text(s.renderer,s.font,"Proof Setup",x+14,61,fg)
+    shape_button(s,x+12,86,40,"<",false)
+    shape_button(s,x+56,86,186,proof_label(v.profile),v.kind == 0)
+    shape_button(s,x+246,86,43,">",false)
+    shape_button(s,x+12,124,277,"Intent: ${proof_intent(v.flags)}",false)
+    shape_button(s,x+12,162,136,"Black point",(v.flags&4) == 0)
+    shape_button(s,x+151,162,138,"Paper color",(v.flags&8) != 0)
+    sdl_draw_text(s.renderer,s.font,"Plates and simulations",x+14,201,0xffbac4d2u32)
+    for i in 0i32..8i32 {
+        shape_button(s,x+12+(i%2)*139,225+(i/2)*38,136,proof_sim_name(i+1),v.kind == i+1)
+    }
+    shape_button(s,x+12,382,277,if v.enabled { "Preview: proof" } else { "Preview: original" },v.enabled)
+    shape_button(s,x+12,425,136,"Cancel",false)
+    shape_button(s,x+151,425,138,"Apply",true)
+}
+
+priv fn test_ui_proof(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    let width = s.doc.width().to_u64()
+    for i in 0u64..s.doc.layers.layers[0].canvas.pixels.len() {
+        let x = (i%width)*255u64/width
+        let y = (i/width)*255u64/s.doc.height().to_u64()
+        s.doc.layers.layers[0].canvas.pixels[i] = 0xff000000u32|(x.to_u32()<<16)|(y.to_u32()<<8)|(255u32-x.to_u32())
+    }
+    if !s.doc.refresh_composite() { return false }
+    let checksum = s.doc.composite.checksum_fnv1a()
+    let n = s.history.undo.len()
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,210,12,0u16)
+    handle_mouse_down(mut s,235,85,0u16)
+    if s.file_mode != .Proof { return false }
+    handle_mouse_down(mut s,x+266,98,0u16)
+    handle_key(mut s,SDLK_b,0u16)
+    handle_key(mut s,SDLK_p,0u16)
+    handle_key(mut s,SDLK_i,0u16)
+    if s.draft_proof.profile != 1 || s.draft_proof.flags != 13 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.proof.enabled || s.doc.proof.profile != 0 || s.doc.proof.flags != 0 { return false }
+    handle_mouse_down(mut s,210,12,0u16)
+    handle_mouse_down(mut s,235,85,0u16)
+    handle_mouse_down(mut s,x+35,349,0u16)
+    if s.draft_proof.kind != 7 { return false }
+    handle_key(mut s,SDLK_SPACE,0u16)
+    if s.draft_proof.enabled { return false }
+    handle_key(mut s,SDLK_SPACE,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/proof-setup.bmp") { return false }
+    handle_mouse_down(mut s,x+201,440,0u16)
+    if !s.doc.proof.enabled || s.doc.proof.kind != 7 || s.file_mode != .None { return false }
+    handle_key(mut s,SDLK_y,KMOD_GUI)
+    render_frame(mut s)
+    if s.doc.proof.enabled || s.doc.composite.checksum_fnv1a() != checksum || s.history.undo.len() != n { return false }
+    handle_mouse_down(mut s,210,12,0u16)
+    handle_mouse_down(mut s,235,60,0u16)
+    if !s.doc.proof.enabled { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed && !s.doc.proof.enabled
+}

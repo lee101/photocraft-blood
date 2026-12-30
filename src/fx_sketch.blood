@@ -1,0 +1,191 @@
+namespace openshopblood
+
+priv fn sketch_sigma(e: ArtEffect) -> f32 {
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    if e.style == ART_BAS_RELIEF { return 0.3f32+b*0.5f32+(15.0f32-a)*0.12f32 }
+    if e.style == ART_PHOTOCOPY { return a*0.6f32 }
+    if e.style == ART_PLASTER { return 0.5f32+b*0.8f32 }
+    if e.style == ART_STAMP { return 0.3f32+b*0.3f32 }
+    if e.style == ART_CHARCOAL || e.style == ART_NOTE_PAPER || e.style == ART_TORN_EDGES { return 1.0f32 }
+    0.0f32
+}
+
+priv fn sketch_reach(e: ArtEffect) -> i32 {
+    if e.style == ART_NEON_GLOW { return brush_gs(std.f32.abs(e.a.to_f32())*0.6f32+0.5f32) }
+    if e.style >= ART_COLORED_PENCIL && e.style <= ART_WATERCOLOR { return paint_reach(e) }
+    if e.style >= ART_ACCENTED_EDGES && e.style <= ART_GLOWING_EDGES { return brush_reach(e) }
+    if e.style == ART_PATCHWORK { return std.f32.ceil(3.0f32+e.a.to_f32()*1.5f32).to_i32()+2 }
+    if e.style == ART_STAINED_GLASS { return std.f32.ceil(pane_size(e.a.to_f32())*1.3f32).to_i32()+2 }
+    if e.style == ART_GLASS { return std.f64.ceil((e.a.to_f32()*2.0f32).to_f64()).to_i32()+2 }
+    if e.style == ART_OCEAN_RIPPLE {
+        let m = e.b.to_f32()
+        return std.f64.ceil((openshopblood.fx_sketch_math.ocean_amplitude(m)+openshopblood.fx_sketch_math.ocean_drift(m)).to_f64()).to_i32()+2
+    }
+    if e.style == ART_GRAPHIC_PEN { return e.a.to_i32()/2+2 }
+    if e.style == ART_WATER_PAPER { return 2*(e.a.to_i32()/6)+2 }
+    let sigma = sketch_sigma(e)
+    if sigma == 0.0f32 { return 0 }
+    let radii = fx_box_radii(sigma)
+    let halo = std.num.max(1,(radii[0]+radii[1]+radii[2]).to_i32())+1
+    if e.style == ART_NOTE_PAPER || e.style == ART_PLASTER {
+        let second = fx_box_radii(if e.style == ART_NOTE_PAPER { 1.2f32 } else { 1.5f32 })
+        halo += (second[0]+second[1]+second[2]).to_i32()+1
+    }
+    if e.style == ART_BAS_RELIEF || e.style == ART_CHARCOAL || e.style == ART_NOTE_PAPER || e.style == ART_PLASTER { halo += 2 }
+    halo
+}
+
+priv fn sketch_input(p: [f32; 4],photo: bool) -> f32 {
+    if photo { (p[0]+p[1]+p[2])/3.0f32 } else { art_luma(p) }
+}
+
+priv fn sketch_line(src: [f32],mut out: Vec<f32>,w: i32,h: i32,dir: i32,r: i32) {
+    let dx = if dir == 3 { 0i32 } else { 1i32 }
+    let dy = if dir == 0 { -1i32 } else if dir == 1 { 0i32 } else { 1i32 }
+    let stride = dy*w+dx
+    let norm = 1.0/(2*r+1).to_f64()
+    for y in 0..h {
+        for x in 0..w {
+            if x >= dx && y >= dy && y-dy < h { continue }
+            let n = if dx == 0 { h } else if dy == 0 { w } else { std.num.min(w-x,if dy < 0 { y+1 } else { h-y }) }
+            let start = y*w+x
+            let sum = 0.0
+            for k in -r..=r { sum += src[(start+stride*std.num.max(0,std.num.min(n-1,k))).to_u64()].to_f64() }
+            for j in 0..n {
+                out[(start+j*stride).to_u64()] = (sum*norm).to_f32()
+                sum += src[(start+stride*std.num.min(n-1,j+r+1)).to_u64()].to_f64()-src[(start+stride*std.num.max(0,j-r)).to_u64()].to_f64()
+            }
+        }
+    }
+}
+
+priv fn sketch_prepare(mut l: Vec<f32>,mut tmp: Vec<f32>,mut rgb: Vec<[f32; 4]>,w: i32,h: i32,ox: i32,oy: i32,e: ArtEffect,fast: bool) -> Vec<f32> {
+    if fast && (e.style == ART_CRAQUELURE || e.style == ART_PATCHWORK || e.style == ART_MOSAIC_TILES) {
+        return texture_cache(e,w,h,ox,oy)
+    }
+    if fast && e.style == ART_GLASS { return glass_cache(e,w,h,ox,oy) }
+    let aux: Vec<f32> = []
+    if e.style == ART_PHOTOCOPY || e.style == ART_BAS_RELIEF { aux = l.clone() }
+    let sigma = sketch_sigma(e)
+    if sigma != 0.0f32 { art_blur(mut l,mut tmp,w,h,sigma) }
+    if e.style == ART_PLASTER || e.style == ART_NOTE_PAPER {
+        let bal = e.a.to_f32()/50.0f32
+        let spread = if e.style == ART_PLASTER { -0.1f32 } else { 0.05f32 }
+        for v in mut l { v = sketch_smooth(bal-spread,bal+spread,v) }
+        art_blur(mut l,mut tmp,w,h,if e.style == ART_PLASTER { 1.5f32 } else { 1.2f32 })
+    } else if e.style == ART_GRAPHIC_PEN {
+        aux = Vec.filled(l.len(),0.0f32)
+        for y in 0..h { for x in 0..w { tmp[(y*w+x).to_u64()] = fx_hash01(ox+x,oy+y,0u64,151u32) } }
+        sketch_line(tmp,mut aux,w,h,e.c.to_i32(),e.a.to_i32()/2)
+    } else if e.style == ART_WATER_PAPER {
+        for k in 0u64..3u64 {
+            for i in 0u64..l.len() { l[i] = rgb[i][k] }
+            sketch_line(l,mut tmp,w,h,1,e.a.to_i32()/6)
+            sketch_line(tmp,mut l,w,h,3,e.a.to_i32()/6)
+            for i in 0u64..l.len() { rgb[i][k] = l[i] }
+        }
+    } else if e.style == ART_CONTE_CRAYON || e.style == ART_TEXTURIZER {
+        aux = Vec.filled(l.len(),0.0f32)
+        sketch_slopes(mut aux,w,h,ox,oy,e,fast)
+    }
+    aux
+}
+
+priv fn sketch_mix(a: [f32; 4],b: [f32; 4],v: f32) -> [f32; 4] {
+    let p = [0.0f32; 4]
+    for k in 0u64..3u64 { p[k] = openshopblood.fx_blur_math.fade(a[k],b[k],v) }
+    p
+}
+
+priv fn sketch_color(v: [f64; 4]) -> [f32; 4] {
+    [v[0].to_f32(),v[1].to_f32(),v[2].to_f32(),1.0f32]
+}
+
+priv fn sketch_pixel(e: ArtEffect,l: [f32],aux: [f32],rgb: [[f32; 4]],w: i32,h: i32,x: i32,y: i32,ox: i32,oy: i32,fg: [f32; 4],bg: [f32; 4]) -> [f32; 4] {
+    let i = (y*w+x).to_u64()
+    let u = (ox+x).to_f32()
+    let v = (oy+y).to_f32()
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    let c = e.c.to_f32()
+    let tone = l[i]
+    if e.style == ART_GLASS || e.style == ART_OCEAN_RIPPLE { return distort_pixel(e,rgb,aux,w,h,x,y,ox,oy) }
+    if e.style == ART_DIFFUSE_GLOW {
+        let t = 0.2f32+c/20.0f32*0.7f32
+        let glow = openshopblood.fx_sketch_math.glow(a,b,sketch_smooth(t-0.3f32,t+0.1f32,tone),fx_hash01(ox+x,oy+y,0u64,101u32))
+        return sketch_mix(rgb[i],bg,art_clamp(glow))
+    }
+    if e.style == ART_PHOTOCOPY {
+        let ink = openshopblood.fx_sketch_math.photocopy(tone,aux[i],b)
+        return sketch_mix(bg,fg,std.num.min(art_clamp(ink),0.66f32+b*0.05f32))
+    }
+    if e.style == ART_STAMP { return if tone < a/50.0f32 { fg } else { bg } }
+    if e.style == ART_GRAPHIC_PEN {
+        let r = e.a.to_i32()/2
+        let sd = 0.2887f32/std.f32.sqrt((2*r+1).to_f32())
+        let n = aux[i]-0.5f32
+        let noise = if r == 0 { n } else { std.num.max(-2.5f32,std.num.min(2.5f32,n/sd))*0.16f32 }
+        let bal = b/100.0f32
+        let start = std.num.min(0.5f32,2.0f32*bal-0.5f32)
+        let t = openshopblood.fx_sketch_math.pen(art_clamp(tone),std.num.max(0.0f32,bal-0.5f32)*0.6f32,noise)
+        return if t < start { fg } else { bg }
+    }
+    if e.style == ART_TORN_EDGES {
+        let t = openshopblood.fx_sketch_math.torn(tone,sketch_fbm(u/2.0f32,v/2.0f32,181u32),b)
+        return sketch_mix(bg,fg,sketch_smooth(a/50.0f32+0.25f32/c,a/50.0f32-0.25f32/c,t))
+    }
+    if e.style == ART_RETICULATION {
+        let ink = sketch_mix(bg,fg,0.3f32+b/50.0f32*0.7f32)
+        let paper = sketch_mix(bg,fg,c/50.0f32*0.6f32)
+        let noise = 0.5f32*fx_hash01(ox+x,oy+y,0u64,171u32)+0.5f32*sketch_noise(u/1.8f32,v/1.8f32,172u32)
+        let t = openshopblood.fx_sketch_math.reticulation(tone,noise,a)
+        return sketch_mix(paper,ink,sketch_smooth(0.45f32,0.55f32,t))
+    }
+    if e.style == ART_CHALK_CHARCOAL {
+        let cn = sketch_stroke(u,v,1.0f32,9.0f32,0.9f32,121u32)-0.5f32
+        let kn = sketch_stroke(u,v,-1.0f32,9.0f32,0.9f32,122u32)-0.5f32
+        let cc = sketch_smooth(0.25f32,0.6f32,openshopblood.fx_sketch_math.chalk(1.0f32-tone,a,cn,c))
+        let kc = sketch_smooth(0.25f32,0.6f32,openshopblood.fx_sketch_math.chalk(tone,b,kn,c))
+        return sketch_mix(sketch_mix(sketch_mix(fg,bg,0.5f32),fg,cc),bg,kc*(1.0f32-cc))
+    }
+    if e.style == ART_WATER_PAPER {
+        let fiber = std.num.max(sketch_noise(u/a,v,191u32),sketch_noise(v/a,-u,192u32))
+        let p = rgb[i]
+        for k in 0u64..3u64 { p[k] = openshopblood.fx_sketch_math.paper(p[k],fiber,b,c) }
+        return p
+    }
+    if e.style == ART_TEXTURIZER {
+        let p = rgb[i]
+        for k in 0u64..3u64 { p[k] = art_clamp(p[k]+aux[i]) }
+        return p
+    }
+    if e.style == ART_CONTE_CRAYON {
+        let n = sketch_stroke(u,v,-1.0f32,7.0f32,1.0f32,141u32)-0.5f32
+        let cf = art_clamp((0.6f32-tone)*2.0f32*(a/15.0f32)*1.4f32+n*0.5f32)
+        let cb = art_clamp((tone-0.4f32)*2.0f32*(b/15.0f32)*1.4f32-n*0.5f32)
+        let p = sketch_mix(sketch_mix(sketch_mix(fg,bg,0.5f32),fg,cf),bg,cb*(1.0f32-cf))
+        for k in 0u64..3u64 { p[k] *= aux[i] }
+        return p
+    }
+    let g = art_sobel(l,x,y,w,h)
+    if e.style == ART_BAS_RELIEF {
+        let light = sketch_light((e.c.to_i32()+4)%8)
+        let t = openshopblood.fx_sketch_math.relief(aux[i],a,g[0],g[1],light[0],light[1])
+        return sketch_mix(fg,bg,art_clamp(t))
+    }
+    if e.style == ART_CHARCOAL {
+        let n = sketch_stroke(u,v,1.0f32,8.0f32+a*3.0f32,0.6f32+a*0.5f32,131u32)-0.5f32
+        let center = 1.0f32-c/100.0f32
+        let edge = std.f32.sqrt(g[0]*g[0]+g[1]*g[1])
+        let cov = sketch_smooth(center-0.2f32,center+0.2f32,1.0f32-tone+n*0.6f32)+art_clamp(edge*(b/5.0f32)*6.0f32)
+        return sketch_mix(bg,fg,art_clamp(cov))
+    }
+    let plaster = e.style == ART_PLASTER
+    let light = sketch_light(if plaster { e.c.to_i32() } else { 7 })
+    let f = sketch_shade(g[0],g[1],light,if plaster { 6.0f32 } else { c/25.0f32*6.0f32 })
+    let n = if plaster { 0.0f32 } else { openshopblood.fx_sketch_math.grain(fx_hash01(ox+x,oy+y,0u64,161u32),b) }
+    let p = if plaster { sketch_mix(bg,fg,tone*0.6f32) } else { sketch_mix(fg,bg,tone) }
+    for k in 0u64..3u64 { p[k] = (p[k]+n)*f }
+    p
+}

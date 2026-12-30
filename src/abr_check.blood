@@ -1,0 +1,244 @@
+namespace openshopblood
+
+priv fn abr_fixture() -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(96u64)
+    data.push_u16_be(2u16)
+    data.push_u16_be(2u16)
+    data.push_u16_be(1u16)
+    data.push_u32_be(14u32)
+    data.push_u32_be(0u32)
+    for n in [25u16,24u16,65u16,65506u16,70u16] { data.push_u16_be(n) }
+    data.push_u16_be(2u16)
+    data.push_u32_be(48u32)
+    data.push_u32_be(0u32)
+    data.push_u16_be(50u16)
+    data.push_u32_be(3u32)
+    for n in [0xd83du16,0xdd8cu16,0u16] { data.push_u16_be(n) }
+    data.push_byte(0u8)
+    for n in [0u32,0u32,0u32,0u32,2u32,2u32] { data.push_u32_be(n) }
+    data.push_u16_be(8u16)
+    data.push_byte(0u8)
+    data.push_u32_be(0xff0000ffu32)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+test "ABR keeps signed angles, even diameters, Unicode names and aliased masks" {
+    let .Some(book) = abr_read(abr_fixture()) else { assert false }
+    assert book.presets.len() == 2u64 && book.skipped == 0u64
+    assert book.presets[0].angle == -30 && book.presets[0].size == 24
+    assert book.presets[1].name == "🖌" && book.presets[1].aliased
+    let .Some(index) = book.presets[1].sample else { assert false }
+    let t = book.samples[index]
+    assert t.pixels[0] == 1.0f32 && t.pixels[1] == 0.0f32
+}
+
+test "ABR rejects short headers and salvages only complete records" {
+    let data = abr_fixture()
+    for n in 0u64..24u64 { assert abr_read(data[0u64..n]).is_none() }
+    for n in 25u64..30u64 { assert abr_read(data[0u64..n]).is_none() }
+    for n in 30u64..data.len() {
+        let .Some(book) = abr_read(data[0u64..n]) else { assert false }
+        assert book.presets.len() == 1u64 && book.skipped == 1u64
+    }
+    data[1] = 6u8
+    assert abr_read(data).is_none()
+}
+
+priv fn abr_modern_fixture(textured: bool) -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(512u64)
+    data.push_u16_be(10u16)
+    data.push_u16_be(2u16)
+    data.push_str("8BIMdesc")
+    let at = data.len()
+    data.push_u32_be(0u32)
+    data.push_u32_be(16u32)
+    smart_desc(mut data,"null",1u32)
+    ty_id(mut data,"Brsh")
+    data.push_str("VlLs")
+    data.push_u32_be(1u32)
+    data.push_str("Objc")
+    smart_desc(mut data,"brushPreset",if textured { 9u32 } else { 6u32 })
+    ty_id(mut data,"Nm  ")
+    data.push_str("TEXT")
+    smart_unicode(mut data,"Soft speckle")
+    fx_object(mut data,"Brsh","computedBrush",5u32)
+    fx_decimal(mut data,"Dmtr","#Pxl",18.25)
+    fx_decimal(mut data,"Hrdn","#Prc",45.5)
+    fx_decimal(mut data,"Angl","#Ang",-32.5)
+    fx_long(mut data,"Rndn",60)
+    fx_bool(mut data,"flipX",true)
+    fx_bool(mut data,"useScatter",true)
+    fx_long(mut data,"Cnt ",3)
+    fx_object(mut data,"scatterDynamics","brushDynamics",1u32)
+    fx_long(mut data,"jitter",120)
+    if textured {
+        fx_bool(mut data,"useTexture",true)
+        fx_bool(mut data,"InvT",true)
+        fx_object(mut data,"Txtr","Ptrn",1u32)
+        ty_id(mut data,"Idnt")
+        data.push_str("TEXT")
+        smart_unicode(mut data,"weave")
+    }
+    fx_object(mut data,"toolOptions","PbTl",4u32)
+    fx_long(mut data,"Opct",67)
+    fx_long(mut data,"flow",43)
+    fx_enum(mut data,"Md  ","BlnM","Mltp")
+    fx_bool(mut data,"usePressureOverridesOpacity",true)
+    smart_block_end(mut data,at)
+    if textured {
+        let .Some(image) = Canvas.new(6,4) else { return [] }
+        for i in 0u64..24u64 {
+            image.pixels[i] = if (i/6u64+i/2u64)%2u64 == 1u64 { 0xffffffffu32 } else { 0xff000000u32 }
+        }
+        let tile = PatternTile { name: "Weave",id: "weave",image: move image }
+        let .Some(pat) = tile.encode_pat() else { return [] }
+        data.push_str("8BIMpatt")
+        let start = data.len()
+        data.push_u32_be(0u32)
+        data.push_u32_be((pat.len()-10u64).to_u32())
+        data.push_bytes(pat[10u64..pat.len()])
+        smart_block_end(mut data,start)
+    }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+test "Modern ABR settings retain fractional geometry and captured tool controls" {
+    let data = abr_modern_fixture(false)
+    let .Some(book) = abr_read(data) else { assert false }
+    assert book.presets.len() == 1u64 && book.presets[0].name == "Soft speckle"
+    assert book.presets[0].captured && !book.partial
+    abr_preview(mut book)
+    assert !book.preview.is_empty()
+    let pen = PenInput { imported: book.presets[0].settings.clone(),diameter: 18,captured: true }
+    let cmd = InkPaint { op: "paint.stroke" }
+    assert abr_motion(mut cmd,pen,false)
+    assert cmd.size == 18.25 && cmd.brush.angle == -32.5 && cmd.brush.flipX
+    assert cmd.brush.scattering.count == 3u32 && cmd.flow.to_f32() == 0.43f32
+    pen.overrides = 4u32
+    cmd.brush.scattering = DabScatter {}
+    assert abr_motion(mut cmd,pen,false)
+    assert !cmd.brush.scattering.enabled && cmd.brush.flipX
+}
+
+test "Modern ABR refuses truncated descriptors and invalid subversions" {
+    let bytes = abr_modern_fixture(false)
+    for n in 0u64..(bytes.len()-4u64) { assert abr_read(bytes[0u64..n]).is_none() }
+    bytes[3] = 3u8
+    assert abr_read(bytes).is_none()
+}
+
+test "Embedded ABR tiles preserve raw luminance and a broken section falls back to paper" {
+    let data = abr_modern_fixture(true)
+    let .Some(book) = abr_read(data) else { assert false }
+    assert !book.partial && book.patterns.len() == 1u64 && book.presets[0].pattern == .Some(0u64)
+    let tile = book.patterns[0].grid
+    assert tile.w == 6 && tile.h == 4 && tile.pixels[0] == 0.0f32 && tile.pixels[2] == 1.0f32
+    let .Some(broken) = abr_read(data[0u64..data.len()-20u64]) else { assert false }
+    assert broken.partial && broken.presets[0].pattern.is_none() && broken.patterns.is_empty()
+}
+
+priv fn test_abr_ui(mut s: AppState,x: i32,y: i32) -> bool needs { Sdl,std.sys.Fs,std.Unsafe } {
+    let path = "test-artifacts/brush-library.abr"
+    std.sys.Fs.write(path,abr_fixture()) catch { _ => return false }
+    let radius = s.brush_radius
+    let hardness = s.brush_hardness
+    let old = std.mem.replace(mut s.pen,PenInput { mode: 1 })
+    handle_key(mut s,SDLK_i,KMOD_ALT)
+    if s.file_mode != .AbrOpen { return false }
+    s.filename = path
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.file_mode != .AbrPick || s.abr.preview.is_empty() { return false }
+    let first = s.abr.preview.clone()
+    handle_key(mut s,SDLK_f,0u16)
+    if !s.abr.factory || s.abr.presets.len() != 39u64 { return false }
+    handle_key(mut s,SDLK_f,0u16)
+    if s.abr.factory || first != s.abr.preview { return false }
+    let left = s.layout.window_width/2-226
+    let row = s.layout.window_height/2+90
+    handle_mouse_down(mut s,left+105,row,0u16)
+    if s.abr.index != 1u64 || first == s.abr.preview { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.pen.sample.is_some() || s.pen.diameter != 0 { return false }
+    handle_key(mut s,SDLK_k,KMOD_ALT)
+    handle_key(mut s,SDLK_LEFT,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/editor-ui-abr.bmp") { return false }
+    handle_mouse_down(mut s,left+375,row,0u16)
+    if s.pen.pose.angle != -30 || pen_diameter(s) != 24 || s.pen.mode != 1 { return false }
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    for i in 0..2 {
+        if i == 1 {
+            handle_key(mut s,SDLK_k,KMOD_ALT)
+            handle_key(mut s,SDLK_RIGHT,0u16)
+            handle_key(mut s,SDLK_RETURN,0u16)
+            if !s.pen.aliased || s.pen.spacing != 0.5 || s.pen.sample.is_none() { return false }
+        }
+        handle_mouse_down(mut s,x,y,0u16)
+        handle_mouse_up(mut s,x,y)
+        if before == s.doc.layers.layers[0].canvas.pixels { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if before != s.doc.layers.layers[0].canvas.pixels { return false }
+    }
+    let opacity = s.brush_opacity
+    let mode = s.rgb_brush_mode
+    let modern = "test-artifacts/sectioned.abr"
+    std.sys.Fs.write(modern,abr_modern_fixture(false)) catch { _ => return false }
+    handle_key(mut s,SDLK_i,KMOD_ALT)
+    s.filename = modern
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.file_mode != .AbrPick || s.abr.preview.is_empty() { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/editor-ui-abr-modern.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.brush_opacity != 67 || s.pen.mode != 2 || s.rgb_brush_mode != 1 { return false }
+    handle_mouse_down(mut s,x,y,0u16)
+    let .Some(g) = s.ink_drag else { return false }
+    if g.command.size != 18.25 || g.command.brush.scattering.count != 3u32 || g.command.flow.to_f32() != 0.43f32 { return false }
+    handle_mouse_up(mut s,x,y)
+    if before == s.doc.layers.layers[0].canvas.pixels { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if before != s.doc.layers.layers[0].canvas.pixels { return false }
+    let plain = s.abr.preview.clone()
+    let textured = "test-artifacts/weave.abr"
+    std.sys.Fs.write(textured,abr_modern_fixture(true)) catch { _ => return false }
+    handle_key(mut s,SDLK_i,KMOD_ALT)
+    s.filename = textured
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.file_mode != .AbrPick || s.abr.preview.is_empty() || plain == s.abr.preview { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/editor-ui-abr-texture.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    for export_key in [SDLK_i,SDLK_k] {
+        let file = "test-artifacts/export-$export_key.abr"
+        std.sys.Fs.remove(file) catch { _ => {} }
+        handle_key(mut s,export_key,KMOD_ALT|KMOD_SHIFT)
+        if s.file_mode != (if export_key == SDLK_i { FileDialogMode.AbrCurrent } else { FileDialogMode.AbrSave }) { return false }
+        s.filename = file.clone()
+        handle_key(mut s,SDLK_RETURN,0u16)
+        let .Some(saved) = abr_open(file) else { return false }
+        if saved.presets.len() != 1u64 || saved.patterns.len() != 1u64 || saved.presets[0].pattern.is_none()
+            || saved.patterns[0].grid.pixels != s.abr.patterns[0].grid.pixels || abr_save(saved,file) { return false }
+        let b = std.json.decode<AbrMotion>(saved.presets[0].settings) catch { _ => return false }
+        if b.size != 18.25 || b.flow.to_f32() != 0.43f32 || b.scattering.count != 3u32 { return false }
+    }
+    for pass in 0..2 {
+        handle_mouse_down(mut s,x,y,0u16)
+        let .Some(drag) = s.ink_drag else { return false }
+        if !drag.borrowed_paper || drag.grain.width != 6u64 || drag.grain.height != 4u64
+            || drag.grain.data[0] != 1.0f32 || drag.grain.data[2] != 0.0f32 { return false }
+        if before == s.doc.layers.layers[0].canvas.pixels { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,x,y)
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if s.pen.paper.is_none() || before != s.doc.layers.layers[0].canvas.pixels { return false }
+    }
+    s.brush_opacity = opacity
+    s.rgb_brush_mode = mode
+    s.pen = move old
+    s.brush_radius = radius
+    s.brush_hardness = hardness
+    s.abr = AbrLibrary {}
+    true
+}

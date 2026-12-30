@@ -1,0 +1,30 @@
+namespace openshopblood
+
+test "Sponge smoothing rewinds changed deposits to the same pixels as a fresh stroke" {
+    let .Some(d) = Document.new(192,96,0x809f6534u32) else { assert false }
+    let original = d.clone()
+    let c = InkPaint { op: "paint.sponge",mode: "saturate",size: 17.0,flow: 0.5,hardness: 0.3 }
+    let cache: Option<MixWork> = .None
+    for xy in [[12.5f64,50.5f64],[42.5,38.5],[112.5,60.5],[138.5,44.5],[42.5,45.5]] {
+        c.points.push([xy[0],xy[1]])
+        let .Some(run) = ink_centers(c) else { assert false }
+        let .Some(grain) = grain_prepare(c) else { assert false }
+        let base = original.clone()
+        assert sample_stroke(mut base,c,BgSettings {},0u32,0u32).is_some()
+        assert sample_replay(mut d,c,BgSettings {},0u32,0u32,grain,run,mut cache,true).is_some()
+        assert d.layers.layers[0].canvas.pixels == base.layers.layers[0].canvas.pixels
+        assert d.layers.layers[0].canvas.pixels != original.layers.layers[0].canvas.pixels
+    }
+}
+
+test "Sponge preserves hidden grayscale samples in signed PSD records" {
+    let .Some(d) = Document.new(40,30,0xff303030u32) else { assert false }
+    d.channels.gray = true
+    let c = InkPaint { op: "paint.sponge",mode: "desaturate",size: 17.0,points: [[20.5,0.5]],flow: 0.5 }
+    assert sample_stroke(mut d,c,BgSettings {},0u32,0u32).is_some()
+    let p = size_sample(d.layers.layers[0],20i64,-2i64)
+    assert p > 0u32 && (p>>24) == 0u32
+    let .Some(bytes) = gray_encode(d) else { assert false }
+    let .Some(back) = gray_open(bytes) else { assert false }
+    assert size_sample(back.layers.layers[0],20i64,-2i64) == p
+}

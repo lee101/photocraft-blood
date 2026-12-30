@@ -1,0 +1,17 @@
+namespace openshopblood.vib_math
+
+pub fn ordinary(v_t: f32, v_x: f32, v_z: f32, v_v: f32) -> f32 {
+    ((0.85 * v_t) + (v_x * (0.14 + (v_z * (0.17 + (v_v * ((1.87 - (1.59 * v_t)) + (0.42 * v_z))))))))
+}
+
+pub fn skin(v_t: f32, v_x: f32, v_z: f32, v_v: f32) -> f32 {
+    ((0.83 * v_t) + (v_x * ((v_t * ((1.459 * v_v) - 1.826)) + (v_z * ((0.626 * v_v) + (0.299 * v_t))))))
+}
+
+pub fn reduced(v_t: f32, v_a: f32) -> f32 {
+    ((v_t * (1.0 - (v_a / 4.0))) * ((1.0 - v_a) + (((v_a * v_t) * (1.0 + v_t)) / 2.0)))
+}
+
+pub fn tetra(v_a: f32, v_b: f32, v_c: f32, v_d: f32, v_x: f32, v_y: f32, v_z: f32) -> f32 {
+    (((((1.0 - v_x) * v_a) + ((v_x - v_y) * v_b)) + ((v_y - v_z) * v_c)) + (v_z * v_d))
+}

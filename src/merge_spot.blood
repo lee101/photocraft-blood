@@ -1,0 +1,72 @@
+namespace openshopblood
+
+priv fn merge_spot_pixel(p: u32,ink: [f32; 3],solidity: f32,density: u8) -> u32 {
+    let out = 0xff000000u32
+    let k = density.to_f32()/255.0f32
+    for i in 0u64..3u64 {
+        let shift = 16u32-8u32*i.to_u32()
+        let base = ((p>>shift)&255u32).to_f32()/255.0f32
+        let value = openshopblood.channel_math.merge(base,ink[i],solidity,k)
+        out |= ink_byte8(value).to_u32()<<shift
+    }
+    out
+}
+
+priv fn merge_spot_pixels(mut pixels: Vec<u32>,ch: AlphaChannel) {
+    // A solid plate only needs 256 translations per colour component.
+    let table = [0u32; 768]
+    for v in 0u64..256u64 {
+        let p = merge_spot_pixel(v.to_u32()*0x010101u32,ch.display,ch.solidity,255u8)
+        table[v] = p&0xffff0000u32
+        table[256u64+v] = p&0x0000ff00u32
+        table[512u64+v] = p&0x000000ffu32
+    }
+    for k in 0u64..pixels.len() {
+        let density = ch.coverage.mask[k]
+        let p = pixels[k]
+        if density == 0u8 { pixels[k] = p|0xff000000u32 }
+        else if density == 255u8 {
+            pixels[k] = table[((p>>16)&255u32).to_u64()] | table[256u64+((p>>8)&255u32).to_u64()] | table[512u64+(p&255u32).to_u64()]
+        } else { pixels[k] = merge_spot_pixel(p,ch.display,ch.solidity,density) }
+    }
+}
+
+priv fn merge_spot(mut d: Document,c: ChannelCommand) -> Option<str> {
+    let i = d.channels.target
+    if c.channel.is_some() { i = channel_lookup(d.channels,c.channel)? }
+    else if d.channels.all_inks { return .None }
+    else if i < 0 {
+        for j in 0..d.channels.count() {
+            if d.channels.items[j.to_u64()].kind == 2u8 { i = j; break }
+        }
+    }
+    if i < 0 || i >= d.channels.count() || d.channels.items[i.to_u64()].kind != 2u8 { return .None }
+    if d.channels.items[i.to_u64()].coverage.mask.len() != d.composite.pixels.len() { return .None }
+    if d.channels.inks {
+        // The Multichannel PSD stores only remaining plates. Its raster is
+        // a derived preview, not an RGB destination for the removed ink.
+        if d.channels.count() <= 1 || !ink_valid(d) || !channel_remove(mut d.channels,i) { return .None }
+        if !ink_preview(d.channels,mut d.layers.layers[0].canvas) { return .None }
+        channel_pick(mut d.channels,-1)
+        d.channels.all_inks = false
+        if d.channels.count() > 1 {
+            for ch in mut d.channels.items { ch.shown = false }
+        }
+    } else {
+        if !d.refresh_composite() { return .None }
+        let stack = LayerStack.new(d.width(),d.height(),0u32)?
+        std.mem.swap(mut stack.layers[0].canvas,mut d.composite)
+        merge_spot_pixels(mut stack.layers[0].canvas.pixels,d.channels.items[i.to_u64()])
+        if !channel_remove(mut d.channels,i) { return .None }
+        stack.layers[0].locked = true
+        stack.layers[0].protection = 5u32
+        stack.paths = std.mem.replace(mut d.layers.paths,PathBook.new())
+        stack.dpi = d.layers.dpi
+        stack.light = d.layers.light
+        d.layers = move stack
+        channel_pick(mut d.channels,-1)
+    }
+    d.dirty = true
+    if !d.refresh_composite() { return .None }
+    .Some("null")
+}

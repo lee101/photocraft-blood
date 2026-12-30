@@ -1,0 +1,21 @@
+namespace openshopblood.hue_math
+
+pub fn lighter(v_x: f32, v_l: f32) -> f32 {
+    (v_x + ((1.0 - v_x) * v_l))
+}
+
+pub fn darker(v_x: f32, v_l: f32) -> f32 {
+    (v_x * (1.0 + v_l))
+}
+
+pub fn rising(v_p: f32, v_q: f32, v_t: f32) -> f32 {
+    (v_p + (((v_q - v_p) * 6.0) * v_t))
+}
+
+pub fn falling(v_p: f32, v_q: f32, v_t: f32) -> f32 {
+    (v_p + (((v_q - v_p) * ((2.0 / 3.0) - v_t)) * 6.0))
+}
+
+pub fn boost(v_w: f64, v_fade: f64, v_ease: f64, v_full: f64) -> f64 {
+    ((v_w * (v_fade - 1.0)) + (v_ease * (v_full - v_fade)))
+}

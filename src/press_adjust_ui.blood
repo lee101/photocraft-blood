@@ -1,0 +1,63 @@
+namespace openshopblood
+
+priv fn press_menu_size(d: Document) -> i32 {
+    if smart_reset_available(d) { 528 } else if rgb_editable(d) { 504 } else if d.channels.cmyk.is_empty() { 480 } else { 744 }
+}
+
+priv fn press_levels(d: Document) -> i32 {
+    let i = d.active_layer()
+    if i < 0 || i >= d.layer_count() { return 0 }
+    let n = d.layers.layers[i.to_u64()].node
+    if n.kind == .Adjustment && n.adjustment.kind == .Posterize { n.adjustment.values[0] } else { 0 }
+}
+
+priv fn press_adjust_action(mut s: AppState,row: i32) {
+    let cmd = PressAdjust { op: "layer.newAdjustmentLayer.invert" }
+    if row == 21 { cmd.op = "layer.newAdjustmentLayer.posterize" }
+    if row >= 24 {
+        cmd.op = "layer.newAdjustmentLayer.threshold"
+        if row > 24 {
+            let cut = rgb_cut(s.doc)
+            if cut == 0 { s.status = "Select a Threshold layer"; return }
+            cmd.op = "layer.setAdjustment"
+            cmd.level = cut+(if row == 25 { -1 } else { 1 })
+            if cmd.level < 1 || cmd.level > 255 { return }
+        }
+    } else if row >= 22 {
+        let levels = press_levels(s.doc)
+        if levels == 0 { s.status = "Select a Posterize layer"; return }
+        cmd.op = "layer.setAdjustment"
+        cmd.levels = levels+(if row == 22 { -1 } else { 1 })
+        if cmd.levels < 2 || cmd.levels > 255 { s.status = "Posterize uses 2 to 255 levels"; return }
+    }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.channels_change = .Some(s.doc.channels.clone())
+    if s.doc.selection.active { before.selection = .Some(s.doc.selection.clone()) }
+    if press_adjust_edit(mut s.doc,cmd) < 0 { s.status = "Cannot edit adjustment"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = if row >= 24 { "Threshold: ${cmd.level}" } else if row == 20 { "Invert layer added" } else { "Posterize: ${cmd.levels} levels" }
+    reveal_active_layer(mut s)
+}
+
+priv fn test_ui_press_adjust(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let before = s.doc.composite.pixels.clone()
+    let raw = s.doc.layers.layers[1].process.clone()
+    let total = s.history.undo.len()
+    for y in [515i32,539,587] {
+        handle_mouse_down(mut s,55,12,0u16)
+        handle_mouse_down(mut s,90,y,0u16)
+        render_frame(mut s)
+    }
+    if s.doc.layer_count() != 4 || press_levels(s.doc) != 5 || s.doc.composite.pixels == before
+        || s.doc.layers.layers[1].process != raw || !capture_renderer_bmp(s,"test-artifacts/press-adjust.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-adjust.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/press-adjust.psd") else { return false }
+    if press_levels(copy) != 5 || copy.layers.layers[2].node.adjustment.kind != .Invert
+        || copy.composite.pixels != s.doc.composite.pixels || copy.layers.layers[1].process != raw { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if press_levels(s.doc) != 4 { return false }
+    for _ in 0..2 { handle_key(mut s,SDLK_z,KMOD_CTRL) }
+    render_frame(mut s)
+    s.doc.layer_count() == 2 && s.doc.composite.pixels == before && s.history.undo.len() == total
+}

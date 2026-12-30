@@ -1,6 +1,6 @@
 namespace openshopblood
 
-pub const BLEND_MODE_COUNT: i32 = 14
+pub const BLEND_MODE_COUNT: i32 = 33
 
 @derive(Copy, Eq, Show)
 pub enum BlendMode {
@@ -18,6 +18,25 @@ pub enum BlendMode {
     LinearBurn,
     Difference,
     Exclusion,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Subtract,
+    Divide,
+    DarkerColor,
+    LighterColor,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Dissolve,
+    Reflect,
+    Glow,
+    Negation,
+    Xor,
+    PaintNetColorBurn,
+    PaintNetColorDodge,
 }
 
 pub fn blend_mode_from_i32(mode: i32) -> BlendMode {
@@ -36,6 +55,25 @@ pub fn blend_mode_from_i32(mode: i32) -> BlendMode {
         11 => .LinearBurn,
         12 => .Difference,
         13 => .Exclusion,
+        14 => .VividLight,
+        15 => .LinearLight,
+        16 => .PinLight,
+        17 => .HardMix,
+        18 => .Subtract,
+        19 => .Divide,
+        20 => .DarkerColor,
+        21 => .LighterColor,
+        22 => .Hue,
+        23 => .Saturation,
+        24 => .Color,
+        25 => .Luminosity,
+        26 => .Dissolve,
+        27 => .Reflect,
+        28 => .Glow,
+        29 => .Negation,
+        30 => .Xor,
+        31 => .PaintNetColorBurn,
+        32 => .PaintNetColorDodge,
         _ => .Normal,
     }
 }
@@ -56,6 +94,25 @@ pub fn blend_mode_to_i32(mode: BlendMode) -> i32 {
         .LinearBurn => 11,
         .Difference => 12,
         .Exclusion => 13,
+        .VividLight => 14,
+        .LinearLight => 15,
+        .PinLight => 16,
+        .HardMix => 17,
+        .Subtract => 18,
+        .Divide => 19,
+        .DarkerColor => 20,
+        .LighterColor => 21,
+        .Hue => 22,
+        .Saturation => 23,
+        .Color => 24,
+        .Luminosity => 25,
+        .Dissolve => 26,
+        .Reflect => 27,
+        .Glow => 28,
+        .Negation => 29,
+        .Xor => 30,
+        .PaintNetColorBurn => 31,
+        .PaintNetColorDodge => 32,
     }
 }
 
@@ -75,6 +132,25 @@ pub fn blend_mode_name(mode: BlendMode) -> str {
         .LinearBurn => "Linear Burn",
         .Difference => "Difference",
         .Exclusion => "Exclusion",
+        .VividLight => "Vivid Light",
+        .LinearLight => "Linear Light",
+        .PinLight => "Pin Light",
+        .HardMix => "Hard Mix",
+        .Subtract => "Subtract",
+        .Divide => "Divide",
+        .DarkerColor => "Darker Color",
+        .LighterColor => "Lighter Color",
+        .Hue => "Hue",
+        .Saturation => "Saturation",
+        .Color => "Color",
+        .Luminosity => "Luminosity",
+        .Dissolve => "Dissolve",
+        .Reflect => "Reflect",
+        .Glow => "Glow",
+        .Negation => "Negation",
+        .Xor => "Xor",
+        .PaintNetColorBurn => "Burn (Paint.NET)",
+        .PaintNetColorDodge => "Dodge (Paint.NET)",
     }
 }
 
@@ -138,6 +214,7 @@ pub fn blend_mode_channel(mode: BlendMode, dst: u8, src: u8) -> u8 {
         .Darken => if d < s { dst } else { src },
         .Lighten => if d > s { dst } else { src },
         .ColorDodge => {
+            if d == 0 { return 0u8 }
             if s >= 255 {
                 255u8
             } else {
@@ -145,6 +222,7 @@ pub fn blend_mode_channel(mode: BlendMode, dst: u8, src: u8) -> u8 {
             }
         },
         .ColorBurn => {
+            if d == 255 { return 255u8 }
             if s <= 0 {
                 0u8
             } else {
@@ -155,8 +233,112 @@ pub fn blend_mode_channel(mode: BlendMode, dst: u8, src: u8) -> u8 {
         .LinearBurn => clamp_u8_i32(d + s - 255),
         .Difference => (if d > s { d - s } else { s - d }).to_u8(),
         .Exclusion => (d + s - (2 * d * s + 127) / 255).to_u8(),
+        .VividLight => {
+            if s == 0 { return 0u8 }
+            if s == 255 { return 255u8 }
+            let b = dst.to_f32() / 255.0f32
+            let t = src.to_f32() / 255.0f32
+            let v = if s < 128 { 1.0f32 - (1.0f32 - b) / (2.0f32 * t) }
+                else { b / (1.0f32 - 2.0f32 * (t - 0.5f32)) }
+            clamp_u8_i32((v * 255.0f32 + 0.5f32).to_i32())
+        },
+        .LinearLight => clamp_u8_i32(d + 2 * s - 255),
+        .PinLight => {
+            if s < 128 { if d < 2 * s { dst } else { (2 * s).to_u8() } }
+            else { if d > 2 * s - 255 { dst } else { (2 * s - 255).to_u8() } }
+        },
+        .HardMix => if d == 0 || d + s < 255 { 0u8 } else { 255u8 },
+        .Subtract => clamp_u8_i32(d - s),
+        .Divide => if d == 0 { 0u8 } else if s == 0 { 255u8 } else { clamp_u8_i32((d * 255 + s / 2) / s) },
+        .DarkerColor => src,
+        .LighterColor => src,
+        .Hue => src,
+        .Saturation => src,
+        .Color => src,
+        .Luminosity => src,
+        .Dissolve => src,
+        .Reflect => if s == 255 { 255u8 } else { clamp_u8_i32((d * d + (255 - s) / 2) / (255 - s)) },
+        .Glow => blend_mode_channel(.Reflect, src, dst),
+        .Negation => if d + s <= 255 { (d + s).to_u8() } else { (510 - d - s).to_u8() },
+        .Xor => dst ^ src,
+        .PaintNetColorBurn => if s == 0 { 0u8 } else { clamp_u8_i32(255 - ((255 - d) * 255 + (s - 1) / 2) / s) },
+        .PaintNetColorDodge => if s == 255 { 255u8 } else { clamp_u8_i32((d * 255 + (255 - s) / 2) / (255 - s)) },
         .Normal => src,
     }
+}
+
+pub fn fill_special(mode: BlendMode) -> bool {
+    match mode {
+        .ColorBurn | .LinearBurn | .ColorDodge | .LinearDodge |
+        .VividLight | .LinearLight | .HardMix | .Difference => true,
+        _ => false,
+    }
+}
+
+priv fn fill_channel(m: BlendMode, b: f32, s: f32, f: f32) -> f32 {
+    let v = match m {
+        .ColorBurn => 1.0f32 - (1.0f32 - b) / (1.0f32 - (1.0f32 - s) * f),
+        .LinearBurn => b - (1.0f32 - s) * f,
+        .ColorDodge => b / (1.0f32 - s * f),
+        .LinearDodge => b + s * f,
+        .VividLight => if s <= 0.5f32 {
+            1.0f32 - (1.0f32 - b) / (1.0f32 + (2.0f32 * s - 1.0f32) * f)
+        } else { b / (1.0f32 - (2.0f32 * s - 1.0f32) * f) },
+        .LinearLight => b + (2.0f32 * s - 1.0f32) * f,
+        .HardMix => (b - f * (1.0f32 - s)) / (1.0f32 - f),
+        _ => if b > s * f { b - s * f } else { s * f - b },
+    }
+    if v <= 0.0f32 { 0.0f32 } else if v >= 1.0f32 { 1.0f32 } else { v }
+}
+
+// Destination is premultiplied, source is straight. In the overlap Fill
+// changes the blend function; over empty canvas it only scales coverage.
+pub fn composite_fill_at(dst: u32, src: u32, mode: BlendMode, fill: u8, pos: u64, width: i32) -> u32 {
+    if fill == 255u8 { return composite_at_pixel(dst, src, mode, pos, width) }
+    let alpha = src >> 24
+    if fill == 0u8 || alpha == 0u32 { return dst }
+    let da = dst >> 24
+    if da == 0u32 || !fill_special(mode) {
+        let a = (alpha * fill.to_u32() + 127u32) / 255u32
+        return composite_at_pixel(dst, (src & 0xffffffu32) | (a << 24), mode, pos, width)
+    }
+    composite_partial_fill(dst, src, mode, fill.to_f32() / 255.0f32, alpha.to_f32() / 255.0f32)
+}
+
+pub fn composite_partial_fill(dst: u32, src: u32, mode: BlendMode, f: f32, over: f32) -> u32 {
+    let da = dst >> 24
+    let overlap = da.to_f32() * over
+    let alone = (255u32 - da).to_f32() * over * f
+    let result = (da + (alone + 0.5f32).to_u32()) << 24
+    for k in 0u32..3u32 {
+        let shift = k * 8u32
+        let prev = ((dst >> shift) & 255u32).to_f32()
+        let s = ((src >> shift) & 255u32).to_f32() / 255.0f32
+        let mixed = if da == 0u32 { 0.0f32 } else { fill_channel(mode, prev / da.to_f32(), s, f) }
+        let value = prev * (1.0f32 - over) + mixed * overlap + s * alone
+        result = result | ((value + 0.5f32).to_u32() << shift)
+    }
+    result
+}
+
+// For individual clips, quantizing the blend and then twice mixing
+// coverage introduces avoidable errors. Keep the product until the end.
+pub fn clip_opaque(dst: u32, src: u32, mode: BlendMode, coverage: u32) -> u32 {
+    let weight = (src >> 24) * coverage
+    let out = 0xff000000u32
+    for k in 0u32..3u32 {
+        let shift = 8u32 * k
+        let b = (dst >> shift) & 255u32
+        let s = (src >> shift) & 255u32
+        let mixed = match mode {
+            .Multiply => b * s,
+            .Screen => 65025u32 - (255u32 - b) * (255u32 - s),
+            _ => s * 255u32,
+        }
+        let value = b * 255u32 * (65025u32 - weight) + mixed * weight
+        out = out | (((value + 8290687u32) / 16581375u32) << shift)
+    }
+    out
 }
 
 pub fn blend_mode_composite(dst: u32, src: u32, mode: BlendMode) -> u32 {
@@ -180,9 +362,15 @@ pub fn blend_mode_composite(dst: u32, src: u32, mode: BlendMode) -> u32 {
     let bg = sg
     let bb = sb
     if mode != .Normal && da > 0u8 {
-        let mr = blend_mode_channel(mode, dr, sr)
-        let mg = blend_mode_channel(mode, dg, sg)
-        let mb = blend_mode_channel(mode, db, sb)
+        let id = blend_mode_to_i32(mode)
+        let rgb = if id >= 20 && id <= 25 {
+            blend_whole_rgb(mode, dr, dg, db, sr, sg, sb)
+        } else {
+            (blend_mode_channel(mode, dr, sr), blend_mode_channel(mode, dg, sg), blend_mode_channel(mode, db, sb))
+        }
+        let mr = rgb.0
+        let mg = rgb.1
+        let mb = rgb.2
         if da == 255u8 {
             br = mr
             bg = mg
@@ -207,4 +395,94 @@ pub fn blend_mode_composite(dst: u32, src: u32, mode: BlendMode) -> u32 {
     let out_b = ((bb.to_i32() * sai + db.to_i32() * inv + 127) / 255).to_u32()
     let out_a = (sai + ((da.to_i32() * inv + 127) / 255)).to_u32()
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+}
+
+// PhotoCraft RGB8 blend reference: crates/color/src/blend.rs (see NOTICE).
+@derive(Copy)
+priv struct BlendRgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+priv fn BlendRgb.low(c: BlendRgb) -> f32 {
+    let v = if c.r < c.g { c.r } else { c.g }
+    if v < c.b { v } else { c.b }
+}
+
+priv fn BlendRgb.high(c: BlendRgb) -> f32 {
+    let v = if c.r > c.g { c.r } else { c.g }
+    if v > c.b { v } else { c.b }
+}
+
+priv fn BlendRgb.lum(c: BlendRgb) -> f32 {
+    0.3f32 * c.r + 0.59f32 * c.g + 0.11f32 * c.b
+}
+
+priv fn BlendRgb.with_sat(c: BlendRgb, other: BlendRgb) -> BlendRgb {
+    let lo = c.low()
+    let span = c.high() - lo
+    let sat = other.high() - other.low()
+    if span == 0.0f32 { return BlendRgb { r: 0.0f32, g: 0.0f32, b: 0.0f32 } }
+    // Stable sort in PhotoCraft assigns the last maximum directly, without rounding.
+    let hi = c.high()
+    let out = BlendRgb { r: (c.r - lo) * sat / span, g: (c.g - lo) * sat / span, b: (c.b - lo) * sat / span }
+    if c.b == hi { out.b = sat } else if c.g == hi { out.g = sat } else { out.r = sat }
+    out
+}
+
+priv fn clip_blend(v: f32, l: f32, lo: f32, hi: f32) -> f32 {
+    let x = v
+    if lo < 0.0f32 {
+        x = if l > 0.0f32 && l > lo { l + (x - l) * l / (l - lo) } else { l }
+    }
+    if hi > 1.0f32 {
+        x = if l < 1.0f32 && hi > l { l + (x - l) * (1.0f32 - l) / (hi - l) } else { l }
+    }
+    // Preserve the last bit of ClipColor until after source-atop mixing.
+    x
+}
+
+priv fn blend_whole_rgb(mode: BlendMode, dr: u8, dg: u8, db: u8, sr: u8, sg: u8, sb: u8) -> (u8, u8, u8) {
+    if mode == .DarkerColor || mode == .LighterColor {
+        // Round once, with half-level ties down; equal brightness keeps the backdrop.
+        let dl = (30 * dr.to_i32() + 59 * dg.to_i32() + 11 * db.to_i32() + 49) / 100
+        let sl = (30 * sr.to_i32() + 59 * sg.to_i32() + 11 * sb.to_i32() + 49) / 100
+        if (mode == .DarkerColor && sl < dl) || (mode == .LighterColor && sl > dl) { return (sr, sg, sb) }
+        return (dr, dg, db)
+    }
+    let d = BlendRgb { r: dr.to_f32() / 255.0f32, g: dg.to_f32() / 255.0f32, b: db.to_f32() / 255.0f32 }
+    let s = BlendRgb { r: sr.to_f32() / 255.0f32, g: sg.to_f32() / 255.0f32, b: sb.to_f32() / 255.0f32 }
+    let rgb = blend_whole_float(mode,d,s)
+    (ink_byte8(rgb[0]),ink_byte8(rgb[1]),ink_byte8(rgb[2]))
+}
+
+priv fn blend_whole_float(mode: BlendMode,d: BlendRgb,s: BlendRgb) -> [f32; 3] {
+    let c = match mode {
+        .Hue => s.with_sat(d),
+        .Saturation => d.with_sat(s),
+        .Luminosity => d,
+        _ => s,
+    }
+    blend_set_lum(c,if mode == .Luminosity { s.lum() } else { d.lum() })
+}
+
+priv fn blend_set_lum(c: BlendRgb,target: f32) -> [f32; 3] {
+    let delta = target - c.lum()
+    let shifted = BlendRgb { r: c.r + delta, g: c.g + delta, b: c.b + delta }
+    let l = shifted.lum()
+    let lo = shifted.low()
+    let hi = shifted.high()
+    [clip_blend(shifted.r, l, lo, hi), clip_blend(shifted.g, l, lo, hi), clip_blend(shifted.b, l, lo, hi)]
+}
+
+// PhotoCraft compose/composite.rs: use document coordinates, never tile offsets.
+pub fn composite_at_pixel(dst: u32, src: u32, mode: BlendMode, index: u64, width: i32) -> u32 {
+    if mode != .Dissolve { return blend_mode_composite(dst, src, mode) }
+    let x = index % width.to_u64()
+    let y = index / width.to_u64()
+    let h = ((x * 0x8da6b343u64) ^ (y * 0xd8163841u64) ^ 0x9e3779b9u64) & 0xffffffffu64
+    h = ((h ^ (h >> 15)) * 0x2c1b3c6du64) & 0xffffffffu64
+    let noise = (h ^ (h >> 12)) & 65535u64
+    if noise * 255u64 < (src >> 24).to_u64() * 65536u64 { src | 0xff000000u32 } else { dst }
 }

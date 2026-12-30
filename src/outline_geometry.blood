@@ -1,0 +1,164 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct OutlinePoint {
+    p: PathPoint,
+    knot: bool,
+}
+
+priv struct OutlineMesh {
+    measure: bool,
+    outer: EdgeBox = EdgeBox {},
+    pieces: u64 = 0u64,
+    path: VectorMask,
+    vertices: u64,
+    steps: u64,
+    failed: bool,
+}
+
+priv fn ol_cross(a: PathPoint, b: PathPoint) -> f64 {
+    openshopblood.outline_math.cross(a.x,a.y,b.x,b.y)
+}
+
+priv fn ol_perp(d: PathPoint, radius: f64) -> PathPoint {
+    PathPoint { x: d.y*radius,y: -d.x*radius }
+}
+
+// All pieces wind the same way in one nonzero component, including overlaps.
+priv fn ol_emit(mut mesh: OutlineMesh, pts: [PathPoint]) {
+    if mesh.failed { return }
+    let n = pts.len
+    if mesh.vertices+n > 100000u64 || mesh.pieces >= 4096u64 { mesh.failed = true; return }
+    let area = 0.0
+    for i in 0u64..n { area += ol_cross(pts[i],pts[(i+1u64)%n]) }
+    if std.f64.abs(area) < 2e-12 { return }
+    mesh.vertices += n
+    mesh.pieces += 1u64
+    if mesh.measure {
+        for p in pts { edge_include(mut mesh.outer,p) }
+        return
+    }
+    let knots: Vec<VectorKnot> = []
+    for i in 0u64..n {
+        let p = pts[if area > 0.0 { i } else { n-1u64-i }]
+        knots.push(vm_knot(p.x,p.y,0.0,0.0))
+    }
+    mesh.path.contours.push(VectorContour { knots,closed: true,op: -1 })
+}
+
+priv fn ol_arc_steps(r: f64, sweep: f64) -> i32 {
+    let step = std.num.max(0.01,std.num.min(1.5707963267948966,2.0*tr_angle(1.0-0.01/r)))
+    std.num.max(1,std.f64.ceil(std.f64.abs(sweep)/step).to_i32())
+}
+
+priv fn ol_radius(r: f64, step: f64) -> f64 {
+    if step < 1e-9 { r } else { r*std.f64.sqrt(step/std.f64.sin(step)) }
+}
+
+priv fn ol_cap(mut mesh: OutlineMesh,p: PathPoint,d: PathPoint,r: f64,cap: i32) {
+    if cap == 1 {
+        let tau = 6.283185307179586
+        let n = std.num.max(8,ol_arc_steps(r,tau))
+        let rr = ol_radius(r,tau/n.to_f64())
+        let pts: Vec<PathPoint> = []
+        for i in 0..n {
+            let a = tau*i.to_f64()/n.to_f64()
+            pts.push(PathPoint { x: p.x+rr*std.f64.cos(a),y: p.y+rr*std.f64.sin(a) })
+        }
+        ol_emit(mut mesh,pts)
+    } else if cap == 2 {
+        let n = ol_perp(d,r)
+        let q = tr_add(p,tr_mul(d,r))
+        ol_emit(mut mesh,[tr_add(p,n),tr_add(q,n),tr_sub(q,n),tr_sub(p,n)])
+    }
+}
+
+priv fn ol_join(mut mesh: OutlineMesh, p: PathPoint, d: PathPoint, e: PathPoint, r: f64, join: i32, limit: f64) {
+    let c = ol_cross(d,e)
+    let dot = tr_dot(d,e)
+    if std.f64.abs(c) < 1e-12 && dot > 0.0 { return }
+    let s = if c > 0.0 { r } else { -r }
+    let a = ol_perp(d,s)
+    let b = ol_perp(e,s)
+    let u = tr_add(p,a)
+    let v = tr_add(p,b)
+    let half = std.f64.sqrt(std.num.max(0.0,(1.0+dot)*0.5))
+    if join == 1 {
+        let start = std.f64.atan2(a.y,a.x)
+        let angle = std.f64.atan2(b.y,b.x)-start
+        let pi = 3.141592653589793
+        if angle > pi { angle -= 2.0*pi }
+        if angle < -pi { angle += 2.0*pi }
+        if std.f64.abs(c) < 1e-12 { angle = if ol_cross(a,d) > 0.0 { pi } else { -pi } }
+        let n = ol_arc_steps(r,angle)
+        let rr = ol_radius(r,std.f64.abs(angle)/n.to_f64())
+        let pts: Vec<PathPoint> = [p,u]
+        for i in 1..n {
+            let t = start+angle*i.to_f64()/n.to_f64()
+            pts.push(PathPoint { x: p.x+rr*std.f64.cos(t),y: p.y+rr*std.f64.sin(t) })
+        }
+        pts.push(v)
+        ol_emit(mut mesh,pts)
+    } else if join == 2 || half < 1e-9 || 1.0/half > limit {
+        ol_emit(mut mesh,[p,u,v])
+    } else {
+        let m = tr_add(p,tr_mul(tr_norm(tr_add(a,b)),r/half))
+        ol_emit(mut mesh,[p,u,m,v])
+    }
+}
+
+priv fn ol_piece(mut mesh: OutlineMesh, points: [OutlinePoint], looped: bool, r: f64, st: Outline) {
+    if points.len == 0u64 || mesh.failed { return }
+    let pts: Vec<OutlinePoint> = []
+    for q in points {
+        if pts.is_empty() || tr_len(tr_sub(q.p,pts[pts.len()-1u64].p)) >= 1e-9 { pts.push(q) }
+    }
+    let n = pts.len()
+    if looped && n > 1u64 && tr_len(tr_sub(pts[0].p,pts[n-1u64].p)) < 1e-9 { n -= 1u64 }
+    let closed = looped && n >= 3u64
+    if n == 1u64 {
+        let p = pts[0].p
+        if st.cap == 2 {
+            ol_emit(mut mesh,[PathPoint { x:p.x-r,y:p.y-r },PathPoint { x:p.x+r,y:p.y-r },
+                PathPoint { x:p.x+r,y:p.y+r },PathPoint { x:p.x-r,y:p.y+r }])
+        } else { ol_cap(mut mesh,p,pt_zero(),r,st.cap) }
+        return
+    }
+    let segs = if closed { n } else { n-1u64 }
+    let left: Vec<PathPoint> = []
+    let right: Vec<PathPoint> = []
+    for i in 0u64..segs {
+        if mesh.failed { return }
+        let j = (i+1u64)%n
+        let a = pts[i].p
+        let b = pts[j].p
+        let prev = tr_sub(b,a)
+        let next = tr_sub(pts[(j+1u64)%n].p,b)
+        let d = tr_norm(prev)
+        let e = tr_norm(next)
+        let normal = ol_perp(d,r)
+        if left.is_empty() { left.push(tr_add(a,normal)); right.push(tr_sub(a,normal)) }
+        let dot = tr_dot(d,e)
+        let knot = pts[j].knot
+        let smooth = if knot { dot > 1.0-1e-12 } else { dot >= 0.9063077870366499 &&
+            r*std.f64.sqrt(std.num.max(0.0,(1.0-dot)/(1.0+dot))) < 0.5*std.num.min(tr_len(prev),tr_len(next)) }
+        if i+1u64 < segs && smooth {
+            let bis = tr_norm(tr_add(normal,ol_perp(e,r)))
+            let off = tr_mul(bis,r/std.f64.sqrt(std.num.max(1e-9,(1.0+dot)*0.5)))
+            left.push(tr_add(b,off)); right.push(tr_sub(b,off))
+            continue
+        }
+        left.push(tr_add(b,normal)); right.push(tr_sub(b,normal))
+        for k in 0u64..right.len() { left.push(right[right.len()-1u64-k]) }
+        ol_emit(mut mesh,left)
+        left.clear()
+        right.clear()
+        if closed || j != n-1u64 {
+            ol_join(mut mesh,b,d,e,r,if knot || st.join == 1 { st.join } else { 0 },if knot { st.limit.to_f64() } else { 1e30 })
+        }
+    }
+    if !closed {
+        ol_cap(mut mesh,pts[0].p,tr_norm(tr_sub(pts[0].p,pts[1].p)),r,st.cap)
+        ol_cap(mut mesh,pts[n-1u64].p,tr_norm(tr_sub(pts[n-1u64].p,pts[n-2u64].p)),r,st.cap)
+    }
+}

@@ -1,0 +1,117 @@
+namespace openshopblood
+
+pub struct FxWave {
+    pub count: i32 = 5,
+    pub style: i32 = 0,
+    pub wrap: bool = true,
+    pub seed: u32 = 0u32,
+    pub lo: f64 = 10.0,
+    pub hi: f64 = 120.0,
+    pub min_amp: f64 = 5.0,
+    pub max_amp: f64 = 35.0,
+}
+
+priv fn fx_wave_valid(v: FxWave) -> bool {
+    v.count >= 1 && v.count <= 999 && v.style >= 0 && v.style <= 2 &&
+        std.f64.is_finite(v.lo) && std.f64.is_finite(v.hi) && std.f64.is_finite(v.min_amp) && std.f64.is_finite(v.max_amp)
+}
+
+// Script values survive in the descriptor; only rendering and replies use dialog limits.
+priv fn fx_wave_effective(raw: FxWave) -> FxWave {
+    let v = raw
+    v.lo = std.num.max(1.0,std.num.min(998.0,v.lo))
+    v.hi = std.num.max(2.0,std.num.min(999.0,v.hi))
+    v.min_amp = std.num.max(1.0,std.num.min(998.0,v.min_amp))
+    v.max_amp = std.num.max(1.0,std.num.min(999.0,v.max_amp))
+    v
+}
+
+priv fn fx_wave_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxWave {} } else { item.wave }
+    v.count = std.num.max(1.0,std.num.min(999.0,std.f64.round(p.generators ?? v.count.to_f64()))).to_i32()
+    v.lo = std.num.max(-2147483648.0,std.num.min(2147483647.0,p.wavelengthMin ?? v.lo))
+    v.hi = std.num.max(-2147483648.0,std.num.min(2147483647.0,p.wavelengthMax ?? v.hi))
+    v.min_amp = std.num.max(-2147483648.0,std.num.min(2147483647.0,p.amplitudeMin ?? v.min_amp))
+    v.max_amp = std.num.max(-2147483648.0,std.num.min(2147483647.0,p.amplitudeMax ?? v.max_amp))
+    if p.seed is .Some(seed) { v.seed = fx_seed_bits(seed) }
+    if p.type is .Some(key) {
+        v.style = match key { "sine" => 0, "triangle" => 1, "square" => 2, _ => return false }
+    }
+    if p.undefinedAreas is .Some(edge) {
+        if edge != "wrap" && edge != "repeat" { return false }
+        v.wrap = edge == "wrap"
+    }
+    if !fx_wave_valid(v) { return false }
+    item.wave = v
+    true
+}
+
+priv fn fx_wave_name(v: FxWave) -> str {
+    if v.style == 1 { "triangle" } else if v.style == 2 { "square" } else { "sine" }
+}
+
+priv fn fx_wave_reply(raw: FxWave) -> str {
+    let v = fx_wave_effective(raw)
+    let style = fx_wave_name(v)
+    let count = v.count
+    let seed = v.seed
+    let edge = if v.wrap { "wrap" } else { "repeat" }
+    let lo = fx_distort_num(v.lo)
+    let hi = fx_distort_num(v.hi)
+    let amin = fx_distort_num(v.min_amp)
+    let amax = fx_distort_num(v.max_amp)
+    "{\"filter\":\"wave\",\"generators\":$count,\"wavelengthMin\":$lo,\"wavelengthMax\":$hi,\"amplitudeMin\":$amin,\"amplitudeMax\":$amax,\"waveType\":\"$style\",\"undefined\":\"$edge\",\"seed\":$seed}"
+}
+
+priv fn fx_wave_shape(style: i32,pos: f32,length: f32,phase: f32) -> f32 {
+    if style == 0 {
+        let t = 2.0f32*std.f64.PI.to_f32()*pos/length+phase
+        return std.f64.sin(t.to_f64()).to_f32()
+    }
+    let t = (pos-0.5f32)/length
+    let p = t-std.f64.floor(t.to_f64()).to_f32()
+    if style == 2 { return if p < 0.5f32 { 0.78125f32 } else { -0.78125f32 } }
+    0.390625f32*(1.0f32-4.0f32*std.f64.abs((p-0.5f32).to_f64()).to_f32())
+}
+
+priv fn fx_wave_coord(at: f32,start: i32,size: i32) -> f32 {
+    let first = start.to_f32()+0.5f32
+    let offset = at-first
+    if offset >= 0.0f32 && offset < size.to_f32() { return at }
+    if offset < 0.0f32 && -offset <= 0.00000011920928955078125f32*std.num.max(1.0f32,first) { return first }
+    let rem = (offset.to_f64()-std.f64.trunc(offset.to_f64()/size.to_f64())*size.to_f64()).to_f32()
+    first+(if rem < 0.0f32 { rem+size.to_f32() } else { rem })
+}
+
+// Each generator's horizontal shift only depends on the row, vertical on the column.
+priv fn fx_wave_render(src: [u32],mut c: Canvas,b: SelectionBounds,raw: FxWave) {
+    let v = fx_wave_effective(raw)
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let dx = Vec.filled(h.to_u64(),0.0f32)
+    let dy = Vec.filled(w.to_u64(),0.0f32)
+    let n = std.num.min(64,v.count)
+    let tau = 2.0f32*std.f64.PI.to_f32()
+    for i in 0..n {
+        let length = v.lo.to_f32()+std.num.max(0.0f32,v.hi.to_f32()-v.lo.to_f32())*fx_hash01(i,1,7u64,v.seed)
+        let amp = v.min_amp.to_f32()+std.num.max(0.0f32,v.max_amp.to_f32()-v.min_amp.to_f32())*fx_hash01(i,2,7u64,v.seed)
+        if v.style == 0 { length *= 2.0f32; amp *= 0.78125f32 }
+        let ph = fx_hash01(i,3,7u64,v.seed)*tau
+        let pv = fx_hash01(i,4,7u64,v.seed)*tau
+        for y in 0..h { dx[y.to_u64()] += amp*fx_wave_shape(v.style,y.to_f32()+0.5f32,length,ph) }
+        for x in 0..w { dy[x.to_u64()] += amp*fx_wave_shape(v.style,x.to_f32()+0.5f32,length,pv) }
+    }
+    for value in mut dx { value /= n.to_f32() }
+    for value in mut dy { value /= n.to_f32() }
+    for y in b.y0..=b.y1 {
+        for x in b.x0..=b.x1 {
+            let sx = x.to_f32()+0.5f32+dx[(y-b.y0).to_u64()]
+            let sy = y.to_f32()+0.5f32+dy[(x-b.x0).to_u64()]
+            if v.wrap {
+                sx = fx_wave_coord(sx,b.x0,w)
+                sy = fx_wave_coord(sy,b.y0,h)
+            }
+            c.pixels[(y*c.width+x).to_u64()] = fx_remap(src,c.width,b,sx,sy,false)
+        }
+    }
+}

@@ -1,0 +1,9 @@
+namespace openshopblood.stroke_math
+
+pub fn minor(v_start: f64, v_delta: f64, v_major: f64, v_span: f64, v_cell: f64) -> f64 {
+    (v_start + (v_delta * ((v_cell - v_major) / v_span)))
+}
+
+pub fn along(v_start: f64, v_end: f64, v_t: f64) -> f64 {
+    (v_start + ((v_end - v_start) * v_t))
+}

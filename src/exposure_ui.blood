@@ -1,0 +1,98 @@
+namespace openshopblood
+
+priv fn exposure_drag(mut s: AppState,mx: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let e = s.doc.layers.layers[a].node.adjustment.exposure
+    let x = std.num.min(256,std.num.max(0,mx-tone_left(s)-28))
+    let t = (x-128).to_f32()/128.0f32
+    if s.tone_dialog.control == 0 { e.stops = t*20.0f32 }
+    else if s.tone_dialog.control == 1 { e.offset = t*0.5f32 }
+    else { e.gamma = 1.0f32+t*(if x <= 128 { 0.99f32 } else { 8.99f32 }) }
+    s.doc.layers.layers[a].node.adjustment.exposure = exposure_settings(e.stops,e.offset,e.gamma)
+    s.needs_composite = true
+}
+
+priv fn exposure_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_TAB {
+        s.tone_dialog.control = (s.tone_dialog.control+1)%3
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let step = if (mods & KMOD_SHIFT) != 0u16 { 0.1f32 } else { 0.01f32 }
+    if key == SDLK_LEFT { step = -step }
+    let a = s.doc.active_layer().to_u64()
+    let e = s.doc.layers.layers[a].node.adjustment.exposure
+    if s.tone_dialog.control == 0 { e.stops += step }
+    else if s.tone_dialog.control == 1 { e.offset += step*0.1f32 }
+    else { e.gamma += step }
+    s.doc.layers.layers[a].node.adjustment.exposure = exposure_settings(e.stops,e.offset,e.gamma)
+    s.needs_composite = true
+}
+
+priv fn exposure_draw(s: AppState,e: ExposureSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Exposure",x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,"RGB   /   Live preview",x+151,y+10,accent)
+    sdl_draw_text(ren,s.font,"Linear light",x+28,y+44,muted)
+    let labels = ["Exposure (stops)","Offset","Gamma correction"]
+    let values = [e.stops,e.offset,e.gamma]
+    let scale = [e.stops/20.0f32,e.offset*2.0f32,(e.gamma-1.0f32)/(if e.gamma <= 1.0f32 { 0.99f32 } else { 8.99f32 })]
+    for i in 0i32..3i32 {
+        let k = i.to_u64()
+        let top = y+82+i*72
+        let pos = (128.5f32+128.0f32*scale[k]).to_i32()
+        let tint = if i == s.tone_dialog.control { accent } else { muted }
+        sdl_draw_text(ren,s.font,labels[k],x+28,top,tint)
+        sdl_draw_text(ren,s.font,fmt_f64_3(values[k].to_f64()),x+222,top,fg)
+        sdl_fill_rect(ren,x+28,top+34,256,6,0xff191a20u32)
+        sdl_fill_rect(ren,x+155,top+29,2,16,muted)
+        sdl_fill_rect(ren,x+24+pos,top+28,8,18,tint)
+    }
+    sdl_draw_text(ren,s.font,"Tab: next control    Arrows: fine tune",x+28,y+307,muted)
+    sdl_draw_text(ren,s.font,"Shift + arrows: larger steps",x+28,y+332,muted)
+}
+
+priv fn test_ui_exposure(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let pixels = s.doc.composite.pixels.clone()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    for row in [10i32,2] {
+        handle_mouse_down(mut s,55,12,0u16)
+        handle_mouse_down(mut s,90,515,0u16)
+        handle_mouse_down(mut s,90,34+24*row,0u16)
+        if s.file_mode != .PressTone || s.tone_dialog.kind != .Exposure { return false }
+        if row == 10 {
+            handle_mouse_down(mut s,x+140,y+119,0u16)
+            handle_mouse_move(mut s,x+148,y+119)
+            handle_mouse_up(mut s,x+148,y+119)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_LEFT,KMOD_SHIFT)
+            render_frame(mut s)
+            if s.doc.composite.pixels == pixels || !capture_renderer_bmp(s,"test-artifacts/rgb-exposure.bmp") { return false }
+            handle_key(mut s,SDLK_RETURN,0u16)
+        } else {
+            handle_mouse_down(mut s,x+40,y+387,0u16)
+            render_frame(mut s)
+            if s.doc.composite.pixels != pixels { return false }
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+        }
+    }
+    render_frame(mut s)
+    let .Ok(_) = s.doc.save("test-artifacts/rgb-exposure.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/rgb-exposure.psd") else { return false }
+    let e = copy.layers.layers[1].node.adjustment.exposure
+    if e.stops != -1.25f32 || e.offset <= 0.0f32 || e.gamma >= 1.0f32
+        || copy.composite.pixels != s.doc.composite.pixels || copy.composite.pixels == pixels { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    s.doc.layer_count() == 1 && s.doc.composite.pixels == pixels
+}

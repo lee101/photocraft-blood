@@ -1,0 +1,147 @@
+namespace openshopblood
+
+priv fn tone_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = tone_left(s)
+    let y = tone_top(s)
+    let ren = s.renderer
+    let a = s.doc.active_layer().to_u64()
+    let j = s.tone_dialog.channel
+    if s.tone_dialog.kind == .GradientMap {
+        gm_draw(s,s.doc.layers.layers[a].gradient_map,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .HueSaturation {
+        hs_draw(s,s.doc.layers.layers[a].node.adjustment.hs,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .Vibrance {
+        vib_draw(s,s.doc.layers.layers[a].node.adjustment.vib,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .Light {
+        lt_draw(s,s.doc.layers.layers[a].node.adjustment.light,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .BrightnessContrast {
+        bright_draw(s,s.doc.layers.layers[a].node.adjustment.bright,x,y)
+        return
+    }
+    if pixel_single(s.tone_dialog.kind) {
+        pixel_single_draw(s,s.doc.layers.layers[a].node.adjustment.values[0],x,y)
+        return
+    }
+    if s.tone_dialog.kind == .BlackWhite {
+        bw_draw(s,s.doc.layers.layers[a].node.adjustment.bw,x,y)
+        tone_buttons(s,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .PhotoFilter {
+        photo_draw(s,s.doc.layers.layers[a].node.adjustment.photo,x,y)
+        tone_buttons(s,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .SelectiveColor {
+        selective_draw(s,s.doc.layers.layers[a].node.adjustment.selective,x,y)
+        tone_buttons(s,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .ColorBalance {
+        balance_draw(s,s.doc.layers.layers[a].node.adjustment.balance,x,y)
+        tone_buttons(s,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .ChannelMixer {
+        mixer_draw(s,s.doc.layers.layers[a].node.adjustment.mixer,x,y)
+        tone_buttons(s,x,y)
+        return
+    }
+    if s.tone_dialog.kind == .Exposure {
+        exposure_draw(s,s.doc.layers.layers[a].node.adjustment.exposure,x,y)
+        tone_buttons(s,x,y)
+        return
+    }
+    let row = s.doc.layers.layers[a].tones[j]
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    let curves = s.tone_dialog.kind == .Curves
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,if curves && row.pencil { "Curves / Pencil" } else if curves { "Curves" } else { "Levels" },x+16,y+10,fg)
+    let rgb = rgb_editable(s.doc)
+    sdl_draw_text(ren,s.font,if rgb { "RGB   /   Live preview" } else { "CMYK   /   Live preview" },x+151,y+10,accent)
+    let channels = if rgb { ["All","R","G","B",""] } else { ["All","C","M","Y","K"] }
+    let step = if rgb { 70 } else { 56 }
+    for k in 0i32..(280/step) {
+        let left = x+16+step*k
+        sdl_fill_rect(ren,left,y+38,step-2,28,if k.to_u64() == j { 0xff216398u32 } else { 0xff454752u32 })
+        sdl_draw_text(ren,s.font,channels[k.to_u64()],left+step/2-8,y+43,fg)
+    }
+    let ox = x+28
+    if curves {
+        let oy = y+335
+        sdl_fill_rect(ren,ox,y+80,256,256,0xff1c1d22u32)
+        for k in 0i32..5i32 {
+            let d = k*255/4
+            sdl_fill_rect(ren,ox+d,y+80,1,256,0xff41434bu32)
+            sdl_fill_rect(ren,ox,oy-d,256,1,0xff41434bu32)
+        }
+        let _ = Sdl.set_draw_color(ren,90u8,92u8,100u8,255u8)
+        let _ = Sdl.render_draw_line(ren,ox,oy,ox+255,oy-255)
+        let table = tone_curve(row)
+        let _ = Sdl.set_draw_color(ren,101u8,194u8,255u8,255u8)
+        let prev = oy-ink_byte8(table[0]).to_i32()
+        for k in 1i32..256i32 {
+            let next = oy-ink_byte8(tone_lookup(table,k.to_f32()/255.0f32)).to_i32()
+            let _ = Sdl.render_draw_line(ren,ox+k-1,prev,ox+k,next)
+            prev = next
+        }
+        let tip = if row.pencil { "P: points   S: smooth   Drag to draw" } else { "Click to add   Del: remove   P: pencil" }
+        for i in 0u64..row.curve.points.len() {
+            let active = i.to_i32() == s.tone_dialog.control
+            if row.pencil && !active { continue }
+            let p = row.curve.points[i]
+            let u = ink_byte8(p.x).to_i32()
+            let v = ink_byte8(p.y).to_i32()
+            sdl_fill_rect(ren,ox+u-4,oy-v-4,9,9,0xff16191fu32)
+            sdl_fill_rect(ren,ox+u-3,oy-v-3,7,7,if active { accent } else { fg })
+            if active { tip = "Input: $u       Output: $v" }
+        }
+        sdl_draw_text(ren,s.font,tip,ox,y+346,muted)
+    } else {
+        let labels = ["Input black","Midtones","Input white","Output black","Output white"]
+        let order = [0u64,4,1,2,3]
+        for k in 0i32..5i32 {
+            let i = order[k.to_u64()]
+            let top = y+79+54*k
+            let v = row.levels[i]
+            let pos = ink_byte8(v).to_i32()
+            let text = "$pos"
+            if i == 4u64 {
+                let g = (v*100.0f32+0.5f32).to_i32()
+                text = "${g/100}.${g/10%10}${g%10}"
+                pos = if g <= 100 { ((g-1)*128+49)/99 } else { 128+((g-100)*127+449)/899 }
+            }
+            sdl_draw_text(ren,s.font,labels[k.to_u64()],ox,top,muted)
+            sdl_draw_text(ren,s.font,text,ox+219,top,fg)
+            sdl_fill_rect(ren,ox,top+28,256,6,0xff191a20u32)
+            sdl_fill_rect(ren,ox,top+28,pos,6,accent)
+            sdl_fill_rect(ren,ox+pos-4,top+23,8,16,if i.to_i32() == s.tone_dialog.control { fg } else { muted })
+        }
+        sdl_draw_text(ren,s.font,"Arrows: fine tune    Tab: channel",ox,y+346,muted)
+    }
+    tone_buttons(s,x,y)
+}
+
+priv fn tone_buttons(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    sdl_fill_rect(ren,x+16,y+376,90,30,0xff454752u32)
+    sdl_fill_rect(ren,x+124,y+376,81,30,0xff454752u32)
+    sdl_fill_rect(ren,x+211,y+376,85,30,0xff225f95u32)
+    sdl_draw_text(ren,s.font,"Reset",x+40,y+382,fg)
+    sdl_draw_text(ren,s.font,"Cancel",x+139,y+382,fg)
+    let label = if s.tone_dialog.pixel is .Some(edit) { if edit.mask { "Apply mask" } else { "Apply pixels" } } else { "Apply" }
+    sdl_draw_text(ren,s.font,label,if s.tone_dialog.pixel.is_some() { x+217 } else { x+232 },y+382,fg)
+}

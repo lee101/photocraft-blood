@@ -187,3 +187,58 @@ test "channels add, remove, rename, reorder, ops, split/merge, overlay, thumbnai
     assert channels_merge(mut m, r, g, b)
     assert m.get_pixel(0, 0) == 0xAA112233u32
 }
+
+test "Pass Through applies the group mask and opacity after blending against the parent" {
+    let .Some(s) = LayerStack.new(2, 1, 0xff808080u32) else { assert false }
+    let g = s.add_group("Folder")
+    let i = s.add("Multiply", 0xffff0000u32)
+    assert s.move_into(i, g)
+    assert s.set_blend_mode(i, .Multiply)
+    assert s.set_pass_through(g, true)
+    assert s.set_opacity(g, 50)
+    assert s.add_mask(g, 255u8)
+    assert s.set_mask_pixel(g, 1, 0, 0u8)
+    let .Some(c) = Canvas.new(2, 1) else { assert false }
+    assert s.composite_checked(mut c, 0xffffffffu32)
+    assert c.pixels[0u64] == 0xff804040u32
+    assert c.pixels[1u64] == 0xff808080u32
+    assert s.set_blend_mode(g, .Normal)
+    assert !s.layers[g.to_u64()].node.pass_through
+    assert s.composite_checked(mut c, 0xffffffffu32)
+    assert c.pixels[0u64] != 0xff804040u32
+}
+
+test "clipboard preserves group ancestry, masks and blend while separating source and paste IDs" {
+    let .Some(source) = Document.new(6, 4, 0xff110011u32) else { assert false }
+    let group = source.add_group("Folder")
+    let child = source.add_layer("Ink")
+    assert source.move_into_group(child, group)
+    assert source.add_layer_mask(child, 128u8)
+    assert source.set_layer_blend_mode(child, .Screen)
+    assert source.set_group_pass_through(group, true)
+    assert source.select_layer(group)
+    let .Some(clip) = source.copy_selection_or_layer() else { assert false }
+    let .Some(target) = LayerStack.new(10, 8, 0u32) else { assert false }
+    assert target.paste_tree(clip)
+    assert target.paste_tree(clip)
+    assert target.layer_count() == 5
+    assert target.layers[1u64].node.pass_through
+    assert target.layers[2u64].node.parent_id == target.layers[1u64].node.id
+    assert target.layers[4u64].node.parent_id == target.layers[3u64].node.id
+    assert target.layers[4u64].node.parent_id != target.layers[2u64].node.parent_id
+    assert target.layers[4u64].blend_mode == .Screen
+    assert target.layers[4u64].mask.get_pixel(2, 2) == 0x80808080u32
+    assert target.set_mask_pixel(4, 2, 2, 0u8)
+    assert target.layers[2u64].mask.get_pixel(2, 2) == 0x80808080u32
+    assert source.layers.layers[child.to_u64()].mask.get_pixel(0, 0) == 0x80808080u32
+}
+
+test "clipboard selection uses its bounds and fractional coverage" {
+    let .Some(d) = Document.new(12, 10, 0x80ff0000u32) else { assert false }
+    d.selection.select_rect(2, 2, 4, 5, .Replace)
+    d.selection.mask[26u64] = 128u8
+    let .Some(clip) = d.copy_selection_or_layer() else { assert false }
+    assert clip.width == 3 && clip.height == 4
+    assert clip.layers[0u64].canvas.get_pixel(0, 0) == 0x40ff0000u32
+    assert clip.layers[0u64].canvas.get_pixel(2, 3) == 0x80ff0000u32
+}

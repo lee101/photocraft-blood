@@ -1,0 +1,147 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxTap {
+    dx: i32,
+    dy: i32,
+    weight: f32,
+}
+
+priv fn fx_motion_taps(distance: f32,angle: i32,merge: bool) -> Vec<FxTap> {
+    let d = distance
+    let steps = std.f64.ceil(d.to_f64()).to_i32()
+    let radians = (angle.to_f32()*(std.f64.PI/180.0).to_f32()).to_f64()
+    let cosine = std.f64.cos(radians).to_f32()
+    let sine = -std.f64.sin(radians).to_f32()
+    let norm = 1.0f32/(steps.to_f32()+1.0f32)
+    let taps: Vec<FxTap> = []
+    for i in 0i32..=steps {
+        let u = openshopblood.fx_detail_math.offset(cosine,d,i.to_f32(),steps.to_f32())
+        let v = openshopblood.fx_detail_math.offset(sine,d,i.to_f32(),steps.to_f32())
+        let x = std.f64.floor(u.to_f64()).to_i32()
+        let y = std.f64.floor(v.to_f64()).to_i32()
+        let a = u-x.to_f32()
+        let b = v-y.to_f32()
+        for j in 0i32..4i32 {
+            let dx = x+j%2
+            let dy = y+j/2
+            let weight = openshopblood.fx_detail_math.tap(if dx == x { 1.0f32-a } else { a },
+                if dy == y { 1.0f32-b } else { b },norm)
+            if weight <= 0.0f32 { continue }
+            // Unit steps along a line: a two-pixel tent can touch a given
+            // integer coordinate for at most three consecutive samples.
+            let found = false
+            if merge {
+                let end = taps.len()
+                for k in (end-std.num.min(12u64,end))..end {
+                    if taps[k].dx == dx && taps[k].dy == dy {
+                        taps[k].weight += weight
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found { taps.push(FxTap { dx,dy,weight }) }
+        }
+    }
+    taps
+}
+
+priv fn fx_motion_apply(src: [u32],mut c: Canvas,item: SmartFilter) {
+    fx_motion_apply_selected(src,mut c,item,[])
+}
+
+priv fn fx_motion_apply_selected(src: [u32],mut c: Canvas,item: SmartFilter,mask: [u8]) {
+    let d = fx_detail_radius(item).to_f32()
+    let angle = item.params.angle_degrees
+    if angle != 0 || d < 32.0f32 || d != d.to_i32().to_f32() {
+        fx_motion_selected(src,mut c,fx_motion_taps(d,angle,true),mask)
+        return
+    }
+    // Integral horizontal distances have uniform interior weights. Odd
+    // distances land on half pixels, so each endpoint contributes half.
+    let r = (d.to_i32()+1)/2
+    let odd = d.to_i32()%2 != 0
+    let norm = 1.0/(d.to_f64()+1.0)
+    let w = c.width
+    let row = Vec.filled(w.to_u64(),[0.0f64; 4])
+    for y in 0..c.height {
+        let at = (y*w).to_u64()
+        for x in 0u64..w.to_u64() {
+            let p = fx_rgba(src[at+x])
+            for k in 0u64..3u64 { row[x][k] = p[k].to_f64()*p[3].to_f64() }
+            row[x][3] = p[3].to_f64()
+        }
+        let sum = [0.0f64; 4]
+        for j in -r..r {
+            let p = row[std.num.max(0,std.num.min(w-1,j)).to_u64()]
+            for k in 0u64..4u64 { sum[k] += p[k] }
+        }
+        for x in 0..w {
+            let a = row[std.num.max(0,x-r).to_u64()]
+            let b = row[std.num.min(w-1,x+r).to_u64()]
+            let out = [0.0f32; 4]
+            for k in 0u64..4u64 {
+                sum[k] += b[k]
+                let trim = if odd { (a[k]+b[k])*0.5 } else { 0.0 }
+                out[k] = ((sum[k]-trim)*norm).to_f32()
+                sum[k] -= a[k]
+            }
+            let idx = at+x.to_u64()
+            c.pixels[idx] = fx_pack_selected(src[idx],out,mask,idx)
+        }
+    }
+}
+
+priv fn fx_motion(src: [u32],mut c: Canvas,taps: [FxTap]) {
+    fx_motion_selected(src,mut c,taps,[])
+}
+
+priv fn fx_motion_selected(src: [u32],mut c: Canvas,taps: [FxTap],mask: [u8]) {
+    let w = c.width
+    let h = c.height
+    let rx = 0
+    let ry = 0
+    for t in taps {
+        rx = std.num.max(rx,std.num.max(t.dx,-t.dx))
+        ry = std.num.max(ry,std.num.max(t.dy,-t.dy))
+    }
+    let rows = std.num.min(h,ry*2+1)
+    let strip = std.num.min(w,512)
+    let pitch = strip+rx*2
+    let zero = [0.0f32; 4]
+    let cache = Vec.filled((rows*pitch).to_u64(),zero)
+    let acc = Vec.filled(strip.to_u64(),zero)
+    let left = 0
+    while left < w {
+        let n = std.num.min(strip,w-left)
+        let next = 0
+        for y in 0..h {
+            // Only the newly exposed source row needs unpacking. Padding
+            // moves the clamp out of the inner convolution loop.
+            while next <= y+ry && next < h {
+                let at = (next%rows)*pitch
+                for i in 0..(n+2*rx) {
+                    let x = std.num.max(0,std.num.min(w-1,left+i-rx))
+                    let p = fx_rgba(src[(next*w+x).to_u64()])
+                    for k in 0u64..3u64 { p[k] *= p[3] }
+                    cache[(at+i).to_u64()] = p
+                }
+                next += 1
+            }
+            for t in taps {
+                let row = std.num.max(0,std.num.min(h-1,y+t.dy))
+                let at = ((row%rows)*pitch+rx+t.dx).to_u64()
+                for i in 0u64..n.to_u64() {
+                    for k in 0u64..4u64 { acc[i][k] += cache[at+i][k]*t.weight }
+                }
+            }
+            let out = (y*w+left).to_u64()
+            for i in 0u64..n.to_u64() {
+                c.pixels[out+i] = fx_pack_selected(src[out+i],acc[i],mask,out+i)
+                acc[i] = zero
+            }
+        }
+        left += n
+    }
+}

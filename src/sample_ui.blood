@@ -1,0 +1,39 @@
+namespace openshopblood
+
+priv fn tip_copy(b: PenAxes,grid: TipGrid) -> TipPyramid {
+    tip_build(b,false,TipGrid { w: grid.w,h: grid.h,pixels: grid.pixels.clone() })
+}
+
+priv fn capture_tip(mut s: AppState) {
+    if s.ink_drag.is_some() { return }
+    if s.pen.sample.is_some() {
+        s.pen.sample = .None
+        s.pen.spacing = 0.1
+        s.pen.aliased = false
+        s.status = "Round brush restored"
+        return
+    }
+    let .Some(area) = s.doc.selection.bounds() else { s.status = "Select a brush source first"; return }
+    let w = area.x1-area.x0+1
+    let h = area.y1-area.y0+1
+    if w > 4096 || h > 4096 { s.status = "Brush source exceeds 4096 px"; return }
+    if !s.doc.refresh_composite() { s.status = "Composite failed"; return }
+    let tip = TipGrid { w,h,pixels: [] }
+    let visible = false
+    for y in area.y0..(area.y1+1) {
+        for x in area.x0..(area.x1+1) {
+            let i = y.to_u64()*s.doc.width().to_u64()+x.to_u64()
+            let c = ramp_rgba(s.doc.composite.pixels[i])
+            for k in 0u64..3u64 { c[k] = c[k]*c[3]+(1.0f32-c[3]) }
+            let density = ramp_unit((1.0f32-gray_fill(c))*(s.doc.selection.mask[i].to_f32()/255.0f32))
+            let v = (density*65535.0f32+0.5f32).to_u32()
+            if v != 0u32 { visible = true }
+            tip.pixels.push(v.to_f32()/65535.0f32)
+        }
+    }
+    if !visible { s.status = "No visible brush marks in selection"; return }
+    s.pen.spacing = 0.1
+    s.pen.aliased = false
+    s.pen.sample = .Some(move tip)
+    s.status = "Sampled brush: ${w}x$h. Deselect to paint outside. Alt+B restores round."
+}

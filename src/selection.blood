@@ -21,6 +21,7 @@ pub struct Selection {
     pub height: i32,
     pub active: bool,
     pub mask: Vec<u8>,
+    pub outside: Option<OutlinePlane> = .None,
 }
 
 pub fn Selection.empty() -> Selection {
@@ -55,6 +56,7 @@ pub fn Selection.resize(mut s: Selection, width: i32, height: i32) -> bool {
     s.mask = Vec.filled(w * h, 0u8)
     s.width = width
     s.height = height
+    s.outside = .None
     s.active = false
     true
 }
@@ -66,6 +68,7 @@ pub fn Selection.select_all(mut s: Selection) {
     for m in mut s.mask {
         m = 255u8
     }
+    s.outside = .None
     s.active = true
 }
 
@@ -76,10 +79,12 @@ pub fn Selection.deselect(mut s: Selection) {
     for m in mut s.mask {
         m = 0u8
     }
+    s.outside = .None
     s.active = false
 }
 
 pub fn Selection.invert(mut s: Selection) {
+    s.outside = .None
     if !s.is_valid() {
         return
     }
@@ -119,6 +124,7 @@ priv fn sel_begin_op(mut s: Selection, op: SelectionOp) {
             m = 0u8
         }
     }
+    s.outside = .None
     s.active = true
 }
 
@@ -165,16 +171,6 @@ pub fn Selection.select_ellipse(mut s: Selection, x0: i32, y0: i32, x1: i32, y1:
     }
 }
 
-priv fn wand_matches(a: u32, b: u32, tolerance: i32) -> bool {
-    let dr = ((a >> 16) & 0xFFu32).to_i32() - ((b >> 16) & 0xFFu32).to_i32()
-    let dg = ((a >> 8) & 0xFFu32).to_i32() - ((b >> 8) & 0xFFu32).to_i32()
-    let db = (a & 0xFFu32).to_i32() - (b & 0xFFu32).to_i32()
-    let adr = if dr < 0 { -dr } else { dr }
-    let adg = if dg < 0 { -dg } else { dg }
-    let adb = if db < 0 { -db } else { db }
-    adr <= tolerance && adg <= tolerance && adb <= tolerance
-}
-
 pub fn Selection.magic_wand(
     mut s: Selection,
     source: Canvas,
@@ -192,92 +188,13 @@ pub fn Selection.magic_wand(
     if x < 0 || y < 0 || x >= s.width || y >= s.height {
         return false
     }
-    let tolerance = if tolerance_in < 0 { 0 } else if tolerance_in > 255 { 255 } else { tolerance_in }
-    let w = s.width
-    let h = s.height
-    let wu = w.to_u64()
-    let visited = Vec.filled(wu * h.to_u64(), 0u8)
-    let stack: Vec<u64> = Vec.with_capacity(1024u64)
-    let seed_color = source.get_pixel(x, y)
-    sel_begin_op(mut s, op)
-    let start_idx = y.to_u64() * wu + x.to_u64()
-    stack.push(start_idx)
-    visited[start_idx] = 1u8
-    while stack.len() > 0u64 {
-        let idx = stack.pop() catch { _ => break }
-        if !wand_matches(seed_color, source.pixels[idx], tolerance) {
-            continue
-        }
-        let px = (idx % wu).to_i32()
-        let py = (idx / wu).to_i32()
-        sel_apply_op(mut s, px, py, 255u8, op)
-        if px + 1 < w {
-            let ni = idx + 1u64
-            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
-        }
-        if px > 0 {
-            let ni = idx - 1u64
-            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
-        }
-        if py + 1 < h {
-            let ni = idx + wu
-            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
-        }
-        if py > 0 {
-            let ni = idx - wu
-            if visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
-        }
-    }
-    true
+    let mode = match op { .Replace => "replace",.Add => "add",.Subtract => "subtract" }
+    let tolerance = std.num.min(255,std.num.max(0,tolerance_in)).to_f32()
+    wand_mask(mut s,source.pixels,WandCommand { x: x.to_f64(),y: y.to_f64(),tolerance,mode },true)
 }
 
 pub fn Selection.feather(mut s: Selection, radius_in: i32) {
-    if !s.is_valid() || !s.active || radius_in <= 0 {
-        return
-    }
-    let radius = if radius_in > 64 { 64 } else { radius_in }
-    let window = radius * 2 + 1
-    let w = s.width
-    let h = s.height
-    let wu = w.to_u64()
-    let src = Vec.filled(s.mask.len(), 0u8)
-
-    for pass in 0..2 {
-        for i in 0..s.mask.len() {
-            src[i] = s.mask[i]
-        }
-        if pass == 0 {
-            for y in 0..h {
-                let base = y.to_u64() * wu
-                let sum: i32 = 0
-                for dx in -radius..=radius {
-                    let cx = if dx < 0 { 0 } else if dx >= w { w - 1 } else { dx }
-                    sum += src[base + cx.to_u64()].to_i32()
-                }
-                for x in 0..w {
-                    s.mask[base + x.to_u64()] = (sum / window).to_u8()
-                    let add = if x + radius + 1 >= w { w - 1 } else { x + radius + 1 }
-                    let sub = if x - radius < 0 { 0 } else { x - radius }
-                    sum += src[base + add.to_u64()].to_i32() - src[base + sub.to_u64()].to_i32()
-                }
-            }
-        } else {
-            for x in 0..w {
-                let xu = x.to_u64()
-                let sum: i32 = 0
-                for dy in -radius..=radius {
-                    let cy = if dy < 0 { 0 } else if dy >= h { h - 1 } else { dy }
-                    sum += src[cy.to_u64() * wu + xu].to_i32()
-                }
-                for y in 0..h {
-                    s.mask[y.to_u64() * wu + xu] = (sum / window).to_u8()
-                    let add = if y + radius + 1 >= h { h - 1 } else { y + radius + 1 }
-                    let sub = if y - radius < 0 { 0 } else { y - radius }
-                    sum += src[add.to_u64() * wu + xu].to_i32() - src[sub.to_u64() * wu + xu].to_i32()
-                }
-            }
-        }
-    }
+    let _ = selection_modify(mut s,ModifyCommand { op: "select.modify.feather",radius: radius_in.to_f32() })
 }
 
 pub fn Selection.coverage(s: Selection, x: i32, y: i32) -> u8 {
@@ -371,105 +288,27 @@ pub fn Selection.clamp_edit(s: Selection, mut canvas: Canvas, original: [u32]) {
 }
 
 pub fn Selection.select_lasso(mut s: Selection, xy: [i32], op: SelectionOp) -> bool {
-    if !s.is_valid() || xy.len() < 6u64 {
-        return false
+    let outline = Lasso { aa: false,mode: match op { .Add => 1,.Subtract => 2,.Replace => 0 } }
+    for i in 0u64..(xy.len/2u64) {
+        outline.points.push(LassoPoint { x: xy[i*2u64].to_f32(),y: xy[i*2u64+1u64].to_f32() })
     }
-    let count = (xy.len() / 2u64).to_i32()
-    if count < 3 {
-        return false
-    }
-    sel_begin_op(mut s, op)
-    for y in 0..s.height {
-        let py = y.to_f64() + 0.5
-        for x in 0..s.width {
-            let px = x.to_f64() + 0.5
-            let inside = false
-            let j = count - 1
-            for i in 0..count {
-                let ax = xy[i.to_u64() * 2u64].to_f64()
-                let ay = xy[i.to_u64() * 2u64 + 1u64].to_f64()
-                let bx = xy[j.to_u64() * 2u64].to_f64()
-                let by = xy[j.to_u64() * 2u64 + 1u64].to_f64()
-                if (ay > py) != (by > py) && px < ax + (py - ay) * (bx - ax) / (by - ay) {
-                    inside = !inside
-                }
-                j = i
-            }
-            if inside {
-                sel_apply_op(mut s, x, y, 255u8, op)
-            }
-        }
-    }
-    true
+    lasso_apply(mut s,outline)
 }
 
 pub fn Selection.select_polygon(mut s: Selection, xy: [i32], op: SelectionOp) -> bool {
     s.select_lasso(xy, op)
 }
 
-priv fn selection_shape(mut s: Selection, passes_in: i32, mode: i32) -> bool {
-    if !s.is_valid() || !s.active || passes_in <= 0 {
-        return false
-    }
-    let passes = if passes_in > 256 { 256 } else { passes_in }
-    let w = s.width
-    let h = s.height
-    let wu = w.to_u64()
-    let size = s.mask.len()
-    let next = Vec.filled(size, 0u8)
-    for _pass in 0..passes {
-        for y in 0..h {
-            for x in 0..w {
-                let value = if mode == 1 { 255u8 } else { 0u8 }
-                let votes: i32 = 0
-                for dy in -1i32..=1i32 {
-                    let ny = y + dy
-                    for dx in -1i32..=1i32 {
-                        let nx = x + dx
-                        let v = if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                            0u8
-                        } else {
-                            s.mask[ny.to_u64() * wu + nx.to_u64()]
-                        }
-                        if mode == 0 && v > value { value = v }
-                        if mode == 1 && v < value { value = v }
-                        if v >= 128u8 { votes += 1 }
-                    }
-                }
-                next[y.to_u64() * wu + x.to_u64()] = if mode == 2 {
-                    if votes >= 5 { 255u8 } else { 0u8 }
-                } else {
-                    value
-                }
-            }
-        }
-        let same = true
-        for i in 0..size {
-            if next[i] != s.mask[i] {
-                same = false
-                break
-            }
-        }
-        if same {
-            break
-        }
-        for i in 0..size {
-            s.mask[i] = next[i]
-        }
-    }
-    true
-}
-
 pub fn Selection.grow(mut s: Selection, radius: i32) -> bool {
-    selection_shape(mut s, radius, 0)
+    selection_modify(mut s,ModifyCommand { op: "select.modify.expand",radius: radius.to_f32() })
 }
 
 pub fn Selection.shrink(mut s: Selection, radius: i32) -> bool {
-    selection_shape(mut s, radius, 1)
+    selection_modify(mut s,ModifyCommand { op: "select.modify.contract",radius: radius.to_f32() })
 }
 
 pub fn Selection.smooth(mut s: Selection, passes: i32) -> bool {
-    selection_shape(mut s, passes, 2)
+    selection_modify(mut s,ModifyCommand { op: "select.modify.smooth",radius: passes.to_f32() })
 }
 
 pub fn Selection.copy_from(mut dest: Selection, source: Selection) -> bool {
@@ -480,6 +319,7 @@ pub fn Selection.copy_from(mut dest: Selection, source: Selection) -> bool {
     dest.height = source.height
     dest.active = source.active
     dest.mask = source.mask.clone()
+    dest.outside = source.outside.clone()
     true
 }
 

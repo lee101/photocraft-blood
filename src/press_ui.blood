@@ -1,0 +1,61 @@
+namespace openshopblood
+
+priv fn test_ui_press_layers(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let tool = s.tool
+    let fg = s.fg_rgb
+    let original = s.doc.channels.cmyk.clone()
+    let background = s.doc.composite.pixels.clone()
+    handle_key(mut s,SDLK_n,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.layer_count() != 2 || s.doc.active_layer() != 1 || !press_valid(s.doc)
+        || s.doc.layers.layers[0].process != original || s.doc.composite.pixels != background { return false }
+    s.fg_rgb = 0xffa030u32
+    s.tool = .Brush
+    let start = app_layout_canvas_to_screen(s.layout,20,40)
+    let end = app_layout_canvas_to_screen(s.layout,190,106)
+    for cancel in [true,false] {
+        handle_mouse_down(mut s,start.0,start.1,0u16)
+        handle_mouse_move(mut s,end.0,end.1)
+        if s.ink_drag.is_none() { return false }
+        if cancel {
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            render_frame(mut s)
+            if s.doc.composite.pixels != background || !press_valid(s.doc) { return false }
+        } else { handle_mouse_up(mut s,end.0,end.1) }
+    }
+    render_frame(mut s)
+    let painted = s.doc.composite.pixels.clone()
+    let top = s.doc.layers.layers[1].process.clone()
+    if painted == background || s.doc.layers.layers[0].process != original || !press_valid(s.doc) { return false }
+    let rr = layer_row_rect(s,0)
+    handle_mouse_down(mut s,rr.x+9,rr.y+9,0u16)
+    render_frame(mut s)
+    if s.doc.layers.layers[1].visible || s.doc.composite.pixels != background { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if painted != s.doc.composite.pixels || !capture_renderer_bmp(s,"test-artifacts/press-layers.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-layers.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/press-layers.psd") else { return false }
+    if copy.layer_count() != 2 || copy.layers.layers[1].process != top || copy.layers.layers[0].process != original
+        || copy.composite.pixels != painted || copy.layers.layers[1].canvas.pixels != s.doc.layers.layers[1].canvas.pixels { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-layers.tif") else { return false }
+    let .Ok(tif) = Document.open("test-artifacts/press-layers.tif") else { return false }
+    if tif.layer_count() != 2 || tif.layers.layers[1].process != top || tif.layers.layers[0].process != original
+        || tif.composite.pixels != painted || tif.channels.cmyk != s.doc.channels.cmyk { return false }
+    if !test_ui_cmyk_calc(mut s) || s.doc.layers.layers[0].process != original || !s.channel_panel.open { return false }
+    channel_panel_toggle(mut s)
+    if !test_ui_press_mask(mut s) || !test_ui_press_clip(mut s) || !test_ui_press_group(mut s) || !test_ui_press_adjust(mut s) || !test_ui_press_tones(mut s) || !test_ui_mixer(mut s,false) { return false }
+    if !test_ui_ink_adjust(mut s) { return false }
+    if !test_ui_gm(mut s,false) { return false }
+    if !test_ui_hue(mut s,false) { return false }
+    if !test_ui_bright_layer(mut s,false) { return false }
+    if !test_ui_photo(mut s,false) { return false }
+    if !test_ui_selective(mut s,false) { return false }
+    if !test_ui_balance(mut s,false) { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    s.tool = tool
+    s.fg_rgb = fg
+    s.doc.layer_count() == 1 && s.doc.channels.cmyk == original && cmyk_valid(s.doc)
+}

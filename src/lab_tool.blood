@@ -1,0 +1,64 @@
+namespace openshopblood
+
+priv fn test_ui_lab_paint(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    if !test_native_magic_ui(mut s,false) { return false }
+    let fg = s.fg_rgb
+    let pixels = s.doc.channels.lab.clone()
+    let panel = s.layout.right_panel
+    let width = panel.width/4
+    s.fg_rgb = 0xff0000u32
+    handle_mouse_down(mut s,panel.x+2*width+27,371,0u16)
+    if s.doc.channels.components != 2u32 { return false }
+    handle_key(mut s,SDLK_BACKSPACE,KMOD_ALT)
+    if !lab_valid(s.doc) || s.doc.channels.lab[0] != ((pixels[0]&0xffff00ffu32)|0xd000u32) { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if pixels != s.doc.channels.lab || !lab_valid(s.doc) { return false }
+    handle_mouse_down(mut s,panel.x+27,371,0u16)
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,18,22)
+    let b = app_layout_canvas_to_screen(s.layout,110,125)
+    let c = app_layout_canvas_to_screen(s.layout,203,39)
+    for cancel in [true,false] {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        handle_mouse_move(mut s,c.0,c.1)
+        if s.ink_drag.is_none() || pixels == s.doc.channels.lab || !lab_valid(s.doc) { return false }
+        if cancel {
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if s.ink_drag.is_some() || pixels != s.doc.channels.lab || !lab_valid(s.doc) { return false }
+        } else { handle_mouse_up(mut s,c.0,c.1) }
+    }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/lab-paint.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/lab-paint.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/lab-paint.psd") else { return false }
+    if copy.channels.lab != s.doc.channels.lab || copy.composite.pixels != s.doc.composite.pixels { return false }
+    let opts = TiffOptions { big:true,layered:false,zip:false,transparency:true,pyramid:true,compression:5u64 }
+    let .Ok(_) = s.doc.save_tiff("test-artifacts/lab-paint.tif",opts) else { return false }
+    let .Ok(tif) = Document.open("test-artifacts/lab-paint.tif") else { return false }
+    if tif.channels.lab != s.doc.channels.lab || tif.composite.pixels != s.doc.composite.pixels { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if pixels != s.doc.channels.lab { return false }
+    let prior = s.doc.layers.layers[0].protection
+    let locked = s.doc.layers.layers[0].locked
+    s.doc.layers.layers[0].protection = 0u32
+    s.doc.layers.layers[0].locked = false
+    s.tool = .Eraser
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,b.0,b.1)
+    handle_mouse_up(mut s,b.0,b.1)
+    render_frame(mut s)
+    if !lab_valid(s.doc) || pixels == s.doc.channels.lab { return false }
+    for i in 0u64..pixels.len() {
+        if (pixels[i]&0xffffffu32) != (s.doc.channels.lab[i]&0xffffffu32) { return false }
+    }
+    let .Ok(_) = s.doc.save_tiff("test-artifacts/lab-alpha.tif",opts) else { return false }
+    let .Ok(alpha) = Document.open("test-artifacts/lab-alpha.tif") else { return false }
+    if alpha.channels.lab != s.doc.channels.lab || alpha.composite.pixels != s.doc.composite.pixels { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    s.doc.layers.layers[0].protection = prior
+    s.doc.layers.layers[0].locked = locked
+    s.tool = .Brush
+    s.fg_rgb = fg
+    pixels == s.doc.channels.lab && lab_valid(s.doc)
+}

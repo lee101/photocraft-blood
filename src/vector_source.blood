@@ -1,0 +1,52 @@
+namespace openshopblood
+
+priv fn vector_reference(v: Option<std.json.Value>) -> bool {
+    let .Some(.Str { value: name }) = v else { return false }
+    let text = "vectormask"
+    let j = 0u64
+    for k in 0u64..name.len() {
+        if k == 6u64 && name.byte(k) == 32u8 { continue }
+        if j >= text.len() || ascii_lower(name.byte(k)) != text.byte(j) { return false }
+        j += 1u64
+    }
+    j == text.len()
+}
+
+// The source is the path's coverage, not the layer's effective mask.
+// The layer cache precedes inversion and density but includes feather.
+priv fn vector_source(l: Layer,w: i32,h: i32,load_empty: bool) -> Option<Vec<f32>> {
+    let .Some(vm) = l.vector else { return .None }
+    let n = w.to_u64()*h.to_u64()
+    if load_empty {
+        let empty = true
+        for part in vm.contours { if !part.knots.is_empty() { empty = false; break } }
+        if empty { return .Some(Vec.filled(n,1.0f32)) }
+    }
+    let plane = if !vm.inverted && vm.properties.feather == 0.0f32 && l.vector_pixels.len() == n { l.vector_pixels.clone() }
+        else {
+            let shape = vm.clone()
+            shape.properties = MaskProperties.new()
+            shape.enabled = true
+            vm_scan(shape,w,h,true,vm.inverted)?
+        }
+    .Some(move plane)
+}
+
+priv fn vector_load_plane(d: Document,c: ChannelCommand,selected: bool) -> Option<Vec<f32>> {
+    let i = calc_layer(d,CalcSpec { layer: c.layer.clone() })?
+    let j = if i == -1 { d.active_layer() } else { i }
+    if j < 0 || j >= d.layer_count() { return .None }
+    let whole = !c.invert && (!selected || c.operation == "new" || c.operation == "replace")
+    vector_source(d.layers.layers[j.to_u64()],d.width(),d.height(),whole)
+}
+
+priv fn vector_load(mut sel: Selection,values: [f32],c: ChannelCommand) -> str {
+    for k in 0u64..sel.mask.len() {
+        let b = ink_byte8(if c.invert { 1.0f32-values[k] } else { values[k] })
+        sel.mask[k] = if sel.active { ch_combine(sel.mask[k],b,c.operation,false) } else { b }
+    }
+    selection_refresh(mut sel)
+    if !sel.active { return "{\"selected\":false}" }
+    if selection_weak(sel) { return "{\"selected\":true,\"noPixelsAbove50Percent\":true}" }
+    "{\"selected\":true}"
+}

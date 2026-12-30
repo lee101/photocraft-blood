@@ -1,0 +1,118 @@
+namespace openshopblood
+
+priv fn fx_rank_add(mut bins: [i32],mut blocks: [i32],p: u32,n: i32) {
+    hist_update(mut bins,mut blocks,p,n)
+    let a = (p>>24).to_u64()
+    bins[768u64+a] += n
+    blocks[48u64+(a>>4)] += n
+}
+
+priv fn fx_rank_pick(bins: [i32],blocks: [i32],channel: u64,middle: i32) -> u32 {
+    let group = channel*16u64
+    let rank = middle
+    while blocks[group] <= rank {
+        rank -= blocks[group]
+        group += 1u64
+    }
+    let bin = group*16u64
+    while bins[bin] <= rank {
+        rank -= bins[bin]
+        bin += 1u64
+    }
+    (bin%256u64).to_u32()
+}
+
+priv fn fx_rank_pixel(bins: [i32],blocks: [i32],middle: i32,old: u32,t: f32) -> u32 {
+    let r = fx_rank_pick(bins,blocks,0u64,middle)
+    let g = fx_rank_pick(bins,blocks,1u64,middle)
+    let b = fx_rank_pick(bins,blocks,2u64,middle)
+    let a = fx_rank_pick(bins,blocks,3u64,middle)
+    let rgb = (r<<16)|(g<<8)|b
+    if t > 0.0f32 {
+        if openshopblood.fx_rank_math.within(((old>>16)&255u32).to_f32(),r.to_f32(),t) &&
+            openshopblood.fx_rank_math.within(((old>>8)&255u32).to_f32(),g.to_f32(),t) &&
+            openshopblood.fx_rank_math.within((old&255u32).to_f32(),b.to_f32(),t) { rgb = old&0xffffffu32 }
+        if openshopblood.fx_rank_math.within((old>>24).to_f32(),a.to_f32(),t) { a = old>>24 }
+    }
+    (a<<24)|rgb
+}
+
+priv fn fx_rank_rows(r: i32,square: bool) -> Vec<i32> {
+    let spans = Vec.filled((2*r+1).to_u64(),r)
+    if !square {
+        for d in 1..=r {
+            let hw = std.f64.sqrt(openshopblood.fx_rank_math.disc_limit(r,d).to_f64()).to_i32()
+            spans[(r+d).to_u64()] = hw
+            spans[(r-d).to_u64()] = hw
+        }
+    }
+    move spans
+}
+
+// Both footprints are symmetric. Walk alternating directions so only the
+// entering and leaving samples change even when crossing to the next row.
+priv fn fx_rank_render(src: [u32],mut c: Canvas,r: i32,square: bool,threshold: f32) {
+    if square && threshold >= 255.0f32 { return }
+    let w = c.width
+    let h = c.height
+    let t = if threshold > 0.0f32 { threshold/255.0f32+0.000001f32 } else { 0.0f32 }
+    let spans = fx_rank_rows(r,square)
+    let bins = Vec.filled(1024u64,0i32)
+    let blocks = Vec.filled(64u64,0i32)
+    let total = 0i32
+    for d in -r..=r {
+        let row = std.num.max(0,std.num.min(h-1,d))*w
+        let hw = spans[(r+d).to_u64()]
+        total += 2*hw+1
+        fx_rank_add(mut bins,mut blocks,src[row.to_u64()],hw+1)
+        for i in 1..=hw {
+            fx_rank_add(mut bins,mut blocks,src[(row+std.num.min(w-1,i)).to_u64()],1)
+        }
+    }
+    let x = 0i32
+    let step = 1i32
+    for y in 0..h {
+        if y > 0 {
+            for d in -r..=r {
+                let col = std.num.max(0,std.num.min(w-1,x+d))
+                let hw = spans[(r+d).to_u64()]
+                let old = src[(col+std.num.max(0,y-1-hw)*w).to_u64()]
+                let new_px = src[(col+std.num.min(h-1,y+hw)*w).to_u64()]
+                if old == new_px { continue }
+                fx_rank_add(mut bins,mut blocks,old,-1)
+                fx_rank_add(mut bins,mut blocks,new_px,1)
+            }
+        }
+        // Repeated edge rows have the same end points for a square.
+        // Count them once with multiplicity, including single-row images.
+        let top = if square { std.num.max(-r,-y) } else { -r }
+        let bottom = if square { std.num.min(r,h-1-y) } else { r }
+        loop {
+            let idx = (y*w+x).to_u64()
+            c.pixels[idx] = fx_rank_pixel(bins,blocks,total/2,src[idx],t)
+            if x+step < 0 || x+step >= w { break }
+            for d in top..=bottom {
+                let row = std.num.max(0,std.num.min(h-1,y+d))*w
+                let hw = spans[(r+d).to_u64()]
+                let left = row+std.num.max(0,std.num.min(x,x+step)-hw)
+                let right = row+std.num.min(w-1,std.num.max(x,x+step)+hw)
+                let lo = src[left.to_u64()]
+                let hi = src[right.to_u64()]
+                if lo == hi { continue }
+                let n = 1i32
+                if d == top { n += top+r }
+                if d == bottom { n += r-bottom }
+                fx_rank_add(mut bins,mut blocks,lo,-step*n)
+                fx_rank_add(mut bins,mut blocks,hi,step*n)
+            }
+            x += step
+        }
+        step = -step
+    }
+}
+
+pub fn Canvas.filter_median(mut c: Canvas,radius: i32) {
+    if !c.is_valid() || radius < 1 { return }
+    let src = c.pixels.clone()
+    fx_rank_render(src,mut c,std.num.min(500,radius),false,0.0f32)
+}

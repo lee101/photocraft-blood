@@ -1,0 +1,122 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct FxField {
+    pub even: bool = false,
+    pub duplicate: bool = false,
+}
+
+priv fn fx_field_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace { item.field = FxField {} }
+    if p.eliminate is .Some(mode) {
+        if mode != "oddFields" && mode != "evenFields" { return false }
+        item.field.even = mode == "evenFields"
+    }
+    if p.createBy is .Some(mode) {
+        if mode != "interpolation" && mode != "duplication" { return false }
+        item.field.duplicate = mode == "duplication"
+    }
+    true
+}
+
+priv fn fx_field_reply(f: FxField) -> str {
+    let even = if f.even { "true" } else { "false" }
+    let interp = if f.duplicate { "false" } else { "true" }
+    "{\"filter\":\"deInterlace\",\"eliminateEven\":$even,\"interpolate\":$interp}"
+}
+
+priv fn fx_field_level(sum: i32,total: i32) -> u32 {
+    let v = openshopblood.fx_video_math.level(sum,total)
+    std.num.max(0,std.num.min(255,v)).to_u32()
+}
+
+priv fn fx_field_mix(taps: [u32; 4],weights: [i32; 4],total: i32,removed: bool) -> u32 {
+    let inner = ((taps[0]>>24)+(taps[1]>>24)).to_i32()/2
+    let alpha = 0
+    let count = 0
+    let r = 0
+    let g = 0
+    let b = 0
+    for j in 0u64..4u64 {
+        let w = weights[j]
+        if w == 0 { continue }
+        let p = taps[j]
+        let a = (p>>24).to_i32()
+        alpha += w*a
+        // Only colour weights limit the outer rows' coverage.
+        let factor = w*(if w < 0 { std.num.min(a,inner) } else { a })
+        count += factor
+        r += factor*((p>>16)&255u32).to_i32()
+        g += factor*((p>>8)&255u32).to_i32()
+        b += factor*(p&255u32).to_i32()
+    }
+    let out = fx_field_level(alpha,total)<<24
+    if count <= 0 { return if removed { out } else { out|(taps[0]&0xffffffu32) } }
+    out|(fx_field_level(r,count)<<16)|(fx_field_level(g,count)<<8)|fx_field_level(b,count)
+}
+
+// Top-to-bottom is safe in place: nonzero taps read only retained
+// rows (or the current row). The last retained row is adjusted last.
+priv fn fx_deinterlace(mut c: Canvas,f: FxField,bounds: Option<SelectionBounds>) {
+    let b = bounds ?? SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+    let rows = b.y1-b.y0+1
+    if rows < 2 { return }
+    let first = if f.even { 0 } else { 1 }
+    let last = rows-1-(rows-1-first)%2
+    for row in 0..rows {
+        let removed = row%2 != first
+        if !removed && (f.duplicate || rows < 3 || row != rows-1) { continue }
+        let at = ((b.y0+row)*c.width+b.x0).to_u64()
+        let width = (b.x1-b.x0+1).to_u64()
+        if f.duplicate || rows == 2 || row == 0 {
+            let other = if f.even { row-1 } else { row+1 }
+            if other >= rows { continue }
+            let start = ((b.y0+other)*c.width+b.x0).to_u64()
+            for x in 0u64..width { c.pixels[at+x] = c.pixels[start+x] }
+            continue
+        }
+        let lines = [0i32; 4]
+        let weights = [0i32; 4]
+        let total = 10i32
+        if !removed {
+            lines = [row,row,row-2,0]
+            weights = [11,0,-1,0]
+        } else if row >= 3 {
+            lines = [row-1,std.num.min(row+1,last),row-3,std.num.min(row+3,last)]
+            weights = [6,6,-1,-1]
+        } else {
+            lines = [row-1,std.num.min(row+1,rows-1),0,0]
+            weights = [1,1,0,0]
+            total = 2
+        }
+        let base = [0u64; 4]
+        for j in 0u64..4u64 { base[j] = ((b.y0+lines[j])*c.width+b.x0).to_u64() }
+        for x in 0u64..width {
+            let taps = [c.pixels[base[0]+x],c.pixels[base[1]+x],c.pixels[base[2]+x],c.pixels[base[3]+x]]
+            c.pixels[at+x] = fx_field_mix(taps,weights,total,removed)
+        }
+    }
+}
+
+priv fn fx_ntsc(mut c: Canvas,lookup: bool) {
+    let gamma = [0.0f32; 256]
+    let power = 1.0f32/2.2f32
+    if lookup {
+        for i in 0u64..256u64 { gamma[i] = std.f32.pow(i.to_f32()/255.0f32,power) }
+    }
+    for p in mut c.pixels {
+        let r = if lookup { gamma[((p>>16)&255u32).to_u64()] } else { std.f32.pow(((p>>16)&255u32).to_f32()/255.0f32,power) }
+        let g = if lookup { gamma[((p>>8)&255u32).to_u64()] } else { std.f32.pow(((p>>8)&255u32).to_f32()/255.0f32,power) }
+        let b = if lookup { gamma[(p&255u32).to_u64()] } else { std.f32.pow((p&255u32).to_f32()/255.0f32,power) }
+        let i = openshopblood.fx_video_math.signal_i(r,g,b)
+        let q = openshopblood.fx_video_math.signal_q(r,g,b)
+        // Skip hypot well below the threshold; keep the measured decision near it.
+        if lookup && i*i+q*q < 0.29f32 { continue }
+        let chroma = std.f32.hypot(i,q)
+        if chroma <= 0.54136f32 { continue }
+        let rgb = fx_rgba(p)
+        let scale = std.f32.pow(0.54104f32/chroma,2.2123f32)
+        p = (p&0xff000000u32)|(ink_byte8(rgb[0]*scale).to_u32()<<16)
+            |(ink_byte8(rgb[1]*scale).to_u32()<<8)|ink_byte8(rgb[2]*scale).to_u32()
+    }
+}

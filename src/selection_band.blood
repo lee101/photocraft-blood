@@ -1,0 +1,47 @@
+namespace openshopblood
+
+priv fn selection_sigma(radius: f32) -> f32 {
+    if radius >= 0.1f32 && radius < 1.0f32 { return std.f64.pow(radius.to_f64(),0.57).to_f32() }
+    radius
+}
+
+priv fn selection_reach(sigma: f32) -> i32 {
+    if sigma < 0.1f32 { 0i32 } else { std.f64.ceil((3.0f32*sigma).to_f64()).to_i32() }
+}
+
+priv fn selection_clear_outside(mut sel: Selection,x0: i32,y0: i32,x1: i32,y1: i32,mode: i32) {
+    if mode == 0 { sel.deselect() }
+    if mode == 3 {
+        for y in 0..sel.height {
+            let row = (y*sel.width).to_u64()
+            let cut = if y < y0 || y >= y1 { sel.width } else { x0 }
+            for x in 0..cut { sel.mask[row+x.to_u64()] = 0u8 }
+            for x in std.num.max(cut,x1)..sel.width { sel.mask[row+x.to_u64()] = 0u8 }
+        }
+    }
+}
+
+priv fn selection_band(mut sel: Selection,pixels: [f32],x0: i32,y0: i32,w: i32,h: i32,mode: i32) {
+    selection_clear_outside(mut sel,x0,y0,x0+w,y0+h,mode)
+    for y in 0..h {
+        let dst = ((y+y0)*sel.width+x0).to_u64()
+        let src = (y*w).to_u64()
+        for x in 0u64..w.to_u64() {
+            let v = (std.num.min(1.0f32,pixels[src+x])*255.0f32+0.5f32).to_u8()
+            sel.mask[dst+x] = selection_combine(sel.mask[dst+x],v,mode)
+        }
+    }
+    selection_refresh(mut sel)
+}
+
+priv fn selection_refresh(mut sel: Selection) {
+    sel.outside = .None
+    sel.active = false
+    for v in sel.mask { if v != 0u8 { sel.active = true; break } }
+}
+
+priv fn selection_weak(sel: Selection) -> bool {
+    if !sel.active { return false }
+    for v in sel.mask { if v >= 128u8 { return false } }
+    true
+}

@@ -1,0 +1,105 @@
+namespace openshopblood
+
+priv fn fx_sphere_radius(r: f32,a: f32) -> f32 {
+    let pi = std.f64.PI.to_f32()
+    let d = r.to_f64()
+    let target = if a >= 0.0f32 {
+        std.f64.atan2(d,std.f64.sqrt(1.0-d*d)).to_f32()*2.0f32/pi
+    } else { std.f64.sin((r*(pi/2.0f32)).to_f64()).to_f32() }
+    openshopblood.fx_distort_math.sphere_mix(r,std.f64.abs(a.to_f64()).to_f32(),target)
+}
+
+priv fn fx_sphere_axis(delta: f32,half: f32,a: f32) -> f32 {
+    let d = std.f64.abs(delta.to_f64()).to_f32()
+    if d >= half { return delta }
+    (if delta < 0.0f32 { -half } else { half })*fx_sphere_radius(d/half,a)
+}
+
+priv fn fx_render_radial_distort(src: [u32],mut c: Canvas,b: SelectionBounds,f: OsFilter,p: FxDistort) {
+    fx_render_radial_distort_selected(src,mut c,b,f,p,[])
+}
+
+priv fn fx_render_radial_distort_selected(src: [u32],mut c: Canvas,b: SelectionBounds,f: OsFilter,p: FxDistort,mask: [u8]) {
+    if f == .Ripple { fx_render_ripple(src,mut c,b,p); return }
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let hx = w.to_f32()/2.0f32
+    let hy = h.to_f32()/2.0f32
+    let cx = b.x0.to_f32()+hx
+    let cy = b.y0.to_f32()+hy
+    let a = p.amount.to_f32()/100.0f32
+    let angle = p.amount.to_f32()*(std.f64.PI/180.0).to_f32()
+    let tau = 2.0f32*std.f64.PI.to_f32()
+    if f == .Spherize {
+        if a == 0.0f32 { return }
+        let k = 1.0f32-1.0f32/std.num.max(1.0f32,std.num.max(hx,hy))
+        hx *= k
+        hy *= k
+        cx = (b.x0+w/2).to_f32()+0.5f32
+        cy = (b.y0+h/2).to_f32()+0.5f32
+    }
+    // The reverse polar transform uses the same angles for every row.
+    let angles: Vec<[f32; 2]> = []
+    if f == .PolarCoordinates && p.style == 1 {
+        for i in 1..=w {
+            let t = (i.to_f32()/w.to_f32()*tau).to_f64()
+            angles.push([std.f64.sin(t).to_f32(),std.f64.cos(t).to_f32()])
+        }
+    }
+    for y in b.y0..=b.y1 {
+        let fy = y.to_f32()+0.5f32
+        let dy = fy-cy
+        let end_y = y == b.y0 || y == b.y1
+        let row = (y-b.y0).to_f32()/h.to_f32()
+        for x in b.x0..=b.x1 {
+            let fx = x.to_f32()+0.5f32
+            let dx = fx-cx
+            let end_x = x == b.x0 || x == b.x1
+            let sx = fx
+            let sy = fy
+            if f == .PolarCoordinates {
+                if p.style == 0 {
+                    let px = x.to_f32()-cx
+                    let py = (y.to_f32()-cy)*(hx/hy)
+                    let t = std.f64.atan2((-px).to_f64(),(-py).to_f64()).to_f32()
+                    if t <= 0.0f32 { t += tau }
+                    let r = std.f64.sqrt((px*px+py*py).to_f64()).to_f32()
+                    sx = b.x0.to_f32()+t/tau*w.to_f32()+0.5f32
+                    sy = b.y0.to_f32()+r/hx*h.to_f32()+0.5f32
+                } else {
+                    let sc = angles[(x-b.x0).to_u64()]
+                    sx = cx-row*hx*sc[0]+0.5f32
+                    sy = cy-row*hy*sc[1]+0.5f32
+                }
+            } else if f == .Spherize && p.style == 1 {
+                if end_x { continue }
+                sx = cx+fx_sphere_axis(dx,hx,a)
+            } else if f == .Spherize && p.style == 2 {
+                if end_y { continue }
+                sy = cy+fx_sphere_axis(dy,hy,a)
+            } else {
+                if f == .Spherize && (end_x || end_y) { continue }
+                let u = dx/hx
+                let v = dy/hy
+                let r = std.f64.sqrt((u*u+v*v).to_f64()).to_f32()
+                if r >= 1.0f32 || r <= 0.0f32 { continue }
+                if f == .Twirl {
+                    let t = (angle*(1.0f32-r)).to_f64()
+                    let s = std.f64.sin(t).to_f32()
+                    let cos = std.f64.cos(t).to_f32()
+                    sx = cx+(u*cos-v*s)*hx
+                    sy = cy+(u*s+v*cos)*hy
+                } else {
+                    let k = if f == .Pinch {
+                        let falloff = std.f64.pow((1.0f32-r*r).to_f64(),2.05f32.to_f64()).to_f32()
+                        openshopblood.fx_distort_math.pinch_scale(a,falloff)
+                    } else { fx_sphere_radius(r,a)/r }
+                    sx = cx+u*k*hx
+                    sy = cy+v*k*hy
+                }
+            }
+            let idx = (y*c.width+x).to_u64()
+            c.pixels[idx] = fx_remap_selected(src,c.width,b,sx,sy,false,mask,idx)
+        }
+    }
+}

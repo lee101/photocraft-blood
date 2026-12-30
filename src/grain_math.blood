@@ -1,0 +1,35 @@
+namespace openshopblood.grain_math
+
+pub fn smooth(v_t: f32) -> f32 {
+    ((v_t * v_t) * (3.0 - (2.0 * v_t)))
+}
+
+pub fn shade(v_v: f32, v_b: f32, v_c: f32, v_divisor: f32) -> f32 {
+    if (v_c >= 0.0) {
+        ((((v_v + v_b) - 0.5) / v_divisor) + 0.5)
+    } else {
+        ((((v_v - 0.5) * (1.0 + (v_c / 2.0))) + 0.5) + v_b)
+    }
+}
+
+pub fn grain(v_v: f32, v_n: f32) -> f32 {
+    let v_hard = if (v_n < v_v) {
+        1.0
+    } else {
+        0.0
+    }
+    (v_v + ((v_hard - v_v) * 0.15))
+}
+
+pub fn overlay(v_v: f32, v_t: f32, v_d: f32) -> f32 {
+    let v_mix = if (v_v < 0.5) {
+        ((2.0 * v_v) * v_t)
+    } else {
+        (1.0 - ((2.0 * (1.0 - v_v)) * (1.0 - v_t)))
+    }
+    (v_v + ((v_mix - v_v) * v_d))
+}
+
+pub fn wash(v_pool: f32, v_big: f32, v_rim: f32, v_small: f32, v_border: f32, v_tooth: f32, v_grain: f32, v_speck: f32) -> f32 {
+    ((((((((0.74 + (v_pool * 0.16)) - (v_big * 0.18)) + (v_rim * 0.06)) - (v_small * 0.12)) + (v_border * 0.05)) + (v_tooth * 0.12)) + (v_grain * 0.1)) + v_speck)
+}

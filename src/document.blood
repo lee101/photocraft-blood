@@ -19,12 +19,19 @@ pub enum OpenshopBrushShape {
 }
 
 pub struct Document {
+    pub tiff_source: str = "",
+    pub last_crystal: i32 = 10,
+    pub palette: Option<PsdPalette> = .None,
     pub layers: LayerStack,
     pub composite: Canvas,
     pub selection: Selection,
     pub channels: ChannelSet,
     pub background_color: u32,
     pub dirty: bool,
+    pub jpeg_quality: i32,
+    pub proof: ProofView = ProofView {},
+    pub gamut_warning: bool = false,
+    pub gamut_threshold: f32 = 4.0f32,
 }
 
 pub fn Document.new(width: i32, height: i32, background_color: u32) -> Option<Document> {
@@ -32,8 +39,11 @@ pub fn Document.new(width: i32, height: i32, background_color: u32) -> Option<Do
     let composite = Canvas.new(width, height)?
     let selection = Selection.new(width, height)?
     let channels = ChannelSet.new(width, height)?
-    let doc = Document { layers, composite, selection, channels, background_color, dirty: false }
-    let _ = doc.refresh_composite()
+    let doc = Document { layers, composite, selection, channels, background_color, dirty: false, jpeg_quality: 0 }
+    // A translucent fill lives in the raster, not a second backdrop under it.
+    if background_color>>24 != 255u32 { doc.background_color = 0u32 }
+    // Both planes are already zero-filled for a transparent document.
+    if background_color != 0u32 { let _ = doc.refresh_composite() }
     .Some(doc)
 }
 
@@ -45,7 +55,23 @@ pub fn Document.is_dirty(d: Document) -> bool { d.dirty }
 pub fn Document.mark_clean(mut d: Document) { d.dirty = false }
 
 pub fn Document.refresh_composite(mut d: Document) -> bool {
-    d.layers.composite_checked(mut d.composite, d.background_color)
+    if press_stack(d.layers) { return press_render(d.layers,mut d.channels.cmyk,mut d.composite.pixels,false) }
+    if d.channels.joint >= 0 && d.active_layer() != 0 { joint_clear(mut d.channels) }
+    for layer in mut d.layers.layers { fill_redraw(mut layer,d.layers.patterns,false) }
+    // Single transparent rasters can retain their exact straight RGB, even at very low alpha.
+    if d.background_color == 0u32 && d.layer_count() == 1 && d.layers.solo_index < 0 {
+        let layer = d.layers.layers[0u64]
+        if (layer.node.kind == .Raster || layer.node.kind == .Type || layer.node.kind == .Smart) && layer.visible && !layer.has_mask && layer.vector.is_none() && layer.opacity_percent == 100 && layer.fill_alpha == 255u8 && !layer.style.active() && !layer.advanced.active() && layer.advanced.knockout == 0u32 {
+            d.composite.copy_from(layer.canvas)
+            return true
+        }
+    }
+    if rgb_float_stack(d.layers,d.channels.gray || rgb_editable(d)) { return rgb_adjust_render(d.layers,mut d.composite.pixels,d.background_color,0,true) }
+    if !d.layers.composite_checked(mut d.composite, d.background_color) { return false }
+    if d.background_color == 0u32 || d.layers.has_knockout() {
+        for pixel in mut d.composite.pixels { pixel = node_straight_pixel(pixel) }
+    }
+    true
 }
 
 priv fn doc_active_editable(d: Document) -> Option<u64> {
@@ -119,6 +145,7 @@ priv fn doc_maybe_backup(d: Document, iu: u64) -> Option<Vec<u32>> {
 
 // Layer operations
 pub fn Document.add_layer(mut d: Document, name: str) -> i32 {
+    if !d.channels.cmyk.is_empty() { return press_new(mut d,name,-1) }
     let idx = d.layers.add(name, 0u32)
     if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
     idx
@@ -133,10 +160,15 @@ pub fn Document.insert_layer(mut d: Document, index: i32, name: str) -> i32 {
 pub fn Document.select_layer(mut d: Document, index: i32) -> bool {
     if index < 0 || index >= d.layers.layer_count() { return false }
     d.layers.active_layer = index
+    if index != 0 && d.channels.joint >= 0 { joint_clear(mut d.channels) }
     true
 }
 
 pub fn Document.duplicate_layer(mut d: Document, index: i32, name: str) -> i32 {
+    if !d.channels.cmyk.is_empty() {
+        if index < 0 || index >= d.layer_count() { return -1 }
+        return press_new(mut d,name,index)
+    }
     let idx = d.layers.duplicate(index, name)
     if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
     idx
@@ -168,7 +200,28 @@ pub fn Document.set_layer_visible(mut d: Document, index: i32, visible: bool) ->
 pub fn Document.set_layer_locked(mut d: Document, index: i32, locked: bool) -> bool {
     if index < 0 || index >= d.layers.layer_count() { return false }
     if d.layers.layers[index.to_u64()].locked == locked { return false }
-    d.layers.toggle_lock(index)
+    if !d.layers.toggle_lock(index) { return false }
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.set_transparency_shapes(mut d: Document, enabled: bool) -> bool {
+    let i = d.active_layer()
+    if i < 0 || i >= d.layer_count() { return false }
+    if d.layers.layers[i.to_u64()].transparency_shapes == enabled { return true }
+    d.layers.layers[i.to_u64()].transparency_shapes = enabled
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.set_layer_fill(mut d: Document, index: i32, percent: i32) -> bool {
+    if percent < 0 || percent > 100 || index < 0 || index >= d.layer_count() { return false }
+    let fill = openshopblood.fill.q255(percent.to_u64()).to_u8()
+    if d.layers.layers[index.to_u64()].fill_alpha == fill { return true }
+    d.layers.layers[index.to_u64()].process_fill = percent
+    d.layers.layers[index.to_u64()].fill_alpha = fill
+    d.dirty = true
+    d.refresh_composite()
 }
 
 pub fn Document.set_layer_opacity(mut d: Document, index: i32, opacity: i32) -> bool {
@@ -179,6 +232,7 @@ pub fn Document.set_layer_opacity(mut d: Document, index: i32, opacity: i32) -> 
 }
 
 pub fn Document.set_layer_blend_mode(mut d: Document, index: i32, mode: BlendMode) -> bool {
+    if press_stack(d.layers) && !working_fill_mode(mode,true) { return false }
     if !d.layers.set_blend_mode(index, mode) { return false }
     let _ = d.refresh_composite()
     d.dirty = true
@@ -194,9 +248,9 @@ pub fn Document.set_group_pass_through(mut d: Document, index: i32, pass_through
 
 pub fn Document.add_layer_mask(mut d: Document, index: i32, alpha: u8) -> bool {
     if !d.layers.add_mask(index, alpha) { return false }
-    let _ = d.refresh_composite()
+    if index == 0 { d.background_color = 0u32 }
     d.dirty = true
-    true
+    d.refresh_composite()
 }
 
 pub fn Document.remove_layer_mask(mut d: Document, index: i32) -> bool {
@@ -248,14 +302,24 @@ pub fn Document.merge_down(mut d: Document, index: i32) -> bool {
     true
 }
 
+pub fn Document.stamp(mut d: Document, visible: bool) -> bool {
+    let ok = if visible { d.layers.stamp_visible() } else { d.layers.stamp_down() }
+    if !ok { return false }
+    d.dirty = true
+    d.refresh_composite()
+}
+
 pub fn Document.flatten(mut d: Document) -> bool {
+    let knockout = d.layers.has_knockout()
     if !d.layers.flatten(d.background_color) { return false }
+    if knockout { d.background_color = 0u32 }
     let _ = d.refresh_composite()
     d.dirty = true
     true
 }
 
 pub fn Document.add_group(mut d: Document, name: str) -> i32 {
+    if !d.channels.cmyk.is_empty() { return press_group(mut d,name,false,"",100) }
     let idx = d.layers.add_group(name)
     if idx >= 0 { let _ = d.refresh_composite(); d.dirty = true }
     idx
@@ -287,10 +351,35 @@ pub fn Document.set_group_expanded(mut d: Document, index: i32, expanded: bool) 
 }
 
 pub fn Document.set_clipping_mask(mut d: Document, index: i32, clipped: bool) -> bool {
-    if !d.layers.set_clipping(index, clipped) { return false }
-    let _ = d.refresh_composite()
+    clip_change(mut d,index,clipped).is_some()
+}
+
+priv fn clip_change(mut d: Document,index: i32,clipped: bool) -> Option<Vec<i32>> {
+    if index < 0 || index >= d.layer_count() { return .None }
+    let i = index.to_u64()
+    let l = d.layers.layers[i]
+    let ids: Vec<i32> = [l.node.id]
+    if l.node.clipped == clipped { return .Some(move ids) }
+    if clipped && node_base(d.layers,index) < 0 { return .None }
+    if l.locked { return .None }
+    // Releasing a member also releases the rest of its clipping chain.
+    let end = i+1u64
+    if !clipped {
+        while end < d.layers.layers.len() {
+            let next = d.layers.layers[end]
+            if next.node.parent_id != l.node.parent_id || !next.node.clipped { break }
+            if next.locked { return .None }
+            ids.push(next.node.id)
+            end += 1u64
+        }
+    }
+    for j in i..end { d.layers.layers[j].node.clipped = clipped }
+    if !d.refresh_composite() {
+        for j in i..end { d.layers.layers[j].node.clipped = !clipped }
+        return .None
+    }
     d.dirty = true
-    true
+    .Some(move ids)
 }
 
 pub fn Document.add_adjustment_layer(mut d: Document, name: str, adj: LayerAdjustment) -> i32 {
@@ -454,6 +543,44 @@ pub fn Document.invert_active_rgb(mut d: Document) -> bool {
 }
 
 pub fn Document.translate_active(mut d: Document, dx: i32, dy: i32) -> bool {
+    if !d.translate_pixels(dx,dy) { return false }
+    let i = d.active_layer().to_u64()
+    if (!d.selection.active || d.layers.layers[i].node.kind == .Shape) && d.layers.layers[i].style.reference is .Some(r) {
+        d.layers.layers[i].style.reference = .Some([r[0]+dx.to_f64(),r[1]+dy.to_f64()])
+        return d.refresh_composite()
+    }
+    true
+}
+
+priv fn Document.translate_pixels(mut d: Document, dx: i32, dy: i32) -> bool {
+    if mask_locked(d.layers, d.active_layer()) { return false }
+    let i = d.active_layer().to_u64()
+    if d.layers.layers[i].node.kind == .Smart || (d.selection.active && d.layers.layers[i].node.kind != .Shape) { return d.translate_content(dx,dy) }
+    let .Some(paths) = vm_prepare(d.layers,d.active_layer(),d.width(),d.height(),1.0,1.0,dx,dy,[]) else { return false }
+    if d.layers.layers[i].node.kind == .Shape { d.dirty = true }
+    else if !d.translate_content(dx, dy) { return false }
+    if !paths.is_empty() {
+        vm_commit(mut d.layers,move paths)
+        if !d.refresh_composite() { return false }
+    }
+    if d.layers.layers[i].has_mask && d.layers.layers[i].mask_linked && d.layers.layers[i].node.kind != .Smart && !d.selection.active {
+        return d.translate_mask(dx, dy)
+    }
+    true
+}
+
+priv fn Document.translate_content(mut d: Document, dx: i32, dy: i32) -> bool {
+    let i = d.active_layer()
+    if i >= 0 && i < d.layer_count() && d.layers.layers[i.to_u64()].smart is .Some(obj) {
+        let q = smart_map_quad(obj.quad, 1.0, 1.0, dx, dy)
+        return d.smart_transform(q)
+    }
+    if i >= 0 && i < d.layer_count() && d.layers.layers[i.to_u64()].type_data is .Some(t) {
+        let next = t.clone()
+        next.x += dx.to_f64()
+        next.y += dy.to_f64()
+        return d.set_type(i, next)
+    }
     let .Some(iu) = doc_active_editable(d) else { return false }
     let orig = doc_maybe_backup(d, iu)
     let fill = if d.layers.active_layer == 0 { d.background_color } else { 0u32 }
@@ -481,6 +608,10 @@ pub fn Document.warp_active_corners(mut d: Document, tlx: i32, tly: i32, trx: i3
 
 // Adjustments & Filters
 pub fn Document.apply_filter(mut d: Document, f: OsFilter, params: OsFilterParams) -> bool {
+    if fx_is_detail(f) {
+        return fx_detail_apply(mut d,fx_default(f,params))
+    }
+    if d.fx_target() is .Some(_) { return d.fx_add(f, params) }
     let .Some(iu) = doc_active_editable(d) else { return false }
     let orig = doc_maybe_backup(d, iu)
     if !d.layers.layers[iu].canvas.apply_filter(f, params) { return false }
@@ -610,7 +741,7 @@ pub fn Document.text_render(mut d: Document, t: TextLayer, stroke: Option<view P
 
 // Geometry (reject saved channels like C openshop)
 pub fn Document.resize_image(mut d: Document, new_w: i32, new_h: i32) -> bool {
-    if d.channels.count() > 0 { return false }
+    if quick_on(d.channels) || !d.channels.lab.is_empty() || !d.channels.cmyk.is_empty() || d.channels.count() > 0 { return false }
     if !d.layers.resize_image(new_w, new_h) { return false }
     let .Some(comp) = Canvas.new(new_w, new_h) else { return false }
     if !d.selection.resize(new_w, new_h) { return false }
@@ -624,7 +755,7 @@ pub fn Document.resize_image(mut d: Document, new_w: i32, new_h: i32) -> bool {
 }
 
 pub fn Document.resize_canvas(mut d: Document, new_w: i32, new_h: i32, ox: i32, oy: i32) -> bool {
-    if d.channels.count() > 0 { return false }
+    if quick_on(d.channels) || !d.channels.lab.is_empty() || !d.channels.cmyk.is_empty() || d.channels.count() > 0 { return false }
     if !d.layers.resize_canvas(new_w, new_h, ox, oy, d.background_color) { return false }
     let .Some(comp) = Canvas.new(new_w, new_h) else { return false }
     if !d.selection.resize(new_w, new_h) { return false }
@@ -637,7 +768,7 @@ pub fn Document.resize_canvas(mut d: Document, new_w: i32, new_h: i32, ox: i32, 
 }
 
 pub fn Document.crop(mut d: Document, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-    if d.channels.count() > 0 { return false }
+    if quick_on(d.channels) || !d.channels.lab.is_empty() || !d.channels.cmyk.is_empty() || d.channels.count() > 0 { return false }
     if !d.layers.crop(x0, y0, x1, y1, d.background_color) { return false }
     let nw = d.layers.width
     let nh = d.layers.height
@@ -665,23 +796,221 @@ priv fn is_psd_ext(path: str) -> bool {
         && (b3 == 100u8 || b3 == 68u8)
 }
 
+priv fn document_from_stack(move stack: LayerStack) -> Result<Document, str> {
+    let .Some(comp) = Canvas.new(stack.width, stack.height) else { return .Err("invalid document size") }
+    let .Some(sel) = Selection.new(stack.width, stack.height) else { return .Err("invalid selection size") }
+    let .Some(ch) = ChannelSet.new(stack.width, stack.height) else { return .Err("invalid channel size") }
+    let doc = Document { layers: stack, composite: comp, selection: sel, channels: ch, background_color: 0u32, dirty: false, jpeg_quality: 0 }
+    if !doc.refresh_composite() { return .Err("cannot composite document") }
+    .Ok(doc)
+}
+
+priv fn tif_document(data: [u8],index: TifIndex,page: u64,path: str) -> Result<Document,str> {
+    if page >= index.pages.len() { return .Err("TIFF page out of range") }
+    let channels = ChannelSet.empty()
+    let .Some(stack) = tif_decode_page(data,index,page,true,mut channels) else { return .Err("unsupported TIFF page") }
+    let doc = document_from_stack(move stack)?
+    if index.pages[page].depth == 1u64 {
+        doc.palette = .Some(PsdPalette { bitmap:true })
+        channels.gray = false
+    }
+    if press_stack(doc.layers) { channels.cmyk = move doc.channels.cmyk }
+    doc.channels = move channels
+    if index.pages.len() > 1u64 || index.slot == 8u64 { doc.tiff_source = path.clone() }
+    .Ok(move doc)
+}
+
+priv fn tif_open(path: str,requested: Option<i32>) -> Result<Document,str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return .Err("cannot open TIFF") }
+    let .Some(index) = tif_index(data) else { return .Err("unsupported TIFF directory") }
+    let page = index.selected
+    if requested is .Some(n) {
+        if n < 0 { return .Err("TIFF page out of range") }
+        page = n.to_u64()
+    }
+    tif_document(data,index,page,path)
+}
+
+pub fn Document.open(path: str) -> Result<Document, str> needs { std.sys.Fs } {
+    if image_format_from_path(path) == .Tiff { return tif_open(path,.None) }
+    let book = ImageResources { paths: PathBook.new() }
+    let quality = 0i32
+    let extra = ChannelSet.empty()
+    let image = if image_format_from_path(path) == .Jpeg {
+        let data = std.sys.Fs.read(path) catch { _ => return .Err("cannot open JPEG") }
+        let .Some(jpeg) = jpeg_decode(data) else { return .Err("invalid or unsupported JPEG") }
+        quality = jpeg.quality
+        jpeg.canvas
+    } else if is_psd_ext(path) {
+        let bytes = std.sys.Fs.read(path) catch { _ => return .Err("cannot open PSD") }
+        if bytes.len() >= 26u64 && bytes[24] == 0u8 && bytes[25] == 1u8 {
+            let .Some(doc) = gray_open(bytes) else { return .Err("unsupported Grayscale PSD; expected 8-bit raster layers") }
+            return .Ok(move doc)
+        }
+        if bytes.len() >= 26u64 && bytes[24] == 0u8 && bytes[25] == 9u8 {
+            let .Some(doc) = plane_document(bytes,true) else { return .Err("expected one opaque Lab8 raster") }
+            return .Ok(move doc)
+        }
+        if bytes.len() >= 26u64 && bytes[24] == 0u8 && bytes[25] == 4u8 {
+            let .Some(doc) = native_psd(bytes,4u32) else { return .Err("expected supported CMYK8 rasters, untagged or PhotoCraft Coated") }
+            return .Ok(move doc)
+        }
+        if inks_header(bytes) {
+            let .Some(doc) = inks_open(bytes) else { return .Err("unsupported Multichannel PSD") }
+            return .Ok(move doc)
+        }
+        if palette_header(bytes) {
+            let .Some(doc) = palette_open(bytes) else { return .Err("invalid or unsupported Bitmap or Indexed PSD") }
+            return .Ok(move doc)
+        }
+        if psd_rgb_layers(bytes,mut extra) is .Some(stack) {
+            let doc = document_from_stack(move stack)?
+            if extra.count() > 0 || !extra.icc.is_empty() { doc.channels = move extra }
+            return .Ok(move doc)
+        }
+        if psd_has_layers(bytes) { return .Err("unsupported layered PSD; use load to import the preview") }
+        let .Some(flat) = psd_rgb_canvas(bytes,mut extra) else { return .Err("unsupported PSD") }
+        let r = PsdCursor { pos: 26u64, end: bytes.len(), bad: false, little: false }
+        let .Some(paths) = psd_paths(bytes,mut r,flat.width,flat.height) else { return .Err("invalid PSD paths") }
+        book = paths
+        flat
+    } else {
+        canvas_read_image(path)?
+    }
+    let .Some(stack) = LayerStack.new(image.width, image.height, 0u32) else { return .Err("invalid image size") }
+    stack.dpi = book.dpi
+    stack.light = book.light
+    stack.paths = book.paths
+    stack.layers[0u64].canvas = image
+    let doc = document_from_stack(move stack)?
+    // Like PhotoCraft's flat_background, infer a Background only when
+    // there is no layer record and the entire merged raster is opaque.
+    if is_psd_ext(path) && opaque_background(doc) {
+        doc.layers.layers[0].protection = 5u32
+        doc.layers.layers[0].locked = true
+    }
+    if extra.count() > 0 || !extra.icc.is_empty() { doc.channels = move extra }
+    doc.jpeg_quality = quality
+    .Ok(doc)
+}
+
+pub fn Document.save_tiff(mut d: Document, path: str, opts: TiffOptions) -> Result<(), str> needs { std.sys.Fs } {
+    if !d.refresh_composite() { return .Err("composite failed") }
+    if !d.tiff_source.is_empty() {
+        let source = std.sys.Fs.resolve(d.tiff_source) catch { _ => d.tiff_source.clone() }
+        let target = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+        if path == d.tiff_source || target == source { return .Err("choose a new file to preserve the source TIFF") }
+    }
+    if !d.channels.cmyk.is_empty() {
+        let valid = if press_stack(d.layers) { press_valid(d) } else { cmyk_valid(d) }
+        if !valid { return .Err("modified CMYK preview") }
+    }
+    if !d.channels.lab.is_empty() {
+        if !lab_valid(d) { return .Err("modified Lab preview") }
+        if opts.layered && (d.layers.layers[0].protection&5u32) != 5u32 {
+            return .Err("save Lab layers as PSD or export a flat TIFF copy")
+        }
+    }
+    if opts.layered && d.channels.inks { return .Err("save Multichannel documents as PSD or export a flat copy") }
+    if tif_extra_count(d.channels) > CHANNELS_MAX { return .Err("TIFF supports 16 saved channels including Quick Mask") }
+    let options = opts
+    if !d.channels.lab.is_empty() { options.layered = false }
+    if d.palette is .Some(p) {
+        options.bitmap = p.bitmap
+        if p.bitmap && d.layer_count() == 1 { options.layered = false }
+    }
+    if (options.bitmap || d.channels.gray || !d.channels.cmyk.is_empty() || !d.channels.lab.is_empty()) && options.transparency {
+        options.transparency = false
+        for p in d.composite.pixels {
+            if p>>24 != 255u32 { options.transparency = true; break }
+        }
+    }
+    let .Some(bytes) = tiff_encode_channels(d.composite,d.layers,options,d.channels) else { return .Err("cannot encode TIFF") }
+    std.sys.Fs.write(path, bytes) catch { _ => return .Err("TIFF write failed") }
+    if opts.layered { d.dirty = false }
+    .Ok(())
+}
+
+pub fn Document.jpeg_is_copy(d: Document) -> bool {
+    if !d.layers.paths.items.is_empty() || d.layer_count() != 1 || d.channels.count() != 0 || d.layers.solo_index != -1 { return true }
+    let l = d.layers.layers[0u64]
+    if l.node.kind != .Raster || !l.visible || l.has_mask || !l.vector.is_none() || l.advanced.knockout != 0u32 || l.advanced.active() || !l.advanced.blend_clipped || !l.transparency_shapes || l.fill_alpha != 255u8 || l.opacity_percent != 100 || l.blend_mode != .Normal { return true }
+    for pixel in l.canvas.pixels { if pixel >> 24 != 255u32 { return true } }
+    false
+}
+
+pub fn Document.export_jpeg(mut d: Document, path: str, quality: i32, format: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !d.refresh_composite() { return .Err("composite failed") }
+    let .Some(bytes) = jpeg_encode(d.composite, quality, format) else { return .Err("unsupported JPEG size or format") }
+    std.sys.Fs.write(path, bytes) catch { _ => return .Err("JPEG write failed") }
+    .Ok(())
+}
+
 pub fn Document.save(mut d: Document, path: str) -> Result<(), str> needs { std.sys.Fs } {
-    let _ = d.refresh_composite()
+    if image_format_from_path(path) == .Jpeg {
+        let quality = if d.jpeg_quality > 0 { d.jpeg_quality } else { 90 }
+        d.export_jpeg(path, quality, "baseline")?
+        if !d.jpeg_is_copy() { d.dirty = false }
+        return .Ok(())
+    }
+    if image_format_from_path(path) == .Tiff {
+        return d.save_tiff(path, TiffOptions { layered: true, zip: false, transparency: true })
+    }
+    if !d.refresh_composite() { return .Err("composite failed") }
     if is_psd_ext(path) {
+        if !d.channels.cmyk.is_empty() {
+            let valid = if press_stack(d.layers) { press_valid(d) } else { cmyk_valid(d) }
+            if !valid { return .Err("cannot preserve modified CMYK preview") }
+            let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { return .Err("cannot preserve CMYK") }
+            std.sys.Fs.write(path,bytes) catch { _ => return .Err("PSD write failed") }
+            d.dirty = false
+            return .Ok(())
+        }
+        if !d.channels.lab.is_empty() {
+            let .Some(bytes) = lab_encode(d) else { return .Err("cannot preserve edited Lab preview; convert to RGB first") }
+            std.sys.Fs.write(path,bytes) catch { _ => return .Err("PSD write failed") }
+            d.dirty = false
+            return .Ok(())
+        }
+        if d.channels.gray {
+            let .Some(bytes) = gray_encode(d) else { return .Err("cannot save as Grayscale; convert to RGB first") }
+            std.sys.Fs.write(path,bytes) catch { _ => return .Err("PSD write failed") }
+            d.dirty = false
+            return .Ok(())
+        }
+        if d.channels.inks {
+            let .Some(bytes) = inks_encode(d) else { return .Err("cannot preserve Multichannel document") }
+            std.sys.Fs.write(path,bytes) catch { _ => return .Err("PSD write failed") }
+            d.dirty = false
+            return .Ok(())
+        }
+        if d.palette is .Some(p) {
+            let .Some(bytes) = palette_encode(d,p) else { return .Err("cannot preserve this PSD mode; export a copy or flatten first") }
+            std.sys.Fs.write(path,bytes) catch { _ => return .Err("PSD write failed") }
+            d.dirty = false
+            return .Ok(())
+        }
+        if d.channels.count() > 0 || !d.channels.icc.is_empty() {
+            if d.layers.solo_index != -1 { return .Err("exit solo mode to save channels") }
+            let .Some(bytes) = psd_encode_rgb(d.layers,d.background_color,d.channels) else { return .Err("cannot preserve PSD channels") }
+            std.sys.Fs.write(path,bytes) catch { _ => return .Err("PSD write failed") }
+            d.dirty = false
+            return .Ok(())
+        }
         if d.layers.solo_index == -1 {
             if psd_save_layers(d.layers, d.background_color, path) {
                 d.dirty = false
                 return .Ok(())
             }
         }
-        if psd_save_canvas(d.composite, path) {
+        if d.layers.paths.items.is_empty() && d.layer_count() == 1 && d.layers.layers[0u64].node.kind == .Raster && !d.layers.layers[0u64].has_mask && d.layers.layers[0u64].vector.is_none() && psd_save_canvas(d.composite, path) {
             d.dirty = false
             return .Ok(())
         }
         return .Err("PSD save failed".clone())
     }
     canvas_save_image(d.composite, path)?
-    d.dirty = false
+    if d.channels.count() == 0 && d.layers.paths.items.is_empty() && d.layer_count() == 1 && !d.layers.layers[0u64].has_mask && d.layers.layers[0u64].vector.is_none() { d.dirty = false }
     .Ok(())
 }
 
@@ -723,9 +1052,86 @@ pub fn Document.load_into_active(mut d: Document, path: str) -> Result<(), str> 
 // JSON batch command script runner (Photoshop / openshop-api.mjs concept)
 @derive(std.Json)
 pub struct ScriptCommand {
+    pub dx: i32 = 0,
+    pub dy: i32 = 0,
     pub op: str,
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub text: Option<str> = .None,
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub box: Vec<f64> = [],
+    pub quad: Vec<f64> = [],
+    pub target: str = "",
+    pub layer: Option<i32> = .None,
+    pub typeMaskName: Option<str> = .None,
+    pub removeLayer: bool = false,
+    pub fillGlyphs: bool = false,
+    pub fillInks: bool = false,
+    pub channel: Option<std.json.Value> = .None,
+    pub operation: str = "new",
+    pub linked: Option<bool> = .None,
+    pub density: Option<f64> = .None,
+    pub feather: Option<f64> = .None,
+    pub enabled: Option<bool> = .None,
+    pub copy: bool = false,
+    pub replace: bool = false,
+    pub index: i32 = 0,
+    pub to: i32 = 0,
+    pub fx_radius: Option<i32> = .None,
+    pub fx_amount: Option<i32> = .None,
+    pub angle: Option<i32> = .None,
+    pub mode: str = "",
+    pub opacity: Option<i32> = .None,
+    pub blendIf: Vec<BlendEntry> = [],
+    pub blendClippedLayersAsGroup: Option<bool> = .None,
+    pub knockout: Option<str> = .None,
+    pub resetBlendIf: bool = false,
+    pub channels: Option<Vec<bool>> = .None,
+    pub fillOpacity: Option<i32> = .None,
+    pub transparencyShapesLayer: Option<bool> = .None,
+    pub blend: Option<i32> = .None,
+    pub size: Option<f64> = .None,
+    pub font: str = "",
+    pub orientation: str = "",
+    pub antialias: Option<str> = .None,
+    pub align: str = "",
+    pub leadingBy: f64 = 0.0,
+    pub trackingBy: i32 = 0,
+    pub leading: Option<std.json.Value> = .None,
+    pub tracking: Option<i32> = .None,
+    pub baseline: str = "",
+    pub baselineShift: Option<f64> = .None,
+    pub horizontalScale: Option<f64> = .None,
+    pub verticalScale: Option<f64> = .None,
+    pub baselineShiftBy: f64 = 0.0,
+    pub textColor: Option<std.json.Value> = .None,
+    pub textReplacement: Option<TypeReplacement> = .None,
+    pub runs: Vec<TypeRun> = [],
+    pub range: Vec<u64> = [],
+    pub underline: Option<bool> = .None,
+    pub strikethrough: Option<bool> = .None,
+    pub caps: str = "",
+    pub kerning: Option<std.json.Value> = .None,
+    pub kernPair: Option<TypeKernPair> = .None,
+    pub fauxBold: Option<bool> = .None,
+    pub rotateRoman: Option<bool> = .None,
+    pub fauxItalic: Option<bool> = .None,
+    pub italic: Option<bool> = .None,
+    pub quality: Option<f64> = .None,
+    pub jpegFormat: str = "baseline",
+    pub tiff_page: Option<i32> = .None,
+    pub tiff_layers: bool = false,
+    pub tiff_compression: str = "",
+    pub tiff_zip: bool = false,
+    pub tiff_bigtiff: bool = false,
+    pub tiff_pyramid: bool = false,
+    pub tiff_transparency: bool = true,
     pub name: str = "",
-    pub path: str = "",
+    pub path: Option<std.json.Value> = .None,
+    pub saved: bool = false,
+    pub hide: bool = false,
+    pub invert: bool = false,
     pub x0: i32 = 0,
     pub y0: i32 = 0,
     pub x1: i32 = 0,
@@ -742,25 +1148,1087 @@ pub struct BatchScript {
     pub width: i32 = 800,
     pub height: i32 = 600,
     pub background: u32 = 0xFFFFFFFFu32,
-    pub commands: Vec<ScriptCommand>,
+    pub commands: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct CommandName {
+    op: str,
+}
+
+priv enum BatchStep {
+    CloneSource(CloneEdit),
+    Resize(SizeCommand),
+    DetailFilter(OsFilter,FxDetailArgs),
+    ArtCatalogue,
+    FilterEdit(FxEdit),
+    FilterTransfer(FxTransfer),
+    SmartReset(SmartReset),
+    SmartSampling(SmartSampling),
+    Proof(ProofCommand),
+    Gamut(GamutCommand),
+    ColorRange(RangeQuery),
+    Outline(OutlineCommand),
+    TypeFormat(TypeFormatCommand),
+    LayerWarp(OutlineCommand),
+    Marquee(MarqueeCommand),
+    SelectMenu(str),
+    LassoOutline(Lasso),
+    Wand(WandCommand),
+    MatchColors(MatchCommand),
+    Modify(ModifyCommand),
+    Editor(ScriptCommand),
+    BwAuto(BwAutoTarget),
+    PixelAdjustment(PressAdjust),
+    PressAdjustment(PressAdjust),
+    Calculate(CalcCommand),
+    Workspace(WorkspaceCommand),
+    Channel(ChannelCommand),
+    Ink(InkPaint),
+    MagicErase(MagicEraseCommand),
+    Mixer(InkPaint,MixerCommand),
+    BrushReply(str,Option<[f32; 4]>),
+    Swatches(SwatchEdit),
+    SampleStroke(InkPaint,BgSettings),
+    Geometry(PathCommand),
+    Shape(ShapeCommand),
+    Paint(FillCommand),
+    ScaleStyle(ScaleEffects),
+    Overlay(OverlayCommand),
+    Contour(ContourCommand),
+    AiGenerate(AiGenerateCommand),
+}
+
+// Decode both command schemas before any command can write an output file.
+priv fn batch_steps(raw_steps: [std.json.Value]) -> Result<Vec<BatchStep>,str> {
+    let steps: Vec<BatchStep> = []
+    let library = BrushLibrary {}
+    let palette = BatchSwatches {}
+    // Batch execution stops on failure. Resolve repeats during preflight so
+    // an empty history cannot write files before failing.
+    let last = raw_steps.len
+    for index in 0u64..raw_steps.len {
+        let raw = raw_steps[index]
+        let json = std.json.encode(raw)
+        let name = std.json.decode<CommandName>(json) catch { _ => return .Err("missing command name") }
+        if name.op == "ai_generate" {
+            let cmd = std.json.decode<AiGenerateCommand>(json) catch { _ => return .Err("invalid ai_generate command") }
+            steps.push(.AiGenerate(move cmd))
+            continue
+        }
+        if name.op.starts_with("cloneSource.") {
+            let e = std.json.decode<CloneEdit>(json) catch { _ => return .Err("invalid clone source") }
+            steps.push(.CloneSource(move e))
+            continue
+        }
+        if name.op == "tools.setColors" || name.op == "tools.swapColors" || name.op == "tools.defaultColors" {
+            let edit = std.json.decode<SwatchEdit>(json) catch { _ => return .Err("invalid swatch edit") }
+            if !batch_swatch_edit(mut palette,edit,false) { return .Err("invalid foreground or background") }
+            steps.push(.Swatches(move edit))
+            continue
+        }
+        if preset_command(name.op) {
+            let edit = std.json.decode<BrushEdit>(json) catch { _ => return .Err("invalid brush settings") }
+            let picked = false
+            let .Some(reply) = preset_apply(mut library,edit,raw,mut palette,mut picked) else { return .Err("invalid brush or preset") }
+            steps.push(.BrushReply(reply,if picked { .Some(palette.fg) } else { .None }))
+            continue
+        }
+        let repeat = name.op == "filter.lastFilter"
+        let redirect = FxRepeatTarget {}
+        if repeat {
+            if last == raw_steps.len { return .Err("no filter applied yet") }
+            redirect = std.json.decode<FxRepeatTarget>(json) catch { _ => return .Err("invalid repeat target") }
+            json = std.json.encode(raw_steps[last])
+            name = std.json.decode<CommandName>(json) catch { _ => return .Err("invalid filter history") }
+        } else if name.op == "filter" { last = index }
+        if fx_detail_kind(name.op) is .Some(kind) {
+            let args = FxDetailArgs {}
+            if kind == .FilterGallery && name.op.starts_with("filter.gallery.") {
+                let .Some(one) = art_single(json,raw_steps[if repeat { last } else { index }]) else { return .Err("invalid gallery effect") }
+                args = move one
+            } else { args = std.json.decode<FxDetailArgs>(json) catch { _ => return .Err("invalid detail filter") } }
+            if name.op == "filter.filterGallery" && args.list {
+                steps.push(.ArtCatalogue)
+                continue
+            }
+            if !repeat { last = index }
+            if repeat {
+                args.layer = redirect.layer
+                args.target = move redirect.target
+            }
+            steps.push(.DetailFilter(kind,move args))
+            continue
+        }
+        let named_params = false
+        if name.op == "layer.smartFilter.setParams" && raw is .Object { keys,values } {
+            for i in 0u64..keys.len() { if keys[i] == "params" { named_params = true } }
+        }
+        if named_params || fx_edit_op(name.op) {
+            let e = std.json.decode<FxEdit>(json) catch { _ => return .Err("invalid Smart Filter edit") }
+            steps.push(.FilterEdit(move e))
+            continue
+        }
+        if name.op == "layer.smartFilter.transfer" {
+            let .Object { keys,values } = raw else { return .Err("expected a filter transfer") }
+            for k in 0u64..keys.len() {
+                if keys[k] == "index" { return .Err("use filter, not index, to transfer one Smart Filter") }
+            }
+            let t = std.json.decode<FxTransfer>(json) catch { _ => return .Err("invalid Smart Filter transfer") }
+            steps.push(.FilterTransfer(move t))
+            continue
+        }
+        if name.op == "layer.smartObjects.resetTransform" {
+            let c = std.json.decode<SmartReset>(json) catch { _ => return .Err("invalid Smart Object reset") }
+            steps.push(.SmartReset(move c))
+            continue
+        }
+        if name.op == "layer.smartObjects.setInterpolation" {
+            let c = std.json.decode<SmartSampling>(json) catch { _ => return .Err("invalid Smart Object interpolation") }
+            if smart_method(c.interpolation) < 0 { return .Err("expected nearest, bilinear or bicubic") }
+            steps.push(.SmartSampling(move c))
+            continue
+        }
+        if name.op == "image.imageSize" || name.op == "image.canvasSize" {
+            let cmd = std.json.decode<SizeCommand>(json) catch { _ => return .Err("invalid image size") }
+            steps.push(.Resize(move cmd))
+            continue
+        }
+        let pixel = name.op.starts_with("image.adjustments.") && name.op != "image.adjustments.blackWhite.auto"
+        if pixel {
+            let .Some(op) = pixel_layer_op(name.op) else { return .Err("unsupported pixel adjustment") }
+            name.op = op
+        }
+        let tone = name.op == "layer.newAdjustmentLayer.levels" || name.op == "layer.newAdjustmentLayer.curves"
+        let exposure = name.op == "layer.newAdjustmentLayer.exposure"
+        let mixer = name.op == "layer.newAdjustmentLayer.channelMixer"
+        let balance = name.op == "layer.newAdjustmentLayer.colorBalance"
+        let selective = name.op == "layer.newAdjustmentLayer.selectiveColor"
+        if name.op == "image.adjustments.blackWhite.auto" {
+            let .Object { keys,values } = raw else { return .Err("invalid Auto target") }
+            for j in 0u64..keys.len() {
+                let key = keys[j]
+                if key != "op" && key != "layer" { return .Err("unsupported Auto target") }
+            }
+            let target = std.json.decode<BwAutoTarget>(json) catch { _ => return .Err("invalid Auto target") }
+            steps.push(.BwAuto(move target))
+            continue
+        }
+        let bw = name.op == "layer.newAdjustmentLayer.blackWhite"
+        let photo = name.op == "layer.newAdjustmentLayer.photoFilter"
+        if name.op == "layer.newAdjustmentLayer.gradientMap" || (name.op == "layer.setAdjustment" && gm_keys(raw)) {
+            let .Some(cmd) = gm_decode(raw,json,pixel,name.op == "layer.setAdjustment") else { return .Err("invalid Gradient Map settings") }
+            cmd.op = name.op
+            if pixel { steps.push(.PixelAdjustment(move cmd)) } else { steps.push(.PressAdjustment(move cmd)) }
+            continue
+        }
+        if name.op == "layer.newAdjustmentLayer.hueSaturation" || (name.op == "layer.setAdjustment" && hs_keys(raw)) {
+            let .Some(cmd) = hs_decode(raw,json,pixel,name.op == "layer.setAdjustment") else { return .Err("invalid Hue/Saturation settings") }
+            cmd.op = name.op
+            if pixel { steps.push(.PixelAdjustment(move cmd)) } else { steps.push(.PressAdjustment(move cmd)) }
+            continue
+        }
+        if name.op == "layer.newAdjustmentLayer.vibrance" || (name.op == "layer.setAdjustment" && vib_keys(raw)) {
+            let .Object { keys,values } = raw else { return .Err("invalid Vibrance") }
+            for i in 0u64..keys.len() {
+                let key = keys[i]
+                if pixel && (key == "layer" || key == "target") { continue }
+                if !pixel && name.op != "layer.setAdjustment" && (key == "name" || key == "mode" || key == "opacity") { continue }
+                if key == "eyedropper" && name.op == "layer.setAdjustment" { continue }
+                if key != "op" && key != "useLegacy" && key != "vibrance" && key != "saturation" && key != "temperature" && key != "tint" { return .Err("unsupported Vibrance option") }
+            }
+            let cmd = std.json.decode<PressAdjust>(json) catch { _ => return .Err("invalid Vibrance target") }
+            let params = std.json.decode<VibEdit>(json) catch { _ => return .Err("invalid Vibrance settings") }
+            cmd.vib = .Some(move params)
+            cmd.op = name.op
+            if pixel { steps.push(.PixelAdjustment(move cmd)) } else { steps.push(.PressAdjustment(move cmd)) }
+            continue
+        }
+        if name.op == "layer.newAdjustmentLayer.light" || (name.op == "layer.setAdjustment" && lt_keys(raw)) {
+            let .Some(cmd) = lt_decode(json,raw) else { return .Err("invalid Light settings") }
+            steps.push(.PressAdjustment(move cmd))
+            continue
+        }
+        let bright = (pixel && name.op == "image.adjustments.brightnessContrast") || name.op == "layer.newAdjustmentLayer.brightnessContrast"
+        if bright || bw || photo || selective || balance || mixer || exposure || tone || name.op == "layer.newAdjustmentLayer.threshold" || name.op == "layer.newAdjustmentLayer.invert" || name.op == "layer.newAdjustmentLayer.posterize" || name.op == "layer.setAdjustment" {
+            let .Object { keys,values } = raw else { return .Err("invalid adjustment") }
+            let has_bw = bw
+            let has_range = selective
+            for k in 0u64..keys.len() {
+                let key = keys[k]
+                if pixel && (key == "layer" || key == "target") { continue }
+                if (bright || name.op == "layer.setAdjustment") && (key == "brightness" || key == "contrast" || key == "legacy") { continue }
+                if bw || name.op == "layer.setAdjustment" {
+                    let range = selective_range(key)
+                    if key == "tint" || key == "tintColor" || (range >= 0 && range < 6 && values[k].is_number()) {
+                        has_bw = true
+                        continue
+                    }
+                }
+                if (photo || name.op == "layer.setAdjustment") && (key == "filter" || key == "color"
+                    || key == "density" || key == "preserveLuminosity") { continue }
+                if (selective || name.op == "layer.setAdjustment") && (key == "colors" || key == "relative"
+                    || key == "method" || selective_range(key) >= 0) { has_range = true; continue }
+                if selective && (key == "cyan" || key == "magenta" || key == "yellow" || key == "black") { continue }
+                if (balance || name.op == "layer.setAdjustment") && (key == "shadows" || key == "midtones"
+                    || key == "highlights" || key == "preserveLuminosity") { continue }
+                if (mixer || name.op == "layer.setAdjustment") && (key == "monochrome" || key == "gray"
+                    || key == "red" || key == "green" || key == "blue" || key == "cyan" || key == "magenta"
+                    || key == "yellow" || key == "black") { continue }
+                if (tone || name.op == "layer.setAdjustment") && (key == "inBlack" || key == "inWhite" || key == "outBlack"
+                    || key == "outWhite" || key == "gamma" || key == "pencil" || key == "smooth" || key == "points" || key == "gray" || key == "cyan"
+                    || key == "red" || key == "green" || key == "blue" || key == "magenta" || key == "yellow" || key == "black") { continue }
+                if (exposure || name.op == "layer.setAdjustment") && (key == "exposure" || key == "offset" || key == "gamma") { continue }
+                if key == "level" && (name.op == "layer.newAdjustmentLayer.threshold" || name.op == "layer.setAdjustment") { continue }
+                if key == "op" || (key == "levels" && !bright && !bw && !photo && !selective && !balance && !mixer && !exposure && !tone && name.op != "layer.newAdjustmentLayer.invert") { continue }
+                if !pixel && name.op != "layer.setAdjustment" && (key == "name" || key == "mode" || key == "opacity") { continue }
+                return .Err("unsupported adjustment option")
+            }
+            let cmd = std.json.decode<PressAdjust>(json) catch { _ => return .Err("invalid adjustment settings") }
+            if has_bw {
+                if has_range { return .Err("mixed adjustment settings") }
+                let params = std.json.decode<BwEdit>(json) catch { _ => return .Err("invalid Black & White settings") }
+                cmd.bw = .Some(move params)
+            }
+            if has_range {
+                let params = std.json.decode<SelectiveEdit>(json) catch { _ => return .Err("invalid Selective Color settings") }
+                cmd.selective = .Some(move params)
+            }
+            if pixel {
+                cmd.op = name.op
+                steps.push(.PixelAdjustment(move cmd))
+            } else { steps.push(.PressAdjustment(move cmd)) }
+            continue
+        }
+        if name.op == "layer.new.group" || name.op == "layer.groupLayers" || name.op == "layer.ungroupLayers" {
+            let .Object { keys,values } = raw else { return .Err("invalid folder command") }
+            for k in 0u64..keys.len() {
+                let key = keys[k]
+                if key == "op" || (name.op != "layer.ungroupLayers" && (key == "name" || key == "mode" || key == "opacity")) { continue }
+                return .Err("unsupported folder option")
+            }
+        }
+        if name.op == "layer.createClippingMask" || name.op == "layer.releaseClippingMask" || name.op == "layer.hideLayers" || name.op == "layer.showLayers" || name.op == "layer.new.layer" {
+            let .Object { keys,values } = raw else { return .Err("invalid layer command") }
+            for k in 0u64..keys.len() {
+                let key = keys[k]
+                if key == "op" || (name.op == "layer.new.layer" && key == "name") || (name.op != "layer.new.layer" && key == "layer") { continue }
+                return .Err("unsupported layer command option")
+            }
+        }
+        if name.op == "image.mode.cmyk" || name.op == "image.mode.lab" || name.op == "image.mode.rgb" {
+            let .Object { keys,values } = raw else { return .Err("invalid mode command") }
+            for i in 0u64..keys.len() {
+                if keys[i] == "op" { continue }
+                let value = std.json.encode(values[i])
+                if keys[i] == "bpc" && value == "true" { continue }
+                if keys[i] == "intent" && value == "\"relative\"" { continue }
+                return .Err("only default mode profiles, relative intent and BPC are supported")
+            }
+        }
+        if name.op == "image.calculations" || name.op == "image.applyImage" {
+            let .Some(c) = calc_parse(raw,json) else { return .Err("invalid calculation parameters") }
+            steps.push(.Calculate(move c))
+        } else if name.op == "channel.split" || name.op == "channel.merge" || name.op == "document.activate" {
+            let c = std.json.decode<WorkspaceCommand>(json) catch { _ => return .Err("invalid document parameters") }
+            steps.push(.Workspace(move c))
+        } else if name.op.starts_with("channel.") || name.op == "select.saveSelection" || name.op == "select.loadSelection" || name.op == "select.editInQuickMaskMode" {
+            let c = std.json.decode<ChannelCommand>(json) catch { _ => return .Err("invalid channel parameters") }
+            steps.push(.Channel(move c))
+        } else if name.op == "paint.mixerBrush" || name.op == "paint.mixerLoad" || name.op.starts_with("brush.mixer.") {
+            let .Some(cmd) = preset_ink(mut library,raw) else { return .Err("invalid mixer brush") }
+            let options = std.json.decode<MixerCommand>(std.json.encode(raw)) catch { _ => return .Err("invalid mixer options") }
+            if name.op == "brush.mixer.autoLoad" || name.op == "brush.mixer.autoClean" || name.op == "brush.mixer.sampleAllLayers" {
+                let .Some(reply) = preset_toggle(mut library,name.op,options) else { return .Err("cannot update mixer settings") }
+                steps.push(.BrushReply(reply,.None))
+            } else { steps.push(.Mixer(move cmd,move options)) }
+        } else if retouch_op(name.op) || name.op == "paint.backgroundEraser" || name.op == "paint.colorReplacement" {
+            let .Some(cmd) = preset_ink(mut library,raw) else { return .Err("invalid sampled brush stroke") }
+            let options = if retouch_op(name.op) { BgSettings {} } else {
+                std.json.decode<BgSettings>(json) catch { _ => return .Err("invalid sampled brush options") }
+            }
+            if name.op == "paint.colorReplacement" {
+                let defaults = std.json.decode<RecolorDefaults>(json) catch { _ => return .Err("invalid replacement options") }
+                options.tolerance = std.num.max(1.0f32,std.num.min(100.0f32,defaults.tolerance))
+                options.mode = defaults.mode
+            }
+            steps.push(.SampleStroke(move cmd,move options))
+        } else if name.op == "paint.magicEraser" {
+            let cmd = std.json.decode<MagicEraseCommand>(json) catch { _ => return .Err("invalid magic eraser options") }
+            steps.push(.MagicErase(move cmd))
+        } else if stamp_op(name.op) || name.op == "edit.fill" || name.op == "paint.stroke" || name.op == "paint.pencil" {
+            let .Some(cmd) = preset_ink(mut library,raw) else { return .Err("invalid ink paint options") }
+            steps.push(.Ink(move cmd))
+        } else if name.op.starts_with("view.proof") || name.op == "view.savePreview" {
+            let cmd = std.json.decode<ProofCommand>(json) catch { _ => return .Err("invalid proof command") }
+            let preview = ProofView {}
+            if cmd.op == "view.savePreview" {
+                if cmd.path.is_empty() { return .Err("missing proof preview path") }
+            } else if proof_command(mut preview,cmd).is_none() { return .Err("unsupported proof setup") }
+            steps.push(.Proof(move cmd))
+        } else if name.op == "view.gamutWarning" {
+            let cmd = std.json.decode<GamutCommand>(json) catch { _ => return .Err("invalid gamut warning") }
+            if cmd.profile is .Some(profile) {
+                if proof_profile(profile).is_none() { return .Err("unsupported proof profile") }
+            }
+            steps.push(.Gamut(move cmd))
+        } else if name.op == "select.colorRange" {
+            let cmd = std.json.decode<RangeCommand>(json) catch { _ => return .Err("invalid Color Range options") }
+            let .Some(query) = range_query(cmd) else { return .Err("invalid or unsupported Color Range parameters") }
+            steps.push(.ColorRange(move query))
+        } else if name.op == "type.createWorkPath" || name.op == "type.convertToShape" || name.op == "type.rasterizeTypeLayer"
+            || name.op == "type.warpText" || name.op.starts_with("type.antiAlias.") || name.op.starts_with("type.orientation.") {
+            let cmd = std.json.decode<TypeFormatCommand>(json) catch { _ => return .Err("invalid type formatting command") }
+            if name.op.starts_with("type.antiAlias.") && type_aa_command(name.op).is_none() {
+                return .Err("invalid type antialias mode")
+            }
+            steps.push(.TypeFormat(move cmd))
+        } else if name.op == "edit.transform.warp" || name.op == "layer.smartObjects.warp" {
+            let cmd = std.json.decode<OutlineCommand>(json) catch { _ => return .Err("invalid warp") }
+            cmd.smart_only = name.op == "layer.smartObjects.warp"
+            if !outline_is_warp(cmd) { return .Err("warp style or mesh required") }
+            if cmd.stepName is .Some(label) {
+                if label != "Warp" && label != "Free Transform" { return .Err("invalid warp step name") }
+            }
+            let .Object { keys,values } = raw else { return .Err("invalid warp command") }
+            let sampling = false
+            for j in 0u64..keys.len() {
+                match keys[j] {
+                    "op" | "layer" | "rect" | "warp" | "style" | "mesh" | "grid" | "stepName"
+                    | "bend" | "vertical" | "hDistort" | "vDistort" | "values" => {},
+                    "move" => {
+                        let delta = std.json.decode<Vec<f64>>(std.json.encode(values[j])) catch { _ => return .Err("invalid warp move") }
+                        if delta.len() != 2u64 { return .Err("expected two warp offsets") }
+                        cmd.offsets = move delta
+                    },
+                    "interpolation" => { sampling = true },
+                    _ => return .Err("unsupported warp option"),
+                }
+            }
+            if !sampling { cmd.interpolation = "bicubic" }
+            steps.push(.LayerWarp(move cmd))
+        } else if name.op == "select.transformSelection" {
+            let cmd = std.json.decode<OutlineCommand>(json) catch { _ => return .Err("invalid selection transform") }
+            if !outline_options_valid(cmd,raw) { return .Err("invalid or unsupported transform options") }
+            steps.push(.Outline(move cmd))
+        } else if name.op == "select.rect" {
+            let cmd = std.json.decode<MarqueeCommand>(json) catch { _ => return .Err("invalid marquee") }
+            if !marquee_valid(cmd) { return .Err("invalid marquee mode or line") }
+            steps.push(.Marquee(move cmd))
+        } else if name.op == "select.all" || name.op == "select.deselect" || name.op == "select.inverse" {
+            steps.push(.SelectMenu(name.op.clone()))
+        } else if name.op == "select.lasso" {
+            let cmd = std.json.decode<LassoCommand>(json) catch { _ => return .Err("invalid lasso") }
+            let .Some(outline) = lasso_parse(cmd) else { return .Err("invalid lasso points or mode") }
+            steps.push(.LassoOutline(move outline))
+        } else if name.op == "select.magicWand" {
+            let cmd = std.json.decode<WandCommand>(json) catch { _ => return .Err("invalid Magic Wand options") }
+            if !wand_valid(cmd) { return .Err("invalid Magic Wand parameters") }
+            steps.push(.Wand(move cmd))
+        } else if name.op == "select.grow" || name.op == "select.similar" {
+            let cmd = std.json.decode<MatchCommand>(json) catch { _ => return .Err("invalid selection match") }
+            if cmd.tolerance < 0.0f32 || cmd.tolerance > 255.0f32 { return .Err("invalid color tolerance") }
+            steps.push(.MatchColors(move cmd))
+        } else if name.op.starts_with("select.modify.") {
+            let cmd = std.json.decode<ModifyCommand>(json) catch { _ => return .Err("invalid selection modifier") }
+            if !modify_allowed(cmd) { return .Err("invalid selection modifier or radius") }
+            steps.push(.Modify(move cmd))
+        } else if name.op == "layer.layerStyle.scaleEffects" {
+            let cmd = std.json.decode<ScaleEffects>(json) catch { _ => return .Err("invalid effects scale") }
+            steps.push(.ScaleStyle(move cmd))
+        } else if name.op.starts_with("layer.layerStyle.contours.") {
+            let cmd = std.json.decode<ContourCommand>(json) catch { _ => return .Err("invalid contour command") }
+            steps.push(.Contour(move cmd))
+        } else if name.op == "layer.setEffectsVisible" || (name.op.starts_with("layer.layerStyle.") && name.op != "layer.layerStyle.blendingOptions") {
+            let cmd = std.json.decode<OverlayCommand>(json) catch { std.json.Bad { .. } => return .Err("invalid layer style") }
+            steps.push(.Overlay(move cmd))
+        } else if name.op.starts_with("layer.newFillLayer.") || name.op == "layer.fill.pattern.set" || name.op == "layer.fill.solidColor.set" ||
+            name.op == "gradient.fill.create" || name.op == "gradient.fill.set" || name.op == "layer.fillBehind" || name.op == "layer.rasterize.fill" {
+            let cmd = std.json.decode<FillCommand>(json) catch { _ => return .Err("invalid fill layer command") }
+            steps.push(.Paint(move cmd))
+        } else if name.op.starts_with("shape.") || name.op.starts_with("path.style.") || name.op == "path.toShape" || name.op == "select.convertToShape" {
+            let cmd = std.json.decode<ShapeCommand>(json) catch { _ => return .Err("invalid shape command") }
+            steps.push(.Shape(move cmd))
+        } else if name.op.starts_with("path.") || name.op == "select.toWorkPath" {
+            let cmd = std.json.decode<PathCommand>(json) catch { _ => return .Err("invalid path command") }
+            steps.push(.Geometry(move cmd))
+        } else {
+            // Mask commands use a boolean replace; type.edit uses a splice object.
+            if name.op == "type.edit" || name.op == "type.create" || name.op == "type.commit" || name.op == "type.createSelection" || name.op == "type.setStyle" || name.op == "type.setColor" {
+                let .Object { keys,values } = raw else { return .Err("invalid type edit") }
+                let names = keys.clone()
+                for j in 0u64..names.len() {
+                    if name.op == "type.createSelection" && names[j] == "antialias" && values[j] is .Null {
+                        return .Err("invalid type antialias mode")
+                    }
+                    if name.op == "type.createSelection" && names[j] == "layer" {
+                        if values[j] is .Str { .. } { names[j] = "typeMaskName" }
+                        else if values[j] is .Null { return .Err("invalid type mask layer") }
+                    }
+                    if names[j] == "color" { names[j] = "textColor" }
+                    if names[j] == "replace" { names[j] = "textReplacement" }
+                    if names[j] == "runs" {
+                        let runs = std.json.decode<Vec<std.json.Value>>(std.json.encode(values[j])) catch { _ => return .Err("invalid type runs") }
+                        for item in runs {
+                            let .Object { keys: fields,.. } = item else { return .Err("invalid type run") }
+                            for k in 0u64..fields.len() {
+                                let key = fields[k]
+                                if key != "start" && key != "end" && key != "underline" && key != "strikethrough"
+                                    && key != "font" && key != "italic" && key != "fauxItalic" && key != "rotateRoman" && key != "fauxBold" && key != "caps" && key != "kerning" && key != "size"
+                                    && key != "tracking" && key != "leading" && key != "color"
+                                    && key != "baseline" && key != "baselineShift"
+                                    && key != "horizontalScale" && key != "verticalScale" {
+                                    return .Err("unsupported character style")
+                                }
+                            }
+                        }
+                    }
+                }
+                let mapped: std.json.Value = .Object { keys: move names,values: values.clone() }
+                json = std.json.encode(mapped)
+            }
+            if name.op == "layer.layerStyle.blendingOptions" {
+                let .Object { keys,values } = raw else { return .Err("invalid blending options") }
+                for k in 0u64..keys.len() {
+                    if keys[k] != "blend" { continue }
+                    if values[k] is .Str { value: label } {
+                        let mode = if label == "dissolve" { BlendMode.Dissolve }
+                            else { let .Some(parsed) = paths_mode(label) else { return .Err("unknown blend mode") }; parsed }
+                        let args = values.clone()
+                        let .Some(id) = ch_index(blend_mode_to_i32(mode)) else { return .Err("invalid blend mode") }
+                        args[k] = move id
+                        let mapped: std.json.Value = .Object { keys: keys.clone(),values: move args }
+                        json = std.json.encode(mapped)
+                    }
+                }
+            }
+            let cmd = std.json.decode<ScriptCommand>(json) catch { _ => return .Err("invalid batch command") }
+            if cmd.op == "type.edit" || cmd.op == "type.create" || cmd.op == "type.commit" || cmd.op == "type.createSelection" {
+                if cmd.antialias is .Some(name) {
+                    if type_aa_mode(name).is_none() || (cmd.op == "type.createSelection" && (type_aa_mode(name) ?? 5) > 4) { return .Err("invalid type antialias mode") }
+                }
+            }
+            if repeat {
+                if redirect.target.is_some() { return .Err("numeric filters require the composite") }
+                cmd.layer = redirect.layer
+            }
+            steps.push(.Editor(move cmd))
+        }
+    }
+    .Ok(move steps)
 }
 
 pub fn run_batch_script(json_text: str) -> Result<Document, str> needs { std.sys.Fs } {
+    let reports: Vec<str> = []
+    batch_with_reports(json_text,mut reports)
+}
+
+priv fn batch_with_reports(json_text: str,mut reports: Vec<str>) -> Result<Document, str> needs { std.sys.Fs } {
     let script = std.json.decode<BatchScript>(json_text) catch {
         _ => return .Err("invalid JSON batch script".clone())
     }
     let .Some(doc) = Document.new(script.width, script.height, script.background) else {
         return .Err("invalid document dimensions".clone())
     }
-    for cmd in script.commands {
-        if cmd.op == "add_layer" {
+    let steps = batch_steps(script.commands)?
+    let tabs = BatchTabs {}
+    let multi = false
+    for step in steps {
+        if step is .CloneSource(_) || step is .Workspace(_) || step is .Calculate(_) { multi = true; break }
+        if step is .Channel(c) && (c.document.is_some() || c.op == "channel.duplicate" || c.op == "select.saveSelection") { multi = true; break }
+    }
+    let proof_cache = ProofCache {}
+    let contours: Vec<FxCurve> = []
+    let clipboard = ShapeClipboard {}
+    let stamps = CloneBook {}
+    let mixer = MixerTool {}
+    let colors = BatchSwatches {}
+    let masks = BatchSwatches { fg: colors.bg,bg: colors.fg }
+    let pending_geometry = false
+    for step in steps {
+        let mask_colors = quick_on(doc.channels) || (doc.channels.target >= 0 && doc.channels.target < doc.channels.count() && (doc.channels.inks || doc.channels.items[doc.channels.target.to_u64()].kind != 2u8))
+        let pair = if mask_colors { masks } else { colors }
+        let foreground = fx_straight_pack(pair.fg)&0xffffffu32
+        let background = fx_straight_pack(pair.bg)&0xffffffu32
+        let cmd = match step {
+            .BrushReply(reply,color) => {
+                if color is .Some(fg) { colors.fg = fg }
+                reports.push(reply.clone())
+                continue
+            },
+            .Swatches(c) => {
+                let changed = pair
+                if !batch_swatch_edit(mut changed,c,mask_colors) { return .Err("invalid swatch color") }
+                if mask_colors { masks = changed } else { colors = changed }
+                continue
+            },
+            .ArtCatalogue => { reports.push(art_catalogue()); continue },
+            .AiGenerate(c) => {
+                let report = ai_batch_run(c, doc.width(), doc.height())?
+                reports.push(move report)
+                continue
+            },
+            .DetailFilter(kind,p) => {
+                let map = FxMap {}
+                if kind == .Displace {
+                    let .Some(data) = fx_load_map(mut doc,p) else { return .Err("cannot resolve Displace map") }
+                    map = move data
+                }
+                let active = doc.active_layer()
+                if p.layer is .Some(id) && !doc.select_layer(mask_index(doc.layers,id)) { return .Err("unknown filter layer") }
+                let .Some(reply) = fx_detail_with_map(mut doc,kind,p,move map) else { return .Err("cannot apply detail filter") }
+                doc.layers.active_layer = active
+                reports.push(move reply)
+                continue
+            },
+            .FilterEdit(e) => {
+                let map = FxMap {}
+                if e.params is .Some(p) && (p.mapPath.is_some() || p.mapDocument.is_some()) {
+                    let .Some(data) = fx_load_map(mut doc,p) else { return .Err("cannot replace Displace map") }
+                    map = move data
+                }
+                let .Some(reply) = fx_edit_with_map(mut doc,e,move map) else { return .Err("cannot edit Smart Filter") }
+                reports.push(move reply)
+                continue
+            },
+            .FilterTransfer(t) => {
+                if !fx_transfer(mut doc,t) { return .Err("cannot transfer Smart Filters") }
+                reports.push("{\"from\":${t.from},\"to\":${t.to}}")
+                continue
+            },
+            .SmartReset(c) => {
+                let .Some(reply) = smart_reset_command(mut doc,c) else { return .Err("cannot reset Smart Object transform") }
+                reports.push(move reply)
+                continue
+            },
+            .SmartSampling(c) => {
+                let .Some(reply) = smart_sampling_command(mut doc,c) else { return .Err("cannot change Smart Object interpolation") }
+                reports.push(move reply)
+                continue
+            },
+            .Resize(c) => {
+                let .Some(reply) = size_command(mut doc,c) else { return .Err("unsupported resize or document") }
+                reports.push(move reply)
+                pending_geometry = false
+                continue
+            },
+            .Proof(c) => {
+                if c.op == "view.savePreview" {
+                    if !doc.refresh_composite() { return .Err("cannot composite proof preview") }
+                    pending_geometry = false
+                    let display = doc.composite.clone()
+                    if !proof_apply(mut proof_cache,doc.proof,doc.gamut_warning,doc.gamut_threshold,mut display.pixels) { return .Err("cannot load proof grid") }
+                    canvas_save_png_file(display,c.path,true,0)?
+                } else {
+                    let .Some(reply) = proof_command(mut doc.proof,c) else { return .Err("cannot change proof setup") }
+                    reports.push(move reply)
+                }
+                continue
+            },
+            .Gamut(view) => {
+                if pending_geometry && !doc.refresh_composite() { return .Err("cannot composite geometry") }
+                pending_geometry = false
+                doc.gamut_warning = view.on ?? !doc.gamut_warning
+                if view.threshold is .Some(t) { doc.gamut_threshold = std.num.max(0.0f32,t) }
+                let profile = if view.profile is .Some(name) { proof_profile(name) ?? doc.proof.profile } else { doc.proof.profile }
+                let .Some(report) = gamut_warning(doc,profile) else { return .Err("cannot load gamut table") }
+                reports.push(std.json.encode(report))
+                continue
+            },
+            .ColorRange(query) => {
+                if pending_geometry && !doc.refresh_composite() { return .Err("cannot composite geometry") }
+                pending_geometry = false
+                let result = doc.selection.clone()
+                if !range_selection(doc,mut result,query,foreground|0xff000000u32) { return .Err("cannot select color range") }
+                doc.selection = move result
+                continue
+            },
+            .SelectMenu(op) => {
+                if op == "select.all" { doc.selection.select_all() }
+                else if op == "select.deselect" { doc.selection.deselect() }
+                else if doc.selection.active { doc.selection.invert() }
+                else { return .Err("no selection to invert") }
+                reports.push("null")
+                continue
+            },
+            .TypeFormat(c) => {
+                let .Some(reply) = type_format_run(mut doc,c) else { return .Err("invalid style or locked or missing type layer") }
+                pending_geometry = true
+                reports.push(move reply)
+                continue
+            },
+            .LayerWarp(c) => {
+                let .Some(reply) = layer_warp(mut doc,c) else { return .Err("cannot warp this layer or geometry") }
+                pending_geometry = true
+                reports.push(move reply)
+                continue
+            },
+            .Outline(c) => {
+                let .Some(reply) = outline_run(mut doc.selection,c) else { return .Err("no selection or invalid transform") }
+                reports.push(move reply)
+                continue
+            },
+            .Marquee(c) => {
+                marquee_apply(mut doc.selection,c)
+                reports.push(marquee_reply(doc.selection,c))
+                continue
+            },
+            .LassoOutline(outline) => {
+                if !lasso_apply(mut doc.selection,outline) { return .Err("invalid lasso outline or feather") }
+                if !doc.selection.active { reports.push("{\"selected\":false}") }
+                else if selection_weak(doc.selection) { reports.push("{\"selected\":true,\"noPixelsAbove50Percent\":true}") }
+                else { reports.push("{\"selected\":true}") }
+                continue
+            },
+            .Wand(wand) => {
+                if pending_geometry && !doc.refresh_composite() { return .Err("cannot composite geometry") }
+                pending_geometry = false
+                let result = doc.selection.clone()
+                if !wand_selection(doc,mut result,wand) { return .Err("cannot use Magic Wand on this target") }
+                doc.selection = move result
+                continue
+            },
+            .MatchColors(matcher) => {
+                if pending_geometry && !doc.refresh_composite() { return .Err("cannot composite geometry") }
+                pending_geometry = false
+                let result = doc.selection.clone()
+                if !match_selection(doc,mut result,matcher) { return .Err("cannot match selection colors") }
+                doc.selection = move result
+                continue
+            },
+            .Modify(modifier) => {
+                if !selection_modify(mut doc.selection,modifier) { return .Err("cannot modify selection") }
+                continue
+            },
+            .Contour(cmd) => {
+                if !shc_command(mut contours,cmd) { return .Err("cannot edit contour library") }
+                continue
+            },
+            .BwAuto(target) => {
+                let .Some(w) = bw_auto(doc,target) else { return .Err("cannot sample Black & White input") }
+                reports.push("{\"reds\":${w[0]},\"yellows\":${w[1]},\"greens\":${w[2]},\"cyans\":${w[3]},\"blues\":${w[4]},\"magentas\":${w[5]}}")
+                continue
+            },
+            .PixelAdjustment(adj) => {
+                if !pixel_command(mut doc,adj) { return .Err("cannot adjust raster pixels") }
+                continue
+            },
+            .PressAdjustment(adj) => {
+                let index = press_adjust_edit(mut doc,adj)
+                if index < 0 { return .Err("cannot edit adjustment layer") }
+                if adj.op != "layer.setAdjustment" {
+                    let id = doc.layers.layers[index.to_u64()].node.id
+                    let warning = ""
+                    if adj.op == "layer.newAdjustmentLayer.light" && !rgb_editable(doc) {
+                        warning = lt_warning(lt_update(LightSettings {},adj))
+                    }
+                    if warning.is_empty() { reports.push("{\"layer\":$id}") }
+                    else { reports.push("{\"layer\":$id,\"warnings\":[\"$warning\"]}") }
+                }
+                continue
+            },
+            .ScaleStyle(cmd) => {
+                if !scale_effects(mut doc,cmd) { return .Err("cannot scale layer effects") }
+                pending_geometry = true
+                continue
+            },
+            .Overlay(style) => {
+                if !overlay_command(mut doc,style) { return .Err("cannot apply layer style") }
+                pending_geometry = true
+                continue
+            },
+            .Paint(paint) => {
+                if !fill_command(mut doc,paint) { return .Err("cannot apply fill layer command") }
+                pending_geometry = true
+                continue
+            },
+            .Shape(shape) => {
+                if shape.op.starts_with("path.style.") {
+                    if !style_command(mut doc,mut clipboard,shape) { return .Err("cannot transfer shape style") }
+                } else if !shape_mutate(mut doc,shape,0u32) { return .Err("cannot apply shape command") }
+                pending_geometry = true
+                continue
+            },
+            .Calculate(c) => {
+                let .Some(reply) = calc_run(mut tabs,mut doc,c) else { return .Err("invalid image calculation, source or target") }
+                if !reply.is_empty() { reports.push(move reply) }
+                pending_geometry = true
+                continue
+            },
+            .Workspace(c) => {
+                if c.op != "document.activate" { stamps = CloneBook {} }
+                if pending_geometry && !doc.refresh_composite() { return .Err("cannot composite geometry") }
+                pending_geometry = false
+                let .Some(reply) = batch_workspace(mut tabs,mut doc,c) else { return .Err("invalid document selection, split or merge") }
+                reports.push(move reply)
+                continue
+            },
+            .Channel(c) => {
+                if c.op == "channel.target" {
+                    if !channel_target(mut doc,c) { return .Err("invalid channel target") }
+                    continue
+                }
+                let .Some(reply) = batch_channel(mut tabs,mut doc,c) else { return .Err("cannot apply channel command") }
+                reports.push(move reply)
+                pending_geometry = true
+                continue
+            },
+            .Mixer(paint,options) => {
+                let .Some(reply) = mixer_colored(mut doc,mut mixer,paint,options,pair.fg) else { return .Err("unsupported mixer brush or target") }
+                reports.push(move reply)
+                if paint.op == "paint.mixerBrush" { pending_geometry = true }
+                continue
+            },
+            .SampleStroke(paint,options) => {
+                let .Some(reply) = sample_colored(mut doc,paint,options,pair.fg,background) else { return .Err("unsupported sampled brush target or stroke") }
+                if paint.op != "paint.backgroundEraser" {
+                    let damage = std.json.encode(reply.damage)
+                    reports.push("{\"damage\":$damage}")
+                } else { reports.push(std.json.encode(reply)) }
+                pending_geometry = pending_geometry || reply.erased
+                continue
+            },
+            .MagicErase(cmd) => {
+                if pending_geometry && cmd.sampleAllLayers && !doc.refresh_composite() { return .Err("cannot sample layers") }
+                let .Some(reply) = magic_erase(mut doc,cmd,background) else { return .Err("unsupported magic eraser target or options") }
+                reports.push(std.json.encode(reply))
+                pending_geometry = pending_geometry || reply.erased
+                continue
+            },
+            .CloneSource(e) => {
+                let .Some(reply) = slot_edit(mut stamps,e,tabs,doc) else { return .Err("invalid clone source edit") }
+                reports.push(move reply)
+                continue
+            },
+            .Ink(paint) => {
+                if stamp_op(paint.op) {
+                    let .Some(reply) = stamp_batch(mut stamps,tabs,mut doc,paint) else { return .Err("invalid clone source or target") }
+                    reports.push(move reply)
+                    pending_geometry = true
+                    continue
+                }
+                let .Some(reply) = ink_paint(mut doc,paint,foreground,background) else { return .Err("unsupported paint operation or channel target") }
+                reports.push(move reply)
+                pending_geometry = true
+                continue
+            },
+            .Geometry(path_cmd) => {
+                // Path commands read individual layers and paths, never the display composite.
+                if path_cmd.op == "path.stroke" {
+                    if !paths_stroke(mut doc,path_cmd,foreground,background) { return .Err("cannot stroke path") }
+                    pending_geometry = true
+                    continue
+                }
+                if !paths_command(mut doc,path_cmd) { return .Err("cannot apply path command") }
+                continue
+            },
+            .Editor(command) => command,
+        }
+        if pending_geometry {
+            if !doc.refresh_composite() { return .Err("cannot composite geometry") }
+            pending_geometry = false
+        }
+        if cmd.op == "layer.createClippingMask" || cmd.op == "layer.releaseClippingMask" {
+            let index = if cmd.layer is .Some(id) { mask_index(doc.layers,id) } else { doc.active_layer() }
+            let .Some(ids) = clip_change(mut doc,index,cmd.op == "layer.createClippingMask") else { return .Err("invalid clipping change") }
+            let list = std.json.encode(ids)
+            reports.push("{\"layers\":$list}")
+            continue
+        }
+        if cmd.op == "layer.hideLayers" || cmd.op == "layer.showLayers" {
+            let j = if cmd.layer is .Some(id) { mask_index(doc.layers,id) } else { doc.active_layer() }
+            if j < 0 || j >= doc.layer_count() { return .Err("unknown layer") }
+            doc.layers.layers[j.to_u64()].visible = cmd.op == "layer.showLayers"
+            if !doc.refresh_composite() { return .Err("cannot render layer visibility") }
+            doc.dirty = true
+            continue
+        }
+        if cmd.op.starts_with("layer.vectorMask.") || cmd.op == "layer.rasterize.vectorMask" {
+            if !doc.vector_command(cmd) { return .Err("cannot edit vector mask") }
+            continue
+        }
+        let file_path = match cmd.path {
+            .Some(.Str { value: file }) => file.clone(),
+            .None => "",
+            _ => return .Err("invalid file path"),
+        }
+        if !cmd.target.is_empty() {
+            if cmd.target == "layerMask" {
+                if !doc.mask_paint(cmd) { return .Err("invalid layer mask edit") }
+                continue
+            }
+            if cmd.target != "filterMask" || !doc.fx_mask_command(cmd) { return .Err("invalid filter mask command") }
+            continue
+        }
+        if cmd.op.starts_with("layer.layerMask.") {
+            if !doc.layer_mask_command(cmd) { return .Err("cannot change layer mask") }
+            if cmd.op == "layer.layerMask.enabled" || cmd.op == "layer.layerMask.linked" || cmd.op == "layer.layerMask.edit" || cmd.op == "layer.layerMask.reset" {
+                let index = match cmd.layer { .Some(id) => mask_index(doc.layers,id), .None => doc.active_layer() }
+                let l = doc.layers.layers[index.to_u64()]
+                if cmd.op == "layer.layerMask.reset" {
+                    let id = l.node.id
+                    reports.push("{\"layer\":$id}")
+                } else if cmd.op == "layer.layerMask.edit" {
+                    let density = std.json.encode((l.properties.density*100.0f32).to_f64())
+                    let feather = std.json.encode(l.properties.feather.to_f64())
+                    let id = l.node.id
+                    reports.push("{\"layer\":$id,\"density\":$density,\"feather\":$feather}")
+                } else if cmd.op == "layer.layerMask.enabled" {
+                    let enabled = std.json.encode(l.mask_enabled)
+                    reports.push("{\"enabled\":$enabled}")
+                } else {
+                    let linked = std.json.encode(l.mask_linked)
+                    reports.push("{\"linked\":$linked}")
+                }
+            }
+        } else if cmd.op == "layer.translate" {
+            let active = doc.active_layer()
+            if cmd.layer is .Some(id) && !doc.select_layer(mask_index(doc.layers,id)) { return .Err("unknown layer") }
+            let ok = doc.translate_active(cmd.dx,cmd.dy)
+            if !doc.select_layer(active) || !ok { return .Err("cannot move layer") }
+        } else if cmd.op == "translate" {
+            if !doc.translate_active(cmd.x0, cmd.y0) { return .Err("cannot move layer") }
+        } else if cmd.op == "image.mode.multichannel" {
+            if !ink_convert(mut doc) { return .Err("cannot convert to Multichannel") }
+        } else if cmd.op == "image.mode.cmyk" {
+            if !cmyk_convert(mut doc,true) { return .Err("CMYK requires an opaque single sRGB raster") }
+            reports.push("{\"bpc\":true,\"intent\":\"relative\",\"profile\":\"PhotoCraft Coated CMYK (synthetic, 300% TAC, medium GCR)\"}")
+        } else if cmd.op == "image.mode.lab" {
+            if !lab_convert(mut doc,true) { return .Err("Lab requires one RGB raster with a supported profile") }
+            reports.push("{\"bpc\":true,\"intent\":\"relative\",\"profile\":\"Lab D50 identity (PhotoCraft)\"}")
+        } else if cmd.op == "image.mode.rgb" {
+            if !doc.channels.cmyk.is_empty() {
+                if !cmyk_convert(mut doc,false) { return .Err("modified CMYK preview") }
+                reports.push("{\"bpc\":true,\"intent\":\"relative\",\"profile\":\"sRGB IEC61966-2.1\"}")
+            } else if !doc.channels.lab.is_empty() {
+                if !lab_convert(mut doc,false) { return .Err("modified Lab preview") }
+                reports.push("{\"bpc\":true,\"intent\":\"relative\",\"profile\":\"sRGB IEC61966-2.1\"}")
+            }
+            if doc.channels.gray { doc.channels.gray = false; doc.channels.icc = []; doc.dirty = true }
+            if doc.channels.inks {
+                let .Some(how) = ink_to_rgb(mut doc) else { return .Err("cannot convert modified ink preview") }
+                reports.push("{\"mode\":\"rgb\",\"from\":\"multichannel\",\"converted\":\"$how\"}")
+            }
+            if doc.palette.is_some() {
+                doc.palette = .None
+                doc.dirty = true
+            }
+        } else if cmd.op == "open" {
+            if cmd.tiff_page.is_some() && image_format_from_path(file_path) != .Tiff { return .Err("tiff_page requires a TIFF") }
+            let next = if cmd.tiff_page.is_some() { tif_open(file_path,cmd.tiff_page)? } else { Document.open(file_path)? }
+            if multi && tabs.opened { batch_append(mut tabs,mut doc,move next) }
+            else { doc = move next }
+            tabs.opened = true
+        } else if cmd.op == "type.commit" || cmd.op == "type.createSelection" || cmd.op == "type.create" || cmd.op == "type.edit" || cmd.op == "type.setStyle" || cmd.op == "type.setColor" {
+            let mask = cmd.op == "type.createSelection"
+            if cmd.op == "type.create" && (doc.palette.is_some() || doc.channels.inks) { return .Err("use type.commit in Bitmap, Indexed Color or Multichannel") }
+            if mask && cmd.fillInks && (!doc.channels.inks || cmd.layer.is_some() || cmd.typeMaskName.is_some()) { return .Err("fillInks requires Multichannel point text") }
+            if mask && cmd.fillGlyphs && (!cmd.removeLayer || (cmd.operation != "new" && cmd.operation != "replace") || doc.palette.is_none()) {
+                return .Err("fillGlyphs requires replacing a Bitmap or Indexed selection and removing point type")
+            }
+            if mask && (cmd.layer.is_some() || cmd.typeMaskName.is_some()) {
+                let index = -1i32
+                if cmd.layer is .Some(id) { index = mask_index(doc.layers,id) }
+                else if cmd.typeMaskName is .Some(label) {
+                    for k in 0..doc.layer_count() {
+                        if doc.layers.layers[k.to_u64()].name == label { index = k }
+                    }
+                }
+                if index < 0 { return .Err("unknown type mask layer") }
+                let .Some(data) = doc.layers.layers[index.to_u64()].type_data else { return .Err("not a type layer") }
+                let spec = data.clone()
+                if cmd.antialias is .Some(name) { spec.antialias = type_aa_mode(name) ?? spec.antialias }
+                if cmd.fillGlyphs {
+                    let .Some(filled) = palette_type(mut doc,move spec,index) else { return .Err("cannot commit type") }
+                    reports.push(palette_reply(doc.selection,filled))
+                    pending_geometry = true
+                    continue
+                }
+                let .Some(sel) = type_selection(doc.selection,move spec,cmd.operation) else { return .Err("invalid type mask") }
+                if cmd.removeLayer && !doc.delete_layer(index) { return .Err("cannot remove type layer") }
+                doc.selection = move sel
+                reports.push(type_mask_reply(doc.selection))
+                continue
+            }
+            if mask && cmd.removeLayer { return .Err("removeLayer needs a type layer") }
+            let create = mask || cmd.op == "type.commit" || cmd.op == "type.create"
+            let target = if create { -1 } else if cmd.layer is .Some(id) { mask_index(doc.layers,id) } else { doc.active_layer() }
+            let t = if create { TypeSpec.new("", 0.0, 0.0, 12.0, cmd.color) }
+            else {
+                if target < 0 || target >= doc.layer_count() { return .Err("no active type layer") }
+                let .Some(old) = doc.layers.layers[target.to_u64()].type_data else { return .Err("not a type layer") }
+                old.clone()
+            }
+            if cmd.kernPair is .Some(pair) {
+                if cmd.op != "type.edit" { return .Err("kernPair needs type.edit") }
+                let .Some(font) = TypeFont.load(t.face) else { return .Err("missing font") }
+                let .Some(flow) = t.flow(font) else { return .Err("cannot measure kerning") }
+                if !kern_at(mut t,flow,pair.at,pair.by) { return .Err("invalid kerning pair") }
+            }
+            if cmd.op == "type.edit" && cmd.kerning is .Some(raw) {
+                let .Some(k) = kern_mode(raw) else { return .Err("invalid kerning") }
+                let a = if cmd.range.len() == 2u64 { cmd.range[0] } else { 0u64 }
+                let b = if cmd.range.len() == 2u64 { cmd.range[1] } else { TYPE_MAX_BYTES }
+                set_kern(mut t,std.num.min(a,b),std.num.max(a,b),k.0,k.1)
+            }
+            if cmd.text is .Some(v) {
+                if v.len() > TYPE_MAX_BYTES*2u64 { return .Err("type too long") }
+                marks_text(mut t,type_normalize(v))
+            }
+            if cmd.op == "type.edit" {
+                if cmd.textReplacement is .Some(r) && !type_splice(mut t,r) { return .Err("invalid text replacement") }
+                if !marks_runs(mut t,cmd.runs,doc.layers.dpi) { return .Err("invalid character runs") }
+            }
+            let ranged = cmd.range.len() == 2u64 && !create
+            if cmd.textColor is .Some(raw) {
+                let .Some(color) = type_parse_color(raw) else { return .Err("invalid type color") }
+                type_set_color(mut t,if ranged { cmd.range[0] } else { 0u64 },
+                    if ranged { cmd.range[1] } else { TYPE_MAX_BYTES },color)
+            } else if cmd.op == "type.setColor" { return .Err("missing type color") }
+            if cmd.trackingBy < -11000 || cmd.trackingBy > 11000 || std.f64.abs(cmd.leadingBy) > 5000.0 {
+                return .Err("invalid character spacing change")
+            }
+            let dpi = doc.layers.dpi
+            let pt = dpi.to_f64()/72.0
+            let size = type_points(cmd.size,dpi)
+            if create {
+                t.size = size ?? (12.0*pt)
+                t.leading = t.size*1.25
+            }
+            if cmd.op != "type.edit" && (cmd.size.is_some() || cmd.tracking.is_some() || cmd.leading.is_some()) {
+                let leading: Option<f64> = .None
+                if cmd.leading is .Some(value) {
+                    leading = parse_leading(value)
+                    if leading.is_none() { return .Err("leading must be auto or 0.01 to 5000") }
+                }
+                type_set_metrics(mut t,if ranged { cmd.range[0] } else { 0u64 },
+                    if ranged { cmd.range[1] } else { TYPE_MAX_BYTES },size,cmd.tracking,type_points(leading,dpi))
+            }
+            if cmd.op == "type.setStyle" && (cmd.trackingBy != 0 || cmd.leadingBy != 0.0) {
+                if !t.valid() { return .Err("invalid style") }
+                type_step_metrics(mut t,if ranged { cmd.range[0] } else { 0u64 },
+                    if ranged { cmd.range[1] } else { TYPE_MAX_BYTES },cmd.trackingBy,cmd.leadingBy*pt)
+            }
+            let character = TypeRun { caps: cmd.caps.clone(),kerning: if cmd.op == "type.edit" { .None } else { cmd.kerning.clone() },rotateRoman: cmd.rotateRoman,fauxBold: cmd.fauxBold,baseline: cmd.baseline.clone(),baselineShift: type_points(cmd.baselineShift,dpi),
+                horizontalScale: cmd.horizontalScale,verticalScale: cmd.verticalScale }
+            if !type_set_glyph_style(mut t,if ranged { cmd.range[0] } else { 0u64 },
+                if ranged { cmd.range[1] } else { TYPE_MAX_BYTES },character,cmd.baselineShiftBy*pt) {
+                return .Err("invalid type baseline or scale")
+            }
+            if cmd.underline.is_some() || cmd.strikethrough.is_some() {
+                marks_set(mut t,if ranged { cmd.range[0] } else { 0u64 },
+                    if ranged { cmd.range[1] } else { TYPE_MAX_BYTES },cmd.underline,cmd.strikethrough)
+            }
+            if cmd.x is .Some(v) { t.x = v }
+            if cmd.y is .Some(v) { t.y = v }
+            if create || cmd.op == "type.edit" {
+                if cmd.antialias is .Some(name) { t.antialias = type_aa_mode(name) ?? t.antialias }
+            }
+            let italic = if cmd.fauxItalic.is_some() { cmd.fauxItalic } else { cmd.italic }
+            if !cmd.font.is_empty() || italic.is_some() {
+                let face = type_face_index(cmd.font)
+                if !cmd.font.is_empty() && face < 0 { return .Err("unknown bundled font") }
+                type_set_font(mut t,if ranged { cmd.range[0] } else { 0u64 },
+                    if ranged { cmd.range[1] } else { TYPE_MAX_BYTES },face,italic)
+            }
+            if !cmd.box.is_empty() {
+                if cmd.box.len() != 4u64 || cmd.box[2] <= 0.0 || cmd.box[3] <= 0.0 { return .Err("invalid type box") }
+                t.x = cmd.box[0]
+                t.y = cmd.box[1]
+                t.width = cmd.box[2]
+                t.height = cmd.box[3]
+            }
+            if !cmd.align.is_empty() {
+                t.align = if cmd.align == "center" { 1 } else if cmd.align == "right" { 2 }
+                    else if cmd.align == "left" { 0 } else { return .Err("unknown text alignment") }
+            }
+            if !cmd.orientation.is_empty() {
+                if cmd.orientation != "horizontal" && cmd.orientation != "vertical" { return .Err("invalid orientation") }
+                t.vertical = cmd.orientation == "vertical"
+            }
+            if (mask && cmd.fillInks) || (cmd.op == "type.commit" && doc.channels.inks) {
+                if !ink_type(mut doc,move t,cmd.operation) { return .Err("cannot print into the targeted inks") }
+                reports.push(type_mask_reply(doc.selection))
+                pending_geometry = true
+                continue
+            }
+            if mask {
+                let .Some(sel) = type_selection(doc.selection,move t,cmd.operation) else { return .Err("invalid type mask") }
+                doc.selection = move sel
+                reports.push(type_mask_reply(doc.selection))
+                continue
+            }
+            if cmd.op == "type.commit" && doc.palette.is_some() && !t.vertical && t.width == 0.0 {
+                let .Some(filled) = palette_type(mut doc,move t,-1) else { return .Err("cannot commit type") }
+                reports.push(palette_reply(doc.selection,filled))
+                pending_geometry = true
+                continue
+            }
+            if !doc.set_type(target, t) { return .Err("cannot create or edit type") }
+        } else if cmd.op == "smart.place" || cmd.op == "smart.replace" {
+            if !doc.smart_file(file_path, cmd.op == "smart.replace", cmd.quad) { return .Err("cannot embed source") }
+        } else if cmd.op == "smart.convert" {
+            if !doc.smart_convert() { return .Err("cannot convert layer") }
+        } else if cmd.op == "smart.transform" {
+            if !doc.smart_transform(cmd.quad) { return .Err("cannot transform smart object") }
+        } else if cmd.op == "smart.duplicate" || cmd.op == "smart.newViaCopy" {
+            if !doc.smart_copy(cmd.op == "smart.newViaCopy") { return .Err("cannot copy smart object") }
+        } else if cmd.op == "smart.export" {
+            if !doc.smart_export(file_path) { return .Err("cannot export embedded source") }
+        } else if cmd.op == "smart.rasterize" {
+            if !doc.smart_rasterize() { return .Err("not an editable smart object") }
+        } else if cmd.op == "resize_canvas" {
+            if !doc.resize_canvas(cmd.width,cmd.height,cmd.x0,cmd.y0) { return .Err("cannot resize canvas") }
+        } else if cmd.op == "resize_image" {
+            if !doc.resize_image(cmd.width, cmd.height) { return .Err("cannot resize document") }
+        } else if cmd.op == "invert_rgb" {
+            if !doc.invert_active_rgb() { return .Err("invert requires an editable raster") }
+        } else if cmd.op == "type.rasterize" {
+            if !doc.rasterize_type() { return .Err("not an editable type layer") }
+        } else if cmd.op == "layer.new.group" || cmd.op == "layer.groupLayers" {
+            let index = press_group(mut doc,cmd.name,cmd.op == "layer.groupLayers",cmd.mode,cmd.opacity ?? 100)
+            if index < 0 { return .Err("cannot group CMYK layers") }
+            let id = doc.layers.layers[index.to_u64()].node.id
+            reports.push("{\"layer\":$id}")
+        } else if cmd.op == "layer.ungroupLayers" {
+            if !doc.ungroup(doc.active_layer()) { return .Err("cannot ungroup active layer") }
+        } else if cmd.op == "layer.new.layer" {
+            let index = doc.add_layer(cmd.name)
+            if index < 0 { return .Err("cannot add raster layer") }
+            let id = doc.layers.layers[index.to_u64()].node.id
+            reports.push("{\"layer\":$id}")
+        } else if cmd.op == "add_layer" {
             let _ = doc.add_layer(cmd.name)
         } else if cmd.op == "add_group" {
             let _ = doc.add_group(cmd.name)
+        } else if cmd.op == "set_locked" {
+            if cmd.value != 0 && cmd.value != 1 { return .Err("invalid lock value") }
+            let i = doc.active_layer()
+            if i < 0 || i >= doc.layer_count() { return .Err("missing layer") }
+            if doc.layers.layers[i.to_u64()].locked != (cmd.value != 0) && !doc.set_layer_locked(i, cmd.value != 0) {
+                return .Err("cannot change layer lock")
+            }
+        } else if cmd.op == "set_clipping" {
+            if (cmd.value != 0 && cmd.value != 1) || !doc.set_clipping_mask(doc.active_layer(), cmd.value == 1) {
+                return .Err("invalid clipping change")
+            }
+        } else if cmd.op == "layer.layerStyle.blendingOptions" {
+            if !doc.blending_options(cmd) { return .Err("invalid blending options") }
+        } else if cmd.op == "set_transparency_shapes" {
+            if (cmd.value != 0 && cmd.value != 1) || !doc.set_transparency_shapes(cmd.value == 1) {
+                return .Err("invalid transparency shapes flag")
+            }
+        } else if cmd.op == "set_fill_opacity" {
+            if !doc.set_layer_fill(doc.active_layer(), cmd.value) { return .Err("invalid layer fill") }
         } else if cmd.op == "set_opacity" {
             let _ = doc.set_layer_opacity(doc.active_layer(), cmd.value)
         } else if cmd.op == "set_blend_mode" {
+            if !blend_mode_valid(cmd.value) { return .Err("invalid blend mode".clone()) }
             let _ = doc.set_layer_blend_mode(doc.active_layer(), blend_mode_from_i32(cmd.value))
+        } else if cmd.op == "set_pass_through" {
+            let _ = doc.set_group_pass_through(doc.active_layer(), cmd.value != 0)
+        } else if cmd.op == "move_into_group" {
+            if !doc.move_into_group(doc.active_layer(), cmd.value) { return .Err("cannot move into group".clone()) }
         } else if cmd.op == "select_layer" {
             let _ = doc.select_layer(cmd.value)
         } else if cmd.op == "brush" {
@@ -777,28 +2245,115 @@ pub fn run_batch_script(json_text: str) -> Result<Document, str> needs { std.sys
             let _ = doc.fill(cmd.x0, cmd.y0, cmd.color)
         } else if cmd.op == "gradient" {
             let _ = doc.gradient_fill(cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.color, cmd.value.to_u32(), gradient_type_from_i32(cmd.value2))
+        } else if cmd.op == "lut_chart" {
+            let .Some(iu) = doc_active_editable(doc) else { return .Err("no editable layer".clone()) }
+            if !doc.layers.layers[iu].canvas.lut_chart() {
+                return .Err("expected an N*N by N LUT chart, N=2..64".clone())
+            }
+            doc.dirty = true
+        } else if cmd.op == "pattern.import" {
+            let data = std.sys.Fs.read(file_path) catch { _ => return .Err("PAT read failed") }
+            let .Some(tiles) = pat_library(data) else { return .Err("unsupported PAT library") }
+            if !pat_add(mut doc.layers,tiles) { return .Err("pattern library exceeds limit") }
+        } else if cmd.op == "edit.definePattern" {
+            let .Some(tile) = doc.capture_pattern(cmd.name) else { return .Err("cannot capture pattern") }
+            if !pat_add(mut doc.layers,[move tile]) { return .Err("pattern library exceeds limit") }
+        } else if cmd.op == "export_pat" {
+            let .Some(tile) = doc.capture_pattern(cmd.name) else { return .Err("expected visible canvas or sharp rectangular selection up to 8000 x 8000") }
+            let .Some(bytes) = tile.encode_pat() else { return .Err("cannot encode pattern") }
+            std.sys.Fs.write(file_path,bytes) catch { _ => return .Err("PAT write failed") }
+        } else if cmd.op == "tile_pat" {
+            let data = std.sys.Fs.read(file_path) catch { _ => return .Err("PAT read failed") }
+            let .Some(tile) = read_pat(data,cmd.value) else { return .Err("invalid pattern index or unsupported RGB8 PAT file") }
+            if !doc.tile_pattern(tile) { return .Err("cannot add pattern layer") }
+        } else if cmd.op == "export_cube" {
+            if !doc.refresh_composite() { return .Err("cannot composite LUT".clone()) }
+            let bytes = doc.composite.encode_cube()?
+            std.sys.Fs.write(file_path, bytes) catch { _ => return .Err("LUT write failed".clone()) }
+        } else if cmd.op.starts_with("layer.smartFilter.") {
+            if !doc.fx_command(cmd) { return .Err("invalid smart filter edit") }
         } else if cmd.op == "filter" {
             if os_filter_from_i32(cmd.value) is .Some(f) {
                 let p = os_filter_default_params(f)
                 let p2 = OsFilterParams { radius: cmd.radius, amount_percent: cmd.amount, ..p }
-                let _ = doc.apply_filter(f, p2)
-            }
+                let active = doc.active_layer()
+                if cmd.layer is .Some(id) && !doc.select_layer(mask_index(doc.layers,id)) { return .Err("unknown filter layer") }
+                if !doc.apply_filter(f, p2) { return .Err("cannot apply filter to this layer") }
+                doc.layers.active_layer = active
+            } else { return .Err("unknown filter") }
         } else if cmd.op == "brightness_contrast" {
             let _ = doc.adjust_brightness_contrast(cmd.value, cmd.value2)
         } else if cmd.op == "select_rect" {
             let op = selection_op_from_i32(cmd.value) ?? .Replace
             doc.selection.select_rect(cmd.x0, cmd.y0, cmd.x1, cmd.y1, op)
+        } else if cmd.op == "select_ellipse" {
+            let op = selection_op_from_i32(cmd.value) ?? .Replace
+            doc.selection.select_ellipse(cmd.x0, cmd.y0, cmd.x1, cmd.y1, op)
         } else if cmd.op == "deselect" {
             doc.selection.deselect()
+        } else if cmd.op == "stamp_visible" || cmd.op == "stamp_down" {
+            if !doc.stamp(cmd.op == "stamp_visible") { return .Err("stamp failed") }
         } else if cmd.op == "flatten" {
             let _ = doc.flatten()
         } else if cmd.op == "save" {
-            doc.save(cmd.path)?
+            if image_format_from_path(file_path) == .Jpeg {
+                let quality = if cmd.quality is .Some(level) {
+                    if !std.f64.is_finite(level) || level < 0.0 || level > 12.0 { return .Err("JPEG quality must be 0-12") }
+                    jpeg_percent((level + 0.5).to_i32())
+                } else if doc.jpeg_quality > 0 { doc.jpeg_quality } else { 90 }
+                doc.export_jpeg(file_path, quality, cmd.jpegFormat)?
+            } else if image_format_from_path(file_path) == .Tiff {
+                let .Some(compression) = tif_compression(cmd.tiff_compression) else { return .Err("unknown TIFF compression") }
+                doc.save_tiff(file_path, TiffOptions { compression,
+                    big:cmd.tiff_bigtiff, pyramid:cmd.tiff_pyramid,
+                    layered: cmd.tiff_layers, zip: cmd.tiff_zip, transparency: cmd.tiff_transparency,
+                })?
+            } else {
+                doc.save(file_path)?
+            }
         } else if cmd.op == "load" {
-            doc.load_into_active(cmd.path)?
+            if cmd.tiff_page is .Some(page) {
+                if image_format_from_path(file_path) != .Tiff { return .Err("tiff_page requires a TIFF") }
+                let .Some(iu) = doc_active_editable(doc) else { return .Err("active layer locked or non-raster") }
+                let data = std.sys.Fs.read(file_path) catch { _ => return .Err("cannot open TIFF") }
+                let .Some(index) = tif_index(data) else { return .Err("unsupported TIFF directory") }
+                if page < 0 || page.to_u64() >= index.pages.len() { return .Err("TIFF page out of range") }
+                let ch = ChannelSet.empty()
+                let .Some(stack) = tif_decode_page(data,index,page.to_u64(),false,mut ch) else { return .Err("unsupported TIFF preview") }
+                canvas_load_pixels(mut doc.layers.layers[iu].canvas,stack.layers[0].canvas,doc.background_color)?
+                if index.pages.len() > 1u64 || index.slot == 8u64 {
+                    if doc.tiff_source.is_empty() { doc.tiff_source = file_path.clone() }
+                }
+                if !doc.refresh_composite() { return .Err("cannot composite TIFF preview") }
+                doc.dirty = true
+            } else { doc.load_into_active(file_path)? }
         } else {
             return .Err("unknown batch op: ${cmd.op}")
         }
     }
+    if pending_geometry && !doc.refresh_composite() { return .Err("cannot composite geometry") }
     .Ok(doc)
+}
+
+pub fn Document.can_filter(d: Document) -> bool {
+    doc_active_editable(d) is .Some(_) || d.fx_target() is .Some(_)
+}
+
+pub fn Document.copy_selection_or_layer(d: Document) -> Option<LayerStack> {
+    let idx = d.active_layer()
+    if !d.selection.active { return d.layers.copy_tree(idx) }
+    let bounds = d.selection.bounds()?
+    if idx < 0 || idx >= d.layer_count() || d.layers.layers[idx.to_u64()].node.kind != .Raster { return .None }
+    let clip = LayerStack.new(bounds.x1 - bounds.x0 + 1, bounds.y1 - bounds.y0 + 1, 0u32)?
+    clip.layers[0u64].name = "Selection"
+    for y in 0..clip.height {
+        for x in 0..clip.width {
+            let sx = x + bounds.x0
+            let sy = y + bounds.y0
+            let px = d.layers.layers[idx.to_u64()].canvas.get_pixel(sx, sy)
+            let a = ((px >> 24) * d.selection.coverage(sx, sy).to_u32() + 127u32) / 255u32
+            clip.layers[0u64].canvas.set_pixel_raw(x, y, (px & 0xffffffu32) | (a << 24))
+        }
+    }
+    .Some(clip)
 }

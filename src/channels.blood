@@ -13,11 +13,29 @@ pub enum ChannelOp {
 }
 
 pub struct AlphaChannel {
+    pub shown: bool = false,
+    pub saved_color: [f32; 3] = [1.0f32,0.0f32,0.0f32],
+    pub saved_opacity: f32 = 0.5f32,
+    pub saved_kind: u8 = 1u8,
+    pub kind: u8 = 0u8,
+    pub display: [f32; 3] = [0.0f32,0.0f32,0.0f32],
+    pub solidity: f32 = 0.0f32,
     pub name: str,
     pub coverage: Selection,
 }
 
 pub struct ChannelSet {
+    pub quick: QuickMask = QuickMask {},
+    pub components: u32 = 0u32,
+    pub joint: i32 = -1,
+    pub eyes: u32 = 7u32,
+    pub gray: bool = false,
+    pub lab: Vec<u32> = [],
+    pub cmyk: Vec<u32> = [],
+    pub icc: Vec<u8> = [],
+    pub inks: bool = false,
+    pub all_inks: bool = false,
+    pub target: i32 = -1,
     pub width: i32,
     pub height: i32,
     pub items: Vec<AlphaChannel>,
@@ -63,6 +81,7 @@ pub fn ChannelSet.add(mut s: ChannelSet, name: str) -> i32 {
         return -1
     }
     let .Some(sel) = Selection.new(s.width, s.height) else { return -1 }
+    sel.outside = .None
     sel.active = true
     let idx = s.count()
     s.items.push(AlphaChannel { name: name.clone(), coverage: sel })

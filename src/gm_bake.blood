@@ -1,0 +1,98 @@
+namespace openshopblood
+
+// The Gradient Map bake runs in f32 before the PSD quantizes its source.
+priv fn gm_space(c: [f32; 3],method: i32) -> [f32; 3] {
+    if method == 0 { return c }
+    let r = photo_linear(c[0])
+    let g = photo_linear(c[1])
+    let b = photo_linear(c[2])
+    if method == 1 { return [r,g,b] }
+    let l = std.f32.cbrt(0.41222146f32*r+0.53633255f32*g+0.051445995f32*b)
+    let m = std.f32.cbrt(0.2119035f32*r+0.6806995f32*g+0.10739696f32*b)
+    let s = std.f32.cbrt(0.08830246f32*r+0.28171885f32*g+0.6299787f32*b)
+    [0.21045426f32*l+0.7936178f32*m-0.004072047f32*s,
+        1.9779985f32*l-2.4285922f32*m+0.4505937f32*s,
+        0.025904037f32*l+0.78277177f32*m-0.80867577f32*s]
+}
+
+priv fn gm_encoded(p: [f32; 3],method: i32) -> [f32; 3] {
+    if method == 0 { return p }
+    let v = p
+    if method >= 2 {
+        let l = p[0]+0.39633778f32*p[1]+0.21580376f32*p[2]
+        let m = p[0]-0.105561346f32*p[1]-0.06385417f32*p[2]
+        let s = p[0]-0.08948418f32*p[1]-1.2914855f32*p[2]
+        l = l*l*l; m = m*m*m; s = s*s*s
+        v = [4.0767417f32*l-3.3077116f32*m+0.23096994f32*s,
+            -1.268438f32*l+2.6097574f32*m-0.34131938f32*s,
+            -0.0041960863f32*l-0.7034186f32*m+1.7076147f32*s]
+    }
+    for i in 0u64..3u64 { v[i] = photo_gamma(ramp_unit(v[i])) }
+    v
+}
+
+priv fn gm_tangent(points: [GmStop],i: u64,k: u64) -> f32 {
+    let a = points[if i == 0u64 { 0u64 } else { i-1u64 }]
+    let b = points[std.num.min(i+1u64,points.len-1u64)]
+    let half = if i == 0u64 || i+1u64 == points.len { 0.5f32 } else { 1.0f32 }
+    (b.rgb[k]-a.rgb[k])/std.num.max(0.000001f32,b.t-a.t)*half
+}
+
+priv fn gm_eval(points: [GmStop],i: u64,t: f32,smooth: f32,ease: bool) -> [f32; 3] {
+    if t <= points[0].t { return points[0].rgb }
+    if t >= points[points.len-1u64].t { return points[points.len-1u64].rgb }
+    let a = points[i-1u64]
+    let b = points[i]
+    let h = std.num.max(0.000001f32,b.t-a.t)
+    let u = (t-a.t)/h
+    let mid = std.num.min(0.95f32,std.num.max(0.05f32,b.mid))
+    u = if u <= mid { 0.5f32*u/mid } else { 0.5f32+0.5f32*(u-mid)/(1.0f32-mid) }
+    if ease {
+        let knots: [f32; 17] = [0.0,0.0438,0.099,0.1644,0.2303,0.2988,0.3667,0.433,0.4974,0.5642,0.6302,0.6985,0.7656,0.8333,0.8945,0.9517,1.0]
+        let x = ramp_unit(u)*16.0f32
+        let j = std.num.min(15u64,x.to_u64())
+        u = knots[j]+(knots[j+1u64]-knots[j])*(x-j.to_f32())
+    }
+    let v = a.rgb
+    for k in 0u64..3u64 {
+        let x = a.rgb[k]
+        let y = b.rgb[k]
+        if ease { v[k] = x+(y-x)*u }
+        else {
+            let z = openshopblood.gm_math.spline(x,y,h,gm_tangent(points,i-1u64,k),gm_tangent(points,i,k),u,smooth)
+            v[k] = std.num.max(std.num.min(x,y),std.num.min(std.num.max(x,y),z))
+        }
+    }
+    v
+}
+
+priv fn gm_bake(mut g: GradientMap) {
+    g.samples = []
+    g.original = false
+    let n = g.stops.len()
+    if n < 2u64 { return }
+    if g.method == 4 {
+        for i in 1u64..n {
+            let a = g.stops[i-1u64]
+            g.samples.push(GmStop { t: a.t,rgb: a.rgb })
+            g.samples.push(GmStop { t: std.num.max(a.t,g.stops[i].t-0.0001f32),rgb: a.rgb })
+        }
+        let last = g.stops[n-1u64]
+        g.samples.push(GmStop { t: std.num.max(0.0f32,last.t-0.0001f32),rgb: last.rgb })
+        return
+    }
+    if g.method == 0 && g.smooth == 0.0f32 {
+        let plain = true
+        for i in 1u64..n { if std.f32.abs(g.stops[i].mid-0.5f32) >= 0.001f32 { plain = false; break } }
+        if plain { return }
+    }
+    let points = g.stops.clone()
+    for p in mut points { p.rgb = gm_space(p.rgb,g.method) }
+    let i = 1u64
+    for k in 0u64..=96u64 {
+        let t = k.to_f32()/96.0f32
+        while i+1u64 < n && points[i].t < t { i += 1u64 }
+        let c = gm_eval(points,i,t,g.smooth,g.method == 3)
+        g.samples.push(GmStop { t,rgb: gm_encoded(c,g.method) })
+    }
+}

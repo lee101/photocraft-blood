@@ -1,0 +1,39 @@
+namespace openshopblood.type_baseline_math
+
+pub fn drawn_size(v_size: f32, v_baseline: u8) -> f32 {
+    if (v_baseline == 0) {
+        v_size
+    } else {
+        (v_size * 0.583)
+    }
+}
+
+pub fn shift(v_size: f32, v_baseline: u8, v_offset: f32) -> f32 {
+    if (v_baseline == 1) {
+        (v_offset + (v_size * 0.333))
+    } else if (v_baseline == 2) {
+        (v_offset - (v_size * 0.333))
+    } else {
+        v_offset
+    }
+}
+
+pub fn step(v_offset: f32, v_by: f32) -> f32 {
+    if ((v_offset + v_by) < (0.0 - 5000.0)) {
+        (0.0 - 5000.0)
+    } else if ((v_offset + v_by) > 5000.0) {
+        5000.0
+    } else {
+        (v_offset + v_by)
+    }
+}
+
+pub fn scale(v_percent: f32) -> f32 {
+    if (v_percent <= 0.0) {
+        0.0
+    } else if (v_percent < 1.0) {
+        0.01
+    } else {
+        (v_percent / 100.0)
+    }
+}

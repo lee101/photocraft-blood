@@ -1,0 +1,200 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct RangeCommand {
+    select: str = "sampledColors",
+    color: Option<std.json.Value> = .None,
+    colors: Vec<std.json.Value> = [],
+    points: Vec<Vec<f64>> = [],
+    subtractPoints: Vec<Vec<f64>> = [],
+    order: Option<Vec<str>> = .None,
+    mode: str = "replace",
+    fuzziness: Option<f32> = .None,
+    tonalRange: Option<std.json.Value> = .None,
+    range: f32 = 100.0f32,
+    localized: bool = false,
+    detectFaces: bool = false,
+    invert: bool = false,
+    sampleAllLayers: bool = true,
+}
+
+@derive(Copy)
+pub struct RangePoint {
+    pub x: i32,
+    pub y: i32,
+    pub remove: bool,
+}
+
+pub struct RangeQuery {
+    pub preset: i32 = 0,
+    pub mode: i32 = 0,
+    pub fuzz: f32 = 40.0f32,
+    pub lo: f32 = 0.0f32,
+    pub hi: f32 = 255.0f32,
+    pub radius: f32 = 100.0f32,
+    pub localized: bool = false,
+    pub invert: bool = false,
+    pub all: bool = true,
+    pub fixed: Vec<[f32; 3]> = [],
+    pub points: Vec<RangePoint> = [],
+}
+
+priv fn range_preset(mut q: RangeQuery,k: i32) {
+    q.preset = k
+    q.lo = if k == 7 { 190.0f32 } else if k == 8 { 105.0f32 } else { 0.0f32 }
+    q.hi = if k == 9 { 65.0f32 } else if k == 8 { 150.0f32 } else { 255.0f32 }
+    q.fuzz = if k >= 7 && k <= 9 { 20.0f32 } else { 40.0f32 }
+}
+
+priv fn range_color(p: u32) -> [f32; 3] {
+    [((p>>16)&255u32).to_f32()/255.0f32,((p>>8)&255u32).to_f32()/255.0f32,(p&255u32).to_f32()/255.0f32]
+}
+
+priv fn range_fixed(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .Str { value: name } {
+        if name.len() != 6u64 && !(name.starts_with("#") && name.len() == 7u64) { return .None }
+        return .Some(range_color(fill_color(.Some(v.clone()),0xff000000u32)?))
+    }
+    let list = std.json.decode<Vec<f32>>(std.json.encode(v)) catch { _ => return .None }
+    if list.len() < 3u64 { return .None }
+    .Some([ramp_unit(list[0]),ramp_unit(list[1]),ramp_unit(list[2])])
+}
+
+priv fn range_query(c: RangeCommand) -> Option<RangeQuery> {
+    if c.detectFaces { return .None }
+    let q = RangeQuery { all: c.sampleAllLayers,invert: c.invert }
+    q.mode = match c.mode { "replace" => 0,"add" => 1,"subtract" => 2,"intersect" => 3,_ => return .None }
+    let k: i32 = match c.select {
+        "sampledColors" => 0,"reds" => 1,"yellows" => 2,"greens" => 3,"cyans" => 4,"blues" => 5,
+        "magentas" => 6,"highlights" => 7,"midtones" => 8,"shadows" => 9,"skinTones" => 10,"outOfGamut" => 11,_ => return .None,
+    }
+    range_preset(mut q,k)
+    let tone = k >= 7 && k <= 9
+    q.fuzz = std.num.max(0.0f32,std.num.min(if tone { 100.0f32 } else { 200.0f32 },c.fuzziness ?? q.fuzz))
+    if tone && c.tonalRange is .Some(levels) {
+        if k == 8 {
+            let list = std.json.decode<Vec<f32>>(std.json.encode(levels)) catch { _ => return .None }
+            if list.len() != 2u64 { return .None }
+            q.lo = list[0]
+            q.hi = list[1]
+        } else if k == 7 { q.lo = levels.as_f64()?.to_f32() }
+        else { q.hi = levels.as_f64()?.to_f32() }
+        if q.lo < 0.0f32 || q.hi > 255.0f32 || q.hi < q.lo { return .None }
+    }
+    if k != 0 { return .Some(move q) }
+    q.radius = std.num.min(100.0f32,std.num.max(0.0f32,c.range))
+    q.localized = c.localized
+    if q.localized && c.points.is_empty() { return .None }
+    for v in c.colors { q.fixed.push(range_fixed(v)?) }
+    if c.color is .Some(v) { q.fixed.push(range_fixed(v)?) }
+    let plus = 0u64
+    let minus = 0u64
+    let n = c.points.len()+c.subtractPoints.len()
+    if c.order is .Some(order) { if order.len() != n { return .None } }
+    for j in 0u64..n {
+        let remove = if c.order is .Some(order) {
+            match order[j] { "+" => false,"-" => true,_ => return .None }
+        } else { j >= c.points.len() }
+        let pt = if remove {
+            if minus >= c.subtractPoints.len() { return .None }
+            minus += 1u64
+            vm_point(c.subtractPoints[minus-1u64])?
+        } else {
+            if plus >= c.points.len() { return .None }
+            plus += 1u64
+            vm_point(c.points[plus-1u64])?
+        }
+        q.points.push(RangePoint { x: std.f64.floor(pt.x).to_i32(),y: std.f64.floor(pt.y).to_i32(),remove })
+    }
+    .Some(move q)
+}
+
+priv fn range_source(d: Document,source: i32,i: u64) -> [f32; 4] {
+    if source == -1 { return match_stack_rgba(d,i) }
+    let p = if source >= 0 { d.layers.layers[source.to_u64()].canvas.pixels[i] } else { d.composite.pixels[i] }
+    let rgb = range_color(p)
+    [rgb[0],rgb[1],rgb[2],(p>>24).to_f32()/255.0f32]
+}
+
+priv fn range_linear(v: f32,lut: [f64]) -> f64 {
+    let i = (v*255.0f32+0.5f32).to_u64()
+    if i < 256u64 && i.to_f32()/255.0f32 == v { lut[i] } else { range_decode(v) }
+}
+
+priv fn range_eval(q: RangeQuery,p: [f32; 4],box: LabBox,fuzz: f32,lut: [f64]) -> f32 {
+    if p[3] <= 0.0f32 { return 0.0f32 }
+    let rgb = [p[0],p[1],p[2]]
+    if q.preset == 0 {
+        let lab = range_linear_lab(range_linear(p[0],lut),range_linear(p[1],lut),range_linear(p[2],lut))
+        range_coverage(lab,box,fuzz)
+    }
+    else if q.preset <= 6 { range_hue(rgb,(q.preset-1).to_f32()*60.0f32) }
+    else if q.preset == 10 { range_skin(rgb,fuzz) }
+    else { range_tone(rgb,q.lo,q.hi,fuzz) }
+}
+
+priv fn range_selection(d: Document,mut s: Selection,q: RangeQuery,foreground: u32) -> bool {
+    if !s.is_valid() || d.active_layer() < 0 { return false }
+    let active = d.active_layer()
+    let source = if q.preset != 11 && !q.all && d.layers.layers[active.to_u64()].node.kind == .Raster { active }
+        else if match_normal_stack(d) { -1 } else { -2 }
+    let box = LabBox {}
+    let w = s.width
+    let h = s.height
+    let localized = q.localized && q.preset == 0
+    if q.preset == 0 {
+        for rgb in q.fixed { range_sample(mut box,range_lab(rgb),false,q.fuzz) }
+        let positive = false
+        for pt in q.points {
+            if pt.x < 0 || pt.y < 0 || pt.x >= w || pt.y >= h { return false }
+            if !pt.remove { positive = true }
+            if pt.remove && !box.ready { range_sample(mut box,range_lab(range_color(foreground)),false,q.fuzz) }
+            let p = range_source(d,source,(pt.y*w+pt.x).to_u64())
+            range_sample(mut box,range_lab([p[0],p[1],p[2]]),pt.remove,q.fuzz)
+        }
+        if localized && !positive { return false }
+        if !box.ready { range_sample(mut box,range_lab(range_color(foreground)),false,q.fuzz) }
+    }
+    let radius = std.num.max(1.0f32,q.radius/100.0f32*std.num.max(w,h).to_f32())
+    let fuzz = if localized { q.fuzz*1.1f32 } else { q.fuzz }
+    let mode = if q.mode == 0 && s.active { 3i32 } else { q.mode }
+    let proof: Vec<f32> = []
+    if q.preset == 11 {
+        let .Some(grid) = gamut_table(d.proof.profile) else { return false }
+        proof = move grid
+    }
+    let lut: Vec<f64> = []
+    if q.preset == 0 {
+        for i in 0u64..256u64 { lut.push(range_decode(i.to_f32()/255.0f32)) }
+    }
+    let any = false
+    for i in 0u64..s.mask.len() {
+        let old = s.mask[i]
+        if (mode == 2 || mode == 3) && old == 0u8 { continue }
+        if mode == 1 && old == 255u8 { any = true; continue }
+        let p = range_source(d,source,i)
+        let v = if q.preset == 11 {
+            if p[3] > 0.0f32 && gamut_delta(proof,[p[0],p[1],p[2]]) > d.gamut_threshold { 1.0f32 } else { 0.0f32 }
+        } else { range_eval(q,p,box,fuzz,lut) }
+        if localized && v > 0.0f32 {
+            let x = i.to_i32()%w
+            let y = i.to_i32()/w
+            let near = radius*radius
+            for pt in q.points {
+                if pt.remove { continue }
+                let dx = (pt.x-x).to_f32()
+                let dy = (pt.y-y).to_f32()
+                near = std.num.min(near,dx*dx+dy*dy)
+            }
+            let weight = 1.0f32-near/(radius*radius)
+            v *= weight*weight
+        }
+        if q.invert { v = 1.0f32-v }
+        let next = selection_combine(old,(v*255.0f32+0.5f32).to_u8(),mode)
+        s.mask[i] = next
+        if next != 0u8 { any = true }
+    }
+    s.outside = .None
+    s.active = any
+    true
+}

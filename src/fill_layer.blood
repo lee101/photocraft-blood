@@ -1,0 +1,159 @@
+namespace openshopblood
+
+pub struct LiveFill {
+    pub authored: bool = false,
+    pub color: u32 = 0xff000000u32,
+    pub ramp: Option<Ramp> = .None,
+    pub pattern: Option<PatternPlacement> = .None,
+    pub frame: [i32; 4] = [0i32,0,0,0],
+}
+
+priv fn fill_frame(l: Layer,align: bool) -> [i32; 4] {
+    let w = l.canvas.width
+    let h = l.canvas.height
+    let whole = [0i32,0,w,h]
+    if !align || !l.has_mask || !l.mask_enabled || l.mask_default != 0u8 { return whole }
+    let b = [w,h,0,0]
+    for y in 0..h {
+        let row = y.to_u64()*w.to_u64()
+        for x in 0..w {
+            if l.mask.pixels[row+x.to_u64()] == 0u32 { continue }
+            b[0] = std.num.min(b[0],x)
+            b[1] = std.num.min(b[1],y)
+            b[2] = std.num.max(b[2],x+1)
+            b[3] = y+1
+        }
+    }
+    if b[0] >= b[2] { whole } else { b }
+}
+
+priv fn fill_render(mut c: Canvas,source: Ramp,b: [i32; 4]) {
+    let g = ramp_prepare(source)
+    let f = ramp_layout(g,b[0].to_f64(),b[1].to_f64(),b[2].to_f64(),b[3].to_f64())
+    f.fill_layer = true
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    if ramp_axis(g,f,w,h,[],mut c.pixels) { return }
+    for y in 0u64..h {
+        for x in 0u64..w { c.pixels[y*w+x] = ramp_pack(ramp_sample(g,f,x,y)) }
+    }
+}
+
+priv fn fill_redraw(mut l: Layer,tiles: [PatternTile],force: bool) {
+    if l.node.kind != .Fill { return }
+    let .Some(p) = l.paint else { return }
+    if p.pattern is .Some(pt) {
+        let b = fill_frame(l,pt.link)
+        if !force && b == p.frame { return }
+        let .Some(k) = pat_find(tiles,pt.id) else { return }
+        pat_render(mut l.canvas,tiles[k].image,pt,b)
+        let .Some(next) = std.mem.replace(mut l.paint,.None) else { return }
+        next.authored = false
+        next.frame = b
+        l.paint = .Some(move next)
+    } else if p.ramp is .Some(g) {
+        let b = fill_frame(l,g.align)
+        if !force && b == p.frame { return }
+        fill_render(mut l.canvas,g,b)
+        let .Some(next) = std.mem.replace(mut l.paint,.None) else { return }
+        next.authored = false
+        next.frame = b
+        l.paint = .Some(move next)
+    } else if force {
+        l.canvas.clear(p.color)
+        if p.authored {
+            let .Some(next) = std.mem.replace(mut l.paint,.None) else { return }
+            next.authored = false
+            l.paint = .Some(move next)
+        }
+    }
+}
+
+priv fn fill_number(s: LayerStack,base: str) -> str {
+    let prefix = "${base} "
+    let high = 0u64
+    for l in s.layers {
+        if !l.name.starts_with(prefix) { continue }
+        let n = 0u64
+        for j in prefix.len()..l.name.len() {
+            let c = l.name.byte(j)
+            if c < 48u8 || c > 57u8 || n > 999999999u64 { n = 0u64; break }
+            n = n*10u64+c.to_u64()-48u64
+        }
+        high = std.num.max(high,n)
+    }
+    "${base} ${high+1u64}"
+}
+
+priv fn fill_blank(s: LayerStack,i: i32) -> bool {
+    let l = s.layers[i.to_u64()]
+    if l.node.kind != .Raster || l.has_mask || !l.vector.is_none() || l.protection != 0u32 ||
+        mask_locked(s,i) || !node_visible(s,i) { return false }
+    for px in l.canvas.pixels { if (px >> 24) != 0u32 { return false } }
+    true
+}
+
+priv fn fill_default_name(label: str) -> bool {
+    if !label.starts_with("Layer ") || label.len() <= 6u64 { return false }
+    for j in 6u64..label.len() {
+        if label.byte(j) < 48u8 || label.byte(j) > 57u8 { return false }
+    }
+    true
+}
+
+priv fn fill_insert(mut d: Document,p: LiveFill,anchor: i32,behind: bool,convert: bool,preview: bool) -> bool {
+    if anchor < 0 || anchor >= d.layer_count() || !stack_fits(d.layers,d.width(),d.height(),if behind || convert { 1u64 } else { 2u64 }) { return false }
+    let i = anchor
+    if behind && d.layers.layers[i.to_u64()].node.clipped { i = node_base(d.layers,i) }
+    if i < 0 { return false }
+    let parent = d.layers.layers[i.to_u64()].node.parent_id
+    let name = if behind { "Background" } else { fill_number(d.layers,if !p.pattern.is_none() { "Pattern Fill" } else if p.ramp.is_none() { "Color Fill" } else { "Gradient Fill" }) }
+    let mask = Canvas.empty()
+    let selected = !behind && d.selection.active
+    if !behind {
+        let .Some(m) = Canvas.new(d.width(),d.height()) else { return false }
+        if selected {
+            if !d.selection.is_valid() { return false }
+            for k in 0u64..m.pixels.len() { m.pixels[k] = mask_color(d.selection.mask[k]) }
+        } else { m.clear(0xffffffffu32) }
+        mask = move m
+    }
+    let index = if convert { i } else { d.layers.insert(if behind { i } else { i+1 },name,p.color) }
+    if index < 0 { return false }
+    let j = index.to_u64()
+    if convert && !p.pattern.is_none() && fill_default_name(d.layers.layers[j].name) {
+        d.layers.layers[j].name = name
+    }
+    d.layers.layers[j].node.parent_id = parent
+    d.layers.layers[j].node.kind = .Fill
+    d.layers.layers[j].paint = .Some(p.clone())
+    if !behind {
+        d.layers.layers[j].mask = move mask
+        d.layers.layers[j].has_mask = true
+        d.layers.layers[j].mask_enabled = true
+        d.layers.layers[j].mask_linked = true
+        d.layers.layers[j].mask_default = if selected { 0u8 } else { 255u8 }
+        if selected && !preview { d.selection.deselect() }
+    }
+    fill_redraw(mut d.layers.layers[j],d.layers.patterns,convert)
+    if !preview { d.dirty = true }
+    true
+}
+
+priv fn fill_change(mut d: Document,i: i32,p: LiveFill,raster: bool) -> bool {
+    if i < 0 || i >= d.layer_count() { return false }
+    let j = i.to_u64()
+    let .Some(old) = d.layers.layers[j].paint else { return false }
+    if !raster && old.pattern.is_none() && p.pattern.is_none() && old.ramp.is_none() && p.ramp.is_none() && old.color == p.color { return true }
+    if mask_locked(d.layers,i) { return false }
+    if raster {
+        d.layers.layers[j].node.kind = .Raster
+        d.layers.layers[j].paint = .None
+    } else {
+        if ((old.color ^ p.color) >> 24) != 0u32 && (d.layers.layers[j].protection & 3u32) != 0u32 { return false }
+        d.layers.layers[j].paint = .Some(p.clone())
+        fill_redraw(mut d.layers.layers[j],d.layers.patterns,true)
+    }
+    d.dirty = true
+    true
+}

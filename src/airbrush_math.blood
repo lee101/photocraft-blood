@@ -1,0 +1,25 @@
+namespace openshopblood.airbrush_math
+
+pub fn interval(v_rate: f64) -> f64 {
+    (1000.0 / v_rate)
+}
+
+pub fn fraction(v_duration: f64, v_remainder: f64) -> f64 {
+    let v_f = ((v_duration - v_remainder) / v_duration)
+    if (v_f < 0.0) {
+        0.0
+    } else if (v_f > 1.0) {
+        1.0
+    } else {
+        v_f
+    }
+}
+
+pub fn shoulder(v_radius: f32, v_minimum: f32) -> f32 {
+    let v_width = (0.75 * v_radius)
+    if (v_width > v_minimum) {
+        v_width
+    } else {
+        v_minimum
+    }
+}

@@ -1,0 +1,53 @@
+namespace openshopblood
+
+// Panel visibility is a view. It must not change the pixels saved to disk.
+priv fn channel_screen(d: Document,mut shown: Vec<u32>) {
+    if !d.channels.inks { component_screen(d,mut shown) }
+    let count = 0i32
+    let last = 0u64
+    for j in 0u64..d.channels.items.len() {
+        if d.channels.items[j].shown { count += 1; last = j }
+    }
+    if count == 0 { return }
+    if shown.is_empty() { shown = d.composite.pixels.clone() }
+    if count == 1 && d.channels.eyes == 0u32 {
+        let flip = if d.channels.items[last].kind == 2u8 { 255u8 } else { 0u8 }
+        for k in 0u64..shown.len() {
+            let level = d.channels.items[last].coverage.mask[k] ^ flip
+            shown[k] = 0xff000000u32 | (level.to_u32()*0x010101u32)
+        }
+        return
+    }
+    let gain = ink_gain()
+    let size = std.num.min(shown.len(),4096u64)
+    let strip = Vec.filled(size,[1.0f32,1.0f32,1.0f32])
+    let start = 0u64
+    while start < shown.len() {
+        let n = std.num.min(shown.len()-start,size)
+        for k in 0u64..n {
+            let p = if d.channels.inks || d.channels.eyes == 0u32 { 0xffffffffu32 } else { shown[start+k] }
+            let c = ramp_rgba(p)
+            strip[k] = [c[0],c[1],c[2]]
+        }
+        for ch in d.channels.items {
+            if !ch.shown { continue }
+            for k in 0u64..n {
+                let v = ch.coverage.mask[start+k]
+                if ch.kind == 2u8 {
+                    for t in 0u64..3u64 {
+                        strip[k][t] = openshopblood.ink_math.print(strip[k][t],ch.display[t],ch.solidity,gain[v.to_u64()])
+                    }
+                } else {
+                    let alpha = ch.solidity*(1.0f32-v.to_f32()/255.0f32)
+                    for t in 0u64..3u64 { strip[k][t] = openshopblood.ink_math.mix(strip[k][t],ch.display[t],alpha) }
+                }
+            }
+        }
+        for k in 0u64..n {
+            let rgb = strip[k]
+            shown[start+k] = 0xff000000u32 | (ink_byte8(rgb[0]).to_u32()<<16)
+                | (ink_byte8(rgb[1]).to_u32()<<8) | ink_byte8(rgb[2]).to_u32()
+        }
+        start += n
+    }
+}

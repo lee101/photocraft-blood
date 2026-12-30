@@ -1,0 +1,302 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct BgSettings {
+    mode: str = "color",
+    antiAlias: bool = true,
+    sampling: str = "continuous",
+    limits: str = "contiguous",
+    tolerance: f32 = 50.0f32,
+    toleranceControl: str = "off",
+    protectForegroundColor: bool = false,
+    mouseShiftClick: bool = false,
+}
+
+priv fn bg_accept(last: MixDab,p: PathPoint) -> bool {
+    let dx = p.x-last.center.x
+    let dy = last.center.y-p.y
+    let pose = last.tip.pose
+    let r = last.tip.radius.to_f64()
+    let along = r*(dx*pose.cs.to_f64()+dy*pose.sn.to_f64())
+    let across = r*pose.ratio.to_f64()*(dy*pose.cs.to_f64()-dx*pose.sn.to_f64())
+    let dist = dx*dx+dy*dy
+    dist > 0.0 && dist*dist*1.000004 >= along*along+across*across
+}
+
+priv fn bg_diff(f: MixFormat,p: [f32; 5],target: [f32; 5]) -> f32 {
+    std.num.max(erase_distance(p,target,f.channels,f.lab),p[4]-2.0f32*target[4])
+}
+
+priv fn bg_apply(mut w: MixWork,mut g: EraseGrid,seed: i32,target: [f32; 5],paper: [f32; 5],tol: f32,b: BgSettings) {
+    let connected = b.limits != "discontiguous"
+    let barrier = b.limits == "contiguous"
+    let n = w.fmt.channels
+    if connected {
+        for i in 0u64..g.count.to_u64() {
+            let orig = mix_unpack(w.fmt,w.original[w.keys[i]])
+            g.source[i] = orig
+            g.best[i] = 0.0f32
+            g.near[i] = false
+            g.reach[i] = if w.cover[i] <= 0.0f32 || orig[4] <= 0.0f32 { 0.0f32 }
+                else { openshopblood.background_math.weight(bg_diff(w.fmt,orig,target),tol) }
+        }
+        erase_connect(mut g,seed,barrier)
+        if !barrier { erase_edges(mut g,seed,n) }
+    }
+    for i in 0u64..g.count.to_u64() {
+        if w.cover[i] <= 0.0f32 || (connected && g.best[i] <= 0.0f32) { continue }
+        let key = w.keys[i]
+        let p = w.pixels[key]
+        if p[4] <= 0.0f32 { continue }
+        let dist = bg_diff(w.fmt,p,target)
+        let bound = 1.0f32
+        if connected && i.to_i32() != seed {
+            if barrier {
+                bound = 0.0f32
+                for j in erase_adjacent(i.to_i32(),g.width,g.count) {
+                    if j >= 0 { bound = std.num.max(bound,g.best[j.to_u64()]) }
+                }
+            } else if !g.near[i] {
+                let beside = false
+                for j in erase_adjacent(i.to_i32(),g.width,g.count) {
+                    if j >= 0 && g.near[j.to_u64()] { beside = true; break }
+                }
+                if !beside { dist += tol*0.3f32 }
+            }
+        }
+        let k = w.cover[i]*std.num.min(bound,openshopblood.background_math.weight(dist,tol))
+        if k <= 0.0f32 { continue }
+        let keep = 1.0f32-std.num.min(1.0f32,k)
+        if w.fmt.keep != 0u32 {
+            let amount = ramp_unit(1.0f32-p[4]*keep/p[4])
+            for ch in 0u64..n {
+                if (w.fmt.keep & (255u32<<[16u32,8u32,0u32,24u32][ch])) == 0u32 { p[ch] += (paper[ch]-p[ch])*amount }
+            }
+        } else if keep <= 0.0f32 { p = [0.0f32; 5] }
+        else {
+            p[4] *= keep
+            for ch in 0u64..n { p[ch] = openshopblood.background_math.clean(p[ch],target[ch],keep) }
+        }
+        w.pixels[key] = p
+    }
+}
+
+priv fn sample_stroke(mut d: Document,c: InkPaint,b: BgSettings,fg: u32,bg: u32) -> Option<MagicResult> {
+    sample_colored(mut d,c,b,ramp_rgba(fg|0xff000000u32),bg)
+}
+
+priv fn sample_colored(mut d: Document,c: InkPaint,b: BgSettings,fg: [f32; 4],bg: u32) -> Option<MagicResult> {
+    let grain = grain_prepare(c)?
+    let run = ink_placement(c,!grain.primary.levels.is_empty())?
+    let cache: Option<MixWork> = .None
+    sample_render(mut d,c,b,fg,bg,grain,run,mut cache,false)
+}
+
+priv fn sample_replay(mut d: Document,c: InkPaint,b: BgSettings,fg: u32,bg: u32,grain: BrushGrain,run: StrokeRun,mut cache: Option<MixWork>,incremental: bool) -> Option<MagicResult> {
+    sample_render(mut d,c,b,ramp_rgba(fg|0xff000000u32),bg,grain,run,mut cache,incremental)
+}
+
+priv fn sample_render(mut d: Document,c: InkPaint,b: BgSettings,fg: [f32; 4],bg: u32,grain: BrushGrain,run: StrokeRun,mut cache: Option<MixWork>,incremental: bool) -> Option<MagicResult> {
+    if !(b.tolerance >= 1.0f32 && b.tolerance <= 100.0f32)
+        || (b.limits != "contiguous" && b.limits != "discontiguous" && b.limits != "findEdges")
+        || (b.sampling != "continuous" && b.sampling != "once" && b.sampling != "backgroundSwatch")
+        || (b.toleranceControl != "off" && b.toleranceControl != "penPressure" && b.toleranceControl != "stylusWheel") { return .None }
+    let retouch = retouch_op(c.op)
+    let focus = focus_op(c.op)
+    let smudge = c.op == "paint.smudge"
+    if smudge && c.size > 2042.0 { return .None }
+    let radius = if smudge { std.f64.ceil(c.size/2.0).to_i32()+2 } else { 0 }
+    let pickup = if smudge { (2*radius+1).to_u64()*(2*radius+1).to_u64() } else { 0u64 }
+    let toning = c.op == "paint.dodge" || c.op == "paint.burn"
+    let replace = c.op == "paint.colorReplacement"
+    let erase = !replace && !retouch
+    let surface = mix_surface(d,c)?
+    if !retouch && (surface.plane != .Color || d.channels.target >= 0) { return .None }
+    let layer = surface.index
+    let w = std.mem.replace(mut cache,.None) ?? MixWork { layer,locked: false,pixels: [],cover: [],samples: [],stamp: DabTile {} }
+    if w.previous.is_empty() { w.fmt = mix_surface_format(d,surface)? }
+    if !retouch && !w.fmt.lab && !w.fmt.press && w.fmt.keep != 0u32 { return .None }
+    let mode = BlendMode.Color
+    if replace {
+        if w.fmt.keep != 0u32 || w.fmt.gray { return .None }
+        if b.mode == "hue" { mode = .Hue }
+        else if b.mode == "saturation" { mode = .Saturation }
+        else if b.mode == "luminosity" { mode = .Luminosity }
+        else if b.mode != "color" { return .None }
+    }
+    if erase && b.mouseShiftClick && c.brush.spacingEnabled && c.spacing < 0.5 { return .Some(MagicResult {}) }
+    let dabs = mix_dabs(c,grain,run,AbrMixer {})?
+    // Retouch smoothing can replace recent deposits. Other sampled tools
+    // reuse exact prefixes only, since their dab acceptance depends on history.
+    for dirty in mut w.dirty { dirty = false }
+    let start = 0u64
+    let state = PaintSupply {}
+    if incremental {
+        while start < dabs.len() && start < w.previous.len() && dabs[start] == w.previous[start] { start += 1u64 }
+        if c.op == "paint.sharpen" && c.protectDetail {
+            while start > 0u64 && start < dabs.len() && dabs[start].center == dabs[start-1u64].center { start -= 1u64 }
+        }
+        if start+w.tail.len() < w.previous.len() { start = 0u64 }
+        if start > 0u64 && start < w.previous.len() { let _ = mix_rewind(d,mut w,mut state,start)? }
+    }
+    if start == 0u64 && !w.previous.is_empty() {
+        if !mix_publish(mut d,w,true) { return .None }
+        let fmt = std.mem.replace(mut w.fmt,MixFormat {})
+        w = MixWork { layer,fmt: move fmt,locked: false,pixels: [],cover: [],samples: [],stamp: DabTile {} }
+    }
+    if !erase {
+        w.locked = if surface.plane == .Color { stroke_lock(d.layers,d.active_layer())? } else { true }
+        // A flat process Background keeps its original opacity on both sides of the canvas edge.
+        if smudge && w.fmt.press && !w.fmt.stacked { w.locked = true }
+        w.native_edges = retouch && surface.plane == .Color && (!w.fmt.press || toning || focus)
+        w.opacity = ramp_unit((c.opacity ?? 1.0).to_f32())
+    }
+    if erase && (c.brush.pressureSize || run.size_axis.pressure || run.size_axis.sensor >= 2) {
+        let visible = false
+        for point in c.points {
+            let pen = stylus_read(point,c.brush.pose)?
+            if c.size.to_f32()*dab_size(run.size_axis,0u64,pen,c.brush.pressureSize) >= 0.5f32 { visible = true; break }
+        }
+        if !visible { dabs.clear() }
+    }
+    let half = erase && b.limits == "contiguous" && c.brush.spacingEnabled && !c.brush.buildUp
+    let cap = 0u64
+    let cost = 0u64
+    for dab in dabs {
+        let r = dab.rect
+        let area = (r[2]-r[0]).to_u64()*(r[3]-r[1]).to_u64()
+        cap = std.num.max(cap,area)
+        cost += area
+    }
+    if cap > 4194304u64 || cost+pickup*dabs.len() > 500000000u64 { return .None }
+    let buf = FocusBuffer {}
+    if focus && !focus_prepare(d,c,mut buf,w.fmt) { return .None }
+    w.focus_all = buf.all
+    let tone = if toning { tone_brush(d,c,w) } else { ToneBrush {} }
+    let group = 0i32
+    let keep = mix_retain(mut w,pickup+if toning { cap*4u64 } else if buf.all { cap*2u64 } else { cap },start,dabs.len(),retouch && incremental)
+    let paths = if retouch || b.limits == "discontiguous" { 0u64 } else { cap }
+    let sources = if !replace || (b.antiAlias && b.limits == "findEdges") { paths } else { 0u64 }
+    let weights = if replace { cap } else { paths }
+    let grid = EraseGrid { source: Vec.filled(sources,[0.0f32; 5]),reach: Vec.filled(weights,0.0f32),
+        best: Vec.filled(paths,0.0f32),near: Vec.filled(if replace { 0u64 } else { paths },false) }
+    if replace && b.antiAlias && b.limits == "findEdges" { grid.limited = Vec.filled(cap,0.0f32) }
+    let back = ramp_rgba(bg|0xff000000u32)
+    let paper = if replace { [back[0],back[1],back[2],0.0f32,1.0f32] } else { mix_native(w.fmt,back) }
+    let color = if replace && c.color.is_some() { mix_color(c)? } else { fg }
+    let front = mix_native(w.fmt,color)
+    if erase {
+        for k in 0u64..w.fmt.channels { front[k] = ink_byte8(front[k]).to_f32()/255.0f32 }
+    }
+    let flat = erase && w.fmt.press && !w.fmt.stacked && w.fmt.keep == 0u32
+    if flat && !stack_fits(d.layers,d.width(),d.height(),1u64) { return .None }
+    if w.cover.len() < cap {
+        w.cover = Vec.filled(cap,0.0f32)
+        w.keys = Vec.filled(std.num.max(cap,pickup),0u64)
+        if replace && !b.antiAlias && (grain.per_tip || c.brush.wetEdges) { w.modulation = Vec.filled(cap,0.0f32) }
+        if grain.per_tip { w.samples = Vec.filled(cap,0.0f32) }
+        if c.brush.wetEdges { w.stamp.wet = Vec.filled(cap,0.0f32) }
+    }
+    let once = [0.0f32; 5]
+    let bounds = [0i32; 4]
+    let prev = -1i32
+    for j in 0u64..dabs.len() {
+        let dab = dabs[j]
+        if half && prev >= 0 && !bg_accept(dabs[prev.to_u64()],dab.center) { continue }
+        let r = dab.rect
+        if prev < 0 { bounds = r }
+        prev = j.to_i32()
+        bounds[0] = std.num.min(bounds[0],r[0])
+        bounds[1] = std.num.min(bounds[1],r[1])
+        bounds[2] = std.num.max(bounds[2],r[2])
+        bounds[3] = std.num.max(bounds[3],r[3])
+        if toning && j > 0u64 && (dab.timed || dab.center.x != dabs[j-1u64].center.x || dab.center.y != dabs[j-1u64].center.y) { group = j.to_i32() }
+        if j < start && !(!retouch && j == 0u64 && b.sampling == "once") { continue }
+        if smudge {
+            if j == 0u64 && !smudge_load(d,mut w,smudge_square(dab,radius),c.fingerPainting,front) { return .None }
+            if !mix_tiles(d,mut w,r) { return .None }
+        } else if focus {
+            if !focus_read(d,mut w,mut buf,r) { return .None }
+        } else if !mix_tiles(d,mut w,r) { return .None }
+        grid.width = r[2]-r[0]
+        grid.count = grid.width*(r[3]-r[1])
+        if retouch {
+            if toning && (incremental || dabs.len() > 1u64) {
+                while w.tones.len() < w.pixels.len() { w.tones.push(ToneCell {}) }
+            }
+            if j >= keep { mix_checkpoint(mut w,j,dab,state) }
+            mix_cover(mut w,dab,grain)
+            if smudge {
+                if !smudge_apply(d,mut w,buf,r,smudge_square(dab,radius)) { return .None }
+            } else if focus {
+                if buf.detail { focus_group(mut buf,dabs,j) }
+                focus_apply(d,mut w,mut buf,dab)
+            }
+            else if toning {
+                tone.timed = dab.timed
+                tone_deposit(mut w,tone,grid.count.to_u64(),group)
+            }
+            else { sponge_apply(mut w,c,grid.count.to_u64(),j == 0u64) }
+            continue
+        }
+        let cx = std.f64.floor(dab.center.x).to_i32()-r[0]
+        let cy = std.f64.floor(dab.center.y).to_i32()-r[1]
+        if cx < 0 || cy < 0 || cx >= grid.width || cy >= r[3]-r[1] { continue }
+        let seed = cy*grid.width+cx
+        if j == 0u64 || b.sampling == "continuous" { once = mix_unpack(w.fmt,w.original[w.keys[seed.to_u64()]]) }
+        if j < start { continue }
+        let target = if b.sampling == "backgroundSwatch" { paper } else { once }
+        if erase && target[4] <= 0.0f32 { continue }
+        let tol = b.tolerance/100.0f32
+        if b.toleranceControl == "penPressure" { tol *= dab.pressure }
+        if replace {
+            if b.limits != "discontiguous" && d.selection.active {
+                let x = cx+r[0]
+                let y = cy+r[1]
+                if x >= 0 && y >= 0 && x < d.width() && y < d.height() {
+                    if d.selection.mask[(y*d.width()+x).to_u64()] == 0u8 { continue }
+                } else if mix_edge_weight(d.selection,x,y) <= 0.0f32 { continue }
+            }
+            if b.sampling != "backgroundSwatch" { target = recolor_rgb(w.fmt,target) }
+            mix_cover(mut w,dab,grain)
+            recolor_apply(mut w,mut grid,seed,target,front,tol,b,dab.flow,mode)
+            continue
+        }
+        if b.protectForegroundColor {
+            target[4] = 1.0f32
+            let limit = erase_distance(target,front,w.fmt.channels,w.fmt.lab)
+            if limit <= 0.0f32 { continue }
+            tol = std.num.min(tol,limit)
+        }
+        mix_cover(mut w,dab,grain)
+        bg_apply(mut w,mut grid,seed,target,paper,tol,b)
+    }
+    if flat {
+        d.layers.layers[layer].process = d.channels.cmyk.clone()
+        w.fmt.stacked = true
+    }
+    if erase && w.fmt.keep == 0u32 && w.fmt.press { d.layers.layers[layer].process_alpha = true }
+    if !mix_publish(mut d,w,false) { return .None }
+    // A flat CMYK document needs a layer only if the dab actually
+    // changed a plate outside the canvas, even with zero alpha there.
+    if (toning || focus) && w.fmt.press && !d.layers.layers[layer].extent.alpha.is_empty() {
+        if !w.fmt.stacked {
+            if !stack_fits(d.layers,d.width(),d.height(),1u64) { return .None }
+            d.layers.layers[layer].process = d.channels.cmyk.clone()
+            w.fmt.stacked = true
+        }
+        d.layers.layers[layer].process_alpha = true
+    }
+    if surface.plane == .Mask { mask_rebuild(mut d.layers.layers[layer]) }
+    if erase && w.fmt.keep == 0u32 {
+        if layer == 0u64 && (flat || d.layers.layers[layer].protection == 5u32) {
+            d.layers.layers[layer].name = "Layer 0"
+            d.layers.layers[layer].locked = false
+            d.layers.layers[layer].protection = 0u32
+        }
+        d.layers.layers[layer].extent.empty_record = true
+    }
+    w.previous = move dabs
+    cache = .Some(move w)
+    .Some(MagicResult { erased: erase,damage: [bounds[0],bounds[1],bounds[2]-bounds[0],bounds[3]-bounds[1]] })
+}

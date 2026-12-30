@@ -1,0 +1,126 @@
+namespace openshopblood
+
+priv fn lamp_controls(l: FxLamp,p: FxLighting,page: i32) -> [f64; 7] {
+    match page {
+        0 => [lamp_kind(l.kind).to_f64(),l.intensity,l.x*100.0,l.y*100.0,l.z*100.0,l.radius*100.0,0.0],
+        1 => [l.targetX*100.0,l.targetY*100.0,l.cone,l.hotspot,l.angle,l.elevation,0.0],
+        2 => [l.color[0]*255.0,l.color[1]*255.0,l.color[2]*255.0,p.gloss,p.metallic,p.exposure,0.0],
+        _ => [p.ambience,lamp_texture(p.texture).to_f64(),p.height,if p.whiteIsHigh { 1.0 } else { 0.0 },0.0,0.0,0.0],
+    }
+}
+
+priv fn lamp_load(mut m: FxMatrixEditor) {
+    let p = m.lamps
+    m.pixel = if p.lights.is_empty() { lamp_controls(p.single,p,m.page) }
+        else { lamp_controls(p.lights[m.lamp],p,m.page) }
+}
+
+priv fn lamp_title(page: i32,field: i32) -> str {
+    match page {
+        0 => match field { 0 => "Light type",1 => "Intensity",2 => "X (%)",3 => "Y (%)",4 => "Z (%)",_ => "Radius (%)" },
+        1 => match field { 0 => "Target X (%)",1 => "Target Y (%)",2 => "Cone",3 => "Hotspot",4 => "Angle",_ => "Elevation" },
+        2 => match field { 0 => "Red",1 => "Green",2 => "Blue",3 => "Gloss",4 => "Metallic",_ => "Exposure" },
+        _ => match field { 0 => "Ambience",1 => "Texture",2 => "Height",_ => "White high" },
+    }
+}
+
+priv fn lamp_choice(page: i32,field: i32) -> bool {
+    (page == 0 && field == 0) || (page == 3 && (field == 1 || field == 3))
+}
+
+priv fn lamp_name(page: i32,field: i32,v: i32) -> str {
+    if page == 0 { match v { 0 => "spot",1 => "point",_ => "infinite" } }
+    else if field == 1 { match v { 0 => "none",1 => "red",2 => "green",3 => "blue",4 => "alpha",_ => "luminance" } }
+    else if v == 0 { "Off" } else { "On" }
+}
+
+priv fn lamp_min(page: i32,field: i32) -> f64 {
+    if page == 1 && field == 4 { -180.0 }
+    else if (page == 0 && field == 1) || (page == 2 && field >= 3) || (page == 3 && field == 0) { -100.0 }
+    else if (page == 1 && field == 2) || (page == 0 && field == 5) { 1.0 }
+    else { 0.0 }
+}
+
+priv fn lamp_max(page: i32,field: i32) -> f64 {
+    match page {
+        0 => match field { 0 => 2.0,4 => 200.0,5 => 1000.0,_ => 100.0 },
+        1 => match field { 2 => 89.0,4 => 180.0,5 => 90.0,_ => 100.0 },
+        2 => if field < 3 { 255.0 } else { 100.0 },
+        _ => match field { 1 => 5.0,3 => 1.0,_ => 100.0 },
+    }
+}
+
+priv fn lamp_store(mut p: FxLighting,m: FxMatrixEditor) {
+    let v = m.pixel
+    let l = if p.lights.is_empty() { p.single.clone() } else { p.lights[m.lamp].clone() }
+    if m.page == 0 {
+        l.kind = lamp_name(0,0,v[0].to_i32())
+        l.intensity = v[1]
+        l.x = v[2]/100.0
+        l.y = v[3]/100.0
+        l.z = v[4]/100.0
+        l.radius = std.num.max(1.0,v[5])/100.0
+    } else if m.page == 1 {
+        l.targetX = v[0]/100.0
+        l.targetY = v[1]/100.0
+        l.cone = std.num.max(1.0,v[2])
+        l.hotspot = v[3]
+        l.angle = v[4]
+        l.elevation = v[5]
+    } else if m.page == 2 {
+        for i in 0u64..3u64 { l.color[i] = v[i]/255.0 }
+        p.gloss = v[3]
+        p.metallic = v[4]
+        p.exposure = v[5]
+    } else {
+        p.ambience = v[0]
+        p.texture = lamp_name(3,1,v[1].to_i32())
+        p.height = v[2]
+        p.whiteIsHigh = v[3] != 0.0
+    }
+    if p.lights.is_empty() { p.single = move l } else { p.lights[m.lamp] = move l }
+}
+
+priv fn lamp_settings(m: FxMatrixEditor) -> FxLighting {
+    let p = m.lamps.clone()
+    lamp_store(mut p,m)
+    move p
+}
+
+priv fn lamp_switch(mut s: AppState,action: i32) {
+    let p = lamp_settings(s.matrix_editor)
+    let index = s.matrix_editor.lamp
+    let count = std.num.max(1u64,p.lights.len())
+    if action < 4 { s.matrix_editor.page = action }
+    else if action == 4 { index = (index+count-1u64)%count }
+    else if action == 5 { index = (index+1u64)%count }
+    else if action == 6 && count < 4096u64 {
+        if p.lights.is_empty() { p.lights.push(p.single.clone()) }
+        p.lights.push(FxLamp { kind:"point",x:0.75,y:0.65 })
+        index = count
+        s.matrix_editor.page = 0
+    } else if action == 7 && count > 1u64 {
+        let _ = p.lights.remove(index) catch { _ => return }
+        index = std.num.min(index,count-2u64)
+    }
+    s.matrix_editor.lamps = move p
+    s.matrix_editor.lamp = index
+    lamp_load(mut s.matrix_editor)
+    fx_matrix_focus(mut s,0)
+    s.other_dialog.pending = true
+}
+
+priv fn lamp_buttons(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let m = s.matrix_editor
+    let count = std.num.max(1u64,m.lamps.lights.len())
+    let current = m.lamp+1u64
+    for i in 0i32..8i32 {
+        let left = x+16+i%4*71
+        let top = y+270+i/4*31
+        let title = match i { 0 => "Light",1 => "Aim",2 => "Color",3 => "Relief",4 => "< Prev",5 => "Next >",6 => "+ Add",_ => "Delete" }
+        sdl_fill_rect(s.renderer,left,top,67,27,if i == m.page { 0xff186399u32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,title,left+6,top+5,if i == 7 && count == 1u64 { 0xff909098u32 } else { 0xfff4f6f9u32 })
+    }
+    sdl_draw_text(s.renderer,s.font,"$current / $count",x+208,y+16,0xff65c2ffu32)
+    sdl_draw_text(s.renderer,s.font,"Private PSD settings",x+130,y+335,0xff65c2ffu32)
+}

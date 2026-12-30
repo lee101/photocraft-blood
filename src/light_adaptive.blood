@@ -1,0 +1,153 @@
+namespace openshopblood
+
+priv struct LtStats {
+    low: f32 = -16.0f32,
+    median: f32 = -1.0f32,
+    high: f32 = 0.0f32,
+    mean: f32 = -1.0f32,
+    darkest: f32 = -16.0f32,
+    brightest: f32 = 0.0f32,
+}
+
+priv fn lt_stats(cells: [[f32; 4]]) -> LtStats {
+    let levels: Vec<f32> = []
+    let dark: Vec<f32> = []
+    let bright: Vec<f32> = []
+    let sum = 0.0
+    for c in cells {
+        if c[3] <= 0.0f32 { continue }
+        let u = lt_level([c[0],c[1],c[2]])
+        let lo = std.num.min(c[0],std.num.min(c[1],c[2]))
+        let hi = std.num.max(c[0],std.num.max(c[1],c[2]))
+        levels.push(u)
+        dark.push(0.5f32*(u+lt_log(std.num.max(lo,0.0f32)+1.0f32/65536.0f32)))
+        bright.push(lt_log(std.num.max(hi,0.0f32)+1.0f32/65536.0f32))
+        sum += u.to_f64()
+    }
+    if levels.is_empty() { return LtStats {} }
+    std.slice.sort_f32(mut levels)
+    std.slice.sort_f32(mut dark)
+    std.slice.sort_f32(mut bright)
+    LtStats { low: lt_quantile(levels,0.01f32),median: lt_quantile(levels,0.5f32),high: lt_quantile(levels,0.99f32),
+        mean: (sum/levels.len().to_f64()).to_f32(),darkest: lt_quantile(dark,0.01f32),brightest: lt_quantile(bright,0.99f32) }
+}
+
+priv fn lt_quantile(row: [f32],q: f32) -> f32 {
+    if row.len < 2u64 { return row[0] }
+    lt_knot(row,row.len,0u64,(row.len-1u64).to_f32()*q)
+}
+
+priv fn lt_star(y: f32) -> f32 {
+    if y > 216.0f32/24389.0f32 { 116.0f32*std.f32.cbrt(y)-16.0f32 } else { 24389.0f32/27.0f32*y }
+}
+
+priv fn lt_unstar(l: f32) -> f32 {
+    let x = (l+16.0f32)/116.0f32
+    if l > 8.0f32 { x*x*x } else { l*27.0f32/24389.0f32 }
+}
+
+priv fn lt_contrast(a: f32,t: LtStats) -> Vec<f32> {
+    let features = [1.0f32,(lt_star(lt_exp(t.mean))-45.0f32)/20.0f32,(lt_star(lt_exp(t.high))-90.0f32)/10.0f32,
+        (lt_star(lt_exp(t.low))-5.0f32)/10.0f32,(lt_star(lt_exp(t.median))-45.0f32)/20.0f32]
+    let rows = lt_data_adapt()
+    let at = lt_data_adapt_at()
+    let side = if a < 0.0f32 { 0u64 } else { 3u64 }
+    let amount = std.f32.abs(a)
+    let out = Vec.filled(65u64,0.0f32)
+    for i in 1u64..64u64 {
+        let l = lt_star(photo_linear(i.to_f32()/64.0f32))
+        let prev = 0.0f32
+        let origin = 0.0f32
+        let v = l
+        for k in side..(side+3u64) {
+            let stop = std.f32.abs(at[k])
+            let y = 0.0f32
+            for j in 0u64..5u64 { y += lt_knot(rows,33u64,k*5u64+j,(l+60.0f32)/5.0f32)*features[j] }
+            if amount <= stop {
+                v += prev+(y-prev)*(amount-origin)/(stop-origin)
+                break
+            }
+            prev = y
+            origin = stop
+        }
+        out[i] = std.num.max(out[i-1u64],ramp_unit(photo_gamma(lt_unstar(std.num.max(0.0f32,std.num.min(100.0f32,v))))))
+    }
+    out[64] = 1.0f32
+    out
+}
+
+priv fn lt_black_sum(row: [f32]) -> f32 {
+    let s = 0.0f32
+    for i in 16u64..65u64 { s += row[i] }
+    s
+}
+
+priv fn lt_blacks(a: f32,t: LtStats) -> Vec<f32> {
+    let at = lt_data_blacks_at()
+    let rows = lt_data_blacks()
+    let out = lt_interp(at,rows,a)
+    let stops = lt_data_darkest_at()
+    let points = lt_data_black_points()
+    let low = std.num.max(stops[0],std.num.min(stops[4],photo_gamma(lt_exp(t.darkest))))
+    let i = lt_interval(stops,low)
+    let f = (low-stops[i])/(stops[i+1u64]-stops[i])
+    let point = openshopblood.light_math.mix(points[i],points[i+1u64],f)
+    let near = ramp_unit((low-stops[0])/(stops[1]-stops[0]))
+    let here = lt_black_sum(out)
+    let half = lt_black_sum(lt_interp(at,rows,-50.0f32))
+    let whole = lt_black_sum(lt_interp(at,rows,-100.0f32))
+    let small = lt_data_blacks_50()
+    let large = lt_data_blacks_100()
+    out[0] = 0.0f32
+    for j in 1u64..64u64 {
+        let v = j.to_f32()/64.0f32
+        let x = (v-low)/(1.0f32-low)*8.0f32
+        let y = (v-point)/(1.0f32-point)*16.0f32
+        let m = std.num.max(0.0f32,v+openshopblood.light_math.mix(lt_knot(small,9u64,i,x),lt_knot(small,9u64,i+1u64,x),f))
+        let n = openshopblood.light_math.mix(lt_knot(large,17u64,i,y),lt_knot(large,17u64,i+1u64,y),f)
+        let z = if a < -50.0f32 { openshopblood.light_math.mix(m,n,(here-half)/(whole-half)) }
+            else { v+(m-v)*(30.625f32-here)/(30.625f32-half) }
+        out[j] = std.num.max(out[j-1u64],ramp_unit(openshopblood.light_math.mix(out[j],z,near)))
+    }
+    out[64] = 1.0f32
+    out
+}
+
+priv fn lt_whites(a: f32,t: LtStats) -> Vec<f32> {
+    let near = std.num.min(0.27f32,std.num.max(0.0f32,-t.high))
+    let m = std.num.max(0.0f32,t.high-t.median)
+    let bright = std.num.max(0.0f32,-t.brightest)
+    let stops = lt_data_dull_at()
+    let dull = ramp_unit((bright-0.27f32)/(stops[0]-0.27f32))
+    let i = lt_interval(stops,bright)
+    let f = ramp_unit((bright-stops[i])/(stops[i+1u64]-stops[i]))
+    let rows = lt_data_whites_up()
+    let dark = lt_data_dull()
+    let at = lt_data_whites_up_at()
+    let out = Vec.filled(65u64,0.0f32)
+    for j in 1u64..65u64 {
+        let v = photo_linear(j.to_f32()/64.0f32)
+        let u = lt_log(v)
+        let x = (u-t.high+10.0f32)*2.0f32
+        let y = (u-t.brightest+8.0f32)*2.0f32
+        let prev = 0.0f32
+        let origin = 0.0f32
+        for k in 0u64..3u64 {
+            let h = 4u64*k
+            let fit = openshopblood.light_math.white(lt_knot(rows,23u64,h,x),lt_knot(rows,23u64,h+1u64,x),
+                lt_knot(rows,23u64,h+2u64,x),lt_knot(rows,23u64,h+3u64,x),near,m)
+            let r = if k == 2u64 { i+4u64 } else { i }
+            let lift = openshopblood.light_math.mix(lt_knot(dark,17u64,r,y),lt_knot(dark,17u64,r+1u64,y),f)
+            let amount = openshopblood.light_math.mix(fit,if k == 0u64 { lift*0.42f32 } else { lift },dull)
+            if a <= at[k] {
+                let z = openshopblood.light_math.mix(prev,amount,(a-origin)/(at[k]-origin))
+                let gain = lt_exp(std.num.max(0.0f32,std.num.min(7.0f32,z)))
+                out[j] = std.num.max(out[j-1u64],ramp_unit(photo_gamma(std.num.min(1.0f32,v*gain))))
+                break
+            }
+            prev = amount
+            origin = at[k]
+        }
+    }
+    out
+}

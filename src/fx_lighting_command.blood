@@ -1,0 +1,128 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct FxLamp {
+    pub kind: str = "spot",
+    pub x: f64 = 0.25,
+    pub y: f64 = 0.2,
+    pub z: f64 = 0.6,
+    pub targetX: f64 = 0.5,
+    pub targetY: f64 = 0.55,
+    pub angle: f64 = 135.0,
+    pub elevation: f64 = 45.0,
+    pub intensity: f64 = 75.0,
+    pub cone: f64 = 45.0,
+    pub hotspot: f64 = 50.0,
+    pub radius: f64 = 0.8,
+    pub color: Vec<f64> = [1.0,1.0,1.0],
+}
+
+@derive(std.Json)
+pub struct FxLighting {
+    pub single: FxLamp = FxLamp {},
+    pub lights: Vec<FxLamp> = [],
+    pub gloss: f64 = 0.0,
+    pub metallic: f64 = 0.0,
+    pub exposure: f64 = 0.0,
+    pub ambience: f64 = 8.0,
+    pub texture: str = "none",
+    pub height: f64 = 50.0,
+    pub whiteIsHigh: bool = true,
+}
+
+priv fn lamp_kind(s: str) -> i32 {
+    match s { "spot" => 0,"point" => 1,"infinite" => 2,_ => -1 }
+}
+
+priv fn lamp_texture(s: str) -> i32 {
+    match s { "none" => 0,"red" => 1,"green" => 2,"blue" => 3,"alpha" => 4,"luminance" => 5,_ => -1 }
+}
+
+priv fn lamp_valid(v: FxLamp) -> bool {
+    if v.color.len() != 3u64 || lamp_kind(v.kind) < 0 { return false }
+    for x in [v.x,v.y,v.z,v.targetX,v.targetY,v.angle,v.elevation,v.intensity,v.cone,v.hotspot,v.radius,v.color[0],v.color[1],v.color[2]] {
+        if !std.f32.is_finite(x.to_f32()) { return false }
+    }
+    true
+}
+
+priv fn fx_lighting_valid(p: FxLighting) -> bool {
+    if !lamp_valid(p.single) || lamp_texture(p.texture) < 0 || p.lights.len() > 4096u64 { return false }
+    for v in p.lights { if !lamp_valid(v) { return false } }
+    for x in [p.gloss,p.metallic,p.exposure,p.ambience] {
+        if !(x >= -100.0 && x <= 100.0) { return false }
+    }
+    p.height >= 0.0 && p.height <= 100.0
+}
+
+priv fn fx_lighting_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxLighting {} } else { item.lamps.clone() }
+    v.gloss = p.gloss ?? v.gloss
+    v.metallic = p.metallic ?? v.metallic
+    v.exposure = p.exposure ?? v.exposure
+    v.ambience = p.ambience ?? v.ambience
+    if p.texture is .Some(s) { v.texture = s.clone() }
+    v.height = p.height ?? v.height
+    v.whiteIsHigh = p.whiteIsHigh ?? v.whiteIsHigh
+    if p.lightType is .Some(s) { v.single.kind = s.clone() }
+    v.single.x = p.lightX ?? v.single.x
+    v.single.y = p.lightY ?? v.single.y
+    v.single.z = p.lightZ ?? v.single.z
+    v.single.targetX = p.targetX ?? v.single.targetX
+    v.single.targetY = p.targetY ?? v.single.targetY
+    v.single.angle = p.angle ?? v.single.angle
+    v.single.elevation = p.elevation ?? v.single.elevation
+    v.single.intensity = p.intensity ?? v.single.intensity
+    v.single.cone = p.cone ?? v.single.cone
+    v.single.hotspot = p.hotspot ?? v.single.hotspot
+    v.single.radius = p.radius ?? v.single.radius
+    if p.color is .Some(raw) {
+        let rgb = fx_paper(raw) ?? [1.0f64; 4]
+        v.single.color = [rgb[0],rgb[1],rgb[2]]
+    }
+    if p.lights is .Some(list) {
+        v.lights = []
+        for raw in list {
+            let lamp = std.json.decode<FxLamp>(std.json.encode(raw)) catch { _ => continue }
+            if lamp_valid(lamp) { v.lights.push(move lamp) }
+        }
+    }
+    let l = v.single
+    for x in [l.x,l.y,l.targetX,l.targetY] { if x < 0.0 || x > 1.0 { return false } }
+    if l.z < 0.0 || l.z > 2.0 || l.angle < -180.0 || l.angle > 180.0 || l.elevation < 0.0 || l.elevation > 90.0 ||
+       l.intensity < -100.0 || l.intensity > 100.0 || l.cone < 1.0 || l.cone > 89.0 || l.hotspot < 0.0 ||
+       l.hotspot > 100.0 || l.radius < 0.01 || l.radius > 10.0 { return false }
+    item.lamps = move v
+    fx_valid(item)
+}
+
+priv fn lamp_reply(p: FxLamp) -> FxLamp {
+    FxLamp { kind:p.kind.clone(),
+        x:p.x.to_f32().to_f64(),
+        y:p.y.to_f32().to_f64(),
+        z:p.z.to_f32().to_f64(),
+        targetX:p.targetX.to_f32().to_f64(),
+        targetY:p.targetY.to_f32().to_f64(),
+        angle:p.angle.to_f32().to_f64(),
+        elevation:p.elevation.to_f32().to_f64(),
+        intensity:p.intensity.to_f32().to_f64(),
+        cone:p.cone.to_f32().to_f64(),
+        hotspot:p.hotspot.to_f32().to_f64(),
+        radius:p.radius.to_f32().to_f64(),
+        color:[p.color[0].to_f32().to_f64(),p.color[1].to_f32().to_f64(),p.color[2].to_f32().to_f64()] }
+}
+
+priv fn fx_lighting_reply(p: FxLighting) -> str {
+    let list: Vec<FxLamp> = []
+    if p.lights.is_empty() { list.push(lamp_reply(p.single)) }
+    else { for l in p.lights { list.push(lamp_reply(l)) } }
+    let gloss = fx_distort_num(p.gloss)
+    let metal = fx_distort_num(p.metallic)
+    let expo = fx_distort_num(p.exposure)
+    let amb = fx_distort_num(p.ambience)
+    let height = fx_distort_num(p.height)
+    let high = p.whiteIsHigh
+    let tex = p.texture
+    let lights = std.json.encode(list)
+    "{\"filter\":\"lightingEffects\",\"lights\":$lights,\"gloss\":$gloss,\"metallic\":$metal,\"exposure\":$expo,\"ambience\":$amb,\"texture\":\"$tex\",\"height\":$height,\"whiteIsHigh\":$high}"
+}

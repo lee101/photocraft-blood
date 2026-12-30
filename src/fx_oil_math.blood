@@ -1,0 +1,21 @@
+namespace openshopblood.fx_oil_math
+
+pub fn sigma(v_scale: f32, v_clean: f32) -> f32 {
+    ((0.8 + (v_scale * 0.6)) + (v_clean * 0.25))
+}
+
+pub fn discriminant(v_e: f32, v_f: f32, v_g: f32) -> f32 {
+    (((v_e - v_g) * (v_e - v_g)) + ((4.0 * v_f) * v_f))
+}
+
+pub fn mixed(v_e: f32, v_g: f32, v_largest: f32) -> f32 {
+    ((((v_e + v_g) - v_largest) + 0.0001) / (v_largest + 0.0001))
+}
+
+pub fn relief(v_mean: f32, v_texture: f32, v_detail: f32) -> f32 {
+    ((v_mean * 4.0) + (v_texture * (7.5 + (4.5 * (v_detail / 10.0)))))
+}
+
+pub fn length(v_style: f32) -> f32 {
+    (1.5 + (v_style * 2.0))
+}

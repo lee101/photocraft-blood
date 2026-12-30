@@ -1,0 +1,143 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FocusPanel {
+    mode: i32 = 0,
+    strength: i32 = 50,
+    speed: bool = false,
+    pressure: bool = false,
+    finger: bool = false,
+    protect: bool = true,
+    all: bool = false,
+}
+
+priv fn focus_active(s: AppState) -> bool {
+    s.tool == .Blur || s.tool == .Sharpen || s.tool == .Smudge
+}
+
+priv fn focus_label(b: FocusPanel) -> str {
+    match b.mode {
+        1 => "darken",2 => "lighten",3 => "hue",4 => "saturation",
+        5 => "color",6 => "luminosity",_ => "normal",
+    }
+}
+
+priv fn focus_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let b = if s.tool == .Smudge { s.smudge_panel } else { s.focus_panel }
+    let count = if s.tool == .Smudge { 7 } else { 5 }
+    for i in 0i32..count {
+        if i == 4 && s.tool == .Blur { break }
+        let label = match i {
+            0 => "${active_tool_name(s.tool)}  ${pen_diameter(s)}px",
+            1 => focus_label(b),
+            2 => "- Strength: ${b.strength}% +",
+            3 => "All Layers",
+            5 => if b.speed { "Spacing: Speed" } else { "Spacing: Distance" },
+            6 => "Pressure Size",
+            _ => if s.tool == .Smudge { "Finger Painting" } else { "Protect Detail" },
+        }
+        let on = (i == 5 && b.speed) || (i == 6 && b.pressure) || (i == 3 && b.all) || (i == 4 && (if s.tool == .Smudge { b.finger } else { b.protect }))
+        sdl_fill_rect(s.renderer,8+i*138,27,135,21,if on { 0xff28659bu32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,label,13+i*138,30,0xffeeeeeeu32)
+    }
+}
+
+priv fn focus_click(mut s: AppState,x: i32,mods: u16) {
+    if x < 8 { return }
+    let step: i32 = if (mods&KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if (x-8)%138 < 69 { step = -step }
+    let b = if s.tool == .Smudge { s.smudge_panel } else { s.focus_panel }
+    match (x-8)/138 {
+        1 => { b.mode = (b.mode+1)%7 },
+        2 => { b.strength = std.num.max(1,std.num.min(100,b.strength+step)) },
+        3 => { b.all = !b.all },
+        4 => { if s.tool == .Sharpen { b.protect = !b.protect } else if s.tool == .Smudge { b.finger = !b.finger } },
+        5 => { if s.tool == .Smudge { b.speed = !b.speed } },
+        6 => { if s.tool == .Smudge { b.pressure = !b.pressure } },
+        _ => return,
+    }
+    if s.tool == .Smudge {
+        s.smudge_panel = b
+        s.status = "Smudge: [ ] size, Alt at 100% reverses Finger Painting for one stroke"
+        return
+    }
+    s.focus_panel = b
+    s.status = "Blur/Sharpen: [ ] size, Shift adjusts strength by 10"
+}
+
+priv fn test_focus_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff925432u32) else { return false }
+    doc.layers.layers[0].canvas.draw_rect_filled(50,0,130,159,0xff3567b3u32)
+    if !add_tab(mut s,move doc,"") { return false }
+    let old = s.focus_panel
+    s.focus_panel = FocusPanel {}
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let a = app_layout_canvas_to_screen(s.layout,50,80)
+    let z = app_layout_canvas_to_screen(s.layout,160,80)
+    for pass in 0i32..3i32 {
+        let button = app_layout_toolbar_button(s.layout,if pass == 0 { 20 } else { 21 })
+        handle_mouse_down(mut s,button.x+4,button.y+4,0u16)
+        render_frame(mut s)
+        if pass == 0 {
+            handle_mouse_down(mut s,390,34,KMOD_SHIFT)
+            handle_mouse_down(mut s,450,34,0u16)
+            if s.tool != .Blur || !s.focus_panel.all || s.focus_panel.strength != 60 { return false }
+        } else if pass == 2 {
+            handle_mouse_down(mut s,150,34,0u16)
+            handle_mouse_down(mut s,610,34,0u16)
+            if s.tool != .Sharpen || s.focus_panel.protect || s.focus_panel.mode != 1 { return false }
+        }
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        if s.ink_drag.is_none() || s.doc.layers.layers[0].canvas.pixels == before { return false }
+        handle_mouse_move(mut s,z.0,z.1)
+        let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if pass == 2 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,z.0,z.1)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            if s.doc.layers.layers[0].canvas.pixels != before { return false }
+            handle_key(mut s,SDLK_y,KMOD_CTRL)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    let prior = s.smudge_panel
+    let original_color = s.fg_rgb
+    s.fg_rgb = 0x00a000u32
+    s.smudge_panel = FocusPanel { strength: 100 }
+    let sm = app_layout_toolbar_button(s.layout,16)
+    handle_mouse_down(mut s,sm.x+4,sm.y+4,0u16)
+    render_frame(mut s)
+    if s.tool != .Smudge { return false }
+    for pass in 0..4 {
+        if pass == 1 { handle_mouse_down(mut s,610,34,0u16) }
+        if pass == 3 { handle_mouse_down(mut s,290,34,KMOD_SHIFT) }
+        let alt = pass != 1
+        handle_mouse_down(mut s,a.0,a.1,if alt { KMOD_ALT } else { 0u16 })
+        let .Some(g) = s.ink_drag else { return false }
+        if g.command.fingerPainting != (pass != 2) || s.smudge_panel.finger != (pass != 0) { return false }
+        handle_mouse_move(mut s,z.0,z.1)
+        let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if preview == before { return false }
+        if pass == 3 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,z.0,z.1)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            if s.doc.layers.layers[0].canvas.pixels != before { return false }
+            handle_key(mut s,SDLK_y,KMOD_CTRL)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    if !test_smudge_timing(mut s) { return false }
+    s.fg_rgb = original_color
+    s.smudge_panel = prior
+    s.focus_panel = old
+    handle_key(mut s,SDLK_b,0u16)
+    close_tab(mut s,true)
+    true
+}

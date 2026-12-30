@@ -1,0 +1,72 @@
+namespace openshopblood
+
+priv fn fx_flare_valid(p: FxFlare) -> bool {
+    p.lens >= 0 && p.lens < 4 && p.brightness >= 10.0 && p.brightness <= 300.0 && std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+priv fn fx_flare_lens(id: i32,psd: bool) -> str {
+    if psd { ["Zm  ","Nkn ","Nkn1","PnVs"][id.to_u64()].clone() }
+    else { ["zoom","prime35","prime105","moviePrime"][id.to_u64()].clone() }
+}
+
+priv fn fx_flare_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace { item.flare = FxFlare {} }
+    if p.brightness is .Some(v) { item.flare.brightness = v }
+    if p.centerX is .Some(v) { item.flare.x = v }
+    if p.centerY is .Some(v) { item.flare.y = v }
+    if p.lens is .Some(name) {
+        item.flare.lens = -1
+        for i in 0i32..4i32 {
+            if name == fx_flare_lens(i,false) { item.flare.lens = i }
+        }
+    }
+    fx_valid(item)
+}
+
+priv fn fx_flare_reply(p: FxFlare) -> str {
+    let lens = fx_flare_lens(p.lens,false)
+    let b = fx_distort_num(p.brightness)
+    let x = fx_distort_num(p.x)
+    let y = fx_distort_num(p.y)
+    "{\"filter\":\"lensFlare\",\"brightness\":$b,\"centerX\":$x,\"centerY\":$y,\"lens\":\"$lens\"}"
+}
+
+priv fn fx_write_flare(mut out: std.bytes.Bytes,p: FxFlare) {
+    fx_long(mut out,"Brgh",type_round(p.brightness))
+    fx_render_object(mut out,"FlrC","Pnt ","",2u32)
+    for key in ["Hrzn","Vrtc"] {
+        ty_id(mut out,key)
+        out.push_str("doub")
+        let v = if key == "Hrzn" { p.x } else { p.y }
+        out.push_u64_be(v.to_bits())
+    }
+    fx_enum(mut out,"Lns ","Lns ",fx_flare_lens(p.lens,true))
+}
+
+priv fn fx_read_flare(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 3u64 { return .None }
+    let seen = 0u32
+    for _i in 0..3 {
+        let key = r.id(d,false)?
+        let kind = r.id(d,true)?
+        if key == "Brgh" && kind == "long" {
+            item.flare.brightness = r.num(d,4u64)?.to_f64()
+            seen |= 1u32
+        } else if key == "Lns " && kind == "enum" && r.id(d,false)? == "Lns " {
+            let code = r.id(d,false)?
+            for j in 0i32..4i32 {
+                if code == fx_flare_lens(j,true) { item.flare.lens = j; seen |= 2u32 }
+            }
+        } else if key == "FlrC" && kind == "Objc" && fx_header(d,mut r,"Pnt ")? == 2u64 {
+            for _j in 0..2 {
+                let axis = r.id(d,false)?
+                if r.id(d,true)? != "doub" { return .None }
+                let v = std.f64.from_bits(r.num(d,8u64)?)
+                if axis == "Hrzn" { item.flare.x = v; seen |= 4u32 }
+                else if axis == "Vrtc" { item.flare.y = v; seen |= 8u32 }
+            }
+        } else { return .None }
+    }
+    if seen != 15u32 || !fx_flare_valid(item.flare) { return .None }
+    .Some(())
+}

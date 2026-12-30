@@ -1,0 +1,152 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct HueSettings {
+    master: [f32; 3] = [0.0f32; 3],
+    color: [f32; 3] = [30.0f32,25.0f32,0.0f32],
+    colorize: bool = false,
+    remembered: bool = false,
+    shifts: [[f32; 3]; 6] = [[0.0f32; 3]; 6],
+    bounds: [[f32; 4]; 6] = [[-45.0f32,-15.0f32,15.0f32,45.0f32],[15.0f32,45.0f32,75.0f32,105.0f32],
+        [75.0f32,105.0f32,135.0f32,165.0f32],[135.0f32,165.0f32,195.0f32,225.0f32],
+        [195.0f32,225.0f32,255.0f32,285.0f32],[255.0f32,285.0f32,315.0f32,345.0f32]],
+}
+
+@derive(std.Json)
+priv struct HueBand {
+    hue: Option<f32> = .None,
+    saturation: Option<f32> = .None,
+    lightness: Option<f32> = .None,
+    range: Option<Vec<f32>> = .None,
+}
+
+@derive(std.Json)
+priv struct HueEdit {
+    hue: Option<f32> = .None,
+    saturation: Option<f32> = .None,
+    lightness: Option<f32> = .None,
+    colorize: Option<bool> = .None,
+    masterValues: Option<HueBand> = .None,
+    colorizeValues: Option<HueBand> = .None,
+    forget: bool = false,
+    reds: Option<HueBand> = .None,
+    yellows: Option<HueBand> = .None,
+    greens: Option<HueBand> = .None,
+    cyans: Option<HueBand> = .None,
+    blues: Option<HueBand> = .None,
+    magentas: Option<HueBand> = .None,
+}
+
+priv fn hs_band_key(k: str) -> bool {
+    let i = selective_range(k)
+    i >= 0 && i < 6
+}
+
+priv fn hs_keys(raw: std.json.Value) -> bool {
+    let .Object { keys,values } = raw else { return false }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "hue" || key == "lightness" || key == "colorize" || key == "masterValues" || key == "colorizeValues" { return true }
+        if hs_band_key(key) && values[i] is .Object { keys: _,values: _ } { return true }
+    }
+    false
+}
+
+priv fn hs_decode(raw: std.json.Value,json: str,pixel: bool,edit: bool) -> Option<PressAdjust> {
+    let .Object { keys,values } = raw else { return .None }
+    let params = std.json.decode<HueEdit>(json) catch { _ => return .None }
+    if pixel {
+        let color = params.colorize ?? false
+        if params.hue is .Some(h) {
+            if (color && (h < 0.0f32 || h > 360.0f32)) || (!color && std.f32.abs(h) > 180.0f32) { return .None }
+        }
+        if params.saturation is .Some(s) && std.f32.abs(s) > 100.0f32 { return .None }
+        if params.lightness is .Some(l) && std.f32.abs(l) > 100.0f32 { return .None }
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if pixel && (key == "layer" || key == "target") { continue }
+        if !pixel && !edit && (key == "name" || key == "mode" || key == "opacity") { continue }
+        if key == "colorizeValues" && values[i] is .Null { params.forget = true }
+        if key != "op" && key != "hue" && key != "saturation" && key != "lightness" && key != "colorize"
+            && key != "masterValues" && key != "colorizeValues" && !hs_band_key(key) { return .None }
+    }
+    let cmd = std.json.decode<PressAdjust>(json) catch { _ => return .None }
+    cmd.hs = .Some(move params)
+    .Some(move cmd)
+}
+
+priv fn hs_circle(x: f32) -> f32 {
+    if x >= 0.0f32 && x < 360.0f32 { return x }
+    let t = x.to_f64()
+    let r = t-std.f64.floor(std.f64.abs(t)/360.0)*360.0*(if t < 0.0 { -1.0 } else { 1.0 })
+    if r < 0.0 { (r+360.0).to_f32() } else { r.to_f32() }
+}
+
+priv fn hs_bounds(b: [f32; 4]) -> [f32; 4] {
+    let out = b
+    for k in 1u64..4u64 {
+        let last = out[k-1u64]
+        out[k] = std.num.min(last+hs_circle(b[k]-last),b[0]+359.0f32)
+    }
+    let center = (out[1]+out[2])/2.0f32
+    let shift = hs_circle(center+30.0f32)-30.0f32-center
+    for k in 0u64..4u64 { out[k] += shift }
+    out
+}
+
+priv fn hs_set(old: [f32; 3],color: bool,h: Option<f32>,s: Option<f32>,l: Option<f32>) -> [f32; 3] {
+    let lo = if color { 0.0f32 } else { -180.0f32 }
+    let hi = if color { 360.0f32 } else { 180.0f32 }
+    let angle = h ?? (if color { hs_circle(old[0]) } else { old[0] })
+    let sat = s ?? old[1]
+    [std.num.max(lo,std.num.min(hi,angle)),std.num.max(if color { 0.0f32 } else { -100.0f32 },std.num.min(100.0f32,sat)),lt_limit(1u64,l ?? old[2])]
+}
+
+priv fn hs_switch(mut p: HueSettings,color: bool) {
+    if color && !p.remembered {
+        p.color = [hs_circle(p.master[0]),std.num.max(25.0f32,p.master[1]),p.master[2]]
+        p.remembered = true
+    }
+    p.colorize = color
+}
+
+priv fn hs_band(mut p: HueSettings,i: u64,b: Option<HueBand>) -> bool {
+    if b is .Some(v) {
+        p.shifts[i] = hs_set(p.shifts[i],false,v.hue,v.saturation,v.lightness)
+        if v.range is .Some(bounds) {
+            if bounds.len() != 4u64 { return false }
+            p.bounds[i] = hs_bounds([bounds[0],bounds[1],bounds[2],bounds[3]])
+        }
+    }
+    true
+}
+
+priv fn hs_update(mut p: HueSettings,c: PressAdjust) -> bool {
+    // A saturation-only edit is shared with Vibrance; resolve it from the active layer.
+    if c.vib is .Some(v) {
+        if v.saturation.is_none() || v.temperature.is_some() || v.tint.is_some() || v.vibrance.is_some()
+            || v.useLegacy.is_some() || v.eyedropper.is_some() { return false }
+        if p.colorize { p.color = hs_set(p.color,true,.None,v.saturation,.None) }
+        else { p.master = hs_set(p.master,false,.None,v.saturation,.None) }
+        return true
+    }
+    let .Some(v) = c.hs else { return true }
+    let color = v.colorize ?? p.colorize
+    let prior = p.master
+    if v.masterValues is .Some(m) { p.master = hs_set(p.master,false,m.hue,m.saturation,m.lightness) }
+    if v.colorizeValues is .Some(m) {
+        p.color = hs_set(p.color,true,m.hue,m.saturation,m.lightness)
+        p.remembered = true
+    }
+    if !color && v.forget { p.color = [30.0f32,25.0f32,0.0f32]; p.remembered = false }
+    if color && !p.remembered {
+        p.color = [hs_circle(prior[0]),std.num.max(25.0f32,prior[1]),prior[2]]
+        p.remembered = true
+    }
+    p.colorize = color
+    if color { p.color = hs_set(p.color,true,v.hue,v.saturation,v.lightness) }
+    else { p.master = hs_set(p.master,false,v.hue,v.saturation,v.lightness) }
+    hs_band(mut p,0u64,v.reds) && hs_band(mut p,1u64,v.yellows) && hs_band(mut p,2u64,v.greens)
+        && hs_band(mut p,3u64,v.cyans) && hs_band(mut p,4u64,v.blues) && hs_band(mut p,5u64,v.magentas)
+}

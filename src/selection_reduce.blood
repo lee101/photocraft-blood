@@ -1,0 +1,112 @@
+namespace openshopblood
+
+priv struct OutlineCell {
+    src: OutlineSource,
+    gray: Vec<u8>,
+    alpha: Vec<u8>,
+}
+
+priv fn outline_keys(t: f64) -> f64 {
+    let x = std.f64.abs(t)
+    if x < 1.0 { return openshopblood.transform_math.near(x) }
+    if x < 2.0 { return openshopblood.transform_math.far(x) }
+    0.0
+}
+
+priv fn outline_stretch(a: f64,b: f64,c: f64,d: f64) -> (f64,f64) {
+    let f = a*a+b*b+c*c+d*d
+    let det = std.f64.abs(a*d-b*c)
+    let most = std.f64.sqrt((f+std.f64.sqrt(std.num.max(0.0,f*f-4.0*det*det)))*0.5)
+    if most == 0.0 { return (0.0,0.0) }
+    (most,det/most)
+}
+
+priv fn outline_factor(x: f64,local: bool) -> f64 {
+    if x <= 0.0 || x >= (if local { 1.0 } else { 0.999 }) { return 1.0 }
+    std.num.max(0.015625,x)
+}
+
+priv fn outline_factors(j: [f64; 4],local: bool) -> (f64,f64) {
+    let fx = outline_factor(std.f64.sqrt(j[0]*j[0]+j[2]*j[2]),local)
+    let fy = outline_factor(std.f64.sqrt(j[1]*j[1]+j[3]*j[3]),local)
+    let s = outline_stretch(j[0],j[1],j[2],j[3])
+    let remaining = outline_stretch(j[0]/fx,j[1]/fy,j[2]/fx,j[3]/fy)
+    let target = if s.0 > 0.0 { std.num.min(0.5,std.f64.sqrt(s.1/s.0)) } else { 0.0 }
+    if remaining.1 < target {
+        return (outline_factor(fx*remaining.1/target,local),outline_factor(fy*remaining.1/target,local))
+    }
+    (fx,fy)
+}
+
+// One axis of resample.rs. The 128 phases are document-relative, not
+// relative to the start of the selected region. Fold repeated edges before
+// accumulating in f32, including the initial box pass below quarter size.
+priv fn outline_reduce_axis(data: [u8],alpha: [u8],s: OutlineSource,f: f64,vertical: bool,repeat: bool) -> OutlineCell {
+    let lo = if vertical { s.b.y0 } else { s.b.x0 }
+    let hi = if vertical { s.b.y1 } else { s.b.x1 }
+    let a = std.f64.floor(lo.to_f64()*f).to_i32()
+    let b = std.f64.ceil((hi+1).to_f64()*f).to_i32()
+    let bounds = s.b
+    if vertical { bounds.y0 = a; bounds.y1 = b-1 } else { bounds.x0 = a; bounds.x1 = b-1 }
+    let width = bounds.x1-bounds.x0+1
+    let height = bounds.y1-bounds.y0+1
+    let desc = OutlineSource { x: bounds.x0,y: bounds.y0,stride: width,b: bounds }
+    let size = width.to_u64()*height.to_u64()
+    let gray = Vec.filled(size,0u8)
+    let opacity = Vec.filled(size,0u8)
+    let inner = std.num.min(1.0,f*4.0)
+    let step = f/inner
+    let first = std.f64.ceil(lo.to_f64()*inner-1e-9).to_i32()
+    let last = std.num.max(first,std.f64.ceil((hi+1).to_f64()*inner-1e-9).to_i32()-1)
+    for o in a..b {
+        let pos = (o.to_f64()+0.5)/step-0.5
+        if repeat { pos = std.num.max(first.to_f64(),std.num.min(last.to_f64(),pos)) }
+        let u = std.f64.floor(pos*128.0+0.5)/128.0
+        let start = std.f64.floor(u-2.0/step).to_i32()
+        let end = std.f64.ceil(u+2.0/step).to_i32()
+        let sum: f64 = 0.0
+        for k in start..=end { sum += outline_keys((u-k.to_f64())*step) }
+        let weights: Vec<f32> = []
+        let offset = lo
+        for k in start..=end {
+            let q = if repeat { std.num.max(first,std.num.min(last,k)) } else { k }
+            let i0 = std.f64.floor(q.to_f64()/inner+1e-9).to_i32()
+            let i1 = std.num.max(i0+1,std.f64.floor((q+1).to_f64()/inner+1e-9).to_i32())
+            let weight = (outline_keys((u-k.to_f64())*step)/sum/(i1-i0).to_f64()).to_f32()
+            for i in i0..i1 {
+                if !repeat && (i < lo || i > hi) { continue }
+                let sample = std.num.max(lo,std.num.min(hi,i))
+                if weights.is_empty() { offset = sample }
+                let index = (sample-offset).to_u64()
+                while weights.len() <= index { weights.push(0.0f32) }
+                weights[index] += weight
+            }
+        }
+        let lines = if vertical { width } else { height }
+        for line in 0..lines {
+            let origin = if vertical { (offset-s.y)*s.stride+(bounds.x0-s.x+line) }
+                else { (bounds.y0-s.y+line)*s.stride+(offset-s.x) }
+            let stride = if vertical { s.stride.to_u64() } else { 1u64 }
+            let g = 0.0f32
+            let al = 0.0f32
+            for k in 0u64..weights.len() {
+                let i = origin.to_u64()+k*stride
+                let level = if alpha.len == 0u64 { 1.0f32 } else { alpha[i].to_f32()/255.0f32 }
+                al += level*weights[k]
+                g += (data[i].to_f32()/255.0f32)*level*weights[k]
+            }
+            let dst = if vertical { ((o-a)*width+line).to_u64() } else { (line*width+(o-a)).to_u64() }
+            if al > 1e-7f32 { gray[dst] = (ramp_unit(g/al)*255.0f32+0.5f32).to_u8() }
+            opacity[dst] = (ramp_unit(al)*255.0f32+0.5f32).to_u8()
+        }
+    }
+    OutlineCell { src: desc,gray: move gray,alpha: move opacity }
+}
+
+priv fn outline_reduce(data: [u8],s: OutlineSource,fx: f64,fy: f64,repeat: bool) -> OutlineCell {
+    let empty: Vec<u8> = []
+    if fx == 1.0 { return outline_reduce_axis(data,empty,s,fy,true,repeat) }
+    let tmp = outline_reduce_axis(data,empty,s,fx,false,repeat)
+    if fy == 1.0 { return move tmp }
+    outline_reduce_axis(tmp.gray,tmp.alpha,tmp.src,fy,true,repeat)
+}

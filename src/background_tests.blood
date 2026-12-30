@@ -1,0 +1,55 @@
+namespace openshopblood
+
+test "Color Replacement keeps the endpoint open and preserves locked alpha and hidden pixels" {
+    let .Some(d) = Document.new(42,20,0x80986712u32) else { assert false }
+    d.layers.layers[0].protection = 1u32
+    d.layers.layers[0].locked = true
+    d.layers.layers[0].canvas.pixels[425] = 0x00986712u32
+    let c = InkPaint { op: "paint.colorReplacement",points: [[4.5,10.5],[24.5,10.5]],size: 10.0,spacing: 1.0 }
+    let .Some(run) = ink_centers(c) else { assert false }
+    assert run.centers.len() == 2u64
+    assert sample_stroke(mut d,c,BgSettings {},0x3355ffu32,0xffffffu32).is_some()
+    let p = d.layers.layers[0].canvas.pixels
+    assert p[424] != 0x80986712u32 && (p[424]>>24) == 128u32
+    assert p[425] == 0x00986712u32 && p[444] == 0x80986712u32
+    assert d.layers.layers[0].locked && d.layers.layers[0].protection == 1u32
+}
+
+test "Background Eraser widest path can go around a weak link but never cross an empty gap" {
+    let g = EraseGrid { source: [],near: [],width: 4,count: 8,best: Vec.filled(8u64,0.0f32),
+        reach: [0.2f32,0.1f32,1.0f32,0.0f32,0.8f32,0.7f32,0.8f32,0.0f32] }
+    erase_connect(mut g,0,true)
+    assert g.best[2] == 0.7f32 && g.best[3] == 0.0f32 && g.best[1] == 0.1f32
+}
+
+test "Background Eraser preserves transparent first samples and ignores transparency locks" {
+    let .Some(d) = Document.new(42,20,0xff986712u32) else { assert false }
+    d.layers.layers[0].protection = 1u32
+    d.layers.layers[0].locked = true
+    d.layers.layers[0].canvas.pixels[424] = 0x00986712u32
+    let c = InkPaint { op: "paint.backgroundEraser",points: [[4.5,10.5],[33.5,10.5]],size: 11.0 }
+    let old = d.layers.layers[0].canvas.pixels.clone()
+    assert sample_stroke(mut d,c,BgSettings { sampling: "once" },0u32,0xffffffu32).is_some()
+    assert old == d.layers.layers[0].canvas.pixels
+    assert sample_stroke(mut d,c,BgSettings {},0u32,0xffffffu32).is_some()
+    assert d.layers.layers[0].canvas.pixels[440] == 0u32
+    assert d.layers.layers[0].locked && d.layers.layers[0].protection == 1u32
+}
+
+test "Background Eraser incremental once sampling and changing direction match a full replay" {
+    let .Some(d) = Document.new(150,96,0xffa08066u32) else { assert false }
+    d.layers.layers[0].canvas.draw_rect_filled(45,0,88,95,0xffa06b89u32)
+    let old = d.clone()
+    let c = InkPaint { op: "paint.backgroundEraser",points: [],size: 23.0,hardness: 0.4,seed: .Some(87u64) }
+    let b = BgSettings { sampling: "once",limits: "findEdges" }
+    let cache: Option<MixWork> = .None
+    for x in [11i32,64,128,72,6] {
+        c.points.push([x.to_f64(),40.0])
+        let .Some(run) = ink_centers(c) else { assert false }
+        let .Some(g) = grain_prepare(c) else { assert false }
+        assert sample_replay(mut d,c,b,0u32,0xffffffu32,g,run,mut cache,true).is_some()
+        let baseline = old.clone()
+        assert sample_stroke(mut baseline,c,b,0u32,0xffffffu32).is_some()
+        assert d.layers.layers[0].canvas.pixels == baseline.layers.layers[0].canvas.pixels
+    }
+}

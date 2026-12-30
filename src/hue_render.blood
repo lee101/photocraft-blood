@@ -1,0 +1,94 @@
+namespace openshopblood
+
+priv fn hs_hsl(c: [f32; 3]) -> [f32; 3] {
+    let hi = std.num.max(c[0],std.num.max(c[1],c[2]))
+    let lo = std.num.min(c[0],std.num.min(c[1],c[2]))
+    let d = hi-lo
+    let l = (hi+lo)/2.0f32
+    if d < 0.0000001f32 { return [0.0f32,0.0f32,l] }
+    let s = if l > 0.5f32 { d/(2.0f32-hi-lo) } else { d/(hi+lo) }
+    let h = if hi == c[0] { (c[1]-c[2])/d } else if hi == c[1] { (c[2]-c[0])/d+2.0f32 } else { (c[0]-c[1])/d+4.0f32 }
+    if h < 0.0f32 { h += 6.0f32 }
+    [h/6.0f32,s,l]
+}
+
+priv fn hs_turn(t: f32) -> f32 {
+    if t >= 0.0f32 && t < 1.0f32 { return t }
+    t-std.f32.floor(t)
+}
+
+priv fn hs_channel(h: f32,p: f32,q: f32) -> f32 {
+    let t = hs_turn(h)
+    if t < 1.0f32/6.0f32 { return openshopblood.hue_math.rising(p,q,t) }
+    if t < 0.5f32 { return q }
+    if t < 2.0f32/3.0f32 { return openshopblood.hue_math.falling(p,q,t) }
+    p
+}
+
+priv fn hs_rgb(h: f32,s: f32,l: f32) -> [f32; 3] {
+    if s <= 0.0f32 { return [l; 3] }
+    let q = if l < 0.5f32 { l*(1.0f32+s) } else { l+s-l*s }
+    let p = 2.0f32*l-q
+    [hs_channel(h+1.0f32/3.0f32,p,q),hs_channel(h,p,q),hs_channel(h-1.0f32/3.0f32,p,q)]
+}
+
+priv fn hs_scale(x: f32,s: f32) -> f32 {
+    if s > 0.0f32 { x/std.num.max(1.0f32-s,1.0f32/512.0f32) } else { x*(1.0f32+s) }
+}
+
+priv fn hs_light(x: f32,l: f32) -> f32 {
+    if l > 0.0f32 { openshopblood.hue_math.lighter(x,l) } else { openshopblood.hue_math.darker(x,l) }
+}
+
+// In Colorize only the mean of the largest and smallest channels
+// survives. Reuse exact half-byte levels, never quantize a blended input.
+priv fn hs_tint(p: HueSettings,l: f32) -> [f32; 3] {
+    hs_rgb(hs_circle(p.color[0])/360.0f32,ramp_unit(std.f32.abs(p.color[1])/100.0f32),hs_light(l,lt_limit(1u64,p.color[2])/100.0f32))
+}
+
+priv fn hs_tints(p: HueSettings) -> Vec<[f32; 3]> {
+    let table: Vec<[f32; 3]> = []
+    for k in 0u64..511u64 { table.push(hs_tint(p,k.to_f32()/510.0f32)) }
+    table
+}
+
+priv fn hs_color(src: [f32; 3],p: HueSettings,table: [[f32; 3]]) -> [f32; 3] {
+    if p.colorize {
+        let l = (std.num.max(src[0],std.num.max(src[1],src[2]))+std.num.min(src[0],std.num.min(src[1],src[2])))/2.0f32
+        if table.len == 511u64 {
+            let i = (ramp_unit(l)*510.0f32+0.5f32).to_u64()
+            if l == i.to_f32()/510.0f32 { return table[i] }
+        }
+        return hs_tint(p,l)
+    }
+    let band = [0.0f32; 3]
+    let hsl = [0.0f32; 3]
+    if table.len > 0u64 {
+        hsl = hs_hsl(src)
+        let x = hsl[0]*4095.0f32
+        let i = x.to_u64()
+        let j = std.num.min(i+1u64,4095u64)
+        for k in 0u64..3u64 { band[k] = openshopblood.press_math.lookup(table[i][k],table[j][k],x-i.to_f32()) }
+    }
+    let c = src
+    let l = lt_limit(1u64,p.master[2])/100.0f32
+    if l != 0.0f32 { for k in 0u64..3u64 { c[k] = hs_light(c[k],l) } }
+    if band[2] != 0.0f32 {
+        let target = if band[2] > 0.0f32 { std.num.max(c[0],std.num.max(c[1],c[2])) } else { std.num.min(c[0],std.num.min(c[1],c[2])) }
+        let w = ramp_unit(std.f32.abs(band[2]))
+        for k in 0u64..3u64 { c[k] += (target-c[k])*w }
+    }
+    if table.len == 0u64 || l != 0.0f32 || band[2] != 0.0f32 { hsl = hs_hsl(c) }
+    let h = hs_turn(hsl[0]+(p.master[0]+band[0])/360.0f32)
+    let s = hs_scale(hsl[1],lt_limit(1u64,p.master[1])/100.0f32)
+    hs_rgb(h,ramp_unit(hs_scale(s,std.num.max(-1.0f32,std.num.min(1.0f32,band[1])))),hsl[2])
+}
+
+priv fn hs_pixels(mut pixels: Vec<u32>,p: HueSettings) {
+    let table = hs_table(p,true)
+    for px in mut pixels {
+        let v = ramp_rgba(px)
+        let r = hs_color([v[0],v[1],v[2]],p,table)
+        px = (px&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+    }
+}

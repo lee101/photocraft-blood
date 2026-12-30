@@ -1,0 +1,150 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct WarpMesh {
+    us: Vec<f64>,
+    vs: Vec<f64>,
+    points: Vec<Vec<f64>>,
+}
+
+@derive(std.Json)
+priv struct WarpSpec {
+    content_knots: bool = false,
+    style: str,
+    bend: f64 = 0.0,
+    hDistort: f64 = 0.0,
+    vDistort: f64 = 0.0,
+    vertical: bool = false,
+    bounds: Vec<f64>,
+    mesh: Option<WarpMesh> = .None,
+    values: Vec<f64> = [],
+}
+
+priv struct WarpGrid {
+    placement: Option<[f64; 9]> = .None,
+    x: f64,y: f64,w: f64,h: f64,
+    normalized: bool = false,
+    extended: bool = false,
+    points: Vec<PathPoint> = [],
+    us: Vec<f64> = [0.0,1.0],
+    vs: Vec<f64> = [0.0,1.0],
+}
+
+priv fn warp_knots(k: [f64]) -> bool {
+    if k.len < 2u64 || k.len > 65u64 || k[0] != 0.0 || k[k.len-1u64] != 1.0 { return false }
+    for i in 1u64..k.len { if !(k[i] > k[i-1u64]) { return false } }
+    true
+}
+
+priv fn warp_custom(mut g: WarpGrid,m: WarpMesh) -> bool {
+    if !warp_knots(m.us) || !warp_knots(m.vs) { return false }
+    let width = 3u64*(m.us.len()-1u64)+1u64
+    let height = 3u64*(m.vs.len()-1u64)+1u64
+    if m.points.len() != width*height { return false }
+    g.us = m.us.clone()
+    g.vs = m.vs.clone()
+    for p in m.points {
+        if p.len() != 2u64 || !std.f64.is_finite(p[0]) || !std.f64.is_finite(p[1]) { return false }
+        g.points.push(PathPoint { x: p[0],y: p[1] })
+    }
+    true
+}
+
+priv fn warp_fit(g: WarpGrid) -> bool {
+    let stride = 3u64*(g.us.len()-1u64)+1u64
+    for y in 1u64..g.vs.len() {
+        for x in 1u64..g.us.len() {
+            for j in 0u64..4u64 {
+                let v = g.vs[y-1u64]+(g.vs[y]-g.vs[y-1u64])*j.to_f64()/3.0
+                let py = g.y+v*g.h
+                for i in 0u64..4u64 {
+                    let u = g.us[x-1u64]+(g.us[x]-g.us[x-1u64])*i.to_f64()/3.0
+                    let px = g.x+u*g.w
+                    let p = g.points[((y-1u64)*3u64+j)*stride+(x-1u64)*3u64+i]
+                    if std.f64.abs(px-p.x) >= std.num.min(1e-6,1e-9*std.num.max(1.0,std.f64.abs(px)))
+                        || std.f64.abs(py-p.y) >= std.num.min(1e-6,1e-9*std.num.max(1.0,std.f64.abs(py))) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn warp_pct(v: f64) -> f64 {
+    std.num.min(1.0,std.num.max(-1.0,v/100.0))
+}
+
+priv fn warp_grid(c: OutlineCommand,b: SelectionBounds) -> Option<WarpGrid> {
+    let spec = warp_parameters(c,b)?
+    warp_spec_grid(spec)
+}
+
+priv fn warp_parameters(c: OutlineCommand,b: SelectionBounds) -> Option<WarpSpec> {
+    let r: Vec<f64> = if c.rect.is_empty() { [b.x0.to_f64(),b.y0.to_f64(),b.x1.to_f64()+1.0,b.y1.to_f64()+1.0] } else { c.rect.clone() }
+    if r.len() != 4u64 { return .None }
+    for i in 0u64..4u64 { r[i] = if i < 2u64 { std.f64.floor(r[i]) } else { std.f64.ceil(r[i]) } }
+    let spec = if c.warp is .Some(s) { s.clone() } else {
+        WarpSpec { style: (c.style ?? "custom").clone(),bounds: move r,bend: c.bend,hDistort: c.hDistort,
+            vDistort: c.vDistort,vertical: c.vertical,mesh: c.mesh.clone(),values: c.values.clone() }
+    }
+    spec.content_knots = c.warp.is_none() && c.mesh.is_some()
+    .Some(move spec)
+}
+
+priv fn warp_spec_grid(spec: WarpSpec) -> Option<WarpGrid> {
+    let k = warp_kind(spec.style)?
+    let box = spec.bounds
+    if box.len() != 4u64 || !(box[2] > box[0] && box[3] > box[1]) { return .None }
+    let g = WarpGrid { x: box[0],y: box[1],w: box[2]-box[0],h: box[3]-box[1] }
+    if k == 17 {
+        if spec.mesh is .Some(m) {
+            if !warp_custom(mut g,m) { return .None }
+            if warp_fit(g) { g.points.clear() }
+        }
+    } else if k == 16 {
+        if spec.vertical || spec.hDistort != 0.0 || spec.vDistort != 0.0 || !warp_cylinder(mut g,spec.values) { return .None }
+    } else if k != 0 && (spec.bend != 0.0 || spec.hDistort != 0.0 || spec.vDistort != 0.0) {
+        g.normalized = true
+        g.points = warp_preset(k,warp_pct(spec.bend),warp_pct(spec.hDistort),warp_pct(spec.vDistort),spec.vertical,g.h/g.w)
+    }
+    .Some(move g)
+}
+
+priv fn warp_locate(k: [f64],s: f64,extended: bool) -> (u64,f64) {
+    let t = if extended { s } else { std.num.min(1.0,std.num.max(0.0,s)) }
+    let j = 1u64
+    let end = k.len-1u64
+    while j < end {
+        let mid = (j+end)/2u64
+        if k[mid] < t { j = mid+1u64 } else { end = mid }
+    }
+    ((j-1u64)*3u64,(t-k[j-1u64])/(k[j]-k[j-1u64]))
+}
+
+priv fn warp_basis(t: f64) -> [f64; 4] {
+    let s = 1.0-t
+    [openshopblood.warp_math.cube(s),openshopblood.warp_math.inner(s,t),3.0*s*t*t,openshopblood.warp_math.cube(t)]
+}
+
+priv fn warp_map(g: WarpGrid,x: f64,y: f64) -> PathPoint {
+    let u = (x-g.x)/g.w
+    let v = (y-g.y)/g.h
+    let a = if g.normalized { (0u64,u) } else { warp_locate(g.us,u,g.extended) }
+    let b = if g.normalized { (0u64,v) } else { warp_locate(g.vs,v,g.extended) }
+    let cols = warp_basis(a.1)
+    let rows = warp_basis(b.1)
+    let stride = (g.us.len()-1u64)*3u64+1u64
+    let px = 0.0f64
+    let py = 0.0f64
+    for j in 0u64..4u64 {
+        let start = (b.0+j)*stride+a.0
+        for i in 0u64..4u64 {
+            let p = g.points[start+i]
+            let w = cols[i]*rows[j]
+            px += w*p.x
+            py += w*p.y
+        }
+    }
+    if g.normalized { return PathPoint { x: g.x+px*g.w,y: g.y+py*g.h } }
+    PathPoint { x: px,y: py }
+}

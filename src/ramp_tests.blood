@@ -1,0 +1,32 @@
+namespace openshopblood
+
+test "Gradient stop edits preserve alpha, reject bad indices and leave duplicate source intact" {
+    let .Some(d) = Document.new(64,32,0u32) else { assert false }
+    let paint = std.json.decode<std.json.Value>("{\"gradient\":{\"angle\":0,\"stops\":[[1,\"#112233\"],[0,\"#66ccff88\"]]}}") catch { std.json.Bad { .. } => assert false }
+    assert shape_command(mut d,ShapeCommand { op: "shape.create", kind: "rect",rect: .Some([0.0,0.0,64.0,32.0]),fill: .Set { value: move paint } },0u32)
+    assert d.layers.layers[1].canvas.get_pixel(0,0) == 0x8866ccffu32
+    assert d.composite.get_pixel(0,0) == node_straight_pixel(0x88366d88u32)
+    let before = d.composite.checksum_fnv1a()
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit",gradientStop: .Some(RampEdit { paint: "fill",index: 2u64,color: [0.0,1.0,0.0] }) },0u32)
+    assert d.composite.checksum_fnv1a() == before
+    assert d.duplicate_layer(1,"Copy") == 2
+    assert shape_command(mut d,ShapeCommand { op: "shape.edit",gradientStop: .Some(RampEdit { paint: "fill",index: 0u64,color: [0.0,1.0,0.0] }) },0u32)
+    assert d.layers.layers[1].canvas.get_pixel(0,0) == 0x8866ccffu32 && d.layers.layers[2].canvas.get_pixel(0,0) == 0x8800ff00u32
+    assert d.resize_image(128,64)
+    assert d.layers.layers[1].canvas.get_pixel(0,0) == 0x8866ccffu32
+    assert d.layers.layers[2].canvas.get_pixel(0,0) == 0x8800ff00u32
+    let .Some(data) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(again) = psd_decode_layers(data) else { assert false }
+    assert again.layers[2].canvas.get_pixel(0,0) == 0x8800ff00u32
+    let .Some(sh) = again.layers[2].shape else { assert false }
+    let .Some(g) = sh.ramp else { assert false }
+    assert g.opacity.len() == 2u64 && g.stops.len() == 2u64
+}
+
+test "Gradient sampling preserves hard edges and PSD location collisions" {
+    let pos = ramp_locations([0.0f32,0.4999f32,0.5f32,0.9999f32,0.9999f32])
+    assert pos[1] == 2047 && pos[2] == 2048 && pos[3] == 4095 && pos[4] == 4095
+    let g = Ramp { stops: [RampStop { t: 0.5f32,color: 0xff224466u32 },RampStop { t: 0.5f32,color: 0xffeecc99u32 }] }
+    assert ramp_pack(ramp_at(g,0.5f32,0.0f32)) == 0xff224466u32
+    assert ramp_pack(ramp_at(g,0.50001f32,0.0f32)) == 0xffeecc99u32
+}

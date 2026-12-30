@@ -1,0 +1,32 @@
+namespace openshopblood
+
+test "Precise outer glow crops to ink and falls off over Size plus one" {
+    let .Some(d) = Document.new(512,256,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[64*512+64] = 0xffffffffu32
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.outerGlow",technique: "precise",
+        size: .Some(5.0f32),opacity: .Some(100.0f32),blend: "Normal" })
+    let plan = overlay_prepare(d.layers.layers[0],[],d.layers.light)
+    assert plan.planes.len() == 1u64 && plan.planes[0].len() < 512u64
+    assert d.refresh_composite()
+    let a = d.composite.pixels[64*512+65] >> 24
+    assert a == 212u32 || a == 213u32
+    assert d.composite.pixels[64*512+70] == 0u32
+}
+
+test "Glow replacement keeps the opposite glow and duplicate kinds cannot silently flatten" {
+    let .Some(d) = Document.new(24,24,0u32) else { assert false }
+    assert d.layers.add("Ink",0xffffffffu32) == 1
+    let cmd = OverlayCommand { op: "layer.layerStyle.innerGlow" }
+    assert overlay_command(mut d,cmd)
+    assert overlay_command(mut d,OverlayCommand { op: "layer.layerStyle.outerGlow" })
+    cmd.source = "center"
+    cmd.technique = "precise"
+    assert overlay_command(mut d,cmd)
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    let effects = stack.layers[1].style.items
+    assert effects.len() == 2u64 && effects[0].center && effects[0].precise && effects[1].glow == 2
+    cmd.add = true
+    assert overlay_command(mut d,cmd)
+    assert psd_encode_layers(d.layers,d.background_color).is_none()
+}

@@ -1,0 +1,214 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct VmJsonPath {
+    subpaths: Vec<VmJsonContour>,
+    inverted: bool = false,
+    fillRule: str = "nonzero",
+}
+
+@derive(std.Json)
+priv struct VmJsonContour {
+    knots: Vec<std.json.Value>,
+    closed: bool = true,
+    op: str = "combine",
+}
+
+@derive(std.Json)
+priv struct VmJsonKnot {
+    anchor: Vec<f64>,
+    @std.Json(rename: "in") incoming: Option<Vec<f64>> = .None,
+    @std.Json(rename: "out") outgoing: Option<Vec<f64>> = .None,
+    smooth: bool = false,
+}
+
+priv fn vm_point(pair: [f64]) -> Option<PathPoint> {
+    if pair.len != 2u64 { return .None }
+    for v in pair { if !std.f64.is_finite(v) || std.f64.abs(v) > 1000000.0 { return .None } }
+    .Some(PathPoint { x: pair[0], y: pair[1] })
+}
+
+priv fn vm_operation(op: str) -> Option<i32> {
+    match op {
+        "combine" | "add" | "union" => .Some(1),
+        "subtract" | "minus" => .Some(2),
+        "intersect" => .Some(3),
+        "exclude" | "xor" => .Some(0),
+        "join" => .Some(-1),
+        _ => .None,
+    }
+}
+
+priv fn vm_parse(input: std.json.Value) -> Option<VectorMask> {
+    let spec = std.json.decode<VmJsonPath>(std.json.encode(input)) catch { std.json.Bad { .. } => return .None }
+    let vm = VectorMask.new()
+    vm.inverted = spec.inverted
+    vm.even_odd = match spec.fillRule { "evenodd" | "even-odd" | "even_odd" => true, "nonzero" => false, _ => return .None }
+    if spec.subpaths.len() > 4096u64 { return .None }
+    let count = 0u64
+    for sub in spec.subpaths {
+        count += sub.knots.len()
+        if count > 100000u64 || sub.knots.len() > 65535u64 { return .None }
+        let op = vm_operation(sub.op)?
+        let knots: Vec<VectorKnot> = []
+        for value in sub.knots {
+            let raw = std.json.encode(value)
+            if raw.starts_with("[") {
+                let pair = std.json.decode<Vec<f64>>(raw) catch { std.json.Bad { .. } => return .None }
+                let a = vm_point(pair)?
+                knots.push(VectorKnot { anchor: a, incoming: a, outgoing: a, smooth: false })
+            } else {
+                let k = std.json.decode<VmJsonKnot>(raw) catch { std.json.Bad { .. } => return .None }
+                let anchor = vm_point(k.anchor)?
+                let incoming = match k.incoming { .Some(p) => vm_point(p)?, .None => anchor }
+                let outgoing = match k.outgoing { .Some(p) => vm_point(p)?, .None => anchor }
+                knots.push(VectorKnot { anchor, incoming, outgoing, smooth: k.smooth })
+            }
+        }
+        vm.contours.push(VectorContour { knots, op, closed: sub.closed })
+    }
+    .Some(move vm)
+}
+
+priv fn vm_masked(l: Layer) -> bool {
+    if l.has_mask && l.mask_enabled { return true }
+    if l.vector is .Some(vm) { return vm.enabled }
+    false
+}
+
+priv fn vm_value(l: Layer, p: u64) -> f32 {
+    if l.vector is .Some(vm) && vm.enabled && p < l.vector_pixels.len() {
+        let value = l.vector_pixels[p]
+        let hidden = if vm.inverted { value } else { 1.0f32-value }
+        return 1.0f32 - vm.properties.density*hidden
+    }
+    1.0f32
+}
+
+priv fn vm_combined(l: Layer, p: u64) -> f32 {
+    let v = vm_value(l,p)
+    if l.has_mask && l.mask_enabled && p < l.mask.pixels.len() { v * mask_value(l,p) } else { v }
+}
+
+priv fn vm_clear(mut l: Layer) {
+    l.vector = .None
+    l.vector_pixels = []
+}
+
+priv fn vm_bake(mut l: Layer, w: i32, h: i32) -> bool {
+    let .Some(vm) = l.vector else { return false }
+    let soft = vm.enabled && (vm.properties.feather > 0.0f32 || (l.has_mask && l.mask_enabled &&
+        (l.properties.feather > 0.0f32 || l.properties.density < 1.0f32)))
+    let .Some(result) = Canvas.new(w,h) else { return false }
+    for p in 0u64..result.pixels.len() {
+        let value = if soft { vm_combined(l,p) } else {
+            let raw = if l.has_mask { (l.mask.pixels[p] >> 24).to_f32()/255.0f32 } else { 1.0f32 }
+            raw*vm_value(l,p)
+        }
+        result.pixels[p] = mask_color((value*255.0f32+0.5f32).to_u8())
+    }
+    if !l.has_mask { l.mask_default = 255u8; l.mask_enabled = true; l.mask_linked = true }
+    if soft {
+        l.mask_default = (255.0f32 - l.properties.density*(255.0f32-l.mask_default.to_f32())+0.5f32).to_u8()
+        l.properties = MaskProperties.new()
+    }
+    l.mask = result
+    l.has_mask = true
+    vm_clear(mut l)
+    mask_rebuild(mut l)
+    true
+}
+
+priv fn vm_install(mut d: Document, i: i32, move vm: VectorMask) -> bool {
+    let j = i.to_u64()
+    if d.layers.layers[j].vector.is_none() && !stack_fits(d.layers,d.width(),d.height(),1u64) { return false }
+    let .Some(pixels) = vm_raster(vm,d.width(),d.height()) else { return false }
+    if i == 0 {
+        d.background_color = 0u32
+        if d.layers.layers[j].protection == 5u32 {
+            d.layers.layers[j].locked = false
+            d.layers.layers[j].protection = 0u32
+            d.layers.layers[j].name = "Layer 0"
+        }
+    }
+    if d.layers.layers[j].shape is .Some(spec) { d.layers.layers[j].shape = .Some(shape_free(spec.color)) }
+    d.layers.layers[j].vector = .Some(move vm)
+    d.layers.layers[j].vector_pixels = pixels
+    true
+}
+
+pub fn Document.vector_command(mut d: Document, cmd: ScriptCommand) -> bool {
+    let i = match cmd.layer { .Some(id) => mask_index(d.layers,id), .None => d.active_layer() }
+    if i < 0 || i >= d.layer_count() { return false }
+    let j = i.to_u64()
+    let op = cmd.op
+    if d.layers.layers[j].node.kind == .Shape || d.layers.layers[j].node.kind == .Fill { return false }
+    let from_path = op == "layer.vectorMask.fromPath" || op == "layer.vectorMask.currentPath"
+    let add = from_path || op == "layer.vectorMask.add" || op == "layer.vectorMask.hideAll" || op == "layer.vectorMask.revealAll"
+    let background = i == 0 && d.layers.layers[j].protection == 5u32 && d.layers.layers[j].node.parent_id == 0
+    if mask_locked(d.layers,i) && !(add && background) && !(op == "layer.vectorMask.moveTo" && cmd.copy) { return false }
+    if add {
+        let vm = VectorMask.new()
+        if cmd.path is .Some(value) {
+            let .Some(path) = vm_parse(value) else { return false }
+            vm = path
+        } else if from_path || !cmd.name.is_empty() {
+            let .Some(path) = path_resolve(d.layers,cmd.name,cmd.saved,false) else { return false }
+            vm = path
+        }
+        if cmd.hide || op == "layer.vectorMask.hideAll" { vm.inverted = !vm.inverted }
+        if !vm_install(mut d,i,move vm) { return false }
+    } else {
+        let .Some(old) = d.layers.layers[j].vector else { return false }
+        if op == "layer.vectorMask.delete" { vm_clear(mut d.layers.layers[j]) }
+        else if op == "layer.rasterize.vectorMask" {
+            let w = d.width()
+            let h = d.height()
+            if !vm_bake(mut d.layers.layers[j],w,h) { return false }
+        } else if op == "layer.vectorMask.moveTo" {
+            let dest = mask_index(d.layers,cmd.to)
+            if dest == i || mask_locked(d.layers,dest) { return false }
+            let b = dest.to_u64()
+            if d.layers.layers[b].node.kind == .Shape || d.layers.layers[b].node.kind == .Fill { return false }
+            if !d.layers.layers[b].vector.is_none() && !cmd.replace { return false }
+            if cmd.copy && d.layers.layers[b].vector.is_none() && !stack_fits(d.layers,d.width(),d.height(),1u64) { return false }
+            let mask = old.clone()
+            let pixels = if cmd.copy { d.layers.layers[j].vector_pixels.clone() } else { std.mem.replace(mut d.layers.layers[j].vector_pixels, []) }
+            if !cmd.copy { vm_clear(mut d.layers.layers[j]) }
+            d.layers.layers[b].vector = .Some(move mask)
+            d.layers.layers[b].vector_pixels = pixels
+            if dest == 0 { d.background_color = 0u32 }
+        } else {
+            let vm = old.clone()
+            let rebuild = false
+            if op == "layer.vectorMask.enabled" { vm.enabled = cmd.enabled ?? !old.enabled }
+            else if op == "layer.vectorMask.linked" { vm.linked = cmd.linked ?? !old.linked }
+            else if op == "layer.vectorMask.edit" {
+                if cmd.path is .Some(value) {
+                    let .Some(path) = vm_parse(value) else { return false }
+                    vm.contours = path.contours
+                    vm.inverted = path.inverted
+                    vm.even_odd = path.even_odd
+                    rebuild = true
+                }
+                if cmd.density is .Some(v) {
+                    if !std.f64.is_finite(v) || v < 0.0 || v > 100.0 { return false }
+                    vm.properties.density = (v/100.0).to_f32()
+                }
+                if cmd.feather is .Some(v) {
+                    if !std.f64.is_finite(v) || v < 0.0 || v > 1000.0 { return false }
+                    vm.properties.feather = v.to_f32()
+                    if vm.properties.feather != old.properties.feather { rebuild = true }
+                }
+                if cmd.enabled is .Some(v) { vm.enabled = v }
+                if cmd.linked is .Some(v) { vm.linked = v }
+                if cmd.invert { vm.inverted = !vm.inverted }
+            } else { return false }
+            if rebuild {
+                if !vm_install(mut d,i,move vm) { return false }
+            } else { d.layers.layers[j].vector = .Some(move vm) }
+        }
+    }
+    d.dirty = true
+    d.refresh_composite()
+}

@@ -1,0 +1,25 @@
+namespace openshopblood
+
+test "White balance searches measured responses and preserves Vibrance" {
+    let p = VibSettings { values: [0.0f32,23.0f32,44.0f32,0.0f32] }
+    let q = vib_balance([0.61f32,0.45f32,0.38f32],p)
+    assert q.values == [-31.0f32,-38.0f32,44.0f32,0.0f32]
+    assert vib_modern(q)
+    let g = vib_balance([0.25f32; 3],q)
+    assert g.values == [0.0f32,0.0f32,44.0f32,0.0f32]
+}
+
+test "All 90 measured Vibrance response grids decode to complete RGB triplets" {
+    for run in 0i32..8i32 {
+        let anchors: Vec<i32> = [1,5,10,25,40,50,60,75,90,100]
+        if run >= 4 {
+            if run%2 == 0 { anchors = [1,2,3,5,7,10,15,20,25,30,40,50,60,70,80,90,100] }
+            else { anchors = [1,3,10,25,50,75,90,100] }
+        }
+        for a in anchors {
+            let g = vib_load(run,a)
+            assert g.n == 17u64 || g.n == 33u64
+            assert g.values.len() == g.n*g.n*g.n*3u64
+        }
+    }
+}

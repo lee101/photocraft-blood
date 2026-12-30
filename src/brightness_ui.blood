@@ -1,0 +1,93 @@
+namespace openshopblood
+
+priv fn bright_range(legacy: bool,control: i32) -> (i32,i32) {
+    if control == 0 && !legacy { return (-150,150) }
+    if control == 1 && !legacy { return (-50,100) }
+    (-100,100)
+}
+
+priv fn bright_change(mut s: AppState,v: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let p = s.doc.layers.layers[a].node.adjustment.bright
+    let (lo,hi) = bright_range(p.legacy,s.tone_dialog.control)
+    let value = std.num.max(lo,std.num.min(hi,v)).to_f32()
+    if s.tone_dialog.control == 0 { p.brightness = value } else { p.contrast = value }
+    p.original = false
+    s.doc.layers.layers[a].node.adjustment.bright = p
+    s.needs_composite = true
+}
+
+priv fn bright_switch(mut s: AppState) {
+    let a = s.doc.active_layer().to_u64()
+    let p = s.doc.layers.layers[a].node.adjustment.bright
+    p.legacy = !p.legacy
+    if p.legacy { p.brightness = std.num.max(-100.0f32,std.num.min(100.0f32,p.brightness)) }
+    else { p.contrast = std.num.max(-50.0f32,p.contrast) }
+    p.original = false
+    s.doc.layers.layers[a].node.adjustment.bright = p
+    s.needs_composite = true
+}
+
+priv fn bright_drag(mut s: AppState,mx: i32) {
+    let p = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.adjustment.bright
+    let (lo,hi) = bright_range(p.legacy,s.tone_dialog.control)
+    let x = std.num.min(256,std.num.max(0,mx-tone_left(s)-28))
+    bright_change(mut s,lo+((hi-lo)*x+128)/256)
+}
+
+priv fn bright_click(mut s: AppState,x: i32,y: i32) {
+    if x < 20 || x > 292 { return }
+    if y >= 213 && y < 249 { bright_switch(mut s); return }
+    if y >= 64 && y < 208 {
+        s.tone_dialog.control = (y-64)/72
+        s.tone_dialog.dragging = true
+        bright_drag(mut s,x+tone_left(s))
+    }
+}
+
+priv fn bright_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_TAB {
+        s.tone_dialog.control = 1-s.tone_dialog.control
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key == SDLK_l { bright_switch(mut s); return }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let p = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.adjustment.bright
+    let v = if s.tone_dialog.control == 0 { p.brightness } else { p.contrast }
+    let step: i32 = if (mods&KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    bright_change(mut s,v.to_i32()+(if key == SDLK_RIGHT { step } else { -step }))
+}
+
+priv fn bright_draw(s: AppState,p: BrightSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Brightness / Contrast",x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,"Live preview",x+206,y+10,accent)
+    let labels = ["Brightness","Contrast"]
+    let values = [p.brightness.to_i32(),p.contrast.to_i32()]
+    for i in 0i32..2i32 {
+        let top = y+70+i*72
+        let (lo,hi) = bright_range(p.legacy,i)
+        let v = values[i.to_u64()]
+        let pos = ((v-lo)*256+(hi-lo)/2)/(hi-lo)
+        let tint = if i == s.tone_dialog.control { accent } else { muted }
+        sdl_draw_text(ren,s.font,labels[i.to_u64()],x+28,top,tint)
+        sdl_draw_text(ren,s.font,"$v",x+244,top,fg)
+        sdl_fill_rect(ren,x+28,top+34,256,6,0xff191a20u32)
+        sdl_fill_rect(ren,x+27-lo*256/(hi-lo),top+29,2,16,muted)
+        sdl_fill_rect(ren,x+24+pos,top+28,8,18,tint)
+    }
+    sdl_draw_rect(ren,x+28,y+222,16,16,accent)
+    if p.legacy { sdl_fill_rect(ren,x+31,y+225,10,10,accent) }
+    sdl_draw_text(ren,s.font,"Use Legacy (L)",x+55,y+221,fg)
+    sdl_draw_text(ren,s.font,if p.legacy { "Linear scale" } else { "Smooth curve" },x+180,y+221,muted)
+    sdl_draw_text(ren,s.font,"Tab: next control    Arrows: fine tune",x+28,y+307,muted)
+    sdl_draw_text(ren,s.font,"Shift + arrows: step by 10",x+28,y+332,muted)
+    tone_buttons(s,x,y)
+}

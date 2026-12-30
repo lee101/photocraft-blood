@@ -1,0 +1,45 @@
+namespace openshopblood.tiff_orientation_math
+
+pub fn origin(v_turn: u64, v_width: u64, v_height: u64, v_x: u64, v_y: u64) -> u64 {
+    let v_u = if ((((v_turn == 2) || (v_turn == 3)) || (v_turn == 7)) || (v_turn == 8)) {
+        ((v_width - 1) - v_x)
+    } else {
+        v_x
+    }
+    let v_v = if ((((v_turn == 3) || (v_turn == 4)) || (v_turn == 6)) || (v_turn == 7)) {
+        ((v_height - 1) - v_y)
+    } else {
+        v_y
+    }
+    if (v_turn >= 5) {
+        ((v_u * v_height) + v_v)
+    } else {
+        ((v_v * v_width) + v_u)
+    }
+}
+
+pub fn across(v_turn: u64, v_height: i64) -> i64 {
+    let v_step = if (v_turn >= 5) {
+        v_height
+    } else {
+        1
+    }
+    if ((((v_turn == 2) || (v_turn == 3)) || (v_turn == 7)) || (v_turn == 8)) {
+        (0 - v_step)
+    } else {
+        v_step
+    }
+}
+
+pub fn down(v_turn: u64, v_width: i64) -> i64 {
+    let v_step = if (v_turn >= 5) {
+        1
+    } else {
+        v_width
+    }
+    if ((((v_turn == 3) || (v_turn == 4)) || (v_turn == 6)) || (v_turn == 7)) {
+        (0 - v_step)
+    } else {
+        v_step
+    }
+}

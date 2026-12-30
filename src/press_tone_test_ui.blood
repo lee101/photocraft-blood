@@ -1,0 +1,57 @@
+namespace openshopblood
+
+priv fn test_ui_press_tones(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let before = s.doc.composite.pixels.clone()
+    let raw = s.doc.layers.layers[1].process.clone()
+    let total = s.history.undo.len()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,90,201,0u16)
+    if s.file_mode != .PressTone || s.tone_dialog.kind == .Curves { return false }
+    handle_mouse_down(mut s,x+65,y+107,0u16)
+    handle_mouse_up(mut s,x+65,y+107)
+    handle_key(mut s,SDLK_RIGHT,0u16)
+    render_frame(mut s)
+    if ink_byte8(s.doc.layers.layers[2].tones[0].levels[0]) != 38u8
+        || !capture_renderer_bmp(s,"test-artifacts/press-levels.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,90,226,0u16)
+    if s.file_mode != .PressTone || s.tone_dialog.kind != .Curves { return false }
+    handle_mouse_down(mut s,x+265,y+51,0u16)
+    handle_mouse_down(mut s,x+156,y+210,0u16)
+    handle_mouse_move(mut s,x+158,y+146)
+    handle_mouse_up(mut s,x+158,y+146)
+    render_frame(mut s)
+    if s.tone_dialog.channel != 4u64 || s.doc.layers.layers[3].tones[4].curve.points.len() != 3u64
+        || !capture_renderer_bmp(s,"test-artifacts/press-curves.bmp") { return false }
+    handle_mouse_down(mut s,x+250,y+395,0u16)
+    render_frame(mut s)
+    let applied = s.doc.composite.pixels.clone()
+    if s.file_mode != .None || applied == before || s.doc.layers.layers[1].process != raw { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-tones.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/press-tones.psd") else { return false }
+    if copy.composite.pixels != applied || copy.layers.layers[1].process != raw
+        || copy.layers.layers[3].tones[4].curve.points.len() != 3u64 { return false }
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,90,275,0u16)
+    if s.file_mode != .PressTone || s.tone_dialog.kind != .Curves { return false }
+    handle_mouse_down(mut s,x+135,y+223,0u16)
+    handle_mouse_up(mut s,x+135,y+223)
+    handle_key(mut s,SDLK_p,0u16)
+    handle_mouse_down(mut s,x+88,y+121,0u16)
+    handle_mouse_up(mut s,x+208,y+241)
+    if ink_byte8(s.doc.layers.layers[3].tones[0].curve.points[120].y) != 154u8 { return false }
+    handle_key(mut s,SDLK_s,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/press-pencil.bmp") { return false }
+    handle_key(mut s,SDLK_p,0u16)
+    if s.doc.layers.layers[3].tones[0].curve.points.len() > 16u64 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    render_frame(mut s)
+    if s.doc.composite.pixels != applied || s.doc.layers.layers[3].tones[0].curve.points.len() != 2u64 { return false }
+    for _ in 0..2 { handle_key(mut s,SDLK_z,KMOD_CTRL) }
+    render_frame(mut s)
+    s.doc.layer_count() == 2 && s.doc.composite.pixels == before && s.history.undo.len() == total
+}

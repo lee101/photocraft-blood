@@ -1,0 +1,154 @@
+namespace openshopblood
+
+// The reservoir crosses documents in RGBA. Each dab, including the pickup
+// accumulator, works in native floating-point channels with alpha in slot 4.
+priv struct MixFormat {
+    plane: MixPlane = .Color,
+    gray: bool = false,
+    lab: bool = false,
+    press: bool = false,
+    stacked: bool = false,
+    composite_rgb: bool = false,
+    channels: u64 = 3u64,
+    keep: u32 = 0u32,
+    display: Vec<f32> = [],
+    separate: Vec<f32> = [],
+    levels: Vec<u32> = [],
+}
+
+priv fn mix_components(s: ChannelSet,c: InkPaint) -> Option<u32> {
+    if s.inks || quick_on(s) { return .None }
+    let bits = if component_active(s) { s.components } else { color_bits(s) }
+    if c.target is .Some(target) {
+        if target is .Str { value } && value == "pixels" { return .Some(color_bits(s)) }
+        let .Object { keys,values } = target else { return .None }
+        if keys.len() != 1u64 { return .None }
+        let raw = std.json.encode(values[0])
+        if keys[0] == "color" {
+            let i = std.json.decode<i32>(raw) catch { _ => return .None }
+            if i < 0 || i > 3 { return .None }
+            bits = component_bit(i)
+        } else if keys[0] == "colors" {
+            let a = std.json.decode<Vec<i32>>(raw) catch { _ => return .None }
+            bits = plane_indices(a,!s.cmyk.is_empty())
+        } else { return .None }
+    }
+    if bits == 0u32 || (bits&color_bits(s)) != bits { return .None }
+    if s.gray {
+        if bits != 1u32 && bits != 7u32 { return .None }
+        bits = 7u32
+    }
+    .Some(bits)
+}
+
+priv fn mix_format(d: Document,bits: u32) -> Option<MixFormat> {
+    let f = MixFormat { gray: d.channels.gray,lab: !d.channels.lab.is_empty(),press: !d.channels.cmyk.is_empty() }
+    if bits != color_bits(d.channels) { f.keep = press_keep(bits) }
+    if f.press {
+        f.display = coated_table(true)?
+        if !press_paint_ok(d,f.display) { return .None }
+        f.separate = coated_table(false)?
+        f.channels = 4u64
+        f.stacked = press_stack(d.layers)
+        f.composite_rgb = press_color_stack(d.layers)
+    } else if f.lab {
+        if !lab_valid(d) { return .None }
+        f.levels = lab_table(d.channels.lab.len())
+    } else if f.gray { f.channels = 1u64 }
+    .Some(move f)
+}
+
+priv fn mix_native(f: MixFormat,c: [f32; 4]) -> [f32; 5] {
+    if f.gray {
+        let v = openshopblood.palette_math.gray(c[0],c[1],c[2])
+        return [v,v,v,0.0f32,c[3]]
+    }
+    if f.lab {
+        let v = lab_swatch(c)
+        return [v[0],v[1],v[2],0.0f32,c[3]]
+    }
+    if f.press {
+        let v = coated_inks(f.separate,[ramp_unit(c[0]),ramp_unit(c[1]),ramp_unit(c[2])])
+        return [v[0],v[1],v[2],v[3],c[3]]
+    }
+    [c[0],c[1],c[2],0.0f32,c[3]]
+}
+
+priv fn mix_rgba(f: MixFormat,p: [f32; 5]) -> [f32; 4] {
+    if f.gray { return [p[0],p[0],p[0],p[4]] }
+    if f.lab {
+        let c = lab_render([p[0],p[1],p[2]])
+        return [c[0],c[1],c[2],p[4]]
+    }
+    if f.press {
+        let c = coated_rgb(f.display,[ramp_unit(p[0]),ramp_unit(p[1]),ramp_unit(p[2]),ramp_unit(p[3])])
+        return [c[0],c[1],c[2],p[4]]
+    }
+    [p[0],p[1],p[2],p[4]]
+}
+
+priv fn mix_original(d: Document,f: MixFormat,layer: u64,k: u64) -> [u32; 2] {
+    if f.plane != .Color {
+        let gray = mix_mono(d,f.plane,layer,k).to_u32()
+        return [0xff000000u32|(gray*0x10101u32),0u32]
+    }
+    if f.press {
+        if f.stacked {
+            let l = d.layers.layers[layer]
+            return [l.process[k],l.canvas.pixels[k]>>24]
+        }
+        return [d.channels.cmyk[k],255u32]
+    }
+    if f.lab { return [d.channels.lab[k],0u32] }
+    [d.layers.layers[layer].canvas.pixels[k],0u32]
+}
+
+priv fn mix_unpack(f: MixFormat,raw: [u32; 2]) -> [f32; 5] {
+    if f.press {
+        let v = ramp_rgba(~raw[0])
+        return [v[0],v[1],v[2],v[3],raw[1].to_f32()/255.0f32]
+    }
+    let c = ramp_rgba(raw[0])
+    [c[0],c[1],c[2],0.0f32,c[3]]
+}
+
+priv fn mix_output(w: MixWork,i: u64,coverage: f32) -> [u32; 2] {
+    let amount = coverage*w.opacity
+    let raw = w.original[i]
+    if amount <= 0.0f32 { return raw }
+    if w.fmt.plane != .Color {
+        let base = (raw[0]&255u32).to_f32()/255.0f32
+        let v = openshopblood.mixer_math.carry(base,w.pixels[i][0],amount)
+        return [0xff000000u32|ink_byte8(v).to_u32()*0x10101u32,0u32]
+    }
+    let old = mix_unpack(w.fmt,raw)
+    let v = mix_selected(old,w.pixels[i],amount,w.locked)
+    let keep = w.fmt.keep
+    let alpha = ink_byte8(v[4]).to_u32()
+    if w.fmt.press {
+        let plates = cmyk_pack([v[0],v[1],v[2],v[3]])
+        return [(raw[0]&keep)|(plates & ~keep),if keep == 0u32 { alpha } else { raw[1] }]
+    }
+    let pixel = if w.fmt.gray { (alpha<<24)|(ink_byte8(v[0]).to_u32()*0x10101u32) }
+        else { fx_straight_pack([v[0],v[1],v[2],v[4]]) }
+    [(raw[0]&keep)|(pixel & ~keep),0u32]
+}
+
+priv fn mix_store(mut d: Document,w: MixWork,k: u64,raw: [u32; 2]) {
+    if w.fmt.plane != .Color {
+        mix_mono_store(mut d,w.fmt.plane,w.layer,k,(raw[0]&255u32).to_u8())
+        return
+    }
+    // Rolling back the tail dirties entire tiles; only re-render changed samples.
+    if (w.fmt.press || w.fmt.lab) && mix_original(d,w.fmt,w.layer,k) == raw { return }
+    let pixel = raw[0]
+    if w.fmt.press {
+        if w.fmt.stacked { d.layers.layers[w.layer].process[k] = pixel }
+        else { d.channels.cmyk[k] = pixel }
+        pixel = press_display(pixel,raw[1],w.fmt.display)
+    } else if w.fmt.lab {
+        d.channels.lab[k] = pixel
+        pixel = lab_preview(pixel,w.fmt.levels)
+    }
+    d.layers.layers[w.layer].canvas.pixels[k] = pixel
+}

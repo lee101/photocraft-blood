@@ -1,0 +1,650 @@
+namespace openshopblood
+
+pub const TYPE_MAX_BYTES: u64 = 16384u64
+
+@derive(std.Json)
+pub struct TypeSpec {
+    pub text: str,
+    pub marks: Vec<TypeStyle> = [],
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub width: f64,
+    pub height: f64,
+    pub face: i32,
+    pub color: u32,
+    pub italic: bool,
+    pub vertical: bool,
+    pub align: i32,
+    pub stretch: f64,
+    pub scale_x: f64 = 1.0,
+    pub scale_y: f64 = 1.0,
+    pub tracking: i32,
+    pub leading: f64,
+    pub antialias: i32 = 3,
+    pub text_index: i32 = -1,
+    pub platform_aa: i32 = 3,
+    pub warp: Option<TextWarp> = .None,
+}
+
+pub fn TypeSpec.new(text: str, x: f64, y: f64, size: f64, color: u32) -> TypeSpec {
+    TypeSpec {
+        text: text.clone(), x, y, size, width: 0.0, height: 0.0, face: 0, color,
+        italic: false, vertical: false, align: 0, stretch: 1.0, tracking: 0, leading: size*1.25,
+    }
+}
+
+pub fn TypeSpec.valid(t: TypeSpec) -> bool {
+    t.antialias >= 0 && t.antialias <= 6 && t.text.len() <= TYPE_MAX_BYTES && marks_valid(t) && t.face >= 0 && t.face <= 2 && t.align >= 0 && t.align <= 2
+        && std.f64.abs(t.x) <= 1000000.0 && std.f64.abs(t.y) <= 1000000.0
+        && t.scale_x >= 0.000001 && t.scale_x <= 16384.0 && t.scale_y >= 0.000001 && t.scale_y <= 16384.0
+        && t.size >= 1.0 && t.size <= 512.0 && t.stretch >= 0.0 && t.stretch <= 10.0
+        && t.width >= 0.0 && t.width <= 1000000.0 && t.height >= 0.0 && t.height <= 1000000.0
+        && t.tracking >= -1000 && t.tracking <= 10000 && (t.leading == 0.0 || t.leading >= 0.01) && t.leading <= 5000.0
+}
+
+@derive(Copy)
+pub struct TypeGlyph {
+    source: u64,
+    letter: u32,
+    components: u32 = 1u32,
+    attached: bool = false,
+    turned: bool = false,
+    base_index: u64 = 0u64,
+    dx: f32 = 0.0f32,
+    dy: f32 = 0.0f32,
+    off_x: f32 = 0.0f32,
+    off_y: f32 = 0.0f32,
+    ink_x: f64 = 0.0,
+    ink_y: f64 = 0.0,
+    overflow: bool = false,
+    size: f64,
+    raw: f32,
+    metric: f32 = 0.0f32,
+    kern: f32 = 0.0f32,
+    hs: f32,
+    vs: f32,
+    shift: f32,
+    run_start: bool,
+    slot: u64,
+    italic: bool,
+    pub byte: u64,
+    pub code: u32,
+    pub glyph: u64,
+    pub step: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy)
+pub struct TypeLine {
+    ink_start: u64,
+    ink_end: u64,
+    size: f64,
+    overflow: bool,
+    pub start: u64,
+    pub end: u64,
+    pub x: f64,
+    pub y: f64,
+    pub length: f64,
+}
+
+pub struct TypeFlow {
+    has_turn: bool = false,
+    ink: Vec<TypeGlyph> = [],
+    profiles: Vec<InkProfile>,
+    fonts: Vec<TypeFont>,
+    pub glyphs: Vec<TypeGlyph>,
+    pub lines: Vec<TypeLine>,
+}
+
+pub fn type_round(v: f64) -> i32 {
+    std.f64.floor(v + 0.5).to_i32()
+}
+
+pub fn TypeSpec.flow(t: TypeSpec, f: TypeFont) -> Option<TypeFlow> {
+    type_flow(t,f,[])
+}
+
+// Dispatch before borrowing the font: a conditional TypeFont value copies
+// its decompressed data, which is too expensive inside the glyph loop.
+priv fn type_advance(font: TypeFont,code: u32,size: f64) -> (u64,f64) {
+    let glyph = font.glyph(if code == 9u32 { 32u32 } else { code })
+    let units = (font.advance(glyph)*font.units).to_f32()
+    (glyph,(units*(size.to_f32()/font.units.to_f32())).to_f64())
+}
+
+priv fn type_pair(font: TypeFont,a: u64,b: u64,size: f64) -> (f32,f32) {
+    let delta = font_kern(font,a,b)
+    if delta == 0 { return (0.0f32,0.0f32) }
+    // Shape in design units, then scale once before adding letter spacing.
+    let scale = size.to_f32()/font.units.to_f32()
+    let width = (font.advance(a)*font.units).to_f32()+delta.to_f32()
+    (delta.to_f32()*scale,width*scale)
+}
+
+priv fn type_outline(f: TypeFont,g: TypeGlyph,mut path: Path,size: f64) -> bool {
+    font_outline(f,g.glyph,0,0,0,type_scale(size,f.units),mut path)
+}
+
+priv fn glyph_outline(f: TypeFont,flow: TypeFlow,g: TypeGlyph,mut path: Path) -> bool {
+    if g.slot == 0u64 { type_outline(f,g,mut path,g.size) }
+        else { type_outline(flow.fonts[g.slot-1u64],g,mut path,g.size) }
+}
+
+priv fn TypeFont.column_centre(face: TypeFont,size: f64) -> f32 {
+    openshopblood.type_rotate_math.centre(face.asc,face.desc,size.to_f32(),face.units.to_f32())
+}
+
+priv fn place_outline(g: TypeGlyph,mut path: Path) -> bool {
+    if g.turned {
+        return path.transform(0.0,g.hs.to_f64(),g.vs.to_f64(),type_skew(g.italic)*g.vs.to_f64(),g.ink_x,g.ink_y)
+    }
+    path.transform(g.hs.to_f64(),0.0,type_skew(g.italic)*g.vs.to_f64(),-g.vs.to_f64(),g.ink_x,g.ink_y)
+}
+
+// Secondary faces stay inflated across live edits. Slot zero borrows the primary cache.
+priv fn type_flow(t: TypeSpec,f: TypeFont,move fonts: Vec<TypeFont>) -> Option<TypeFlow> {
+    type_reflow(t,f,move fonts,[])
+}
+
+priv fn type_reflow(t: TypeSpec,f: TypeFont,move fonts: Vec<TypeFont>,move profiles: Vec<InkProfile>) -> Option<TypeFlow> {
+    if !t.valid() || t.face != f.face { return .None }
+    let glyphs: Vec<TypeGlyph> = []
+    let lines: Vec<TypeLine> = []
+    let offset = 0u64
+    let joined = false
+    let has_turn = false
+    let previous_width = 0.0f64
+    let source = 0u64
+    let previous_size = 0.0f64
+    let previous_style = mark_base(t)
+    for ch in t.text.chars() {
+        if ch == 0u32 || ch == 13u32 { return .None }
+        let style = style_at(t,source)
+        let letters = cap_letters(ch,style.caps)
+        let em = text_draw_size(style)
+        let size = openshopblood.type_caps_math.scaled(em,style.caps,letters.lower).to_f64()
+        let m = style.flags
+        let face = mark_face(m)
+        let slot = 0u64
+        if face != f.face {
+            while slot < fonts.len() && fonts[slot].face != face { slot += 1u64 }
+            if slot == fonts.len() { fonts.push(TypeFont.load(face)?) }
+            slot += 1u64
+        }
+        for letter in [letters.first,letters.second,letters.third] {
+            if letter == 0u32 { break }
+            let alternate = t.vertical && openshopblood.type_rotate_math.alternate(letter)
+            let fixed = t.vertical && openshopblood.type_rotate_math.upright(letter)
+            let turned = alternate || (t.vertical && style.rotate && !fixed)
+            if turned { has_turn = true }
+            let upright_em = t.vertical && !turned && !fixed && letter != 32u32
+            let spacing = style.tracking.to_f32()/1000.0f32*em
+            if style.bold && !t.vertical { spacing += openshopblood.type_bold_math.spacing(em,(m & 4u8) != 0u8) }
+            if openshopblood.type_cluster_math.diacritic(letter) && !glyphs.is_empty() && style == previous_style {
+                let prev_slot = glyphs[glyphs.len()-1u64].slot
+                let found = if prev_slot == 0u64 { join_mark(mut glyphs,f,letter,size,spacing,upright_em) }
+                    else { join_mark(mut glyphs,fonts[prev_slot-1u64],letter,size,spacing,upright_em) }
+                if found || fallback_mark(mut glyphs,mut fonts,face,letter,size,spacing,upright_em) { joined = true; continue }
+            }
+            let pair = if slot == 0u64 { type_advance(f,letter,size) }
+                else { type_advance(fonts[slot-1u64],letter,size) }
+            let glyph = pair.0
+            let px = pair.1
+            let advance = (if upright_em { em } else { px.to_f32() })+spacing
+            let raw = if ch == 10u32 { 0.0f32 } else if ch == 9u32 { advance*4.0f32 } else { std.num.max(0.5f32,advance) }
+            let step = (raw*style.hs).to_f64()
+            // Upright text is shaped with letter spacing adjusted to one em.
+            // A different nominal width therefore also starts a new run.
+            let run_start = (!glyphs.is_empty() && glyphs[glyphs.len()-1u64].slot != slot) || size != previous_size || style != previous_style || (upright_em && px != previous_width) || (!glyphs.is_empty() && glyphs[glyphs.len()-1u64].turned != turned)
+            previous_width = px
+            previous_size = size
+            previous_style = style
+            glyphs.push(TypeGlyph { turned,source,letter,raw,hs: style.hs,vs: style.vs,shift: text_shift(style),run_start,size,slot, italic: (m & 4u8) != 0u8,byte: offset, code: ch, glyph, step, x: 0.0, y: 0.0 })
+        }
+        source += 1u64
+        offset += if ch < 128u32 { 1u64 } else if ch < 2048u32 { 2u64 } else if ch < 65536u32 { 3u64 } else { 4u64 }
+    }
+    let len = glyphs.len()
+    if (!t.vertical || has_turn) && (!f.kern.is_empty() || !fonts.is_empty()) {
+        for j in 1u64..len {
+            if glyphs[j].attached { continue }
+            let i = if glyphs[j-1u64].attached { glyphs[j-1u64].base_index } else { j-1u64 }
+            if t.vertical && (!glyphs[i].turned || !glyphs[j].turned) { continue }
+            if glyphs[i].code < 32u32 || glyphs[j].code < 32u32 { continue }
+            let slot = glyphs[i].slot
+            if slot != glyphs[j].slot || glyphs[i].size != glyphs[j].size { continue }
+            if !t.marks.is_empty() && (t.marks[glyphs[i].source].kern_mode != 1u8 || t.marks[glyphs[j].source].kern_mode != 1u8) { continue }
+            if glyphs[j].run_start {
+                let a = style_at(t,glyphs[i].source)
+                let b = style_at(t,glyphs[j].source)
+                if a.tracking != b.tracking || a.bold != b.bold || (a.bold && glyphs[i].italic != glyphs[j].italic) { continue }
+            }
+            let delta = if slot == 0u64 { type_pair(f,glyphs[i].glyph,glyphs[j].glyph,glyphs[i].size) }
+                else { type_pair(fonts[slot-1u64],glyphs[i].glyph,glyphs[j].glyph,glyphs[i].size) }
+            if delta.0 == 0.0f32 { continue }
+            let st = style_at(t,glyphs[i].source)
+            let em = text_draw_size(st)
+            let spacing = st.tracking.to_f32()/1000.0f32*em
+            if st.bold && !t.vertical { spacing += openshopblood.type_bold_math.spacing(em,glyphs[i].italic) }
+            glyphs[i].metric = delta.0
+            glyphs[i].raw = std.num.max(0.5f32,delta.1+spacing)
+            glyphs[i].step = (glyphs[i].raw*glyphs[i].hs).to_f64()
+        }
+    }
+    let limit = if t.vertical { t.height } else { t.width }
+    let boxed = limit > 0.0
+    let ascent = 0.0f64
+    let down = 0.0f64
+    let column = 0.0f64
+    let start = 0u64
+    loop {
+        let end = start
+        let last_space = start
+        let total = 0.0
+        while end < len && glyphs[end].code != 10u32 {
+            if boxed && total + glyphs[end].step > limit && end > start && glyphs[end].source != glyphs[end-1u64].source {
+                if last_space > start { end = last_space }
+                break
+            }
+            total += glyphs[end].step
+            if glyphs[end].code == 32u32 || glyphs[end].code == 9u32 { last_space = end + 1u64 }
+            end += 1u64
+        }
+        let length = 0.0
+        let size = 0.0f64
+        let leading = 0.0f64
+        for k in start..end {
+            // Optical and manual offsets apply after line breaking and horizontal scaling.
+            if !t.marks.is_empty() && k+1u64 < end && t.marks[glyphs[k].source].kern_mode != 1u8 {
+                let a = glyphs[k]
+                let b = glyphs[k+1u64]
+                let units = t.marks[glyphs[k].source].kern
+                if (!t.vertical || (a.turned && b.turned)) && a.components == 1u32 && !a.attached && !b.attached && t.marks[glyphs[k].source].kern_mode == 2u8 && t.marks[b.source].kern_mode == 2u8
+                    && a.slot == b.slot && a.code > 32u32 && b.code > 32u32 && std.f64.abs(a.size-b.size) < 0.001 {
+                    let pt = text_draw_size(t.marks[a.source])
+                    units = if a.slot == 0u64 { optical_pair(mut profiles,f,a.glyph,b.glyph,pt) }
+                        else { optical_pair(mut profiles,fonts[a.slot-1u64],a.glyph,b.glyph,pt) }
+                }
+                let kern = units/1000.0f32*a.size.to_f32()
+                glyphs[k].kern = kern
+                glyphs[k].step = (a.step.to_f32()+kern).to_f64()
+            }
+            let g = glyphs[k]
+            length = (length.to_f32()+g.step.to_f32()).to_f64()
+            size = std.num.max(size,g.size)
+            leading = std.num.max(leading,style_leading(style_at(t,g.source)))
+            if lines.is_empty() && boxed && !t.vertical && (k == start || glyphs[k-1u64].slot != g.slot || glyphs[k-1u64].size != g.size) {
+                let height = if g.slot == 0u64 { type_ascender(f,g.size) } else { type_ascender(fonts[g.slot-1u64],g.size) }
+                ascent = std.num.max(ascent,height)
+            }
+        }
+        if size == 0.0 {
+            size = style_at(t,source_at(glyphs,start)).size
+            if lines.is_empty() && boxed && !t.vertical { ascent = type_ascender(f,size) }
+        }
+        if leading == 0.0 { leading = style_leading(style_at(t,source_at(glyphs,start))) }
+        if lines.is_empty() { column = size*0.5 }
+        else { down = (down.to_f32()+leading.to_f32()).to_f64() }
+        let shift = (limit - length) * t.align.to_f64() * 0.5
+        let x = if t.vertical { t.x + (if boxed { t.width - column } else { 0.0 }) - down } else { t.x + shift }
+        let y = if t.vertical { t.y + shift } else { t.y + ascent + down }
+        let overflow = boxed && (if t.vertical { x-size*0.5 < t.x-0.5 } else { y > t.y+t.height+0.5 })
+        lines.push(TypeLine { ink_start: start,ink_end: end,size,start, end, x, y, length, overflow })
+        // Parley accumulates each run's advance separately from the pen.
+        let offset_px = 0.0f32
+        let run_width = 0.0f32
+        let pen = 0.0f32
+        let extra = 0.0f32
+        for k in start..end {
+            if glyphs[k].run_start {
+                offset_px += run_width
+                run_width = 0.0f32
+                pen = offset_px
+            }
+            let at = (pen+extra).to_f64()
+            glyphs[k].x = if t.vertical { x } else { x + at }
+            glyphs[k].y = if t.vertical { y + at } else { y }
+            glyphs[k].overflow = overflow
+            glyphs[k].ink_x = if t.vertical { x-(glyphs[k].raw*glyphs[k].hs).to_f64()*0.5+glyphs[k].shift.to_f64() } else { x+at }
+            let slot = glyphs[k].slot
+            let origin = glyphs[k].size.to_f32()*(if slot == 0u64 { f.origin } else { fonts[slot-1u64].origin })
+            glyphs[k].ink_y = if t.vertical { y+(at.to_f32()+origin).to_f64() } else { y-glyphs[k].shift.to_f64() }
+            if glyphs[k].turned {
+                let centre = if slot == 0u64 { f.column_centre(glyphs[k].size) }
+                    else { fonts[slot-1u64].column_centre(glyphs[k].size) }
+                glyphs[k].ink_x = x-centre.to_f64()+glyphs[k].shift.to_f64()
+                glyphs[k].ink_y = y+at
+            }
+            if glyphs[k].attached {
+                let base = glyphs[glyphs[k].base_index]
+                let st = style_at(t,base.source)
+                let em = text_draw_size(st)
+                let spacing = st.tracking.to_f32()/1000.0f32*em
+                if st.bold && !t.vertical { spacing += openshopblood.type_bold_math.spacing(em,base.italic) }
+                let u = (pen-spacing-base.metric+glyphs[k].off_x+extra).to_f64()
+                if glyphs[k].turned {
+                    glyphs[k].ink_x = base.ink_x-glyphs[k].off_y.to_f64()
+                    glyphs[k].ink_y = y+u
+                } else {
+                    glyphs[k].ink_x = x+u
+                    glyphs[k].ink_y = base.ink_y-glyphs[k].off_y.to_f64()
+                }
+            }
+            run_width += glyphs[k].raw
+            pen += glyphs[k].raw
+            extra += glyphs[k].raw*(glyphs[k].hs-1.0f32)
+            extra += glyphs[k].kern
+        }
+        if end == len { break }
+        start = if glyphs[end].code == 10u32 { end + 1u64 } else { end }
+    }
+    let flow = TypeFlow { has_turn,glyphs, lines,fonts: move fonts,profiles: move profiles }
+    if joined || len != source { map_type_cells(mut flow,t,source) }
+    .Some(move flow)
+}
+
+pub fn TypeFlow.byte_at(flow: TypeFlow, i: u64, length: u64) -> u64 {
+    if i >= flow.glyphs.len() { length } else { flow.glyphs[i].byte }
+}
+
+pub fn TypeFlow.line_for(flow: TypeFlow, index: u64) -> TypeLine {
+    let result = flow.lines[0]
+    for line in flow.lines {
+        if line.start > index { break }
+        result = line
+    }
+    result
+}
+
+priv fn TypeFlow.positioned_line(flow: TypeFlow,t: TypeSpec,x: f64,y: f64) -> Option<TypeLine> {
+    if t.marks.is_empty() && t.stretch == 1.0 { return .None }
+    for line in flow.lines {
+        for k in line.start..line.end {
+            let g = flow.glyphs[k]
+            if t.vertical {
+                let dx = x-g.x-g.shift.to_f64()
+                if y >= g.y && y < g.y+g.step && std.f64.abs(dx) <= g.size*g.hs.to_f64()*0.5 { return .Some(line) }
+            } else {
+                let h = g.size*g.vs.to_f64()
+                if x >= g.x && x < g.x+g.step && y >= g.ink_y-h && y <= g.ink_y+h*0.25 { return .Some(line) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn TypeFlow.hit_line(flow: TypeFlow, t: TypeSpec, x: f64, y: f64) -> TypeLine {
+    if flow.positioned_line(t,x,y) is .Some(line) { return line }
+    let best = flow.lines[0]
+    let dist = 1e20
+    for line in flow.lines {
+        let d = if t.vertical { std.f64.abs(x - line.x) } else { std.f64.abs(y - line.y + 0.35 * line.size) }
+        if d < dist { best = line; dist = d }
+    }
+    best
+}
+
+pub fn TypeFlow.contains(flow: TypeFlow, t: TypeSpec, x: f64, y: f64) -> bool {
+    if t.width > 0.0 && t.height > 0.0 { return (x >= t.x && y >= t.y && x < t.x + t.width && y < t.y + t.height) || flow.positioned_line(t,x,y).is_some() }
+    if flow.positioned_line(t,x,y).is_some() { return true }
+    let l = flow.hit_line(t, x, y)
+    if t.vertical { x >= l.x - l.size * 0.5 && x < l.x + l.size * 0.5 && y >= l.y && y <= l.y + l.length }
+    else { x >= l.x && x <= l.x + l.length && y >= l.y - l.size && y <= l.y + l.size * 0.25 }
+}
+
+pub fn TypeFlow.hit(flow: TypeFlow, line: TypeLine, vertical: bool, x: f64, y: f64, nearest: bool) -> u64 {
+    for k in line.start..line.end {
+        let g = flow.glyphs[k]
+        if g.source != k { continue }
+        let delta = if vertical { y - g.y } else { x - g.x }
+        if delta < g.step * (if nearest { 0.5 } else { 1.0 }) { return k }
+    }
+    line.end
+}
+
+priv fn type_class(ch: u32) -> i32 {
+    if ch == 10u32 { return 0 }
+    if ch == 32u32 || ch == 9u32 { return 1 }
+    if (ch >= 48u32 && ch <= 57u32) || (ch >= 65u32 && ch <= 90u32)
+        || (ch >= 97u32 && ch <= 122u32) || ch == 95u32 || ch >= 128u32 { return 2 }
+    3
+}
+
+pub fn TypeFlow.range_at(flow: TypeFlow, t: TypeSpec, x: f64, y: f64, clicks: u8) -> (u64, u64) {
+    let l = flow.hit_line(t, x, y)
+    let n = flow.glyphs.len()
+    let count = if clicks == 0u8 { 1u8 } else { 1u8 + (clicks - 1u8) % 5u8 }
+    if count == 5u8 { return (0u64, n) }
+    if count == 4u8 {
+        let lo = l.start
+        let hi = l.end
+        while lo > 0u64 && flow.glyphs[lo - 1u64].code != 10u32 { lo -= 1u64 }
+        while hi < n && flow.glyphs[hi].code != 10u32 { hi += 1u64 }
+        return (lo, hi)
+    }
+    if count == 3u8 { return (l.start, l.end) }
+    let k = flow.hit(l, t.vertical, x, y, count == 1u8)
+    if count == 1u8 || l.end == l.start { return (k, k) }
+    let lo = if k == l.end { k - 1u64 } else { k }
+    let hi = lo + 1u64
+    let kind = type_class(flow.glyphs[lo].code)
+    while lo > 0u64 && type_class(flow.glyphs[lo - 1u64].code) == kind { lo -= 1u64 }
+    while hi < n && type_class(flow.glyphs[hi].code) == kind { hi += 1u64 }
+    (lo, hi)
+}
+
+struct OutlineEntry {
+    face: i32,
+    glyph: u64,
+    size: f64,
+    bold: bool,
+    segments: Vec<PathSegment>,
+}
+
+// Store before placement, shear, scale and warp. Face IDs, unlike flow
+// slots, are stable across edits. Bound retention to 128 x 256 segments.
+priv fn cached_outline(mut cache: TypeCache,flow: TypeFlow,g: TypeGlyph,style: TypeStyle,mut path: Path) -> bool {
+    let face = if g.slot == 0u64 { cache.font.face } else { flow.fonts[g.slot-1u64].face }
+    let slot = (g.glyph+face.to_u64()*37u64+g.size.to_u64()*11u64+(if style.bold { 67u64 } else { 0u64 }))%128u64
+    if slot < cache.outlines.len() {
+        let entry = cache.outlines[slot]
+        if entry.face == face && entry.glyph == g.glyph && entry.size == g.size && entry.bold == style.bold {
+            path.segments = entry.segments.clone()
+            return place_outline(g,mut path)
+        }
+    }
+    if !glyph_outline(cache.font,flow,g,mut path) { return false }
+    if style.bold { type_embolden(mut path,g.size) }
+    if path.segments.len() <= 256u64 {
+        while cache.outlines.len() <= slot {
+            cache.outlines.push(OutlineEntry { face: -1,glyph: 0u64,size: 0.0,bold: false,segments: [] })
+        }
+        cache.outlines[slot] = OutlineEntry { face,glyph: g.glyph,size: g.size,bold: style.bold,segments: path.segments.clone() }
+    }
+    place_outline(g,mut path)
+}
+
+pub struct TypeCache {
+    outlines: Vec<OutlineEntry> = [],
+    pub font: TypeFont,
+    size: f64,
+    stretch: f64,
+    italic: bool,
+    antialias: i32 = 3,
+    masks: Vec<GlyphMask>,
+    lookup: Vec<u32>,
+    previous: Option<AppRect>,
+    pixels: u64,
+}
+
+pub fn TypeCache.new(face: i32) -> Option<TypeCache> {
+    .Some(TypeCache { font: TypeFont.load(face)?, size: 0.0, stretch: 0.0, italic: false, masks: [], lookup: [], previous: .None, pixels: 0u64 })
+}
+
+priv fn type_blit(mut c: Canvas, mask: GlyphMask, t: TypeSpec, x: i32, y: i32) {
+    let x0 = x + mask.x
+    let y0 = y + mask.y
+    let left = std.num.max(0,x0)
+    let top = std.num.max(0,y0)
+    let right = std.num.min(c.width,x0+mask.w)
+    let bottom = std.num.min(c.height,y0+mask.h)
+    if left >= right || top >= bottom { return }
+    for row in top..bottom {
+        let dst = row.to_u64() * c.width.to_u64()
+        let src = (row - y0).to_u64() * mask.w.to_u64()
+        for col in left..right {
+            let a = (mask.alpha[src + (col - x0).to_u64()].to_u32() * (t.color >> 24) + 127u32) / 255u32
+            if a == 0u32 { continue }
+            let index = dst + col.to_u64()
+            let old = c.pixels[index] >> 24
+            let alpha = a + (old * (255u32 - a) + 127u32) / 255u32
+            c.pixels[index] = (alpha << 24) | (t.color & 0xFFFFFFu32)
+        }
+    }
+}
+
+pub fn TypeCache.paint(mut cache: TypeCache, t: TypeSpec, flow: TypeFlow, mut c: Canvas) -> bool {
+    cache.previous = .None
+    cache.repaint(t, flow, mut c)
+}
+
+// Valid only while editing the same exclusive type plane. The first repaint
+// clears imported raster pixels too, since foreign glyph bounds can differ.
+pub fn TypeCache.repaint(mut cache: TypeCache, t: TypeSpec, flow: TypeFlow, mut c: Canvas) -> bool {
+    if !c.is_valid() || t.face != cache.font.face { return false }
+    if cache.antialias != t.antialias || cache.size != t.size || cache.italic != t.italic || cache.stretch != t.stretch {
+        cache.masks.clear()
+        cache.lookup.clear()
+        cache.antialias = t.antialias
+        cache.size = t.size
+        cache.italic = t.italic
+        cache.stretch = t.stretch
+        cache.pixels = 0u64
+    }
+    if cache.previous is .Some(rect) {
+        for row in rect.y..(rect.y + rect.height) {
+            let offset = row.to_u64() * c.width.to_u64()
+            for col in rect.x..(rect.x + rect.width) { c.pixels[offset + col.to_u64()] = 0u32 }
+        }
+    } else { c.clear(0u32) }
+    cache.previous = .None
+    if !flow.glyphs.is_empty() {
+        if t.warp is .Some(w) {
+            if !w.flat() {
+                let .Some(grid) = type_warp_grid(t,cache.font,flow,w) else { return false }
+                if grid.points.is_empty() { return false }
+                return type_vector_paint(mut cache,t,flow,mut c,grid)
+            }
+        }
+        // Threshold once per run, not per glyph. At exactly half a pixel
+        // the order of the signed-area additions determines the result.
+        if t.scale_x != 1.0 || t.scale_y != 1.0 || flow.has_turn || !flow.ink.is_empty() || t.antialias == 0 || t.tracking < 0 || t.stretch != 1.0 || !t.marks.is_empty() {
+            return type_vector_paint(mut cache,t,flow,mut c,WarpGrid { x: 0.0,y: 0.0,w: 1.0,h: 1.0 })
+        }
+    }
+    let left = c.width
+    let top = c.height
+    let right = 0
+    let bottom = 0
+    for g in flow.glyphs {
+        if g.overflow || g.code == 10u32 || g.code == 9u32 || g.code == 32u32 { continue }
+        let x = g.ink_x
+        let y = g.ink_y
+        if x < -3.0 * t.size * t.stretch || x > c.width.to_f64() + t.size * t.stretch
+            || y < -t.size || y > c.height.to_f64() + 2.0 * t.size { continue }
+        let xx = std.f64.floor(x).to_i32()
+        let yy = std.f64.floor(y).to_i32()
+        let px = x-xx.to_f64()
+        let py = y-yy.to_f64()
+        // Phase affects coverage before thresholding. Hash into small buckets
+        // but compare exact coordinates, including fractional baselines.
+        let key = (g.glyph*257u64+(px*4096.0).to_u64()+(py*4096.0).to_u64()*31u64)%4096u64
+        let slot = if key < cache.lookup.len() { cache.lookup[key] } else { 0u32 }
+        while slot != 0u32 {
+            let m = cache.masks[slot.to_u64()-1u64]
+            if m.glyph == g.glyph && m.px == px && m.py == py { break }
+            slot = m.next
+        }
+        if slot == 0u32 {
+            let .Some(mask) = type_mask(cache.font,g.glyph,t.size,t.stretch,t.italic,px,py,t.antialias) else { return false }
+            if cache.pixels + mask.alpha.len() > 16777216u64 || cache.masks.len() >= 32768u64 {
+                cache.masks.clear()
+                cache.lookup.clear()
+                cache.pixels = 0u64
+            }
+            while cache.lookup.len() <= key { cache.lookup.push(0u32) }
+            mask.next = cache.lookup[key]
+            slot = cache.masks.len().to_u32() + 1u32
+            cache.lookup[key] = slot
+            cache.pixels += mask.alpha.len()
+            cache.masks.push(mask)
+        }
+        let mask = cache.masks[slot.to_u64() - 1u64]
+        left = std.num.min(left, xx + mask.x)
+        top = std.num.min(top, yy + mask.y)
+        right = std.num.max(right, xx + mask.x + mask.w)
+        bottom = std.num.max(bottom, yy + mask.y + mask.h)
+        type_blit(mut c, mask, t, xx, yy)
+    }
+    left = std.num.max(0, left)
+    top = std.num.max(0, top)
+    cache.previous = .Some(AppRect {
+        x: left, y: top, width: std.num.max(0, std.num.min(c.width, right) - left),
+        height: std.num.max(0, std.num.min(c.height, bottom) - top),
+    })
+    true
+}
+
+pub fn type_canvas(t: TypeSpec, w: i32, h: i32) -> Option<Canvas> {
+    let cache = TypeCache.new(t.face)?
+    let flow = t.flow(cache.font)?
+    let c = Canvas.new(w, h)?
+    if !cache.paint(t, flow, mut c) { return .None }
+    .Some(c)
+}
+
+pub fn Document.set_type(mut d: Document, index: i32, t: TypeSpec) -> bool {
+    if !t.valid() || t.text.is_empty() || index < -1 || index >= d.layer_count() { return false }
+    if index >= 0 {
+        let layer = d.layers.layers[index.to_u64()]
+        if layer.locked || layer.node.kind != .Type { return false }
+    } else if !d.layers.can_insert() { return false }
+    let .Some(raster) = type_canvas(t, d.width(), d.height()) else { return false }
+    let target = if index < 0 { d.layers.add("Type", 0u32) } else { index }
+    if target < 0 { return false }
+    let iu = target.to_u64()
+    d.layers.layers[iu].node.kind = .Type
+    d.layers.layers[iu].extent = SizePlane {}
+    d.layers.layers[iu].type_data = .Some(t.clone())
+    d.layers.layers[iu].canvas = raster
+    if index < 0 {
+        let end = t.text.floor_char_boundary(std.num.min(t.text.len(), 80u64))
+        let _ = d.layers.rename(target, t.text[0u64..end].clone())
+    }
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.rasterize_type(mut d: Document) -> bool {
+    let index = d.active_layer()
+    if index < 0 || index >= d.layer_count() { return false }
+    let iu = index.to_u64()
+    if d.layers.layers[iu].locked || d.layers.layers[iu].node.kind != .Type { return false }
+    d.layers.layers[iu].node.kind = .Raster
+    d.layers.layers[iu].type_data = .None
+    d.dirty = true
+    true
+}
+
+pub fn type_normalize(text: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    let cr = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b != 10u8 || !cr { bytes.push_byte(if b == 13u8 { 10u8 } else { b }) }
+        cr = b == 13u8
+    }
+    bytes.to_str() catch { std.Malformed { .. } => text.clone() }
+}

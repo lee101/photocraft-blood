@@ -1,0 +1,79 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct FxLens {
+    pub filter: str = "lensBlur",
+    pub radius: f64 = 15.0,
+    pub blades: i32 = 6,
+    pub curvature: f64 = 0.0,
+    pub rotation: f64 = 0.0,
+    pub depth: str = "none",
+    pub focalDistance: f64 = 0.0,
+    pub invertDepth: bool = false,
+    pub brightness: f64 = 0.0,
+    pub threshold: f64 = 255.0,
+    pub noise: f64 = 0.0,
+    pub distribution: str = "uniform",
+    pub monochromatic: bool = false,
+    pub seed: u32 = 0u32,
+}
+
+priv fn fx_iris_name(n: i32) -> str {
+    match n {
+        3 => "triangle", 4 => "square", 5 => "pentagon", 6 => "hexagon",
+        7 => "heptagon", 8 => "octagon", _ => "",
+    }
+}
+
+priv fn fx_lens_valid(item: SmartFilter) -> bool {
+    let v = item.lens
+    if v.filter != "lensBlur" || v.blades < 3 || v.blades > 8 { return false }
+    if v.depth != "none" && v.depth != "transparency" && v.depth != "layerMask" && v.depth != "channel" { return false }
+    if v.depth == "channel" && item.depth_plane.is_empty() { return false }
+    if v.depth != "channel" && v.depth != "layerMask" && !item.depth_plane.is_empty() { return false }
+    if v.distribution != "uniform" && v.distribution != "gaussian" { return false }
+    v.radius >= 0.0 && v.radius <= 100.0 && v.curvature >= 0.0 && v.curvature <= 100.0 &&
+        v.rotation >= 0.0 && v.rotation <= 360.0 && v.focalDistance >= 0.0 && v.focalDistance <= 255.0 &&
+        v.brightness >= 0.0 && v.brightness <= 100.0 && v.threshold >= 0.0 && v.threshold <= 255.0 &&
+        v.noise >= 0.0 && v.noise <= 100.0
+}
+
+priv fn fx_lens_depth(d: Document,k: u64,mut item: SmartFilter,channel: Option<std.json.Value>) -> bool {
+    item.depth_plane.clear()
+    // Smart stages only receive the object image, never a document plane.
+    if d.layers.layers[k].smart.is_some() { return item.lens.depth != "channel" }
+    if item.lens.depth == "channel" {
+        let .Some(index) = channel_lookup(d.channels,channel) else { return false }
+        item.depth_plane = d.channels.items[index.to_u64()].coverage.mask.clone()
+    } else if item.lens.depth == "layerMask" && d.layers.layers[k].has_mask {
+        for pixel in d.layers.layers[k].mask.pixels { item.depth_plane.push((pixel>>24).to_u8()) }
+    }
+    true
+}
+
+priv fn fx_lens_update(d: Document,k: u64,mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxLens {} } else { item.lens.clone() }
+    if p.shape is .Some(name) {
+        v.blades = 0
+        for n in 3i32..=8i32 { if fx_iris_name(n) == name { v.blades = n } }
+    }
+    v.radius = (p.radius ?? v.radius).to_f32().to_f64()
+    v.rotation = (p.rotation ?? v.rotation).to_f32().to_f64()
+    v.curvature = (p.bladeCurvature ?? v.curvature).to_f32().to_f64()
+    v.brightness = (p.brightness ?? v.brightness).to_f32().to_f64()
+    v.threshold = (p.threshold ?? v.threshold).to_f32().to_f64()
+    v.noise = (p.noise ?? v.noise).to_f32().to_f64()
+    v.focalDistance = (p.focalDistance ?? v.focalDistance).to_f32().to_f64()
+    v.invertDepth = p.invert ?? v.invertDepth
+    if p.seed is .Some(seed) { v.seed = fx_seed_bits(seed) }
+    v.monochromatic = p.monochromatic ?? v.monochromatic
+    if p.depthMap is .Some(depth) { v.depth = depth.clone() }
+    if p.distribution is .Some(dist) { v.distribution = dist.clone() }
+    item.lens = move v
+    if replace || p.depthMap.is_some() || p.depthChannel.is_some() {
+        if !fx_lens_depth(d,k,mut item,p.depthChannel) { return false }
+    }
+    if !fx_valid(item) { return false }
+    item.params.radius = type_round(item.lens.radius)
+    true
+}

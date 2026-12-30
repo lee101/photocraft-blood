@@ -1,0 +1,69 @@
+namespace openshopblood
+
+priv fn lt_descriptor(d: [u8],little: bool) -> Option<LightSettings> {
+    let r = TyReader { pos: 0u64,little }
+    if r.num(d,4u64)? != 16u64 { return .None }
+    let n = ramp_header(d,mut r)?
+    let p = LightSettings { original: !little }
+    let keys = ["brightnessExposure","Cntr","brightnessHighlights","brightnessShadows","brightnessWhites","brightnessBlacks"]
+    let found = [false; 6]
+    let light = false
+    for _ in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "brightnessMode" && tag == "enum" {
+            if r.id(d,false)? != "brightnessModeType" || r.id(d,false)? != "brightnessModeLight" { return .None }
+            light = true
+            continue
+        }
+        if key == "presetFileName" && tag == "TEXT" { let _ = r.text(d)?; continue }
+        let v = bw_number(d,mut r,tag)?.to_f32()
+        for i in 0u64..6u64 {
+            if key == keys[i] {
+                found[i] = true
+                p.values[i] = lt_limit(i,v)
+            }
+        }
+    }
+    if !light { return .None }
+    for flag in found { if !flag { return .None } }
+    .Some(p)
+}
+
+priv fn lt_write(p: LightSettings,raw: [u8],mut out: std.bytes.Bytes) {
+    if p.original && raw.len != 0u64 { out.push_bytes(raw); return }
+    let v = p.values
+    let c = std.f32.round(v[1]).to_i32()
+    out.push_str("8BIMbrit")
+    out.push_u32_be(8u32)
+    out.push_u16_be(0u16)
+    out.push_u16_be((c&65535).to_u16())
+    out.push_u16_be(127u16)
+    out.push_u16_be(0u16)
+    out.push_str("8BIMCgEd")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(16u32)
+    smart_desc(mut out,"null",13u32)
+    let keys = ["Vrsn","brightnessExposure","Brgh","Cntr","brightnessWhites","brightnessBlacks",
+        "brightnessHighlights","brightnessShadows","means","Lab ","brightnessMode","useLegacy","Auto"]
+    let values = [1.0f32,v[0],0.0f32,v[1],v[4],v[5],v[2],v[3],127.0f32]
+    for i in 0u64..13u64 {
+        ty_id(mut out,keys[i])
+        if i == 1u64 {
+            out.push_str("doub")
+            out.push_u64_be(v[0].to_f64().to_bits())
+        } else if i < 9u64 {
+            out.push_str("long")
+            out.push_u32_be(std.f32.round(values[i]).to_i32().to_u32())
+        } else if i == 10u64 {
+            out.push_str("enum")
+            ty_id(mut out,"brightnessModeType")
+            ty_id(mut out,"brightnessModeLight")
+        } else {
+            out.push_str("bool")
+            out.push_byte(0u8)
+        }
+    }
+    smart_block_end(mut out,at)
+}

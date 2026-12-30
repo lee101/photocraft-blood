@@ -1,0 +1,94 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct SmoothingOptions {
+    enabled: bool = true,
+    amount: i32 = 10,
+    string: bool = false,
+    catch_up: bool = true,
+    finish: bool = false,
+    zoom: bool = true,
+    timed: bool = true,
+    speed: bool = false,
+    air: bool = false,
+    hz: i32 = 10,
+    flow: i32 = 20,
+}
+
+priv fn smoothing_rows(d: SmoothingOptions,i: i32) -> str {
+    match i {
+        0 => if d.enabled { "Smoothing: On" } else { "Smoothing: Off" },
+        1 => "Amount: ${d.amount}%",
+        2 => if d.string { "Pulled String: On" } else { "Pulled String: Off" },
+        3 => if d.catch_up { "Stroke Catch-Up: On" } else { "Stroke Catch-Up: Off" },
+        4 => if d.finish { "Catch-Up on Stroke End: On" } else { "Catch-Up on Stroke End: Off" },
+        5 => if d.zoom { "Adjust for Zoom: On" } else { "Adjust for Zoom: Off" },
+        6 => if d.air { "Pointer timing: Airbrush" } else if d.timed { "Pointer timing: On" } else { "Pointer timing: Off" },
+        8 => if d.air { "Airbrush Build-up: On" } else { "Airbrush Build-up: Off" },
+        9 => "Airbrush rate: ${d.hz} Hz",
+        10 => "Airbrush flow: ${d.flow}%",
+        _ => if d.speed { "Spacing: Speed" } else { "Spacing: Distance" },
+    }
+}
+
+priv fn smoothing_change(mut d: SmoothingOptions,row: i32,step: i32) {
+    if row == 0 { d.enabled = !d.enabled }
+    if row == 1 { d.amount = std.num.max(0,std.num.min(100,d.amount+step)) }
+    if row == 2 { d.string = !d.string }
+    if row == 3 { d.catch_up = !d.catch_up }
+    if row == 4 { d.finish = !d.finish }
+    if row == 5 { d.zoom = !d.zoom }
+    if row == 6 && !d.air { d.timed = !d.timed }
+    if row == 7 { d.speed = !d.speed }
+    if row == 8 { d.air = !d.air }
+    if row == 9 { d.hz = std.num.max(1,std.num.min(1000,d.hz+step)) }
+    if row == 10 { d.flow = std.num.max(1,std.num.min(100,d.flow+step)) }
+}
+
+priv fn smoothing_apply(mut cmd: InkPaint,d: SmoothingOptions,zoom: f64) {
+    cmd.zoom = zoom
+    cmd.brush.buildUp = d.air
+    cmd.brush.buildUpRate = d.hz.to_f64()
+    if d.air { cmd.flow = d.flow.to_f64()/100.0 }
+    cmd.brush.spacingEnabled = !d.speed
+    cmd.brush.smoothing = StrokeSmoothing { enabled: d.enabled,amount: d.amount.to_f64()/100.0,
+        catchUp: d.catch_up,catchUpOnEnd: d.finish,pulledString: d.string,adjustForZoom: d.zoom }
+}
+
+priv fn smoothing_preview(mut cmd: InkPaint,d: SmoothingOptions,zoom: f64) {
+    smoothing_apply(mut cmd,d,zoom)
+    cmd.points = []
+    for i in 0i32..25i32 {
+        let x = (16+16*i).to_f64()
+        let y = 34.0-21.0*std.f64.sin(i.to_f64()*0.52)
+        let time = if d.air || d.timed { (i*17).to_f64() } else { 0.0f64 }
+        cmd.points.push([x,y,1.0,0.0,0.0,0.0,time,1.0,0.0])
+    }
+    if d.air || d.timed { cmd.points.push([400.0,34.0-21.0*std.f64.sin(24.0*0.52),1.0,0.0,0.0,0.0,558.0,1.0,0.0]) }
+}
+
+@overflow(wrap)
+priv fn stroke_elapsed(now: u32,start: u32) -> f64 {
+    (now-start).to_f64()
+}
+
+priv fn motion_wait(s: AppState) -> bool {
+    s.ink_drag is .Some(g) && g.timed && (g.lagging || g.command.brush.buildUp)
+}
+
+priv fn motion_delay(s: AppState) -> i32 {
+    let .Some(g) = s.ink_drag else { return 50 }
+    if !g.command.brush.buildUp { return 50 }
+    let interval = std.f64.ceil(air_interval(g.command.brush)).to_i32()
+    std.num.max(16,if g.lagging { std.num.min(50,interval) } else { interval })
+}
+
+priv fn motion_hold(mut s: AppState,tick: u32) {
+    let .Some(g) = s.ink_drag else { return }
+    if (!g.lagging && !g.command.brush.buildUp) || !g.timed || g.command.points.is_empty() { return }
+    let last = g.command.points[g.command.points.len()-1u64]
+    let x = last[0].to_i32()
+    let y = last[1].to_i32()
+    s.pen.tick = tick
+    ink_continue(mut s,x,y)
+}

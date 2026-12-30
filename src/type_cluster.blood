@@ -1,0 +1,142 @@
+namespace openshopblood
+
+// Both GPOS mark-to-base and mark-to-mark format 1 use a mark array
+// and a matrix of anchors indexed by target glyph and mark class.
+priv fn mark_offset(d: [u8],tables: [u64],base: u64,mark: u64) -> Option<(f32,f32)> {
+    for p in tables {
+        let .Some(i) = font_class(d,p+font16(d,p+2u64),mark,true) else { continue }
+        let .Some(j) = font_class(d,p+font16(d,p+4u64),base,true) else { continue }
+        let count = font16(d,p+6u64)
+        let marks = p+font16(d,p+8u64)
+        let bases = p+font16(d,p+10u64)
+        let cls = font16(d,marks+2u64+4u64*i)
+        if cls >= count || i >= font16(d,marks) || j >= font16(d,bases) { continue }
+        let delta = font16(d,bases+2u64+2u64*(j*count+cls))
+        if delta == 0u64 { continue }
+        let a = bases+delta
+        let b = marks+font16(d,marks+4u64+4u64*i)
+        let x = (signed16(d,a+2u64)-signed16(d,b+2u64)).to_f32()
+        let y = (signed16(d,a+4u64)-signed16(d,b+4u64)).to_f32()
+        return .Some((x,y))
+    }
+    .None
+}
+
+priv fn place_mark(mut mark: TypeGlyph,f: TypeFont,target: u64,delta: (f32,f32)) {
+    mark.dx = delta.0
+    mark.dy = delta.1
+    // Retain design units for a following mark-to-mark attachment.
+    let width = (f.advance(target)*f.units).to_f32()
+    mark.off_x = openshopblood.type_cluster_math.anchor(delta.0,width,mark.size.to_f32(),f.units.to_f32())
+    mark.off_y = openshopblood.type_cluster_math.anchor(delta.1,0.0f32,mark.size.to_f32(),f.units.to_f32())
+}
+
+priv fn fallback_mark(mut glyphs: Vec<TypeGlyph>,mut fonts: Vec<TypeFont>,face: i32,letter: u32,size: f64,spacing: f32,vertical: bool) -> bool {
+    let i = glyphs.len()-1u64
+    let base = glyphs[i]
+    if base.attached || base.code <= 32u32 || base.size != size { return false }
+    let id = if face == 1 { 4 } else { 3 }
+    let j = 0u64
+    while j < fonts.len() && fonts[j].face != id { j += 1u64 }
+    if j == fonts.len() {
+        let .Some(font) = TypeFont.load(id) else { return false }
+        fonts.push(move font)
+    }
+    let pair = type_advance(fonts[j],base.letter,size)
+    if pair.0 == 0u64 || fonts[j].glyph(letter) == 0u64 { return false }
+    let raw = (if vertical { size.to_f32() } else { pair.1.to_f32() })+spacing
+    glyphs[i].slot = j+1u64
+    glyphs[i].glyph = pair.0
+    glyphs[i].raw = raw
+    glyphs[i].step = (raw*base.hs).to_f64()
+    glyphs[i].run_start = true
+    if join_mark(mut glyphs,fonts[j],letter,size,spacing,vertical) { return true }
+    glyphs[i] = base
+    false
+}
+
+priv fn join_mark(mut glyphs: Vec<TypeGlyph>,f: TypeFont,letter: u32,size_px: f64,spacing: f32,vertical: bool) -> bool {
+    let prev = glyphs.len()-1u64
+    let last = glyphs[prev]
+    let start = if last.attached { last.base_index } else { prev }
+    let base = glyphs[start]
+    if base.code <= 32u32 { return false }
+    if size_px != base.size {
+        let mark = base
+        mark.glyph = f.glyph(letter)
+        if mark.glyph == 0u64 { return false }
+        mark.attached = true
+        mark.letter = letter
+        mark.size = size_px
+        mark.base_index = start
+        mark.dx = 0.0f32
+        mark.raw = 0.0f32
+        mark.step = 0.0
+        mark.run_start = true
+        glyphs.push(mark)
+        return true
+    }
+    let composed = if last.attached { 0u32 } else { compose_letter(base.letter,letter) }
+    if composed != 0u32 {
+        let pair = type_advance(f,composed,base.size)
+        if pair.0 != 0u64 {
+            glyphs[start].letter = composed
+            glyphs[start].glyph = pair.0
+            if !vertical {
+                let raw = std.num.max(0.5f32,pair.1.to_f32()+spacing)
+                glyphs[start].raw = raw
+                glyphs[start].step = (raw*base.hs).to_f64()
+            } else {
+                // Parley shares the initial advance over the code points.
+                // The upright spacing pass adds one em minus the first share.
+                let n = base.components.to_f32()+1.0f32
+                let raw = size_px.to_f32()+spacing+pair.1.to_f32()*(1.0f32-1.0f32/n)
+                glyphs[start].raw = raw
+                glyphs[start].step = (raw*base.hs).to_f64()
+            }
+            glyphs[start].components += 1u32
+            return true
+        }
+    }
+    let original = f.glyph(letter)
+    if original == 0u64 { return false }
+    let target = cluster_substitute(f,base.glyph,original,false)
+    let id = cluster_substitute(f,last.glyph,original,true)
+    let offset: Option<(f32,f32)> = .None
+    if last.attached {
+        let prior = cluster_substitute(f,last.glyph,id,false)
+        if mark_offset(f.data,f.mkmk,prior,id) is .Some(delta) {
+            if prior != last.glyph && prev == start+1u64 {
+                if mark_offset(f.data,f.mark,target,prior) is .Some(first) {
+                    glyphs[prev].glyph = prior
+                    place_mark(mut glyphs[prev],f,target,first)
+                }
+            }
+            offset = .Some((glyphs[prev].dx+delta.0,glyphs[prev].dy+delta.1))
+        }
+    }
+    if offset.is_none() { offset = mark_offset(f.data,f.mark,target,id) }
+    let .Some(delta) = offset else { return false }
+    glyphs[start].glyph = target
+    let mark = base
+    mark.letter = letter
+    mark.glyph = id
+    mark.attached = true
+    mark.base_index = start
+    place_mark(mut mark,f,target,delta)
+    mark.step = 0.0
+    mark.raw = 0.0f32
+    mark.run_start = false
+    glyphs.push(mark)
+    true
+}
+
+pub fn TypeFlow.before_cluster(flow: TypeFlow,i: u64) -> u64 {
+    if i == 0u64 { 0u64 } else { flow.glyphs[i-1u64].source }
+}
+
+pub fn TypeFlow.after_cluster(flow: TypeFlow,i: u64) -> u64 {
+    let end = i+1u64
+    while end < flow.glyphs.len() && flow.glyphs[end].source <= i { end += 1u64 }
+    std.num.min(end,flow.glyphs.len())
+}

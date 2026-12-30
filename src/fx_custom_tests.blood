@@ -1,0 +1,42 @@
+namespace openshopblood
+
+test "Custom uses center RGB for transparent neighbors and the RGB8 reciprocal" {
+    let .Some(c) = Canvas.new(2,1) else { assert false }
+    let src = [0x00ffffffu32,0x80060606u32]
+    let m = fx_matrix_default(.Custom)
+    m.kernel[12] = 0.0
+    m.kernel[11] = 3.0
+    m.scale = 7.0
+    fx_custom_render(src,mut c,m,true)
+    // (18+3)*floor(65536/7) is just below 3*65536.
+    assert c.pixels[1] == 0x80020202u32
+    m.kernel[11] = 1.0
+    m.scale = 1.0
+    fx_custom_render(src,mut c,m,true)
+    assert c.pixels[1] == src[1]
+}
+
+test "HSB red wraps at full hue; HSL gray is achromatic and preserves coverage" {
+    let .Some(c) = Canvas.new(2,1) else { assert false }
+    c.pixels[0] = 0x7fffffffu32
+    c.pixels[1] = 0x80200080u32
+    fx_hsb_render(mut c,FxMatrix { input:1,output:0 })
+    assert c.pixels[0] == 0x7fff0000u32
+    fx_hsb_render(mut c,FxMatrix { input:0,output:2 })
+    assert c.pixels[1] == 0x80000080u32
+}
+
+test "Custom PSD requires exactly 25 long values" {
+    let item = fx_default(.Custom,os_filter_default_params(.Custom))
+    let data = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_matrix(mut data,item)
+    let bytes = std.bytes.Bytes.into_vec(move data)
+    item.matrix = FxMatrix {}
+    let r = TyReader { pos:0u64,little:false }
+    assert fx_read_matrix(bytes,mut r,mut item,3u64,false).is_some()
+    assert item.matrix.kernel[12] == 1.0
+    bytes[bytes.len()-201u64] = 24u8
+    item.matrix = FxMatrix {}
+    r.pos = 0u64
+    assert fx_read_matrix(bytes,mut r,mut item,3u64,false).is_none()
+}

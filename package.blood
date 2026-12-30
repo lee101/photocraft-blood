@@ -36,7 +36,15 @@ Package {
             "SDL_SaveBMP",
             "SDL_PollEvent",
             "SDL_WaitEvent",
+            "SDL_WaitEventTimeout",
+            "SDL_GetTicks",
             "SDL_PushEvent",
+            "SDL_StartTextInput",
+            "SDL_GetCurrentVideoDriver",
+            "SDL_GetClipboardText",
+            "SDL_SetClipboardText",
+            "SDL_free",
+            "SDL_StopTextInput",
             "SDL_GetModState",
             "SDL_SetModState",
             "SDL_GetMouseState",
@@ -51,6 +59,8 @@ Package {
             "TTF_RenderUTF8_Blended",
             "TTF_GetError",
         ]
+        macos: Link { libs: ["SDL2", "SDL2_ttf"] }
+        windows: Link { libs: ["SDL2", "SDL2_ttf"] }
         linux: Link {
             libs: ["SDL2", "SDL2_ttf"]
         }

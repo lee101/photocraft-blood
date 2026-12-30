@@ -1,0 +1,45 @@
+namespace openshopblood.type_mark_math
+
+pub fn inherited(v_start: u64, v_end: u64) -> u64 {
+    if ((v_start == v_end) && (v_start > 0)) {
+        (v_start - 1)
+    } else {
+        v_start
+    }
+}
+
+pub fn units(v_code: u32) -> u64 {
+    if (v_code > 65535) {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn face_slot(v_flags: u8) -> u8 {
+    (v_flags / 8)
+}
+
+pub fn with_face(v_flags: u8, v_face: u8) -> u8 {
+    ((v_flags % 8) + (v_face * 8))
+}
+
+pub fn tracking_step(v_base: i32, v_by: i32) -> i32 {
+    if ((v_base + v_by) < (0 - 1000)) {
+        (0 - 1000)
+    } else if ((v_base + v_by) > 10000) {
+        10000
+    } else {
+        (v_base + v_by)
+    }
+}
+
+pub fn leading_step(v_base: f64, v_by: f64) -> f64 {
+    if ((v_base + v_by) < 0.01) {
+        0.01
+    } else if ((v_base + v_by) > 5000.0) {
+        5000.0
+    } else {
+        (v_base + v_by)
+    }
+}

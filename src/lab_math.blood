@@ -1,0 +1,41 @@
+namespace openshopblood.lab_math
+
+pub fn red(v_x: f32, v_y: f32, v_z: f32) -> f32 {
+    (((3.133856 * v_x) - (1.616867 * v_y)) - (0.490615 * v_z))
+}
+
+pub fn green(v_x: f32, v_y: f32, v_z: f32) -> f32 {
+    (((1.916142 * v_y) - (0.978768 * v_x)) + (0.033454 * v_z))
+}
+
+pub fn blue(v_x: f32, v_y: f32, v_z: f32) -> f32 {
+    (((0.071945 * v_x) - (0.228991 * v_y)) + (1.405243 * v_z))
+}
+
+pub fn x(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    ((((0.436074 * v_r) + (0.385064 * v_g)) + (0.143080 * v_b)) / 0.96422)
+}
+
+pub fn y(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.222504 * v_r) + (0.716878 * v_g)) + (0.060618 * v_b))
+}
+
+pub fn z(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    ((((0.013932 * v_r) + (0.097104 * v_g)) + (0.714173 * v_b)) / 0.82521)
+}
+
+pub fn nearest(v_level: u32) -> u32 {
+    (((v_level * 255) + 16384) / 32768)
+}
+
+pub fn mix(v_old: f32, v_sample: f32, v_weight: f32) -> f32 {
+    ((v_old * (1.0 - v_weight)) + (v_sample * v_weight))
+}
+
+pub fn lightness(v_l: f32) -> f32 {
+    (((v_l * 100.0) + 16.0) / 116.0)
+}
+
+pub fn chroma(v_sample: f32) -> f32 {
+    ((v_sample * 255.0) - 128.0)
+}

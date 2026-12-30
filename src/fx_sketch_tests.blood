@@ -1,0 +1,146 @@
+namespace openshopblood
+
+test "Every supported Gallery effect has a stable id and round trips as an editable stage" {
+    for id in 0i32..ART_COUNT {
+        let e = art_new(id)
+        assert art_id(e) == id && art_lookup(art_key_at(id)) == id
+        let fields = art_fields(id)
+        assert !fields.is_empty() && fields.len() <= 7u64
+        for i in 0u64..fields.len() { art_set(mut e,i,fields[i].hi) }
+        let item = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+        item.art = [e]
+        assert fx_valid(item) && fx_private(item) == (id >= 2)
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        fx_write_item(mut out,item)
+        let bytes = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+        assert r.pos == bytes.len() && std.json.encode(item.art) == std.json.encode(back.art)
+        item.art[0].a = fields[0].hi+1.0
+        assert !fx_valid(item)
+    }
+}
+
+test "Photocopy uses arithmetic gray, not luma or alpha, for equal-tone edges" {
+    let .Some(c) = Canvas.new(19,7) else { assert false }
+    for i in 0u64..c.pixels.len() {
+        c.pixels[i] = if i%2u64 == 0u64 { 0xffff0000u32 } else { 0x4800ff00u32 }
+    }
+    let item = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    item.art = [art_new(ART_PHOTOCOPY)]
+    art_render(mut c,item,[],.None,true)
+    for i in 0u64..c.pixels.len() {
+        let expected = if i%2u64 == 0u64 { 0xffffffffu32 } else { 0x48ffffffu32 }
+        assert c.pixels[i] == expected
+    }
+}
+
+test "Texture row cache matches independent height samples across negative origins" {
+    let a = Vec.filled(71u64*29u64,0.0f32)
+    let b = a.clone()
+    for id in [ART_CONTE_CRAYON,ART_TEXTURIZER] {
+        let e = art_new(id)
+        for k in 0i32..4i32 {
+            let slot = if id == ART_TEXTURIZER { 0u64 } else { 2u64 }
+            art_set(mut e,slot,k.to_f64())
+            art_set(mut e,slot+1u64,83.0)
+            art_set(mut e,slot+4u64,1.0)
+            sketch_slopes(mut a,71,29,-13,-7,e,true)
+            sketch_slopes(mut b,71,29,-13,-7,e,false)
+            assert a == b
+        }
+    }
+}
+
+test "Mixed sketch stack keeps full RGB across a tile seam and skips hidden effects" {
+    let .Some(src) = Canvas.new(519,31) else { assert false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = ((i*472319u64)&0xffffffffu64).to_u32()
+    }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    p.art = [art_new(ART_CONTE_CRAYON),art_new(ART_WATER_PAPER),ArtEffect { visible:false },art_new(ART_PHOTOCOPY)]
+    let a = src.clone()
+    let b = src.clone()
+    art_render(mut a,p,[],.None,true)
+    let area = SelectionBounds { x0:0,y0:0,x1:518,y1:30 }
+    art_tile(src.pixels,mut b,p,[],false,[],[],4u64,area,30,area,false)
+    assert a.pixels == b.pixels && a.pixels != src.pixels
+}
+
+test "Texture caches preserve mixed RGB, negative halo coordinates and selection borders" {
+    let .Some(src) = Canvas.new(527,27) else { assert false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = ((i*472319u64)&0xffffffffu64).to_u32()
+    }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    p.art = [art_new(ART_CRAQUELURE),art_new(ART_STAINED_GLASS),art_new(ART_PATCHWORK),art_new(ART_MOSAIC_TILES)]
+    p.art[1].a = 2.0
+    p.art[1].b = 1.0
+    let area = SelectionBounds { x0:4,y0:2,x1:522,y1:24 }
+    let a = src.clone()
+    let b = src.clone()
+    art_render(mut a,p,[],.Some(area),true)
+    art_render(mut b,p,[],.Some(area),false)
+    assert a.pixels == b.pixels && a.pixels != src.pixels
+    assert a.pixels[0] == src.pixels[0]
+}
+
+test "Glowing Edges ignores hidden RGB through multiple transparent rings" {
+    let .Some(a) = Canvas.new(59,21) else { assert false }
+    let b = a.clone()
+    for y in 0i32..21i32 {
+        for x in 0i32..59i32 {
+            let i = (y*59+x).to_u64()
+            let visible = x >= 19 && x <= 39 && y >= 6 && y <= 14
+            a.pixels[i] = if visible { 0xff804020u32 } else { 0x00ff00ffu32 }
+            b.pixels[i] = if visible { 0xff804020u32 } else { 0x0000ff00u32 }
+        }
+    }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    p.art = [art_new(ART_GLOWING_EDGES)]
+    p.art[0].a = 11.0
+    p.art[0].c = 9.0
+    art_render(mut a,p,[],.None,true)
+    art_render(mut b,p,[],.None,false)
+    assert a.pixels == b.pixels
+    for v in a.pixels { assert (v&0xffffffu32) == 0u32 }
+}
+
+test "Glowing Edges odd widths sample one extra pixel above and left" {
+    let .Some(c) = Canvas.new(15,3) else { assert false }
+    for i in 0u64..c.pixels.len() {
+        c.pixels[i] = if i%15u64 < 7u64 { 0xff000000u32 } else { 0xffff0000u32 }
+    }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    p.art = [art_new(ART_GLOWING_EDGES)]
+    p.art[0].a = 3.0
+    p.art[0].c = 1.0
+    art_render(mut c,p,[],.None,true)
+    for i in 0u64..c.pixels.len() {
+        let x = i%15u64
+        let expected = if x >= 6u64 && x <= 8u64 { 0xffff0000u32 } else { 0xff000000u32 }
+        assert c.pixels[i] == expected
+    }
+}
+
+test "Kuwahara running sums match direct boxes for wide brushes and thin images" {
+    for w in [1i32,17i32,61i32] {
+        let h = 21i32
+        let rgb = Vec.filled((w*h).to_u64(),[0.0f32; 4])
+        let l = Vec.filled(rgb.len(),0.0f32)
+        let tmp = Vec.filled(rgb.len(),0.0f32)
+        for i in 0u64..rgb.len() {
+            rgb[i] = fx_rgba(((i*472319u64)&0xffffffffu64).to_u32())
+            l[i] = art_luma(rgb[i])
+        }
+        for r in [1i32,6i32,37i32] {
+            let a = rgb.clone()
+            let b = rgb.clone()
+            let la = l.clone()
+            let lb = l.clone()
+            paint_kuwahara(mut a,mut la,mut tmp,w,h,r,true)
+            paint_kuwahara(mut b,mut lb,mut tmp,w,h,r,false)
+            assert a == b
+        }
+    }
+}

@@ -1,0 +1,271 @@
+namespace openshopblood
+
+pub struct ModifyPanel {
+    pub kind: i32 = 0,
+    pub tenths: i32 = 10,
+    pub bounds: bool = false,
+    pub original: bool = false,
+    pub dragging: bool = false,
+    pub preview: Selection = Selection.empty(),
+}
+
+priv fn modify_name(k: i32) -> str {
+    match k { 0 => "Expand",1 => "Contract",2 => "Smooth",3 => "Border",4 => "Feather",5 => "Grow",_ => "Similar" }
+}
+
+priv fn modify_limit(k: i32) -> i32 {
+    if k >= 5 { 2550 } else if k == 3 { 2000 } else if k == 4 { 10000 } else { 5000 }
+}
+
+priv fn modify_min(k: i32) -> i32 {
+    if k >= 5 { 0 } else if k == 4 { 1 } else { 10 }
+}
+
+priv fn modify_show(mut s: AppState) {
+    if !s.preview_canvas.is_valid() || s.preview_canvas.width != s.doc.width() || s.preview_canvas.height != s.doc.height() {
+        let .Some(canvas) = Canvas.new(s.doc.width(),s.doc.height()) else { return }
+        s.preview_canvas = move canvas
+    }
+    for i in 0u64..s.preview_canvas.pixels.len() {
+        let v = if s.modify.original { s.doc.selection.mask[i] } else { s.modify.preview.mask[i] }
+        s.preview_canvas.pixels[i] = 0xff000000u32 | (v.to_u32()*0x010101u32)
+    }
+    s.preview_active = true
+}
+
+priv fn modify_update(mut s: AppState,tenths: i32) {
+    let kind = s.modify.kind
+    let value = std.num.max(modify_min(kind),std.num.min(modify_limit(kind),tenths))
+    s.modify.tenths = value
+    let preview = s.doc.selection.clone()
+    if kind >= 5 {
+        let cmd = MatchCommand { op: if kind == 5 { "select.grow" } else { "select.similar" },
+            tolerance: value.to_f32()/10.0f32,sampleAllLayers: s.modify.bounds }
+        if !match_selection(s.doc,mut preview,cmd) {
+            s.status = "Select pixels at 50% coverage or higher"
+            s.file_mode = .None
+            s.modify = ModifyPanel {}
+            s.preview_active = false
+            return
+        }
+    } else {
+        let ops = ["select.modify.expand","select.modify.contract","select.modify.smooth","select.modify.border","select.modify.feather"]
+        let cmd = ModifyCommand { op: ops[kind.to_u64()].clone(),radius: value.to_f32()/10.0f32,applyAtCanvasBounds: s.modify.bounds }
+        if !selection_modify(mut preview,cmd) { s.status = "Cannot modify selection"; return }
+    }
+    s.modify.preview = move preview
+    s.status = if s.modify.preview.active { "White: selected   Black: protected" } else { "Result is empty. Apply to deselect." }
+    modify_show(mut s)
+}
+
+priv fn modify_begin(mut s: AppState,kind: i32) {
+    if s.doc.selection.is_empty() { s.status = "Make a selection first"; return }
+    s.file_mode = .Modify
+    s.modify = ModifyPanel { kind }
+    modify_update(mut s,if kind >= 5 { 320 } else if kind == 4 { 40 } else { 10 })
+}
+
+priv fn modify_finish(mut s: AppState,commit: bool) {
+    if commit && s.modify.dragging { modify_update(mut s,s.modify.tenths) }
+    if s.file_mode != .Modify { return }
+    selection_preview_finish(mut s,commit)
+}
+
+priv fn selection_preview_finish(mut s: AppState,commit: bool) {
+    if commit {
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot save undo"; return }
+        std.mem.swap(mut s.doc.selection,mut s.modify.preview)
+        before.selection = .Some(std.mem.replace(mut s.modify.preview,Selection.empty()))
+        s.history.record(move before)
+        s.status = if s.doc.selection.active { "Selection modified" } else { "Deselected" }
+    } else { s.status = "Cancelled" }
+    s.modify = ModifyPanel {}
+    s.preview_active = false
+    s.file_mode = .None
+}
+
+priv fn modify_key(mut s: AppState,key: i32,mods: u16) {
+    let k = s.modify.kind
+    let v = s.modify.tenths
+    let step = if (mods & KMOD_ALT) != 0u16 { 1i32 } else if (mods & KMOD_SHIFT) != 0u16 { 100i32 } else { 10i32 }
+    if key == SDLK_RETURN || key == SDLK_ESCAPE { modify_finish(mut s,key == SDLK_RETURN) }
+    else if key == SDLK_TAB { s.modify.kind = if k >= 5 { 11-k } else { (k+(if (mods & KMOD_SHIFT) != 0u16 { 4 } else { 1 }))%5 }; modify_update(mut s,v) }
+    else if key == SDLK_LEFT || key == SDLK_DOWN { modify_update(mut s,v-step) }
+    else if key == SDLK_RIGHT || key == SDLK_UP { modify_update(mut s,v+step) }
+    else if key == SDLK_HOME { modify_update(mut s,modify_min(k)) }
+    else if key == SDLK_END { modify_update(mut s,modify_limit(k)) }
+    else if key == SDLK_b && k != 3 { s.modify.bounds = !s.modify.bounds; modify_update(mut s,v) }
+    else if key == SDLK_SPACE { s.modify.original = !s.modify.original; modify_show(mut s) }
+}
+
+priv fn modify_slide(mut s: AppState,mx: i32,release: bool) {
+    if !s.modify.dragging { return }
+    let k = s.modify.kind
+    let t = std.num.max(0,std.num.min(260,mx-paths_panel_x(s)-21)).to_f64()/260.0
+    let min = modify_min(k)
+    let v = min+round_to_i32(t*t*(modify_limit(k)-min).to_f64())
+    s.modify.dragging = !release
+    if release { modify_update(mut s,v) } else { s.modify.tenths = v }
+}
+
+priv fn modify_click(mut s: AppState,mx: i32,y: i32,mods: u16) {
+    let x = mx-paths_panel_x(s)
+    if x < 12 || x >= 290 { return }
+    if y >= 94 && y < 162 && (y-94)%36 < 31 {
+        if s.modify.kind >= 5 && y < 130 { return }
+        let k = if s.modify.kind >= 5 { if x < 151 { 5 } else { 6 } } else if y < 130 { (x-12)/93 } else if x < 151 { 3 } else { 4 }
+        s.modify.kind = k
+        modify_update(mut s,s.modify.tenths)
+    } else if y >= 178 && y < 209 && x >= 204 { modify_key(mut s,if x < 247 { SDLK_LEFT } else { SDLK_RIGHT },mods) }
+    else if y >= 215 && y < 239 { s.modify.dragging = true; modify_slide(mut s,mx,false) }
+    else if y >= 250 && y < 281 { modify_key(mut s,SDLK_b,0u16) }
+    else if y >= 288 && y < 319 {
+        if (x < 151) != s.modify.original { modify_key(mut s,SDLK_SPACE,0u16) }
+    } else if y >= 363 && y < 394 { modify_finish(mut s,x >= 151) }
+}
+
+priv fn modify_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = paths_panel_x(s)
+    let fg = 0xfff6f8ffu32
+    let k = s.modify.kind
+    let v = s.modify.tenths
+    let lo = modify_min(k)
+    let pos = round_to_i32(260.0*std.f64.sqrt((v-lo).to_f64()/(modify_limit(k)-lo).to_f64()))
+    sdl_fill_rect(s.renderer,x+4,55,302,361,0xff17181cu32)
+    sdl_fill_rect(s.renderer,x,51,302,361,0xff30313au32)
+    sdl_draw_rect(s.renderer,x,51,302,361,0xff666973u32)
+    sdl_draw_text(s.renderer,s.font,"Modify Selection",x+14,66,fg)
+    if k >= 5 {
+        sdl_draw_text(s.renderer,s.font,if k == 5 { "Connected colors" } else { "Matching colors anywhere" },x+16,100,fg)
+        shape_button(s,x+12,130,136,"Grow",k == 5)
+        shape_button(s,x+151,130,138,"Similar",k == 6)
+    } else {
+        for i in 0i32..3i32 { shape_button(s,x+12+i*93,94,90,modify_name(i),i == k) }
+        shape_button(s,x+12,130,136,"Border",k == 3)
+        shape_button(s,x+151,130,138,"Feather",k == 4)
+    }
+    sdl_draw_text(s.renderer,s.font,if k >= 5 { "Tolerance" } else if k == 3 { "Width" } else { "Radius" },x+16,185,fg)
+    sdl_draw_text(s.renderer,s.font,if k >= 5 { "${v/10}.${v%10}" } else { "${v/10}.${v%10} px" },x+100,185,0xff9bd8ffu32)
+    shape_button(s,x+204,178,39,"-",false)
+    shape_button(s,x+247,178,42,"+",false)
+    sdl_fill_rect(s.renderer,x+21,225,260,4,0xff626777u32)
+    sdl_fill_rect(s.renderer,x+21,225,pos,4,0xff3699efu32)
+    sdl_fill_rect(s.renderer,x+16+pos,218,10,18,fg)
+    if k != 3 { shape_button(s,x+12,250,277,if k >= 5 { "Sample all layers" } else { "Apply at canvas bounds" },s.modify.bounds) }
+    else { sdl_draw_text(s.renderer,s.font,"Border includes canvas edges",x+16,257,0xffbbc4d2u32) }
+    shape_button(s,x+12,288,136,"Original",s.modify.original)
+    shape_button(s,x+151,288,138,"Preview",!s.modify.original)
+    let note = if s.modify.dragging { "Release to preview" } else if !s.modify.preview.active { "Empty result: will deselect" } else { "White selects   /   Black protects" }
+    sdl_draw_text(s.renderer,s.font,note,x+15,331,if s.modify.preview.active { 0xffbbc4d2u32 } else { 0xffffc976u32 })
+    shape_button(s,x+12,363,136,"Cancel",false)
+    shape_button(s,x+151,363,138,"Apply",true)
+}
+
+// Trace threshold transitions in screen space. The old bounding-box outline
+// concealed holes, isolated islands, and the inner edge of Border.
+priv fn selection_outline(s: AppState,dx: i32,dy: i32) needs { Sdl,std.Unsafe } {
+    selection_outline_mask(s,s.doc.selection,dx,dy)
+}
+
+priv fn selection_outline_mask(s: AppState,mask: Selection,dx: i32,dy: i32) needs { Sdl,std.Unsafe } {
+    if !mask.active || !mask.is_valid() { return }
+    let base = s.layout.canvas
+    let cv = base
+    cv.x += (dx.to_i64()*cv.width.to_i64()/mask.width.to_i64()).to_i32()
+    cv.y += (dy.to_i64()*cv.height.to_i64()/mask.height.to_i64()).to_i32()
+    let vp = s.layout.viewport
+    let left = std.num.max(base.x,std.num.max(cv.x,vp.x))
+    let top = std.num.max(base.y,std.num.max(cv.y,vp.y))
+    let right = std.num.min(base.x+base.width,std.num.min(cv.x+cv.width,vp.x+vp.width))
+    let bottom = std.num.min(base.y+base.height,std.num.min(cv.y+cv.height,vp.y+vp.height))
+    if left >= right || top >= bottom { return }
+    let cols = Vec.filled((right-left+1).to_u64(),0i32)
+    let above = Vec.filled(cols.len(),false)
+    for x in left..=right {
+        let k = (x-left).to_u64()
+        cols[k] = ((x-cv.x).to_i64()*mask.width.to_i64()/cv.width.to_i64()).to_i32()
+        if top > cv.y && cols[k] < mask.width {
+            let row = ((top-1-cv.y).to_i64()*mask.height.to_i64()/cv.height.to_i64()).to_i32()
+            above[k] = mask.mask[(row*mask.width+cols[k]).to_u64()] >= 128u8
+        }
+    }
+    for y in top..=bottom {
+        let row = ((y-cv.y).to_i64()*mask.height.to_i64()/cv.height.to_i64()).to_i32()
+        let prev = false
+        if left > cv.x && row < mask.height {
+            let col = ((left-1-cv.x).to_i64()*mask.width.to_i64()/cv.width.to_i64()).to_i32()
+            prev = mask.mask[(row*mask.width+col).to_u64()] >= 128u8
+        }
+        for x in left..=right {
+            let k = (x-left).to_u64()
+            let here = row < mask.height && cols[k] < mask.width && mask.mask[(row*mask.width+cols[k]).to_u64()] >= 128u8
+            if here != prev || here != above[k] {
+                let along = if here != above[k] { x } else { y }
+                let color = if (along/5)%2 == 0 { 0xff111113u32 } else { 0xffffffffu32 }
+                sdl_fill_rect(s.renderer,std.num.min(right-1,x),std.num.min(bottom-1,y),1,1,color)
+            }
+            prev = here
+            above[k] = here
+        }
+    }
+}
+
+priv fn test_ui_modify(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.selection.select_ellipse(60,50,650,540,.Replace)
+    s.doc.selection.select_rect(220,205,420,375,.Subtract)
+    let n = s.history.undo.len()
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,120,105,0u16)
+    if s.file_mode != .Modify || s.modify.kind != 4 { return false }
+    handle_key(mut s,SDLK_RIGHT,KMOD_ALT)
+    if s.modify.tenths != 41 { return false }
+    handle_mouse_down(mut s,x+40,263,0u16)
+    if !s.modify.bounds { return false }
+    handle_key(mut s,SDLK_SPACE,0u16)
+    if !s.modify.original { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.preview_active || s.history.undo.len() != n { return false }
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,120,205,0u16)
+    if s.file_mode != .Modify || s.modify.kind != 0 { return false }
+    handle_mouse_down(mut s,x+73,144,0u16)
+    handle_mouse_down(mut s,x+265,191,KMOD_SHIFT)
+    if s.modify.tenths != 110 || s.modify.kind != 3 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/selection-modify.bmp") { return false }
+    handle_mouse_down(mut s,x+202,381,0u16)
+    if s.preview_active || s.history.undo.len() != n+1u64 || s.doc.selection.coverage(160,276) != 0u8 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/selection-border.bmp") { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.coverage(160,276) != 255u8 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.selection.coverage(160,276) != 0u8 { return false }
+    let w = s.doc.width().to_u64()
+    for p in 0u64..s.doc.layers.layers[0].canvas.pixels.len() {
+        let x = p%w
+        let y = p/w
+        if x%240u64 < 180u64 && y%200u64 < 150u64 { s.doc.layers.layers[0].canvas.pixels[p] = 0xff4277aeu32 }
+    }
+    if !s.doc.refresh_composite() { return false }
+    s.doc.selection.select_rect(12,14,40,42,.Replace)
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,122,302,0u16)
+    if s.file_mode != .Modify || s.modify.kind != 5 || s.modify.tenths != 320 { return false }
+    if s.modify.preview.coverage(160,276) != 0u8 || s.modify.preview.coverage(160,76) != 255u8 { return false }
+    handle_key(mut s,SDLK_HOME,0u16)
+    handle_key(mut s,SDLK_b,0u16)
+    handle_key(mut s,SDLK_TAB,0u16)
+    if s.modify.kind != 6 || !s.modify.bounds || s.modify.tenths != 0 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/selection-similar.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.selection.coverage(160,276) != 255u8 || s.doc.selection.coverage(190,276) != 0u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.coverage(160,276) != 0u8 { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

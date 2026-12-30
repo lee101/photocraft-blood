@@ -1,6 +1,6 @@
 namespace openshopblood
 
-pub const OS_FILTER_COUNT: i32 = 18
+pub const OS_FILTER_COUNT: i32 = 72
 
 @derive(Copy, Eq, Show)
 pub enum OsFilter {
@@ -22,6 +22,60 @@ pub enum OsFilter {
     Watercolor,
     Solarize,
     HighPass,
+    SharpenMore,
+    SmartSharpen,
+    RadialBlur,
+    SurfaceBlur,
+    SmartBlur,
+    Average,
+    Blur,
+    BlurMore,
+    ShapeBlur,
+    LensBlur,
+    TiltShift,
+    IrisBlur,
+    FieldBlur,
+    PathBlur,
+    SpinBlur,
+    ZigZag,
+    Shear,
+    Displace,
+    Twirl,
+    Pinch,
+    Spherize,
+    PolarCoordinates,
+    Ripple,
+    Wave,
+    DustScratches,
+    Despeckle,
+    SharpenEdges,
+    Minimum,
+    Maximum,
+    Offset,
+    Custom,
+    HsbHsl,
+    DeInterlace,
+    NtscColors,
+    Fragment,
+    Facet,
+    ColorHalftone,
+    Crystallize,
+    Mezzotint,
+    Pointillize,
+    TraceContour,
+    Diffuse,
+    Wind,
+    Tiles,
+    Extrude,
+    Clouds,
+    DifferenceClouds,
+    Fibers,
+    LensFlare,
+    Relight,
+    LightingEffects,
+    ReduceNoise,
+    ColorToAlpha,
+    FilterGallery,
 }
 
 @derive(Copy)
@@ -57,6 +111,27 @@ pub fn os_filter_from_i32(f: i32) -> Option<OsFilter> {
         15 => .Some(.Watercolor),
         16 => .Some(.Solarize),
         17 => .Some(.HighPass),
+        18 => .Some(.SharpenMore),
+        19 => .Some(.SmartSharpen),
+        20 => .Some(.RadialBlur),
+        21 => .Some(.SurfaceBlur),
+        22 => .Some(.SmartBlur),
+        23 => .Some(.Average),
+        24 => .Some(.Blur),
+        25 => .Some(.BlurMore),
+        26 => .Some(.ShapeBlur),
+        27 => .Some(.LensBlur),
+        28 => .Some(.TiltShift), 29 => .Some(.IrisBlur), 30 => .Some(.FieldBlur), 31 => .Some(.PathBlur), 32 => .Some(.SpinBlur),
+        33 => .Some(.ZigZag), 34 => .Some(.Shear), 35 => .Some(.Displace),
+        36 => .Some(.Twirl), 37 => .Some(.Pinch), 38 => .Some(.Spherize), 39 => .Some(.PolarCoordinates), 40 => .Some(.Ripple), 41 => .Some(.Wave),
+        42 => .Some(.DustScratches), 43 => .Some(.Despeckle), 44 => .Some(.SharpenEdges),
+        45 => .Some(.Minimum), 46 => .Some(.Maximum), 47 => .Some(.Offset),
+        48 => .Some(.Custom), 49 => .Some(.HsbHsl),
+        50 => .Some(.DeInterlace), 51 => .Some(.NtscColors),
+        52 => .Some(.Fragment), 53 => .Some(.Facet), 54 => .Some(.ColorHalftone),
+        55 => .Some(.Crystallize), 56 => .Some(.Mezzotint), 57 => .Some(.Pointillize),
+        58 => .Some(.TraceContour), 59 => .Some(.Diffuse), 60 => .Some(.Wind), 61 => .Some(.Tiles), 62 => .Some(.Extrude),
+        63 => .Some(.Clouds), 64 => .Some(.DifferenceClouds), 65 => .Some(.Fibers), 66 => .Some(.LensFlare), 67 => .Some(.Relight), 68 => .Some(.LightingEffects), 69 => .Some(.ReduceNoise), 70 => .Some(.ColorToAlpha), 71 => .Some(.FilterGallery),
         _ => .None,
     }
 }
@@ -81,6 +156,23 @@ pub fn os_filter_to_i32(f: OsFilter) -> i32 {
         .Watercolor => 15,
         .Solarize => 16,
         .HighPass => 17,
+        .SharpenMore => 18,
+        .SmartSharpen => 19,
+        .RadialBlur => 20,
+        .SurfaceBlur => 21,
+        .SmartBlur => 22,
+        .Average => 23,
+        .Blur => 24,
+        .BlurMore => 25,
+        .ShapeBlur => 26,
+        .LensBlur => 27, .TiltShift => 28, .IrisBlur => 29, .FieldBlur => 30, .PathBlur => 31, .SpinBlur => 32,
+        .ZigZag => 33, .Shear => 34, .Displace => 35,
+        .Twirl => 36, .Pinch => 37, .Spherize => 38, .PolarCoordinates => 39, .Ripple => 40, .Wave => 41, .DustScratches => 42, .Despeckle => 43, .SharpenEdges => 44,
+        .Minimum => 45, .Maximum => 46, .Offset => 47, .Custom => 48, .HsbHsl => 49,
+        .DeInterlace => 50, .NtscColors => 51,
+        .Fragment => 52, .Facet => 53, .ColorHalftone => 54,
+        .Crystallize => 55, .Mezzotint => 56, .Pointillize => 57, .TraceContour => 58, .Diffuse => 59, .Wind => 60, .Tiles => 61, .Extrude => 62,
+        .Clouds => 63, .DifferenceClouds => 64, .Fibers => 65, .LensFlare => 66, .Relight => 67, .LightingEffects => 68, .ReduceNoise => 69, .ColorToAlpha => 70, .FilterGallery => 71,
     }
 }
 
@@ -95,7 +187,7 @@ pub fn os_filter_name(f: OsFilter) -> str {
         .UnsharpMask => "Unsharp Mask",
         .Emboss => "Emboss",
         .FindEdges => "Find Edges",
-        .Pixelate => "Pixelate",
+        .Pixelate => "Mosaic",
         .AddNoise => "Add Noise",
         .Median => "Median",
         .Sepia => "Sepia",
@@ -104,6 +196,27 @@ pub fn os_filter_name(f: OsFilter) -> str {
         .Watercolor => "Watercolor",
         .Solarize => "Solarize",
         .HighPass => "High Pass",
+        .SharpenMore => "Sharpen More",
+        .SmartSharpen => "Smart Sharpen",
+        .RadialBlur => "Radial Blur",
+        .SurfaceBlur => "Surface Blur",
+        .SmartBlur => "Smart Blur",
+        .Average => "Average",
+        .Blur => "Blur",
+        .BlurMore => "Blur More",
+        .ShapeBlur => "Shape Blur",
+        .LensBlur => "Lens Blur",
+        .TiltShift => "Tilt-Shift", .IrisBlur => "Iris Blur", .FieldBlur => "Field Blur", .PathBlur => "Path Blur", .SpinBlur => "Spin Blur",
+        .ZigZag => "ZigZag", .Shear => "Shear", .Displace => "Displace",
+        .Twirl => "Twirl", .Pinch => "Pinch", .Spherize => "Spherize", .PolarCoordinates => "Polar Coordinates", .Ripple => "Ripple", .Wave => "Wave",
+        .DustScratches => "Dust & Scratches", .Despeckle => "Despeckle", .SharpenEdges => "Sharpen Edges",
+        .Minimum => "Minimum", .Maximum => "Maximum", .Offset => "Offset",
+        .Custom => "Custom", .HsbHsl => "HSB/HSL",
+        .DeInterlace => "De-Interlace", .NtscColors => "NTSC Colors",
+        .Fragment => "Fragment", .Facet => "Facet", .ColorHalftone => "Color Halftone",
+        .Crystallize => "Crystallize", .Mezzotint => "Mezzotint", .Pointillize => "Pointillize",
+        .TraceContour => "Trace Contour", .Diffuse => "Diffuse", .Wind => "Wind", .Tiles => "Tiles", .Extrude => "Extrude",
+        .Clouds => "Clouds", .DifferenceClouds => "Difference Clouds", .Fibers => "Fibers", .LensFlare => "Lens Flare", .Relight => "Relight", .LightingEffects => "Lighting Effects", .ReduceNoise => "Reduce Noise", .ColorToAlpha => "Color to Alpha", .FilterGallery => "Filter Gallery",
     }
 }
 
@@ -112,14 +225,36 @@ pub fn os_filter_default_params(f: OsFilter) -> OsFilterParams {
     match f {
         .MotionBlur => OsFilterParams { radius: 12, ..p },
         .Sharpen => OsFilterParams { radius: 1, ..p },
+        .RadialBlur => OsFilterParams { amount_percent: 10, ..p },
+        .SmartBlur => OsFilterParams { radius: 3, ..p },
+        .ZigZag | .Displace => OsFilterParams { amount_percent: 10, ..p },
+        .Twirl | .Pinch => OsFilterParams { amount_percent: 50, ..p },
+        .Spherize | .Ripple => OsFilterParams { amount_percent: 100, ..p },
+        .Shear => OsFilterParams { amount_percent: 0, ..p },
+        .PathBlur => OsFilterParams { radius: 50, ..p },
+        .SpinBlur | .TiltShift | .IrisBlur | .FieldBlur | .LensBlur => OsFilterParams { radius: 15, ..p },
+        .ShapeBlur => OsFilterParams { radius: 10, ..p },
+        .SurfaceBlur => OsFilterParams { radius: 5, ..p },
+        .SmartSharpen => OsFilterParams { radius: 1, amount_percent: 100, ..p },
         .UnsharpMask => OsFilterParams { radius: 3, amount_percent: 125, ..p },
-        .Pixelate => OsFilterParams { radius: 8, ..p },
-        .AddNoise => OsFilterParams { amount_percent: 12, ..p },
-        .Median => OsFilterParams { radius: 2, ..p },
+        .Pixelate => OsFilterParams { radius: 10, ..p },
+        .Crystallize => OsFilterParams { radius:10,seed:0u32,..p },
+        .Clouds | .DifferenceClouds => OsFilterParams { seed:0u32,..p },
+        .LensFlare | .Relight | .LightingEffects | .ReduceNoise | .ColorToAlpha | .FilterGallery => p,
+        .Fibers => OsFilterParams { radius:16,amount_percent:4,seed:0u32,..p },
+        .Extrude => OsFilterParams { radius:30,amount_percent:30,seed:0u32,..p },
+        .Tiles => OsFilterParams { levels:10,amount_percent:10,seed:0u32,..p },
+        .Diffuse | .Wind | .Mezzotint => OsFilterParams { seed:0u32,..p },
+        .Pointillize => OsFilterParams { radius:5,seed:0u32,..p },
+        .ColorHalftone => OsFilterParams { radius: 8, ..p },
+        .AddNoise => OsFilterParams { amount_percent: 12, seed: 0u32, ..p },
+        .Minimum | .Maximum | .Median | .DustScratches => OsFilterParams { radius: 1, ..p },
         .Vignette => OsFilterParams { radius: 70, amount_percent: 60, ..p },
         .OilPaint => OsFilterParams { levels: 16, ..p },
         .Watercolor => OsFilterParams { radius: 2, amount_percent: 60, ..p },
-        .Solarize => OsFilterParams { levels: 128, ..p },
+        .Emboss => OsFilterParams { radius:3,angle_degrees:135,..p },
+        .TraceContour => OsFilterParams { levels:128,..p },
+        .Solarize => OsFilterParams { levels:127,..p },
         _ => p,
     }
 }
@@ -181,11 +316,6 @@ priv fn f_sample(pixels: [u32], width: i32, height: i32, x: i64, y: i64) -> u32 
 
 priv fn f_luma(p: u32) -> f64 {
     0.299 * f_ch(p, 0).to_f64() + 0.587 * f_ch(p, 1).to_f64() + 0.114 * f_ch(p, 2).to_f64()
-}
-
-@overflow(wrap)
-priv fn f_rand_next(state: u32) -> u32 {
-    state * 1664525u32 + 1013904223u32
 }
 
 priv fn box_horizontal(src: [u32], width: i32, height: i32, radius: i32, mut tmp: [u16]) {
@@ -320,39 +450,48 @@ priv fn gaussian_pixels(src: [u32], width: i32, height: i32, radius: i32, mut ds
         kernel[i] = kernel[i] / total
     }
 
-    let tmp = Vec.filled(count * 3u64, 0.0f32)
+    // Only the rows covered by the vertical kernel need to stay resident.
     let wu = width.to_u64()
+    let rows = if height.to_u64() < klen { height.to_u64() } else { klen }
+    let tmp = Vec.filled(rows * wu * 3u64, 0.0f32)
+    let offsets = Vec.filled(klen, 0u64)
+    let next_row = 0
     for y in 0..height {
-        let rbase = y.to_u64() * wu
-        for x in 0..width {
-            let s0 = 0.0
-            let s1 = 0.0
-            let s2 = 0.0
-            for d in -radius..=radius {
-                let cx = f_clamp_i64(x.to_i64() + d.to_i64(), 0, width.to_i64() - 1)
-                let p = src[rbase + cx.to_u64()]
-                let kw = kernel[(d + radius).to_u64()]
-                s0 += ((p >> 16) & 255u32).to_f64() * kw
-                s1 += ((p >> 8) & 255u32).to_f64() * kw
-                s2 += (p & 255u32).to_f64() * kw
+        while next_row < height && next_row <= y + radius {
+            let rbase = next_row.to_u64() * wu
+            let slot = (next_row.to_u64() % rows) * wu
+            for x in 0..width {
+                let s0 = 0.0
+                let s1 = 0.0
+                let s2 = 0.0
+                for d in -radius..=radius {
+                    let cx = f_clamp_i64(x.to_i64() + d.to_i64(), 0, width.to_i64() - 1)
+                    let p = src[rbase + cx.to_u64()]
+                    let kw = kernel[(d + radius).to_u64()]
+                    s0 += ((p >> 16) & 255u32).to_f64() * kw
+                    s1 += ((p >> 8) & 255u32).to_f64() * kw
+                    s2 += (p & 255u32).to_f64() * kw
+                }
+                let ti = (slot + x.to_u64()) * 3u64
+                tmp[ti] = s0.to_f32()
+                tmp[ti + 1u64] = s1.to_f32()
+                tmp[ti + 2u64] = s2.to_f32()
             }
-            let ti = (rbase + x.to_u64()) * 3u64
-            tmp[ti] = s0.to_f32()
-            tmp[ti + 1u64] = s1.to_f32()
-            tmp[ti + 2u64] = s2.to_f32()
+            next_row += 1
         }
-    }
-    for y in 0..height {
+        for d in -radius..=radius {
+            let cy = f_clamp_i32(y + d, 0, height - 1)
+            offsets[(d + radius).to_u64()] = (cy.to_u64() % rows) * wu * 3u64
+        }
         let rbase = y.to_u64() * wu
         for x in 0..width {
             let xu = x.to_u64()
             let s0 = 0.0
             let s1 = 0.0
             let s2 = 0.0
-            for d in -radius..=radius {
-                let cy = f_clamp_i64(y.to_i64() + d.to_i64(), 0, height.to_i64() - 1)
-                let j = (cy.to_u64() * wu + xu) * 3u64
-                let kw = kernel[(d + radius).to_u64()]
+            for k in 0u64..klen {
+                let j = offsets[k] + xu * 3u64
+                let kw = kernel[k]
                 s0 += tmp[j].to_f64() * kw
                 s1 += tmp[j + 1u64].to_f64() * kw
                 s2 += tmp[j + 2u64].to_f64() * kw
@@ -490,135 +629,32 @@ pub fn Canvas.filter_sharpen(mut c: Canvas, amount_percent: i32) {
     c.filter_unsharp_mask(1, amount_percent)
 }
 
-priv fn sobel_at(src: [u32], width: i32, height: i32, x: i32, y: i32) -> (f64, f64, f64, f64, f64, f64) {
-    let gx0 = 0.0
-    let gx1 = 0.0
-    let gx2 = 0.0
-    let gy0 = 0.0
-    let gy1 = 0.0
-    let gy2 = 0.0
-    for dy in -1i32..=1i32 {
-        let wx = if dy == 0 { 2.0 } else { 1.0 }
-        for dx in -1i32..=1i32 {
-            let wy = if dx == 0 { 2.0 } else { 1.0 }
-            let p = f_sample(src, width, height, x.to_i64() + dx.to_i64(), y.to_i64() + dy.to_i64())
-            let mx = dx.to_f64() * wx
-            let my = dy.to_f64() * wy
-            gx0 += f_ch(p, 0).to_f64() * mx
-            gx1 += f_ch(p, 1).to_f64() * mx
-            gx2 += f_ch(p, 2).to_f64() * mx
-            gy0 += f_ch(p, 0).to_f64() * my
-            gy1 += f_ch(p, 1).to_f64() * my
-            gy2 += f_ch(p, 2).to_f64() * my
-        }
-    }
-    (gx0, gx1, gx2, gy0, gy1, gy2)
-}
-
 pub fn Canvas.filter_emboss(mut c: Canvas, angle_degrees: i32, amount_in: i32) {
-    if !c.is_valid() {
-        return
-    }
+    if !c.is_valid() { return }
+    let params = os_filter_default_params(.Emboss)
+    params.angle_degrees = f_clamp_i32(angle_degrees,-180,180)
+    params.amount_percent = f_clamp_i32(amount_in,1,500)
     let src = c.pixels.clone()
-    let angle = (angle_degrees % 360).to_f64() * (std.f64.PI / 180.0)
-    let dx = std.f64.cos(angle)
-    let dy = std.f64.sin(angle)
-    let amount = f_clamp_i32(amount_in, 0, 500).to_f64() / 100.0
-    let wu = c.width.to_u64()
-    for y in 0..c.height {
-        let rbase = y.to_u64() * wu
-        for x in 0..c.width {
-            let s = sobel_at(src, c.width, c.height, x, y)
-            let v = 128.0 + amount * (dx * (0.299 * s.0 + 0.587 * s.1 + 0.114 * s.2) + dy * (0.299 * s.3 + 0.587 * s.4 + 0.114 * s.5)) / 3.0
-            let idx = rbase + x.to_u64()
-            c.pixels[idx] = f_rgb(src[idx], v, v, v)
-        }
-    }
+    fx_emboss(src,mut c,fx_default(.Emboss,params))
 }
 
 pub fn Canvas.filter_find_edges(mut c: Canvas) {
-    if !c.is_valid() {
-        return
-    }
+    if !c.is_valid() { return }
     let src = c.pixels.clone()
-    let wu = c.width.to_u64()
-    for y in 0..c.height {
-        let rbase = y.to_u64() * wu
-        for x in 0..c.width {
-            let s = sobel_at(src, c.width, c.height, x, y)
-            let v0 = 255.0 - std.f64.hypot(s.0, s.3)
-            let v1 = 255.0 - std.f64.hypot(s.1, s.4)
-            let v2 = 255.0 - std.f64.hypot(s.2, s.5)
-            let idx = rbase + x.to_u64()
-            c.pixels[idx] = f_rgb(src[idx], v0, v1, v2)
-        }
-    }
+    fx_find_edges(src,mut c)
 }
 
 pub fn Canvas.filter_pixelate(mut c: Canvas, radius_in: i32) {
-    if !c.is_valid() {
-        return
-    }
-    let max_dim = if c.width > c.height { c.width } else { c.height }
-    let radius = f_clamp_i32(radius_in, 1, max_dim)
-    let wu = c.width.to_u64()
-    let y: i32 = 0
-    while y < c.height {
-        let h = if c.height - y < radius { c.height - y } else { radius }
-        let x: i32 = 0
-        while x < c.width {
-            let w = if c.width - x < radius { c.width - x } else { radius }
-            let s0 = 0.0
-            let s1 = 0.0
-            let s2 = 0.0
-            for j in 0..h {
-                let rbase = (y + j).to_u64() * wu
-                for i in 0..w {
-                    let p = c.pixels[rbase + (x + i).to_u64()]
-                    s0 += f_ch(p, 0).to_f64()
-                    s1 += f_ch(p, 1).to_f64()
-                    s2 += f_ch(p, 2).to_f64()
-                }
-            }
-            let n = (w * h).to_f64()
-            let color = f_rgb(0u32, s0 / n, s1 / n, s2 / n)
-            for j in 0..h {
-                let rbase = (y + j).to_u64() * wu
-                for i in 0..w {
-                    let idx = rbase + (x + i).to_u64()
-                    c.pixels[idx] = (c.pixels[idx] & 0xFF000000u32) | color
-                }
-            }
-            x += w
-        }
-        y += h
-    }
+    if !c.is_valid() { return }
+    fx_mosaic(mut c,std.num.max(2,std.num.min(200,radius_in)),SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 })
 }
 
 pub fn Canvas.filter_add_noise(mut c: Canvas, amount_in: i32, seed_in: u32) {
-    if !c.is_valid() {
-        return
-    }
-    let amount_percent = f_clamp_i32(amount_in, 0, 100)
-    if amount_percent == 0 {
-        return
-    }
-    let sigma = 255.0 * amount_percent.to_f64() / 100.0
-    let seed = seed_in
-    for p in mut c.pixels {
-        let noise = -6.0
-        for _j in 0..12 {
-            seed = f_rand_next(seed)
-            noise += (seed.to_f64() + 0.5) / 4294967296.0
-        }
-        let delta = f_lround(noise * sigma)
-        p = f_rgb(
-            p,
-            (f_ch(p, 0) + delta).to_f64(),
-            (f_ch(p, 1) + delta).to_f64(),
-            (f_ch(p, 2) + delta).to_f64(),
-        )
-    }
+    if !c.is_valid() || amount_in <= 0 { return }
+    let p = os_filter_default_params(.AddNoise)
+    p.seed = seed_in
+    p.amount_percent = std.num.min(400,amount_in)
+    fx_noise_render(mut c,fx_default(.AddNoise,p))
 }
 
 priv fn hist_update(mut hist: [i32], mut coarse: [i32], p: u32, delta: i32) {
@@ -633,7 +669,7 @@ priv fn hist_update(mut hist: [i32], mut coarse: [i32], p: u32, delta: i32) {
     coarse[32u64 + (b >> 4)] += delta
 }
 
-pub fn Canvas.filter_median(mut c: Canvas, radius_in: i32) {
+priv fn watercolor_median(mut c: Canvas, radius_in: i32) {
     if !c.is_valid() {
         return
     }
@@ -712,6 +748,10 @@ pub fn Canvas.filter_solarize(mut c: Canvas, levels_in: i32) {
         return
     }
     let levels = f_clamp_i32(levels_in, 0, 255)
+    if levels == 127 {
+        for p in mut c.pixels { p = openshopblood.fx_stylize_math.solar(p) }
+        return
+    }
     for p in mut c.pixels {
         let r = f_ch(p, 0)
         let g = f_ch(p, 1)
@@ -894,7 +934,7 @@ pub fn Canvas.filter_watercolor(mut c: Canvas, radius_in: i32, amount_in: i32) {
     }
     let r = f_clamp_i32(radius_in, 0, 4)
     let smooth = Canvas { width: c.width, height: c.height, pixels: c.pixels.clone() }
-    smooth.filter_median(r)
+    watercolor_median(mut smooth,r)
     smooth.filter_box_blur(r)
     let washes: Vec<f64> = Vec.filled(256u64, 0.0)
     for v in 0u64..256u64 {
@@ -945,17 +985,22 @@ pub fn Canvas.apply_filter(mut c: Canvas, f: OsFilter, p: OsFilterParams) -> boo
         .MotionBlur => c.filter_motion_blur(p.radius, p.angle_degrees),
         .Sharpen => c.filter_sharpen(p.amount_percent),
         .UnsharpMask => c.filter_unsharp_mask(p.radius, p.amount_percent),
-        .Emboss => c.filter_emboss(p.angle_degrees, p.amount_percent),
         .FindEdges => c.filter_find_edges(),
         .Pixelate => c.filter_pixelate(p.radius),
         .AddNoise => c.filter_add_noise(p.amount_percent, p.seed),
         .Median => c.filter_median(p.radius),
         .Sepia => c.filter_sepia(),
         .Vignette => c.filter_vignette(p.amount_percent, p.radius),
-        .OilPaint => c.filter_oil_paint(p.radius, p.levels),
         .Watercolor => c.filter_watercolor(p.radius, p.amount_percent),
         .Solarize => c.filter_solarize(p.levels),
         .HighPass => c.filter_high_pass(p.radius),
+        .Average => fx_average(mut c,[]),
+        .SpinBlur | .TiltShift | .IrisBlur | .FieldBlur | .PathBlur | .LensBlur | .ShapeBlur | .ZigZag | .Shear | .Twirl | .Pinch | .Spherize | .PolarCoordinates | .Ripple | .Wave | .Displace | .DustScratches | .Despeckle | .Blur | .BlurMore | .SmartBlur | .RadialBlur | .SurfaceBlur | .Clouds | .DifferenceClouds | .Fibers | .LensFlare | .Relight | .LightingEffects | .ReduceNoise | .ColorToAlpha | .FilterGallery | .OilPaint | .Extrude | .Tiles | .Diffuse | .Wind | .TraceContour | .Emboss | .Crystallize | .Mezzotint | .Pointillize | .Fragment | .Facet | .ColorHalftone | .DeInterlace | .NtscColors | .Custom | .HsbHsl | .Minimum | .Maximum | .Offset | .SharpenEdges | .SharpenMore | .SmartSharpen => {
+            let item = fx_default(f,p)
+            if !fx_valid(item) { return false }
+            let src: Vec<u32> = if fx_in_place(f) { [] } else { c.pixels.clone() }
+            if !fx_detail_render(src,mut c,item) { return false }
+        },
     }
     true
 }

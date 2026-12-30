@@ -1,0 +1,172 @@
+namespace openshopblood
+
+pub struct TracePanel {
+    pub shape: bool,
+    pub loops: Vec<Vec<PathPoint>>,
+    pub preview: VectorMask,
+    pub tenths: i32,
+    pub dragging: bool,
+    pub from_panel: bool,
+    pub knots: u64,
+}
+
+pub fn TracePanel.new() -> TracePanel {
+    TracePanel { shape: false, loops: [], preview: VectorMask.new(), tenths: 20, dragging: false, from_panel: false, knots: 0u64 }
+}
+
+priv fn trace_preview(mut s: AppState, value: i32) {
+    let tenths = std.num.max(5,std.num.min(100,value))
+    if tenths == s.trace.tenths && s.trace.knots != 0u64 { return }
+    s.trace.tenths = tenths
+    s.trace.knots = 0u64
+    s.trace.preview = VectorMask.new()
+    let tolerance = tenths.to_f64()/10.0
+    let fit = if s.trace.shape { shape_trace(s.trace.loops,tolerance) } else { trace_fit_loops(s.trace.loops,tolerance) }
+    let .Some(vm) = fit else {
+        s.status = "Too many anchors. Increase tolerance."
+        return
+    }
+    for part in vm.contours { s.trace.knots += part.knots.len() }
+    s.trace.preview = vm
+    s.status = if s.trace.knots == 0u64 { "No outline at 50% coverage" } else { "Lower tolerance keeps more detail" }
+}
+
+priv fn trace_begin(mut s: AppState) { trace_start(mut s,false) }
+
+priv fn trace_start(mut s: AppState, shape: bool) {
+    if !s.doc.selection.active { s.status = "Make a selection first"; return }
+    let .Some(loops) = trace_loops(s.doc.selection) else { s.status = "Empty or complex selection"; return }
+    if loops.is_empty() { s.status = "No outline at 50% coverage"; return }
+    s.trace = TracePanel.new()
+    s.trace.shape = shape
+    s.trace.from_panel = s.file_mode == .Paths
+    s.trace.loops = loops
+    s.file_mode = .Trace
+    trace_preview(mut s,20)
+}
+
+priv fn trace_end(mut s: AppState, commit: bool) {
+    let panel = s.trace.from_panel
+    if commit {
+        if s.trace.knots == 0u64 { return }
+        let .Some(snap) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot store undo"; return }
+        let path = s.trace.preview.clone()
+        if s.trace.shape {
+            let spec = shape_free(s.fg_rgb | 0xff000000u32)
+            if !shape_commit(mut s.doc,-1,"",spec,move path) { s.status = "Cannot create shape"; return }
+            s.history.record(move snap)
+            s.trace = TracePanel.new()
+            s.needs_composite = true
+            s.file_mode = .None
+            s.status = "Selection converted to shape"
+            return
+        }
+        if !paths_put(mut s.doc.layers.paths,"",move path) {
+            s.status = "Cannot save path. Increase tolerance."
+            return
+        }
+        s.history.record(move snap)
+        s.doc.dirty = true
+        paths_begin(mut s)
+        s.status = "Work path created. Save Path to name it."
+    } else {
+        s.file_mode = if panel { .Paths } else { .None }
+        s.status = "Cancelled"
+    }
+    s.trace = TracePanel.new()
+}
+
+priv fn trace_key(mut s: AppState, key: i32, mods: u16) {
+    if key == SDLK_ESCAPE || key == SDLK_RETURN { trace_end(mut s,key == SDLK_RETURN); return }
+    let step = if (mods & KMOD_SHIFT) != 0u16 { 10i32 } else { 1i32 }
+    let current = s.trace.tenths
+    if key == SDLK_LEFT || key == SDLK_DOWN { trace_preview(mut s,current-step) }
+    else if key == SDLK_RIGHT || key == SDLK_UP { trace_preview(mut s,current+step) }
+    else if key == SDLK_HOME { trace_preview(mut s,5) }
+    else if key == SDLK_END { trace_preview(mut s,100) }
+}
+
+priv fn trace_slide(mut s: AppState, mx: i32, release: bool) {
+    if !s.trace.dragging { return }
+    let x = std.num.max(0,std.num.min(260,mx-paths_panel_x(s)-21))
+    trace_preview(mut s,5+(x*95+130)/260)
+    if release { s.trace.dragging = false }
+}
+
+priv fn trace_click(mut s: AppState, mx: i32, my: i32) {
+    let x = mx-paths_panel_x(s)
+    if x >= 12 && x < 290 && my >= 139 && my < 171 {
+        s.trace.dragging = true
+        trace_slide(mut s,mx,false)
+    } else if my >= 243 && my < 276 {
+        if x >= 183 && x < 285 { trace_end(mut s,true) }
+        else if x >= 74 && x < 176 { trace_end(mut s,false) }
+    }
+}
+
+priv fn trace_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let ren = s.renderer
+    let x = paths_panel_x(s)
+    let bright = 0xfff6f8ffu32
+    let dim = 0xffbbc4d2u32
+    let value = s.trace.tenths
+    let pos = ((value-5)*260+47)/95
+    let n = s.trace.preview.contours.len()
+    sdl_fill_rect(ren,x+4,55,302,241,0xff17181cu32)
+    sdl_fill_rect(ren,x,51,302,241,0xff30313au32)
+    sdl_draw_rect(ren,x,51,302,241,0xff666973u32)
+    sdl_draw_text(ren,s.font,if s.trace.shape { "Convert to Shape" } else { "Make Work Path" },x+18,68,bright)
+    sdl_draw_text(ren,s.font,"Tolerance",x+18,110,bright)
+    sdl_draw_text(ren,s.font,"${value/10}.${value%10} px",x+210,110,0xffa3dcffu32)
+    sdl_fill_rect(ren,x+21,153,260,4,0xff626777u32)
+    sdl_fill_rect(ren,x+21,153,pos,4,0xff3699efu32)
+    sdl_fill_rect(ren,x+16+pos,146,10,18,bright)
+    sdl_draw_text(ren,s.font,"$n contours   /   ${s.trace.knots} anchors",x+18,178,dim)
+    let replace = !s.trace.shape && paths_find(s.doc.layers.paths,"") >= 0
+    sdl_draw_text(ren,s.font,if replace { "Replaces the current work path" } else { "Selection stays active" },x+18,207,if replace { 0xffffca8du32 } else { dim })
+    sdl_fill_rect(ren,x+74,243,102,33,0xff434958u32)
+    sdl_draw_text(ren,s.font,"Cancel",x+99,250,bright)
+    sdl_fill_rect(ren,x+183,243,102,33,if s.trace.knots == 0u64 { 0xff434958u32 } else { 0xff276babu32 })
+    sdl_draw_text(ren,s.font,if replace { "Replace" } else { "Create" },x+207,250,bright)
+}
+
+priv fn test_ui_trace(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff193348u32)
+    s.doc.selection.select_ellipse(80,70,650,510,.Replace)
+    s.doc.selection.select_rect(235,200,455,380,.Subtract)
+    let dirty = s.doc.dirty
+    s.needs_composite = true
+    render_frame(mut s)
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,120,155,0u16)
+    if s.file_mode != .Trace || s.trace.preview.contours.len() != 2u64 { return false }
+    handle_key(mut s,SDLK_END,0u16)
+    let coarse = s.trace.knots
+    handle_key(mut s,SDLK_HOME,0u16)
+    if s.trace.knots <= coarse { return false }
+    handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+    if s.trace.tenths != 15 { return false }
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,x+260,155,0u16)
+    handle_mouse_up(mut s,x+62,155)
+    if s.trace.dragging || s.trace.tenths != 20 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/trace.bmp") { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.file_mode != .None || s.doc.dirty != dirty || !s.doc.layers.paths.items.is_empty() { return false }
+    paths_ui_open(mut s)
+    handle_mouse_down(mut s,x+135,70,0u16)
+    if s.file_mode != .Trace { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.file_mode != .Paths || paths_find(s.doc.layers.paths,"") != 0 || !s.trace.loops.is_empty() { return false }
+    if s.doc.selection.coverage(300,300) != 0u8 || s.doc.selection.coverage(200,300) != 255u8 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.layers.paths.items.is_empty() { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if paths_find(s.doc.layers.paths,"") != 0 || s.doc.layers.paths.items[0].geometry.contours.len() != 2u64 { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

@@ -1,0 +1,209 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct ReliefEdge {
+    x: f32,
+    y: f32,
+    offset: f32,
+    at: i32,
+    coverage: f32,
+}
+
+priv struct ReliefEdges {
+    slots: Vec<i32> = [],
+    pixels: Vec<ReliefEdge> = [],
+}
+
+priv fn bevel_offset(x: f32,y: f32,a: f32) -> f32 {
+    let ax = std.f64.abs(x.to_f64()).to_f32()
+    let ay = std.f64.abs(y.to_f64()).to_f32()
+    let u = std.num.max(ax,ay)
+    let v = std.num.min(ax,ay)
+    let c = std.num.min(a,1.0f32-a)
+    let r = if u == 0.0f32 { 0.5f32-c } else if c >= v/(2.0f32*u) { (0.5f32-c)*u }
+        else { 0.5f32*(u+v)-std.f64.sqrt((2.0f32*u*v*c).to_f64()).to_f32() }
+    if a > 0.5f32 { r } else { -r }
+}
+
+priv fn bevel_coverage(a: [f32],w: i32,i: i32) -> f32 {
+    let alpha = a[i.to_u64()]
+    if alpha <= 0.5f32/255.0f32 || alpha >= 1.0f32 { return alpha }
+    let mx = alpha
+    for y in -1i32..2i32 {
+        for x in -1i32..2i32 { mx = std.num.max(mx,a[(i+y*w+x).to_u64()]) }
+    }
+    alpha/mx
+}
+
+// Fit a straight segment only when nearby subpixel samples agree with the normal.
+priv fn bevel_refine(edges: ReliefEdges,w: i32,e: ReliefEdge) -> ReliefEdge {
+    let near: [[f32; 2]; 29] = [[0.0f32,0.0f32]; 29]
+    let n = 0u64
+    let mx = 0.0f32
+    let my = 0.0f32
+    for y in -3i32..4i32 {
+        for x in -3i32..4i32 {
+            if x*x+y*y > 9 { continue }
+            let k = edges.slots[(e.at+y*w+x).to_u64()]
+            if k == 0 { continue }
+            let o = edges.pixels[(k-1).to_u64()]
+            if o.x*e.x+o.y*e.y <= 0.9f32 { continue }
+            let px = (o.at%w).to_f32()-o.offset*o.x
+            let py = (o.at/w).to_f32()-o.offset*o.y
+            near[n] = [px,py]
+            n += 1u64
+            mx += px
+            my += py
+        }
+    }
+    if n < 3u64 { return e }
+    mx /= n.to_f32()
+    my /= n.to_f32()
+    let xx = 0.0f32
+    let xy = 0.0f32
+    let yy = 0.0f32
+    for i in 0u64..n {
+        let x = near[i][0]-mx
+        let y = near[i][1]-my
+        xx += x*x
+        xy += x*y
+        yy += y*y
+    }
+    let half = 0.5f32*(xx+yy)
+    let root = std.f64.sqrt((0.25f32*(xx-yy)*(xx-yy)+xy*xy).to_f64()).to_f32()
+    if (half+root)/n.to_f32() <= 0.49f32 || (half-root)/n.to_f32() >= 0.01f32 { return e }
+    let angle = 0.5*std.f64.atan2(2.0*xy.to_f64(),(xx-yy).to_f64())
+    let x = -std.f64.sin(angle).to_f32()
+    let y = std.f64.cos(angle).to_f32()
+    if x*e.x+y*e.y < 0.0f32 { x = -x; y = -y }
+    ReliefEdge { x,y,at: e.at,coverage: e.coverage,offset: bevel_offset(x,y,e.coverage) }
+}
+
+priv fn bevel_edges(a: [f32],w: i32,h: i32) -> ReliefEdges {
+    let edges = ReliefEdges {}
+    let eps = 0.5f32/255.0f32
+    // Height maps include a transparent guard band of at least four pixels.
+    for y in 3..(h-3) {
+        for x in 3..(w-3) {
+            let i = y*w+x
+            if a[i.to_u64()] <= eps || a[i.to_u64()] >= 1.0f32-eps { continue }
+            let c = bevel_coverage(a,w,i)
+            if c >= 1.0f32-eps { continue }
+            let empty = false
+            let full = false
+            let gx = 0.0f32
+            let gy = 0.0f32
+            for dy in -1i32..2i32 {
+                for dx in -1i32..2i32 {
+                    let v = bevel_coverage(a,w,i+dy*w+dx)
+                    if v <= eps { empty = true }
+                    if v >= 1.0f32-eps { full = true }
+                    gx += dx.to_f32()*v*(if dy == 0 { 2.0f32 } else { 1.0f32 })
+                    gy += dy.to_f32()*v*(if dx == 0 { 2.0f32 } else { 1.0f32 })
+                }
+            }
+            if !empty || !full { continue }
+            let len = std.f64.sqrt((gx*gx+gy*gy).to_f64()).to_f32()
+            if len > 1e-6f32 { gx /= len; gy /= len } else { gx = 0.0f32; gy = 0.0f32 }
+            if edges.slots.is_empty() { edges.slots = Vec.filled(a.len,0i32) }
+            edges.pixels.push(ReliefEdge { at: i,x: gx,y: gy,coverage: c,offset: bevel_offset(gx,gy,c) })
+            edges.slots[i.to_u64()] = edges.pixels.len().to_i32()
+        }
+    }
+    let refined: Vec<ReliefEdge> = []
+    for e in edges.pixels { refined.push(bevel_refine(edges,w,e)) }
+    edges.pixels = move refined
+    edges
+}
+
+priv fn bevel_across(e: ReliefEdge,w: i32,x: i32,y: i32,inside: bool) -> f32 {
+    if e.x == 0.0f32 && e.y == 0.0f32 { return -1.0f32 }
+    let dx = (x-e.at%w).to_f32()
+    let dy = (y-e.at/w).to_f32()
+    let signed = e.offset+dx*e.x+dy*e.y
+    let across = if inside { signed } else { -signed }
+    if across <= 0.0f32 { return -1.0f32 }
+    let along = std.num.max(0.0,std.f64.abs((dy*e.x-dx*e.y).to_f64())-0.75)
+    std.f64.sqrt(across.to_f64()*across.to_f64()+along*along).to_f32()
+}
+
+priv fn bevel_distance(edges: ReliefEdges,w: i32,h: i32,i: i32,q: i32,d: f32,inside: bool,size: f32) -> f32 {
+    let plain = d-0.5f32
+    if edges.slots.is_empty() { return plain }
+    let direct = edges.slots[i.to_u64()]
+    if direct != 0 {
+        let off = edges.pixels[(direct-1).to_u64()].offset
+        return if inside { off } else { -off }
+    }
+    if d <= 0.0f32 || d > size+3.0f32 { return plain }
+    let x = i%w
+    let y = i/w
+    let slot = edges.slots[q.to_u64()]
+    if inside {
+        let best = 1e20f32
+        for sy in (q/w-1)..(q/w+2) {
+            for sx in (q%w-1)..(q%w+2) {
+                if sx < 0 || sx >= w || sy < 0 || sy >= h { continue }
+                let k = edges.slots[(sy*w+sx).to_u64()]
+                let dd = ((x-sx)*(x-sx)+(y-sy)*(y-sy)).to_f32()
+                if k != 0 && dd < best { slot = k; best = dd }
+            }
+        }
+    }
+    if slot == 0 { return plain }
+    let e = edges.pixels[(slot-1).to_u64()]
+    let best = bevel_across(e,w,x,y,inside)
+    if best < 0.0f32 { return if inside { plain } else { d-e.offset } }
+    let t = e.offset+(x-e.at%w).to_f32()*e.x+(y-e.at/w).to_f32()*e.y
+    let fx = round_to_i32((x.to_f32()-t*e.x).to_f64())
+    let fy = round_to_i32((y.to_f32()-t*e.y).to_f64())
+    for sy in std.num.max(0,fy-2)..std.num.min(h,fy+3) {
+        for sx in std.num.max(0,fx-2)..std.num.min(w,fx+3) {
+            let k = edges.slots[(sy*w+sx).to_u64()]
+            if k == 0 { continue }
+            let value = bevel_across(edges.pixels[(k-1).to_u64()],w,x,y,inside)
+            if value > 0.0f32 { best = std.num.min(best,value) }
+        }
+    }
+    if inside { std.num.min(plain,best) } else { best }
+}
+
+priv fn bevel_chisel(mut map: Vec<f32>,w: i32,h: i32,e: OverlayEffect,size: f32) {
+    let edges = bevel_edges(map,w,h)
+    let near: Vec<i32> = []
+    if !edges.slots.is_empty() { near = Vec.filled(map.len(),0i32) }
+    let seed = Vec.filled(map.len(),0.0f32)
+    let result = Vec.filled(map.len(),0.0f32)
+    let soft = e.relief.chisel == 2
+    let ramp = size+1.0f32
+    let top = (size+2.0f32)/ramp
+    for inside in [true,false] {
+        if (inside && e.bevel == 2) || (!inside && e.bevel == 1) { continue }
+        for i in 0u64..map.len() {
+            let solid = map[i] > 0.5f32/255.0f32
+            seed[i] = if inside { if solid { 0.0f32 } else { 1.0f32 } } else if solid { map[i] } else { 0.0f32 }
+        }
+        let dist = edge_nearest(seed,w.to_u64(),h.to_u64(),mut near)
+        for i in 0u64..map.len() {
+            let q = if near.is_empty() { 0i32 } else { near[i] }
+            let d = dist[i]
+            if !inside && !near.is_empty() && d > 0.0f32 && edges.slots[q.to_u64()] != 0 {
+                d -= 1.0f32-map[q.to_u64()]
+            }
+            let v = bevel_distance(edges,w,h,i.to_i32(),q,d,inside,size)
+            if e.bevel == 1 {
+                if inside && v > 0.0f32 {
+                    result[i] = if soft { std.num.min(top,(v+1.5f32)/ramp) } else { ramp_unit((v+0.5f32)/ramp) }
+                }
+            } else if e.bevel == 2 {
+                if !inside {
+                    result[i] = if v <= 0.0f32 { top } else if soft { 1.0f32-ramp_unit((v+0.5f32)/ramp) }
+                        else { std.num.max(0.0f32,std.num.min(top,(size+1.5f32-v)/ramp)) }
+                }
+            } else if inside { result[i] = 0.5f32+0.5f32*ramp_unit(v/(ramp*0.5f32)) }
+            else if result[i] == 0.5f32 { result[i] -= 0.5f32*ramp_unit(v/(ramp*0.5f32)) }
+        }
+    }
+    if soft && e.bevel >= 3 { shadow_blur(mut result,w.to_u64(),h.to_u64(),std.num.max(1.0,size.to_f64()*0.25),false) }
+    map = move result
+}

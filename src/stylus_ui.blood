@@ -1,0 +1,60 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct StylusOptions {
+    enabled: bool = false,
+    tilt_x: i32 = 0,
+    tilt_y: i32 = 0,
+    rotation: i32 = 0,
+    pressure: i32 = 100,
+    tilt_axes: i32 = 0,
+    turn: bool = false,
+    force: bool = false,
+    scale: i32 = 0,
+    projection: bool = false,
+}
+
+priv fn stylus_label(d: StylusOptions,row: i32) -> str {
+    let axes = match d.tilt_axes { 1 => "X",2 => "Y",3 => "X and Y",_ => "Off" }
+    match row {
+        0 => if d.enabled { "Brush Pose: On" } else { "Brush Pose: Off" },
+        1 => "Tilt X: ${d.tilt_x} degrees",
+        2 => "Tilt Y: ${d.tilt_y} degrees",
+        3 => "Rotation: ${d.rotation} degrees",
+        4 => "Pressure: ${d.pressure}%",
+        5 => "Override tilt: $axes",
+        6 => if d.turn { "Override rotation: On" } else { "Override rotation: Off" },
+        7 => if d.force { "Override pressure: On" } else { "Override pressure: Off" },
+        8 => "Tilt Scale: ${d.scale}%",
+        _ => if d.projection { "Brush Projection: On" } else { "Brush Projection: Off" },
+    }
+}
+
+priv fn stylus_change(mut d: StylusOptions,row: i32,delta: i32,step: i32) {
+    if row == 0 { d.enabled = !d.enabled }
+    if row == 1 { d.tilt_x = std.num.max(-90,std.num.min(90,d.tilt_x+step)) }
+    if row == 2 { d.tilt_y = std.num.max(-90,std.num.min(90,d.tilt_y+step)) }
+    if row == 3 { d.rotation = (d.rotation+360+step)%360 }
+    if row == 4 { d.pressure = std.num.max(0,std.num.min(100,d.pressure+step)) }
+    if row == 5 { d.tilt_axes = (d.tilt_axes+4+delta)%4 }
+    if row == 6 { d.turn = !d.turn }
+    if row == 7 { d.force = !d.force }
+    if row == 8 { d.scale = std.num.max(0,std.num.min(200,d.scale+step)) }
+    if row == 9 { d.projection = !d.projection }
+}
+
+priv fn stylus_apply(mut b: PenAxes,d: StylusOptions) {
+    b.pose = BrushPose { enabled: d.enabled,pressure: d.pressure.to_f64()/100.0,
+        tiltX: d.tilt_x.to_f64(),tiltY: d.tilt_y.to_f64(),rotation: d.rotation.to_f64(),
+        overridePressure: d.force,overrideTiltX: .Some((d.tilt_axes&1) != 0),
+        overrideTiltY: .Some((d.tilt_axes&2) != 0),overrideRotation: d.turn }
+    if d.scale > 0 {
+        b.shapeDynamics.enabled = true
+        b.shapeDynamics.size.control = "penTilt"
+        b.shapeDynamics.tiltScale = d.scale.to_f64()/100.0
+    }
+    if d.projection {
+        b.shapeDynamics.enabled = true
+        b.shapeDynamics.brushProjection = true
+    }
+}

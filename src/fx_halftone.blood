@@ -1,0 +1,72 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxDot {
+    u: i32 = 0,
+    v: i32 = 0,
+    radius: f32 = -1.0f32,
+}
+
+priv fn fx_dot_radius(src: [u32],w: i32,b: SelectionBounds,shift: u32,x: f32,y: f32,cell: f32) -> f32 {
+    let d = cell*0.25f32
+    let sum = 0.0f32
+    for tap in [[0.0f32,0.0f32],[-d,-d],[d,-d],[-d,d],[d,d]] {
+        let ix = std.num.max(b.x0,std.num.min(b.x1,std.f32.floor(x+tap[0]).to_i32()))
+        let iy = std.num.max(b.y0,std.num.min(b.y1,std.f32.floor(y+tap[1]).to_i32()))
+        sum += ((src[(iy*w+ix).to_u64()]>>shift)&255u32).to_f32()/255.0f32
+    }
+    let ink = 1.0f32-sum/5.0f32
+    let pi = 3.141592653589793f32
+    if ink <= pi*0.25f32 { return cell*std.f32.sqrt(ink/pi) }
+    openshopblood.fx_pixel_math.large_dot(cell,ink,pi*0.25f32,0.7071067811865476f32)
+}
+
+priv fn fx_halftone(src: [u32],mut c: Canvas,item: SmartFilter,b: SelectionBounds) {
+    let limit = fx_detail_radius(item).to_f32()
+    let cell = limit*1.4142135623730951f32
+    let pi = 3.141592653589793f32
+    for k in 0u64..3u64 {
+        let shift = (2u64-k).to_u32()*8u32
+        let angle = (item.screen[k].to_f32()*0.017453292519943295f32).to_f64()
+        let sn = std.f64.sin(angle).to_f32()
+        let cs = std.f64.cos(angle).to_f32()
+        // Direct-mapped screen cells bound scratch independently of canvas size.
+        let cache = Vec.filled(4096u64,FxDot {})
+        for y in b.y0..=b.y1 {
+            let fy = (y-b.y0).to_f32()+0.5f32
+            for x in b.x0..=b.x1 {
+                let fx = (x-b.x0).to_f32()+0.5f32
+                let u = fx*cs+fy*sn
+                let v = -fx*sn+fy*cs
+                let cu = std.f32.floor(u/cell).to_i32()
+                let cv = std.f32.floor(v/cell).to_i32()
+                let coverage = 0.0f32
+                for j in cv-1..=cv+1 {
+                    let mv = (j.to_f32()+0.5f32)*cell
+                    let dv = v-mv
+                    if std.f32.abs(dv) >= limit+0.5f32 { continue }
+                    for i in cu-1..=cu+1 {
+                        let mu = (i.to_f32()+0.5f32)*cell
+                        let du = u-mu
+                        let distance = std.f32.sqrt(du*du+dv*dv)
+                        if distance >= limit+0.5f32 { continue }
+                        let index = ((i&63)+64*(j&63)).to_u64()
+                        let dot = cache[index]
+                        if dot.radius < 0.0f32 || dot.u != i || dot.v != j {
+                            let dx = mu*cs-mv*sn+b.x0.to_f32()
+                            let dy = mu*sn+mv*cs+b.y0.to_f32()
+                            dot = FxDot { u:i,v:j,radius:fx_dot_radius(src,c.width,b,shift,dx,dy,cell) }
+                            cache[index] = dot
+                        }
+                        let r = dot.radius
+                        let edge = std.num.min(1.0f32,r-distance+0.5f32)
+                        coverage = std.num.max(coverage,std.num.min(edge,pi*r*r))
+                    }
+                }
+                let at = (y*c.width+x).to_u64()
+                let channel = ink_byte8(1.0f32-coverage).to_u32()
+                c.pixels[at] = (c.pixels[at]&(0xffffffffu32^(255u32<<shift)))|(channel<<shift)
+            }
+        }
+    }
+}

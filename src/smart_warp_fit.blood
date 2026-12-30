@@ -1,0 +1,171 @@
+namespace openshopblood
+
+// A turned or projective placement changes the basis of a document-space
+// warp. Interpolate at thirds, then refine where the document error is high.
+priv struct WarpFit {
+    place: [f64; 9],inv: [f64; 9],
+    x: f64,y: f64,w: f64,h: f64,
+    input: WarpGrid,
+}
+
+priv struct FitError {
+    worst: f64 = 0.0,
+    cols: Vec<f64>,rows: Vec<f64>,
+}
+
+priv fn fit_basis(i: u64) -> [f64; 4] {
+    if i == 0u64 { return [1.0,0.0,0.0,0.0] }
+    if i == 1u64 { return [-5.0/6.0,3.0,-1.5,1.0/3.0] }
+    if i == 2u64 { return [1.0/3.0,-1.5,3.0,-5.0/6.0] }
+    [0.0,0.0,0.0,1.0]
+}
+
+priv fn fit_patch(f: WarpFit,us: [f64],vs: [f64]) -> Option<WarpGrid> {
+    let cols = us.len*3u64-2u64
+    let rows = vs.len*3u64-2u64
+    let points = Vec.filled(cols*rows,PathPoint { x: 0.0,y: 0.0 })
+    let sample = Vec.filled(16u64,PathPoint { x: 0.0,y: 0.0 })
+    for y in 1u64..vs.len {
+        for x in 1u64..us.len {
+            for j in 0u64..4u64 {
+                let v = vs[y-1u64]+(vs[y]-vs[y-1u64])*j.to_f64()/3.0
+                for i in 0u64..4u64 {
+                    let u = us[x-1u64]+(us[x]-us[x-1u64])*i.to_f64()/3.0
+                    let p = warp_project(f.place,f.x+u*f.w,f.y+v*f.h)?
+                    let q = warp_map(f.input,p.x,p.y)
+                    sample[j*4u64+i] = warp_project(f.inv,q.x,q.y)?
+                }
+            }
+            for j in 0u64..4u64 {
+                let by = fit_basis(j)
+                for i in 0u64..4u64 {
+                    let bx = fit_basis(i)
+                    let p = PathPoint { x: 0.0,y: 0.0 }
+                    for a in 0u64..4u64 {
+                        for b in 0u64..4u64 {
+                            let k = by[a]*bx[b]
+                            let q = sample[a*4u64+b]
+                            p.x += k*q.x
+                            p.y += k*q.y
+                        }
+                    }
+                    points[((y-1u64)*3u64+j)*cols+(x-1u64)*3u64+i] = p
+                }
+            }
+        }
+    }
+    let g = WarpGrid { x: 0.0,y: 0.0,w: 1.0,h: 1.0,points: move points,us: [],vs: [] }
+    for u in us { g.us.push(u) }
+    for v in vs { g.vs.push(v) }
+    .Some(move g)
+}
+
+priv fn fit_quarters(axis: [f64]) -> Vec<f64> {
+    let k: Vec<f64> = []
+    for i in 1u64..axis.len {
+        for t in [0.25f64,0.5,0.75] { k.push(axis[i-1u64]+t*(axis[i]-axis[i-1u64])) }
+    }
+    k
+}
+
+priv fn fit_measure(f: WarpFit,g: WarpGrid,mut err: FitError,u: f64,v: f64) -> Option<()> {
+    let p = warp_project(f.place,f.x+u*f.w,f.y+v*f.h)?
+    let s = (p.x-f.input.x)/f.input.w
+    let t = (p.y-f.input.y)/f.input.h
+    if s < 0.0 || s > 1.0 || t < 0.0 || t > 1.0 { return .Some(()) }
+    let target = warp_map(f.input,p.x,p.y)
+    let q = warp_map(g,u,v)
+    let got = warp_project(f.place,q.x,q.y)?
+    let d = tr_len(tr_sub(target,got))
+    let x = warp_locate(g.us,u,false).0/3u64
+    let y = warp_locate(g.vs,v,false).0/3u64
+    err.worst = std.num.max(err.worst,d)
+    err.cols[x] = std.num.max(err.cols[x],d)
+    err.rows[y] = std.num.max(err.rows[y],d)
+    .Some(())
+}
+
+priv fn fit_measure_grid(f: WarpFit,g: WarpGrid) -> Option<FitError> {
+    let cols = g.us.len()-1u64
+    let rows = g.vs.len()-1u64
+    let err = FitError { cols: Vec.filled(cols,0.0f64),rows: Vec.filled(rows,0.0f64) }
+    let n = std.num.max(64u64,4u64*std.num.max(cols,rows))
+    for j in 0u64..(n+1u64) {
+        for i in 0u64..(n+1u64) { fit_measure(f,g,mut err,i.to_f64()/n.to_f64(),j.to_f64()/n.to_f64())? }
+    }
+    let xs = fit_quarters(f.input.us)
+    for t in fit_quarters(f.input.vs) {
+        for s in xs {
+            let p = warp_project(f.inv,f.input.x+s*f.input.w,f.input.y+t*f.input.h)?
+            fit_measure(f,g,mut err,(p.x-f.x)/f.w,(p.y-f.y)/f.h)?
+        }
+    }
+    let us = fit_quarters(g.us)
+    for v in fit_quarters(g.vs) {
+        for u in us { fit_measure(f,g,mut err,u,v)? }
+    }
+    .Some(move err)
+}
+
+priv fn fit_split(mut knots: Vec<f64>,errs: [f64],worst: f64) -> bool {
+    let split = Vec.filled(errs.len,false)
+    let count = errs.len
+    while count < 64u64 {
+        let best = std.num.max(0.25,0.5*worst)
+        let index = errs.len
+        for i in 0u64..errs.len {
+            if !split[i] && errs[i] > best { index = i; best = errs[i] }
+        }
+        if index == errs.len { break }
+        split[index] = true
+        count += 1u64
+    }
+    if count == errs.len { return false }
+    let out: Vec<f64> = [0.0]
+    for i in 0u64..errs.len {
+        if split[i] { out.push((knots[i]+knots[i+1u64])*0.5) }
+        out.push(knots[i+1u64])
+    }
+    knots = move out
+    true
+}
+
+priv fn fit_uniform(n: u64) -> Vec<f64> {
+    let k: Vec<f64> = []
+    for i in 0u64..(n+1u64) { k.push(i.to_f64()/n.to_f64()) }
+    k
+}
+
+priv fn smart_fit_through(g: WarpGrid,m: [f64; 9],inv: [f64; 9],b: Vec<f64>) -> Option<WarpSpec> {
+    let f = WarpFit { place: m,inv,x: b[0],y: b[1],w: b[2]-b[0],h: b[3]-b[1],input: g.clone() }
+    f.input.extended = true
+    let start = std.num.max(4u64,std.num.max(g.us.len(),g.vs.len())-1u64)
+    let n = start
+    let best: Option<WarpGrid> = .None
+    let error = 1e30f64
+    let us = fit_uniform(n)
+    let vs = us.clone()
+    let adaptive = false
+    for _step in 0i32..37i32 {
+        let grid = fit_patch(f,us,vs)?
+        let e = fit_measure_grid(f,grid)?
+        if e.worst < error {
+            best = .Some(move grid)
+            error = e.worst
+        }
+        if error <= 0.25 { break }
+        if adaptive {
+            let more = fit_split(mut us,e.cols,e.worst)
+            if !fit_split(mut vs,e.rows,e.worst) && !more { break }
+        } else {
+            if n == 64u64 { adaptive = true; n = start } else { n = std.num.min(64u64,n*2u64) }
+            us = fit_uniform(n)
+            vs = us.clone()
+        }
+    }
+    let .Some(chosen) = best else { return .None }
+    let points: Vec<Vec<f64>> = []
+    for p in chosen.points { points.push([p.x,p.y]) }
+    let mesh = WarpMesh { us: chosen.us.clone(),vs: chosen.vs.clone(),points: move points }
+    .Some(WarpSpec { style: "custom",bounds: b.clone(),mesh: .Some(move mesh) })
+}

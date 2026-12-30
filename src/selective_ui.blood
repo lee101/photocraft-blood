@@ -1,0 +1,85 @@
+namespace openshopblood
+
+priv fn selective_change(mut s: AppState,value: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let i = s.tone_dialog.channel*4u64+s.tone_dialog.control.to_u64()
+    let v = balance_limit(value).to_i16()
+    if s.doc.layers.layers[a].node.adjustment.selective.values[i] == v { return }
+    s.doc.layers.layers[a].node.adjustment.selective.values[i] = v
+    s.needs_composite = true
+}
+
+priv fn selective_drag(mut s: AppState,mx: i32) {
+    let x = std.num.min(256,std.num.max(0,mx-tone_left(s)-28))
+    selective_change(mut s,(x*200+128)/256-100)
+}
+
+priv fn selective_click(mut s: AppState,x: i32,y: i32) {
+    if x >= 18 && x < 294 && y >= 38 && y < 119 {
+        s.tone_dialog.channel = ((y-38)/27*3+(x-18)/92).to_u64()
+    } else if x >= 20 && x <= 292 && y >= 124 && y < 312 {
+        s.tone_dialog.control = (y-124)/47
+        s.tone_dialog.dragging = true
+        selective_drag(mut s,x+tone_left(s))
+    } else if x >= 18 && x < 294 && y >= 315 && y < 344 {
+        let a = s.doc.active_layer().to_u64()
+        s.doc.layers.layers[a].node.adjustment.selective.relative = x < 156
+        s.needs_composite = true
+    }
+}
+
+priv fn selective_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_TAB {
+        s.tone_dialog.control = (s.tone_dialog.control+1)%4
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let a = s.doc.active_layer().to_u64()
+    let i = s.tone_dialog.channel*4u64+s.tone_dialog.control.to_u64()
+    let step: i32 = if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if key == SDLK_LEFT { step = -step }
+    let v = s.doc.layers.layers[a].node.adjustment.selective.values[i].to_i32()
+    selective_change(mut s,v+step)
+}
+
+priv fn selective_draw(s: AppState,sc: SelectiveSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    let labels = ["Reds","Yellows","Greens","Cyans","Blues","Magentas","Whites","Neutrals","Blacks"]
+    let chips = [0xffee5353u32,0xffefcf50u32,0xff65d681u32,0xff49cad6u32,0xff669defu32,0xffed75d1u32,0xfffafafau32,0xffa6a6a6u32,0xff131318u32]
+    let inks = ["Cyan","Magenta","Yellow","Black"]
+    let active = 0xff216398u32
+    let bg = 0xff454752u32
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Selective Color",x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,if rgb_editable(s.doc) { "RGB   /   Live preview" } else { "CMYK   /   Live preview" },x+151,y+10,accent)
+    for i in 0i32..9i32 {
+        let k = i.to_u64()
+        let left = x+18+(i%3)*92
+        let top = y+38+(i/3)*27
+        sdl_fill_rect(ren,left,top,90,25,if s.tone_dialog.channel == k { active } else { bg })
+        sdl_fill_rect(ren,left+6,top+8,9,9,chips[k])
+        sdl_draw_text(ren,s.font,labels[k],left+20,top+3,fg)
+    }
+    for i in 0i32..4i32 {
+        let k = i.to_u64()
+        let v = sc.values[s.tone_dialog.channel*4u64+k].to_i32()
+        let top = y+125+i*47
+        let tint = if s.tone_dialog.control == i { accent } else { muted }
+        sdl_draw_text(ren,s.font,inks[k],x+28,top,tint)
+        sdl_draw_text(ren,s.font,"$v%",x+235,top,fg)
+        sdl_fill_rect(ren,x+28,top+27,256,5,0xff191a20u32)
+        sdl_fill_rect(ren,x+155,top+23,2,13,muted)
+        sdl_fill_rect(ren,x+24+((v+100)*256+100)/200,top+22,8,15,tint)
+    }
+    sdl_fill_rect(ren,x+18,y+315,136,27,if sc.relative { active } else { bg })
+    sdl_fill_rect(ren,x+156,y+315,136,27,if sc.relative { bg } else { active })
+    sdl_draw_text(ren,s.font,"Relative",x+55,y+319,fg)
+    sdl_draw_text(ren,s.font,"Absolute",x+192,y+319,fg)
+    sdl_draw_text(ren,s.font,"Tab: next slider    Arrows: fine tune",x+28,y+348,muted)
+}

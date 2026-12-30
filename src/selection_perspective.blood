@@ -1,0 +1,128 @@
+namespace openshopblood
+
+priv fn outline_jacobian(m: [f64; 9],x: f64,y: f64,u: f64,v: f64) -> [f64; 4] {
+    let w = m[6]*x+m[7]*y+m[8]
+    [(m[0]-m[6]*u)/w,(m[1]-m[7]*u)/w,(m[3]-m[6]*v)/w,(m[4]-m[7]*v)/w]
+}
+
+priv fn outline_share(p: f64,extent: f64,lo: i32,hi: i32) -> f64 {
+    let e = if extent > 1e-12 { extent } else { 1.0 }
+    let overlap = std.num.min(p+e*0.5,hi.to_f64()+1.0)-std.num.max(p-e*0.5,lo.to_f64())
+    std.num.min(1.0,std.num.max(0.0,overlap/e))
+}
+
+@derive(Copy)
+priv struct OutlineOctave { scale: f64, radius: f64, fade: f64 }
+
+priv fn outline_octave(f: f64) -> OutlineOctave {
+    let scale = 1.0f64
+    while scale*0.5 >= f && scale > 0.015625 { scale *= 0.5 }
+    let radius = scale/f
+    let fade = 0.0f64
+    if radius > 1.681792830507429 {
+        // 4*log2(radius/2)+1 on the last quarter octave. The atanh
+        // expansion here has |z| < 0.087 even at the start of the fade.
+        let z = (radius-2.0)/(radius+2.0)
+        let term = z
+        let sum = z
+        for k in 1i32..8i32 {
+            term *= z*z
+            sum += term/(2*k+1).to_f64()
+        }
+        fade = 1.0+sum*11.541560327111707
+    }
+    OutlineOctave { scale,radius,fade }
+}
+
+@derive(Copy)
+priv struct OutlineTaps { first: i32,count: i32,weight: [f64; 9] }
+
+priv fn outline_taps(p: f64,r: f64) -> OutlineTaps {
+    let first = std.f64.floor(p-2.0*r).to_i32()+1
+    let count = std.num.min(9,std.f64.ceil(p+2.0*r).to_i32()-first)
+    let weight: [f64; 9] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let sum = 0.0f64
+    for i in 0..count {
+        let w = outline_keys((p-(i+first).to_f64())/r)
+        weight[i.to_u64()] = w
+        sum += w
+    }
+    for i in 0..count { weight[i.to_u64()] /= sum }
+    OutlineTaps { first,count,weight }
+}
+
+priv fn outline_cell_value(data: [u8],src: OutlineSource,x: OutlineTaps,y: OutlineTaps) -> f64 {
+    let sum = 0.0f64
+    for j in 0..y.count {
+        let row = std.num.max(src.b.y0,std.num.min(src.b.y1,j+y.first))
+        let offset = (row-src.y)*src.stride
+        let line = 0.0f64
+        for i in 0..x.count {
+            let col = std.num.max(src.b.x0,std.num.min(src.b.x1,i+x.first))
+            let level = data[(offset+(col-src.x)).to_u64()].to_f32()/255.0f32
+            line += level.to_f64()*x.weight[i.to_u64()]
+        }
+        sum += line*y.weight[j.to_u64()]
+    }
+    sum
+}
+
+priv struct OutlineLevel {
+    x: f64,y: f64,cell: OutlineCell,
+}
+
+priv fn outline_perspective(data: [u8],src: OutlineSource,mut cache: Vec<OutlineLevel>,m: [f64; 9],inv: [f64; 9],x: f64,y: f64,u: f64,v: f64) -> u8 {
+    if !(std.f64.abs(u) < 1e9 && std.f64.abs(v) < 1e9) { return 0u8 }
+    let back = outline_jacobian(inv,x,y,u,v)
+    let coverage = outline_share(u,std.f64.abs(back[0])+std.f64.abs(back[1]),src.b.x0,src.b.x1)
+        *outline_share(v,std.f64.abs(back[2])+std.f64.abs(back[3]),src.b.y0,src.b.y1)
+    if !(coverage > 0.0) { return 0u8 }
+    if u < src.b.x0.to_f64() || v < src.b.y0.to_f64() || u > (src.b.x1+1).to_f64() || v > (src.b.y1+1).to_f64() {
+        // A local derivative can predict a sliver beyond the actual footprint.
+        let l = false
+        let r = false
+        let t = false
+        let b = false
+        for i in [x-0.5,x+0.5] {
+            for j in [y-0.5,y+0.5] {
+                let p = outline_point(inv,i,j)
+                if p.0 > src.b.x0.to_f64() { l = true }
+                if p.0 < (src.b.x1+1).to_f64() { r = true }
+                if p.1 > src.b.y0.to_f64() { t = true }
+                if p.1 < (src.b.y1+1).to_f64() { b = true }
+            }
+        }
+        if !l || !r || !t || !b { return 0u8 }
+    }
+    let scale = outline_factors(outline_jacobian(m,u,v,x,y),true)
+    let a = outline_octave(scale.0)
+    let b = outline_octave(scale.1)
+    let value = 0.0f64
+    for i in 0i32..2i32 {
+        let wx = if i == 0 { 1.0-a.fade } else { a.fade }
+        if wx <= 0.0 { continue }
+        let sx = if i == 0 { a.scale } else { a.scale*0.5 }
+        let cols = outline_taps(u*sx-0.5,if i == 0 { a.radius } else { 1.0 })
+        for j in 0i32..2i32 {
+            let wy = if j == 0 { 1.0-b.fade } else { b.fade }
+            if wy <= 0.0 { continue }
+            let sy = if j == 0 { b.scale } else { b.scale*0.5 }
+            let rows = outline_taps(v*sy-0.5,if j == 0 { b.radius } else { 1.0 })
+            if sx == 1.0 && sy == 1.0 {
+                value += outline_cell_value(data,src,cols,rows)*wx*wy
+            } else {
+                let slot = 0u64
+                while slot < cache.len() && (cache[slot].x != sx || cache[slot].y != sy) { slot += 1u64 }
+                if slot == cache.len() {
+                    let cell = outline_reduce(data,src,sx,sy,true)
+                    cell.alpha = []
+                    cache.push(OutlineLevel { x: sx,y: sy,cell: move cell })
+                }
+                value += outline_cell_value(cache[slot].cell.gray,cache[slot].cell.src,cols,rows)*wx*wy
+            }
+        }
+    }
+    let g = (ramp_unit(value.to_f32())*255.0f32+0.5f32).to_u32()
+    let al = (coverage.to_f32()*255.0f32+0.5f32).to_u32()
+    ((g*al+127u32)/255u32).to_u8()
+}

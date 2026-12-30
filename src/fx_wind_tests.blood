@@ -1,0 +1,42 @@
+namespace openshopblood
+
+test "Diffuse darken and lighten compare channels unless a pixel has partial alpha" {
+    assert fx_diffuse_pair(0xff00ff00u32,0xffff0000u32,true) == 0xff000000u32
+    assert fx_diffuse_pair(0xff00ff00u32,0xffff0000u32,false) == 0xffffff00u32
+    assert fx_diffuse_pair(0x8000ff00u32,0xffff0000u32,true) == 0xffff0000u32
+    assert fx_diffuse_pair(0xff00ff00u32,0x00ffffffu32,true) == 0x0000ff00u32
+    assert fx_diffuse_pair(0x00ffffffu32,0xff00ff00u32,false) == 0xff00ff00u32
+}
+
+test "Wind and Diffuse PSD descriptors keep modes and reset the unsaved seed" {
+    for f in [OsFilter.Wind,OsFilter.Diffuse] {
+        let n = if f == .Wind { 6i32 } else { 4i32 }
+        for i in 0..n {
+            let item = fx_default(f,os_filter_default_params(f))
+            item.pattern_mode = if f == .Wind { i%3 } else { i }
+            item.from_left = f == .Wind && i >= 3
+            item.params.seed = 99u32
+            let out = std.bytes.Bytes.with_capacity(1024u64)
+            fx_write_item(mut out,item)
+            let d = std.bytes.Bytes.into_vec(move out)
+            let r = TyReader { pos:0u64,little:false }
+            let .Some(back) = fx_read_item(d,mut r) else { assert false }
+            assert back.kind == f && back.pattern_mode == item.pattern_mode
+            assert back.from_left == item.from_left && back.params.seed == 0u32
+        }
+    }
+}
+
+test "Stagger compares RGB sum and alpha and rotates only the selected row segment" {
+    assert fx_stagger_light(0xffff0000u32) == fx_stagger_light(0xff00ff00u32)
+    assert fx_stagger_light(0x00000000u32) == fx_stagger_light(0xffffff00u32)
+    let .Some(c) = Canvas.new(7,1) else { assert false }
+    c.pixels = [0xff770000u32,0xffffffffu32,0xff000001u32,0xff000100u32,0xff010000u32,0xff000001u32,0xffaa0011u32]
+    let src = c.pixels.clone()
+    let item = fx_default(.Wind,os_filter_default_params(.Wind))
+    item.pattern_mode = 2
+    item.from_left = true
+    fx_wind(src,mut c,item,SelectionBounds { x0:1,y0:0,x1:5,y1:0 })
+    assert c.pixels[0] == src[0] && c.pixels[6] == src[6]
+    assert c.pixels[3] == src[1] || c.pixels[4] == src[1]
+}

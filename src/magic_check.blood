@@ -1,0 +1,29 @@
+namespace openshopblood
+
+priv fn test_native_magic_ui(mut s: AppState,press: bool) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let tool = s.tool
+    let opacity = s.magic_opacity
+    s.magic_opacity = 50
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let raw = if press { s.doc.channels.cmyk.clone() } else { s.doc.channels.lab.clone() }
+    let k = (s.doc.width()*45+30).to_u64()
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,30,45)
+    handle_key(mut s,SDLK_e,KMOD_ALT)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    render_frame(mut s)
+    let p = s.doc.layers.layers[0].canvas.pixels[k]
+    if p>>24 != 128u32 { return false }
+    if press {
+        if !press_valid(s.doc) || !s.doc.layers.layers[0].process_alpha || s.doc.layers.layers[0].process != raw { return false }
+    } else if !lab_valid(s.doc) || s.doc.channels.lab[k]>>24 != 128u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[k] != p { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    s.tool = tool
+    s.magic_opacity = opacity
+    if press { cmyk_valid(s.doc) && s.doc.channels.cmyk == raw } else { lab_valid(s.doc) && s.doc.channels.lab == raw }
+}

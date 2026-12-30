@@ -1,0 +1,37 @@
+namespace openshopblood
+
+@derive(Copy,std.Json)
+pub struct FxOil {
+    pub stylization: f64 = 4.0,
+    pub cleanliness: f64 = 5.0,
+    pub scale: f64 = 1.0,
+    pub bristleDetail: f64 = 5.0,
+    pub lighting: bool = true,
+    pub angle: f64 = -60.0,
+    pub shine: f64 = 1.0,
+}
+
+priv fn fx_oil_valid(v: FxOil) -> bool {
+    v.stylization >= 0.1 && v.stylization <= 10.0 && v.cleanliness >= 0.0 && v.cleanliness <= 10.0 &&
+    v.scale >= 0.1 && v.scale <= 10.0 && v.bristleDetail >= 0.0 && v.bristleDetail <= 10.0 &&
+    v.angle >= -180.0 && v.angle <= 180.0 && v.shine >= 0.0 && v.shine <= 10.0
+}
+
+priv fn fx_oil_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxOil {} } else { item.oil }
+    item.oil = FxOil { stylization:p.stylization ?? v.stylization,cleanliness:p.cleanliness ?? v.cleanliness,
+        scale:p.scale ?? v.scale,bristleDetail:p.bristleDetail ?? v.bristleDetail,lighting:p.lighting ?? v.lighting,
+        angle:p.angle ?? v.angle,shine:p.shine ?? v.shine }
+    fx_valid(item)
+}
+
+priv fn fx_oil_reply(v: FxOil) -> str {
+    let style = fx_distort_num(v.stylization)
+    let clean = fx_distort_num(v.cleanliness)
+    let scale = fx_distort_num(v.scale)
+    let detail = fx_distort_num(v.bristleDetail)
+    let lighting = v.lighting
+    let angle = fx_distort_num(v.angle)
+    let shine = fx_distort_num(v.shine)
+    "{\"filter\":\"oilPaint\",\"stylization\":$style,\"cleanliness\":$clean,\"scale\":$scale,\"bristleDetail\":$detail,\"lighting\":$lighting,\"angle\":$angle,\"shine\":$shine}"
+}

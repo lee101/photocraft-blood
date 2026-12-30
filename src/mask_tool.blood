@@ -1,0 +1,251 @@
+namespace openshopblood
+
+priv fn mask_target(s: AppState) -> bool {
+    let i = s.doc.active_layer()
+    s.fx.layer_mask && i >= 0 && i < s.doc.layer_count() && s.doc.layers.layers[i.to_u64()].has_mask
+        && s.fx.node == s.doc.layers.layers[i.to_u64()].node.id
+}
+
+priv fn mask_select(mut s: AppState) {
+    s.fx = FxPanel.new()
+    s.fx.node = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.id
+    s.fx.layer_mask = true
+    s.tool = .Brush
+    s.status = "Layer mask: black hides, white reveals"
+}
+
+priv fn mask_edit(mut s: AppState, cmd: ScriptCommand) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if !s.doc.channels.cmyk.is_empty() { before.channels_change = .Some(s.doc.channels.clone()) }
+    before.matte = .Some(s.doc.background_color)
+    if cmd.op == "layer.layerMask.revealSelection" || cmd.op == "layer.layerMask.hideSelection" {
+        before.selection = .Some(s.doc.selection.clone())
+    }
+    let paint = !cmd.op.starts_with("layer.layerMask.")
+    let ok = if paint { s.doc.mask_paint(cmd) } else { s.doc.layer_mask_command(cmd) }
+    if !ok { s.status = "Mask edit unavailable on this layer"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = "Layer mask updated"
+    if !s.doc.layers.layers[s.doc.active_layer().to_u64()].has_mask { s.fx = FxPanel.new() }
+    else if !paint && cmd.op != "layer.layerMask.enabled" && cmd.op != "layer.layerMask.linked" { mask_select(mut s) }
+}
+
+priv fn mask_drop(mut s: AppState, mx: i32, my: i32) {
+    s.fx.mask_drag = false
+    if !mask_target(s) || my < 350 { return }
+    for row in 0..s.doc.layer_count() {
+        if !layer_row_rect(s, row).contains(mx, my) { continue }
+        let i = s.doc.layer_count() - 1 - row
+        if i == s.doc.active_layer() { return }
+        let l = s.doc.layers.layers[i.to_u64()]
+        if l.has_mask { s.status = "Delete the destination mask before dropping"; return }
+        mask_edit(mut s, ScriptCommand { op: "layer.layerMask.moveTo", to: l.node.id, copy: s.fx.copy_mask })
+        return
+    }
+}
+
+priv fn mask_thumbnail(s: AppState, i: i32, rr: AppRect) needs { Sdl } {
+    let l = s.doc.layers.layers[i.to_u64()]
+    let x = rr.x + 62
+    let y = rr.y + 8
+    let ren = s.renderer
+    let selected = mask_target(s) && s.doc.active_layer() == i
+    if l.mask_linked {
+        sdl_draw_rect(ren, x-13, y+8, 7, 5, 0xffe1e4eau32)
+        sdl_draw_rect(ren, x-9, y+11, 7, 5, 0xffe1e4eau32)
+    }
+    for v in 0i32..12i32 {
+        for u in 0i32..12i32 {
+            let a = l.mask.get_pixel((2*u+1)*l.mask.width/24, (2*v+1)*l.mask.height/24)
+            sdl_fill_rect(ren, x+2*u, y+2*v, 2, 2, a | 0xff000000u32)
+        }
+    }
+    sdl_draw_rect(ren, x-1, y-1, 26, 26, if selected { 0xffffffffu32 } else { 0xff151619u32 })
+    if selected { sdl_draw_rect(ren, x-2, y-2, 28, 28, 0xff132c47u32) }
+    if !l.mask_enabled {
+        for k in 0i32..23i32 {
+            sdl_fill_rect(ren, x+k, y+k, 2, 2, 0xffff4747u32)
+            sdl_fill_rect(ren, x+k, y+22-k, 2, 2, 0xffff4747u32)
+        }
+    }
+}
+
+priv fn mask_choice(s: AppState, row: i32) -> bool {
+    let i = s.doc.active_layer()
+    if i < 0 || i >= s.doc.layer_count() { return false }
+    let l = s.doc.layers.layers[i.to_u64()]
+    if row < 5 {
+        return !l.has_mask && (!l.locked || (i == 0 && l.protection == 5u32))
+            && (row < 2 || row == 4 || s.doc.selection.active) && (row != 4 || l.node.kind == .Raster)
+    }
+    l.has_mask && (row < 7 || (!l.locked && (row != 7 || l.node.kind == .Raster)))
+}
+
+priv fn mask_dialog(s: AppState) needs { Sdl, std.Unsafe } {
+    let ren = s.renderer
+    let l = s.doc.layers.layers[s.doc.active_layer().to_u64()]
+    let names: [str; 9] = ["Reveal All", "Hide All", "Reveal Selection", "Hide Selection", "From Transparency",
+        if l.mask_enabled { "Disable Layer Mask" } else { "Enable Layer Mask" },
+        if l.mask_linked { "Unlink Layer Mask" } else { "Link Layer Mask" }, "Apply Layer Mask", "Delete Layer Mask"]
+    sdl_fill_rect(ren, 52, 54, 238, 362, 0xff17181cu32)
+    sdl_fill_rect(ren, 48, 50, 238, 362, 0xff30313au32)
+    sdl_draw_rect(ren, 48, 50, 238, 362, 0xff666973u32)
+    sdl_draw_text(ren, s.font, "Layer Mask", 63, 62, 0xffffffffu32)
+    sdl_draw_text(ren, s.font, "Esc", 242, 62, 0xffb9c1cfu32)
+    for row in 0i32..9i32 {
+        let y = 90 + row*31
+        let enabled = mask_choice(s, row)
+        sdl_fill_rect(ren, 58, y, 218, 28, if enabled { 0xff404654u32 } else { 0xff2b2c34u32 })
+        sdl_draw_text(ren, s.font, names[row.to_u64()], 68, y+5, if enabled { 0xfff4f6fau32 } else { 0xff878993u32 })
+    }
+    let edit = l.has_mask && !mask_locked(s.doc.layers, s.doc.active_layer())
+    let label = if edit { 0xffffffffu32 } else { 0xff878993u32 }
+    sdl_fill_rect(ren, 58, 374, 128, 28, if edit { 0xff225f95u32 } else { 0xff2b2c34u32 })
+    sdl_draw_text(ren, s.font, "Properties...", 68, 379, label)
+    sdl_fill_rect(ren, 190, 374, 86, 28, 0xff404654u32)
+    sdl_draw_text(ren, s.font, "Reset Mask", 196, 379, label)
+}
+
+priv fn mask_click(mut s: AppState, x: i32, y: i32) {
+    s.file_mode = .None
+    if x >= 58 && x < 276 && y >= 374 && y < 402 {
+        let i = s.doc.active_layer()
+        if mask_locked(s.doc.layers, i) || !s.doc.layers.layers[i.to_u64()].has_mask { return }
+        if x < 186 {
+            s.mask_dialog = MaskDialog.new(s.doc.layers.layers[i.to_u64()].properties, s.doc.dirty)
+            s.file_mode = .MaskProperties
+            s.status = "Mask Properties: live preview"
+        } else if x >= 190 { mask_edit(mut s, ScriptCommand { op: "layer.layerMask.reset" }) }
+        return
+    }
+    if x < 58 || x >= 276 || y < 90 || y >= 369 { return }
+    let row = (y - 90) / 31
+    if !mask_choice(s, row) { return }
+    let ops: [str; 9] = ["revealAll", "hideAll", "revealSelection", "hideSelection", "fromTransparency",
+        "enabled", "linked", "apply", "delete"]
+    mask_edit(mut s, ScriptCommand { op: "layer.layerMask.${ops[row.to_u64()]}" })
+}
+
+priv fn test_ui_masks(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s, SDLK_n, KMOD_CTRL | KMOD_SHIFT)
+    let fg = s.fg_rgb
+    let opacity = s.brush_opacity
+    let radius = s.brush_radius
+    s.fg_rgb = 0u32
+    s.brush_opacity = 100
+    s.brush_radius = 42
+    s.doc.layers.layers[0].canvas.clear(0xff193348u32)
+    if s.doc.layers.add("Sunset", 0xffef8d69u32) != 1 { return false }
+    s.doc.selection.select_ellipse(110, 72, 690, 528, .Replace)
+    handle_mouse_down(mut s, 55, 12, 0u16)
+    handle_mouse_down(mut s, 90, 81, 0u16)
+    if s.file_mode != .LayerMask { return false }
+    handle_mouse_down(mut s, 100, 165, 0u16)
+    if !mask_target(s) || s.doc.selection.active { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if !s.doc.selection.active || s.doc.layers.layers[1].has_mask { return false }
+    handle_key(mut s, SDLK_y, KMOD_CTRL)
+    if s.doc.selection.active || !mask_target(s) { return false }
+    let before = s.doc.layers.layers[1].mask.pixels.clone()
+    s.fg_rgb = 0x0a2078u32
+    handle_mouse_down(mut s,255,12,0u16)
+    handle_mouse_down(mut s,271,34+14*24,0u16)
+    if s.tone_dialog.pixel.is_none() { return false }
+    handle_mouse_down(mut s,tone_left(s)+190,tone_top(s)+350,0u16)
+    render_frame(mut s)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.layers.layers[1].spill.bytes.is_empty() { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.layers.layers[1].spill.bytes.is_empty() || s.doc.layers.layers[1].mask.pixels != before { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[1].spill.bytes.is_empty() { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    s.fg_rgb = 0u32
+    let canvas = s.doc.layers.layers[1].canvas.pixels.clone()
+    handle_mouse_down(mut s,255,12,0u16)
+    handle_mouse_down(mut s,271,34+3*24,0u16)
+    if s.tone_dialog.pixel.is_none() { return false }
+    handle_mouse_down(mut s,tone_left(s)+120,tone_top(s)+300,0u16)
+    render_frame(mut s)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.layers.layers[1].mask.pixels != before { return false }
+    handle_mouse_down(mut s,255,12,0u16)
+    handle_mouse_down(mut s,271,34,0u16)
+    if s.doc.layers.layers[1].mask.pixels == before || s.doc.layers.layers[1].canvas.pixels != canvas { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].mask.pixels != before || !mask_target(s) { return false }
+    let a = app_layout_canvas_to_screen(s.layout, 275, 300)
+    let b = app_layout_canvas_to_screen(s.layout, 525, 300)
+    let count = s.history.undo.len()
+    handle_mouse_down(mut s, a.0, a.1, 0u16)
+    handle_mouse_move(mut s, b.0, b.1)
+    handle_key(mut s, SDLK_ESCAPE, 0u16)
+    if s.doc.layers.layers[1].mask.get_pixel(400,300) != 0xffffffffu32 || s.history.undo.len() != count { return false }
+    handle_mouse_down(mut s, a.0, a.1, 0u16)
+    handle_mouse_move(mut s, b.0, b.1)
+    handle_mouse_up(mut s, b.0, b.1)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(400,300) != 0xff193348u32 || s.doc.composite.get_pixel(400,160) != 0xffef8d69u32 { return false }
+    if s.history.undo.len() != count+1u64 || s.doc.layers.layers[1].canvas.get_pixel(400,300) != 0xffef8d69u32 { return false }
+    let row = layer_row_rect(s, 0)
+    handle_mouse_down(mut s, row.x+54, row.y+19, 0u16)
+    handle_mouse_down(mut s, row.x+72, row.y+19, KMOD_ALT)
+    handle_mouse_up(mut s, row.x+72, row.y+63)
+    if !s.doc.layers.layers[0].has_mask || s.doc.layers.layers[0].mask_linked { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if s.doc.layers.layers[0].has_mask { return false }
+    handle_mouse_down(mut s, 55, 12, 0u16)
+    handle_mouse_down(mut s, 90, 81, 0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s, "test-artifacts/layer-mask.bmp") { return false }
+    let steps = s.history.undo.len()
+    for trial in 0i32..2i32 {
+        handle_mouse_down(mut s, 100, 386, 0u16)
+        if s.file_mode != .MaskProperties { return false }
+        let left = s.layout.window_width-360
+        let top = (s.layout.window_height-260)/2
+        handle_mouse_down(mut s, left+155, top+91, 0u16)
+        handle_mouse_move(mut s, left+230, top+91)
+        handle_mouse_up(mut s, left+230, top+91)
+        handle_mouse_down(mut s, left+65, top+154, 0u16)
+        handle_mouse_up(mut s, left+65, top+154)
+        handle_key(mut s, SDLK_RIGHT, 0u16)
+        render_frame(mut s)
+        if s.doc.layers.layers[1].properties.density != 0.7f32 || s.doc.layers.layers[1].properties.feather != 22.6f32 { return false }
+        if s.doc.composite.get_pixel(400,300) == 0xff193348u32 || s.doc.layers.layers[1].mask.get_pixel(400,300) != 0u32 { return false }
+        if trial == 0 {
+            if !capture_renderer_bmp(s, "test-artifacts/mask-properties.bmp") { return false }
+            handle_key(mut s, SDLK_ESCAPE, 0u16)
+            render_frame(mut s)
+            if s.doc.composite.get_pixel(400,300) != 0xff193348u32 || s.history.undo.len() != steps { return false }
+            handle_mouse_down(mut s, 55, 12, 0u16)
+            handle_mouse_down(mut s, 90, 81, 0u16)
+        } else { handle_key(mut s, SDLK_RETURN, 0u16) }
+    }
+    if s.history.undo.len() != steps+1u64 { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if !s.doc.layers.layers[1].soft_mask.is_empty() { return false }
+    handle_key(mut s, SDLK_y, KMOD_CTRL)
+    if s.doc.layers.layers[1].properties.feather != 22.6f32 || s.doc.layers.layers[1].soft_mask.is_empty() { return false }
+    handle_mouse_down(mut s, 55, 12, 0u16)
+    handle_mouse_down(mut s, 90, 81, 0u16)
+    handle_mouse_down(mut s, 218, 386, 0u16)
+    if s.doc.layers.layers[1].mask.get_pixel(400,300) != 0xffffffffu32 || s.doc.layers.layers[1].properties.feather != 22.6f32 { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    handle_mouse_down(mut s, row.x+72, row.y+19, KMOD_SHIFT)
+    if s.doc.layers.layers[1].mask_enabled || s.doc.composite.get_pixel(400,300) != 0xffef8d69u32 { return false }
+    handle_mouse_down(mut s, 55, 12, 0u16)
+    handle_mouse_down(mut s, 90, 81, 0u16)
+    handle_mouse_down(mut s, 100, 320, 0u16)
+    if s.doc.layers.layers[1].has_mask || s.doc.layers.layers[1].canvas.get_pixel(400,300) >> 24 != 0u32 { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if !s.doc.layers.layers[1].has_mask || s.doc.layers.layers[1].mask_enabled { return false }
+    s.fg_rgb = fg
+    s.brush_opacity = opacity
+    s.brush_radius = radius
+    close_tab(mut s, true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

@@ -1,0 +1,61 @@
+namespace openshopblood
+
+test "Align Edges preserves fractional path and reverts exactly after PSD" {
+    let .Some(d) = Document.new(64,64,0u32) else { assert false }
+    assert shape_command(mut d,ShapeCommand { op: "shape.create",kind: "rect",
+        rect: .Some([10.5,8.25,20.5,18.75]) },0xc34f11u32)
+    let before = d.composite.checksum_fnv1a()
+    let .Some(path) = d.layers.layers[1].vector else { assert false }
+    let anchor = path.contours[0].knots[0].anchor
+    assert shape_command(mut d,ShapeCommand { op: "shape.edit",useAlignedRendering: .Set { value: true } },0u32)
+    assert d.composite.get_pixel(10,12) == 0u32 && d.composite.get_pixel(11,12) == 0xffc34f11u32
+    assert d.composite.checksum_fnv1a() != before
+    let .Some(data) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(data) else { assert false }
+    d.layers = move stack
+    let .Some(sh) = d.layers.layers[1].shape else { assert false }
+    let .Some(vm) = d.layers.layers[1].vector else { assert false }
+    assert sh.aligned && !sh.stroke.enabled && vm.contours[0].knots[0].anchor == anchor
+    assert shape_command(mut d,ShapeCommand { op: "shape.edit",useAlignedRendering: .Set { value: false } },0u32)
+    assert d.composite.checksum_fnv1a() == before
+}
+
+test "Editable stroke retains coverage when moved, resized, masked, duplicated and rasterized" {
+    let .Some(d) = Document.new(48,40,0u32) else { assert false }
+    let spec = shape_free(0xff348cebu32)
+    spec.kind = .Rect
+    spec.a = PathPoint { x: 10.0,y: 10.0 }
+    spec.b = PathPoint { x: 30.0,y: 30.0 }
+    spec.stroke = Outline { enabled: true,width: 4.0f32,color: 0xffff9911u32,align: 2 }
+    let vm = VectorMask.new()
+    let .Some(parts) = shape_parts(spec) else { assert false }
+    vm.contours = move parts
+    assert shape_commit(mut d,-1,"",spec,move vm)
+    assert d.refresh_composite()
+    assert d.composite.get_pixel(6,15) == spec.stroke.color && d.composite.get_pixel(10,15) == spec.color
+    assert d.translate_active(4,2)
+    assert d.composite.get_pixel(6,15) == 0u32 && d.composite.get_pixel(10,15) == spec.stroke.color
+    assert d.resize_canvas(60,48,2,2) && d.resize_image(120,96)
+    assert d.composite.get_pixel(28,42) == spec.stroke.color && d.composite.get_pixel(32,42) == spec.color
+    assert d.duplicate_layer(1,"Copy") == 2
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" })
+    let .Some(data) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(again) = psd_decode_layers(data) else { assert false }
+    let .Some(sh) = again.layers[2].shape else { assert false }
+    assert sh.stroke.enabled && sh.stroke.width == 4.0f32 && sh.stroke.color == spec.stroke.color
+    assert again.layers[2].canvas.checksum_fnv1a() == d.layers.layers[2].canvas.checksum_fnv1a()
+    let before = d.layers.layers[2].canvas.checksum_fnv1a()
+    assert shape_command(mut d,ShapeCommand { op: "shape.rasterize" },0u32)
+    assert d.layers.layers[2].canvas.checksum_fnv1a() == before && d.layers.layers[2].has_mask
+}
+
+test "Stroke limits reject invalid and pathological patterns without mutating a layer" {
+    let .Some(d) = Document.new(48,40,0u32) else { assert false }
+    assert shape_command(mut d,ShapeCommand { op: "shape.create", kind: "rect",rect: .Some([2.0,4.0,16.0,12.0]) },0x2468dfu32)
+    let before = d.composite.checksum_fnv1a()
+    for input in ["{\"width\":-1}","{\"align\":\"wrong\"}","{\"dashes\":[0,0]}","{\"width\":0.001,\"dashes\":[0.01,0.01]}"] {
+        let v = std.json.decode<std.json.Value>(input) catch { std.json.Bad { .. } => assert false }
+        assert !shape_command(mut d,ShapeCommand { op: "shape.edit",stroke: .Set { value: move v } },0u32)
+        assert d.composite.checksum_fnv1a() == before
+    }
+}

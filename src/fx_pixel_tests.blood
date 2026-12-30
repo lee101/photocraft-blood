@@ -1,0 +1,48 @@
+namespace openshopblood
+
+test "Mosaic averages coverage without leaking hidden color; selection anchors cells" {
+    let .Some(c) = Canvas.new(4,1) else { assert false }
+    c.pixels[0] = 0xff444444u32
+    c.pixels[1] = 0x00ff0000u32
+    c.pixels[2] = 0xff0000ffu32
+    c.pixels[3] = 0x7f008800u32
+    fx_mosaic(mut c,2,SelectionBounds { x0:1,y0:0,x1:3,y1:0 })
+    assert c.pixels[0] == 0xff444444u32
+    assert c.pixels[1] == 0x800000ffu32 && c.pixels[2] == c.pixels[1]
+    assert c.pixels[3] == 0x7f008800u32
+}
+
+test "Fragment clamps to the canvas edge and mixes premultiplied samples" {
+    let .Some(c) = Canvas.new(5,1) else { assert false }
+    let src = [0x00ff0000u32,0u32,0u32,0u32,0xff00ff00u32]
+    fx_fragment(src,mut c)
+    assert c.pixels[0] == 0x4000ff00u32
+    assert c.pixels[4] == 0xbf00ff00u32
+}
+
+test "Facet reuses exact quadrant sums for thin images and ties" {
+    for w in [1i32,2i32,11i32] {
+        let .Some(c) = Canvas.new(w,13) else { assert false }
+        for i in 0u64..c.pixels.len() {
+            c.pixels[i] = if i%7u64 == 0u64 { 0x016f7071u32 } else { 0x80707070u32 }
+        }
+        let src = c.pixels.clone()
+        let fast = c.clone()
+        fx_facet(src,mut c,false)
+        fx_facet(src,mut fast,true)
+        assert fast.pixels == c.pixels
+    }
+}
+
+test "Color Halftone keeps all four angles and writes bounded PSD longs" {
+    let item = fx_default(.ColorHalftone,os_filter_default_params(.ColorHalftone))
+    item.radius_px = .Some(8.5)
+    item.screen = [-500.0,24.6,90.0,1000.0]
+    let data = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut data,item)
+    let bytes = std.bytes.Bytes.into_vec(move data)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert back.params.radius == 9 && back.screen[0] == -360.0
+    assert back.screen[1] == 25.0 && back.screen[2] == 90.0 && back.screen[3] == 360.0
+}

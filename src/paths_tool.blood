@@ -1,0 +1,359 @@
+namespace openshopblood
+
+pub struct PathsPanel {
+    pub row: i32,
+    pub naming: bool,
+    pub text: str,
+}
+
+pub fn PathsPanel.new() -> PathsPanel {
+    PathsPanel { row: 0, naming: false, text: "" }
+}
+
+priv fn paths_begin(mut s: AppState) {
+    s.paths_panel = PathsPanel.new()
+    let n = paths_find(s.doc.layers.paths,"")
+    if n >= 0 { s.paths_panel.row = n }
+    s.file_mode = .Paths
+    s.status = "Paths: Shift adds a contour, Alt subtracts one"
+}
+
+priv fn paths_scroll(mut s: AppState, delta: i32) {
+    if s.paths_panel.naming { return }
+    let n = s.doc.layers.paths.items.len().to_i32()
+    s.paths_panel.row = std.num.max(0,std.num.min(n-1,s.paths_panel.row+delta))
+}
+
+priv fn paths_panel_x(s: AppState) -> i32 { std.num.max(0,s.layout.window_width-320) }
+
+priv fn paths_label(name: str) -> str {
+    if name.is_empty() { return "Work Path" }
+    if name.len() <= 21u64 { return name.clone() }
+    let text = ""
+    text.push(name[0u64..name.floor_char_boundary(18u64)])
+    text.push("...")
+    text
+}
+
+priv fn paths_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let x = paths_panel_x(s)
+    let ren = s.renderer
+    let book = s.doc.layers.paths
+    let n = book.items.len().to_i32()
+    let row = s.paths_panel.row
+    let first = std.num.max(0,row-4)
+    let bright = 0xfff6f8ffu32
+    let dim = 0xff969aabu32
+    let blue = 0xff276babu32
+    sdl_fill_rect(ren,x+4,55,302,530,0xff17181cu32)
+    sdl_fill_rect(ren,x,51,302,530,0xff30313au32)
+    sdl_draw_rect(ren,x,51,302,530,0xff666973u32)
+    sdl_draw_text(ren,s.font,"Paths   ($n)",x+15,63,bright)
+    if !s.paths_panel.naming {
+        let active = s.doc.selection.active
+        sdl_fill_rect(ren,x+107,57,137,29,if active { blue } else { 0xff292a32u32 })
+        sdl_draw_text(ren,s.font,"From Selection",x+119,63,if active { bright } else { dim })
+    }
+    sdl_draw_text(ren,s.font,"Esc",x+260,63,dim)
+    sdl_fill_rect(ren,x+10,94,282,150,0xff21222au32)
+    if n == 0 { sdl_draw_text(ren,s.font,"Draw a work path to begin",x+32,156,dim) }
+    for k in 0i32..5i32 {
+        let i = first+k
+        if i >= n { break }
+        let item = book.items[i.to_u64()]
+        let y = 94+k*30
+        if i == row { sdl_fill_rect(ren,x+10,y,282,30,blue) }
+        sdl_draw_text(ren,s.font,paths_label(item.name),x+19,y+6,bright)
+        let count = item.geometry.contours.len()
+        let tag = if !item.name.is_empty() && book.clipping == item.name { "Clip" } else { "$count" }
+        sdl_draw_text(ren,s.font,tag,x+247,y+6,0xffb1defau32)
+    }
+    if s.paths_panel.naming {
+        sdl_draw_text(ren,s.font,"Save path as",x+15,260,bright)
+        sdl_fill_rect(ren,x+12,291,278,35,0xff21222au32)
+        let label = if s.paths_panel.text.is_empty() { "_" } else { paths_label(s.paths_panel.text) }
+        sdl_draw_text(ren,s.font,label,x+20,300,bright)
+        sdl_draw_text(ren,s.font,"Enter: save     Esc: cancel",x+15,344,dim)
+        return
+    }
+    let work = n == 0 || book.items[row.to_u64()].name.is_empty()
+    let clip = !work && book.items[row.to_u64()].name == book.clipping
+    let labels: [str; 12] = ["Pen", "Rectangle", "Ellipse", "Edit Points",
+        if work { "Save Path..." } else { "Rename..." }, "Delete",
+        "Make Selection", "Vector Mask", if clip { "Clear Clipping" } else { "Set Clipping" }, "Mask to Work", "Fill Foreground", "Fill Background"]
+    let has_mask = !s.doc.layers.layers[s.doc.active_layer().to_u64()].vector.is_none()
+    for i in 0i32..12i32 {
+        let left = x+10+(i%2)*144
+        let top = 254+(i/2)*37
+        let enabled = if i == 9 { has_mask } else if i == 8 { !work } else { i < 3 || n > 0 }
+        sdl_fill_rect(ren,left,top,138,31,if !enabled { 0xff292a32u32 } else if i == 6 { blue } else { 0xff434958u32 })
+        sdl_draw_text(ren,s.font,labels[i.to_u64()],left+9,top+7,if enabled { bright } else { dim })
+    }
+    let target = if mask_target(s) { "mask" } else { "layer" }
+    sdl_draw_text(ren,s.font,"Stroke $target   ${s.brush_radius*2}px   ${s.brush_opacity}%   H ${s.brush_hardness}%",x+11,478,dim)
+    let tools = ["Brush","Pencil","Eraser"]
+    if n > 0 { shape_button(s,x+10,539,282,"Make Shape from Path",false) }
+    for i in 0i32..3i32 {
+        let left = x+10+i*96
+        sdl_fill_rect(ren,left,502,90,31,if n > 0 { 0xff434958u32 } else { 0xff292a32u32 })
+        sdl_draw_text(ren,s.font,tools[i.to_u64()],left+16,509,if n > 0 { bright } else { dim })
+    }
+}
+
+priv fn paths_selection_ui(mut s: AppState, name: str, saved: bool, mods: u16) {
+    let add = (mods & KMOD_SHIFT) != 0u16
+    let sub = (mods & KMOD_ALT) != 0u16
+    let mode = if add && sub { "intersect" } else if add { "add" } else if sub { "subtract" } else { "replace" }
+    let .Some(snap) = Snapshot.from_layers(s.doc.layers) else { return }
+    snap.selection = .Some(s.doc.selection.clone())
+    if !paths_command(mut s.doc,PathCommand { op: "path.toSelection", name: name.clone(), saved, mode }) {
+        s.status = "No usable path"
+        return
+    }
+    s.history.record(move snap)
+    s.file_mode = .None
+    s.status = "Selection from path"
+}
+
+priv fn paths_key(mut s: AppState, key: i32, mods: u16) {
+    if key == SDLK_ESCAPE {
+        if s.paths_panel.naming { s.paths_panel.naming = false }
+        else { s.file_mode = .None; s.status = "Ready" }
+        return
+    }
+    if key == SDLK_UP { paths_scroll(mut s,-1); return }
+    if key == SDLK_DOWN { paths_scroll(mut s,1); return }
+    let i = s.paths_panel.row.to_u64()
+    if i >= s.doc.layers.paths.items.len() { return }
+    if s.paths_panel.naming && key == SDLK_BACKSPACE && !s.paths_panel.text.is_empty() {
+        let text = s.paths_panel.text.clone()
+        let next = ""
+        next.push(text[0u64..text.floor_char_boundary(text.len()-1u64)])
+        s.paths_panel.text = next
+    }
+    if key != SDLK_RETURN { return }
+    let name = s.doc.layers.paths.items[i].name.clone()
+    if !s.paths_panel.naming { paths_selection_ui(mut s,name,true,mods); return }
+    let .Some(snap) = Snapshot.from_layers(s.doc.layers) else { return }
+    let to = s.paths_panel.text.clone()
+    if !paths_command(mut s.doc,PathCommand { op: "path.rename", name, to: to.clone(), saved: true }) {
+        s.status = "Choose a unique saved path name"
+        return
+    }
+    s.history.record(move snap)
+    s.paths_panel.naming = false
+    s.paths_panel.row = paths_find(s.doc.layers.paths,to)
+    s.status = "Path saved"
+}
+
+priv fn paths_click(mut s: AppState, mx: i32, y: i32, mods: u16) {
+    let x = mx-paths_panel_x(s)-10
+    if s.paths_panel.naming { return }
+    if x < -10 || x >= 292 || y < 51 || y >= 581 { s.file_mode = .None; return }
+    if x < 0 || x >= 282 { return }
+    if x >= 97 && x < 234 && y >= 57 && y < 86 { trace_begin(mut s); return }
+    let row = s.paths_panel.row
+    let n = s.doc.layers.paths.items.len().to_i32()
+    if y >= 539 && y < 570 && row >= 0 && row < n {
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+        let cmd = ShapeCommand { op: "path.toShape", name: s.doc.layers.paths.items[row.to_u64()].name.clone(), saved: true }
+        if !shape_command(mut s.doc,cmd,s.fg_rgb) { s.status = "Cannot make a shape from this path"; return }
+        s.history.record(move before)
+        s.needs_composite = true
+        s.file_mode = .None
+        s.status = "Shape created"
+        return
+    }
+    if y >= 502 && y < 533 && x%96 < 90 && row >= 0 && row < n {
+        let tool = if x < 96 { "brush" } else if x < 192 { "pencil" } else { "eraser" }
+        let cmd = PathCommand { op: "path.stroke", tool, name: s.doc.layers.paths.items[row.to_u64()].name.clone(), saved: true,
+            target: if mask_target(s) { "mask" } else { "pixels" }, size: s.brush_radius.to_f64()*2.0,
+            opacity: s.brush_opacity.to_f64(), hardness: s.brush_hardness.to_f64()/100.0 }
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+        if !paths_stroke(mut s.doc,cmd,s.fg_rgb,s.bg_rgb) { s.status = "Cannot stroke this path or target"; return }
+        s.history.record(move before)
+        s.needs_composite = true
+        s.file_mode = .None
+        s.status = "Path stroked"
+        return
+    }
+    if y >= 94 && y < 244 {
+        let i = std.num.max(0,row-4)+(y-94)/30
+        if i < n { s.paths_panel.row = i }
+        return
+    }
+    if y < 254 || y >= 476 || (y-254)%37 >= 31 || x%144 >= 138 { return }
+    let button = (y-254)/37*2+x/144
+    let name = if row < n { s.doc.layers.paths.items[row.to_u64()].name.clone() } else { "" }
+    if button <= 3 {
+        if button == 3 && n == 0 { return }
+        let edit = VectorEditor.new()
+        let append = n > 0 && button < 3 && (mods & (KMOD_SHIFT | KMOD_ALT)) != 0u16
+        edit.document_path = true
+        if append || button == 3 {
+            edit.path_name = name
+            edit.draft = s.doc.layers.paths.items[row.to_u64()].geometry.clone()
+            edit.contour = edit.draft.contours.len()
+        }
+        if append && (mods & KMOD_ALT) != 0u16 { edit.operation = 2 }
+        edit.mode = if button == 0 { 5 } else { button+1 }
+        s.vector_editor = edit
+        s.file_mode = .VectorDraw
+        s.status = if button == 3 { "Drag points and handles" } else { "Drawing a path" }
+        return
+    }
+    if button != 9 && n == 0 { return }
+    if button == 4 {
+        s.paths_panel.naming = true
+        s.paths_panel.text = ""
+        return
+    }
+    if button == 6 { paths_selection_ui(mut s,name,true,mods); return }
+    let .Some(snap) = Snapshot.from_layers(s.doc.layers) else { return }
+    if button >= 10 {
+        let cmd = PathCommand { op: "path.fill", name, saved: true, contents: if button == 10 { "foreground" } else { "background" } }
+        if !paths_fill(mut s.doc,cmd,s.fg_rgb,s.bg_rgb) { s.status = "Cannot fill on this layer"; return }
+        s.needs_composite = true
+        s.file_mode = .None
+    } else if button == 9 {
+        let .Some(vm) = path_resolve(s.doc.layers,"layer",false,false) else { return }
+        if !paths_put(mut s.doc.layers.paths,"",move vm) { return }
+        s.paths_panel.row = paths_find(s.doc.layers.paths,"")
+        s.doc.dirty = true
+    } else if button == 7 {
+        snap.matte = .Some(s.doc.background_color)
+        if !s.doc.vector_command(ScriptCommand { op: "layer.vectorMask.fromPath", name, saved: true, hide: (mods & KMOD_ALT) != 0u16 }) {
+            s.status = "Cannot add mask on this layer"
+            return
+        }
+        s.needs_composite = true
+        s.file_mode = .None
+    } else {
+        if button == 8 && name.is_empty() { return }
+        let op = if button == 5 { "path.delete" } else if s.doc.layers.paths.clipping == name { "path.clippingPath.clear" } else { "path.clippingPath.set" }
+        if !paths_command(mut s.doc,PathCommand { op, name, saved: true }) { return }
+        paths_scroll(mut s,0)
+    }
+    s.history.record(move snap)
+    s.status = "Paths updated"
+}
+
+priv fn paths_ui_open(mut s: AppState) needs { Sdl, std.sys.Fs } {
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,120,131,0u16)
+}
+
+priv fn paths_ui_action(mut s: AppState, button: i32, mods: u16) needs { Sdl, std.sys.Fs } {
+    let x = paths_panel_x(s)+28+144*(button%2)
+    let y = 266+37*(button/2)
+    handle_mouse_down(mut s,x,y,mods)
+    handle_mouse_up(mut s,x,y)
+}
+
+priv fn test_ui_paths(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff193348u32)
+    if s.doc.layers.add("Coral",0xffef8d69u32) != 1 { return false }
+    s.needs_composite = true
+    render_frame(mut s)
+    paths_ui_open(mut s)
+    if s.file_mode != .Paths { return false }
+    paths_ui_action(mut s,0,0u16)
+    if s.file_mode != .VectorDraw { return false }
+    for k in [0i32,1,2,3,0] {
+        let x = if k == 0 || k == 3 { 120 } else { 520 }
+        let y = if k < 2 { 130 } else { 460 }
+        let p = app_layout_canvas_to_screen(s.layout,x,y)
+        let q = app_layout_canvas_to_screen(s.layout,x+(if k == 0 { 125 } else { 0 }),y-(if k == 0 { 60 } else { 0 }))
+        handle_mouse_down(mut s,p.0,p.1,0u16)
+        handle_mouse_up(mut s,q.0,q.1)
+    }
+    if s.vector_editor.mode != 4 { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if paths_find(s.doc.layers.paths,"") != 0 || !s.doc.layers.paths.items[0].geometry.contours[0].knots[0].smooth { return false }
+    paths_ui_open(mut s)
+    paths_ui_action(mut s,4,0u16)
+    if !s.paths_panel.naming { return false }
+    s.paths_panel.text = "Cutout"
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if paths_find(s.doc.layers.paths,"Cutout") != 0 { return false }
+    paths_ui_action(mut s,8,0u16)
+    if s.doc.layers.paths.clipping != "Cutout" { return false }
+    paths_ui_action(mut s,2,KMOD_ALT)
+    let a = app_layout_canvas_to_screen(s.layout,195,200)
+    let b = app_layout_canvas_to_screen(s.layout,450,390)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_up(mut s,b.0,b.1)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.layers.paths.items[0].geometry.contours.len() != 2u64 { return false }
+    paths_ui_open(mut s)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/paths.bmp") { return false }
+    paths_ui_action(mut s,6,0u16)
+    if !s.doc.selection.active || s.doc.selection.coverage(300,300) != 0u8 || s.doc.selection.coverage(150,250) != 255u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if !s.doc.selection.active { return false }
+    paths_ui_open(mut s)
+    paths_ui_action(mut s,7,0u16)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(300,300) != 0xff193348u32 || s.doc.composite.get_pixel(150,250) != 0xffef8d69u32 { return false }
+    paths_ui_open(mut s)
+    paths_ui_action(mut s,5,0u16)
+    if !s.doc.layers.paths.items.is_empty() || !s.doc.layers.paths.clipping.is_empty() { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.paths.clipping != "Cutout" { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}
+
+priv fn test_ui_stroke(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    let fg = s.fg_rgb
+    let bg = s.bg_rgb
+    let radius = s.brush_radius
+    let opacity = s.brush_opacity
+    s.fg_rgb = 0u32
+    s.bg_rgb = 0xffffffu32
+    s.brush_radius = 14
+    s.brush_opacity = 100
+    s.doc.layers.layers[0].canvas.clear(0xff193348u32)
+    if s.doc.layers.add("Coral",0xffef8d69u32) != 1 { return false }
+    let vm = VectorMask.new()
+    vm.contours.push(vm_shape(PathPoint { x: 110.0, y: 80.0 },PathPoint { x: 670.0, y: 502.0 },true))
+    if !paths_put(mut s.doc.layers.paths,"Badge",move vm) { return false }
+    s.needs_composite = true
+    render_frame(mut s)
+    let x = paths_panel_x(s)
+    paths_ui_open(mut s)
+    handle_mouse_down(mut s,x+40,515,0u16)
+    if s.file_mode != .None || s.doc.layers.layers[1].canvas.get_pixel(390,80) != 0xff000000u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].canvas.get_pixel(390,80) != 0xffef8d69u32 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[1].canvas.get_pixel(390,80) != 0xff000000u32 { return false }
+    mask_edit(mut s,ScriptCommand { op: "layer.layerMask.revealAll" })
+    if !mask_target(s) { return false }
+    let before = s.doc.layers.layers[1].canvas.checksum_fnv1a()
+    paths_ui_open(mut s)
+    handle_mouse_down(mut s,x+135,515,0u16)
+    if s.doc.layers.layers[1].mask.get_pixel(390,80) != 0u32 { return false }
+    paths_ui_open(mut s)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/stroke.bmp") { return false }
+    handle_mouse_down(mut s,x+230,515,0u16)
+    if s.doc.layers.layers[1].mask.get_pixel(390,80) != 0xffffffffu32 { return false }
+    if s.doc.layers.layers[1].canvas.checksum_fnv1a() != before { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].mask.get_pixel(390,80) != 0u32 { return false }
+    s.fg_rgb = fg
+    s.bg_rgb = bg
+    s.brush_radius = radius
+    s.brush_opacity = opacity
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

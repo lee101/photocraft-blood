@@ -1,0 +1,70 @@
+namespace openshopblood
+
+@derive(Copy)
+struct CapLetters {
+    first: u32,
+    second: u32 = 0u32,
+    third: u32 = 0u32,
+    lower: bool = false,
+}
+
+priv fn cap_letters(ch: u32,caps: u8) -> CapLetters {
+    if caps == 0u8 { return CapLetters { first: ch } }
+    if ch >= 128u32 { return unicode_caps(ch) }
+    let upper = openshopblood.type_caps_math.upper_ascii(ch)
+    CapLetters { first: upper,lower: upper != ch }
+}
+
+pub fn TypeFlow.ink_count(flow: TypeFlow) -> u64 {
+    if flow.ink.is_empty() { flow.glyphs.len() } else { flow.ink.len() }
+}
+
+pub fn TypeFlow.ink_at(flow: TypeFlow,k: u64) -> TypeGlyph {
+    if flow.ink.is_empty() { flow.glyphs[k] } else { flow.ink[k] }
+}
+
+priv fn source_at(glyphs: [TypeGlyph],k: u64) -> u64 {
+    if k < glyphs.len() { glyphs[k].source }
+    else if glyphs.is_empty() { 0u64 }
+    else { glyphs[glyphs.len()-1u64].source+1u64 }
+}
+
+// Keep source indices for scripts and UTF-8 slicing. Expanded letters
+// share a cell; composed combining marks retain zero-width continuations.
+priv fn map_type_cells(mut flow: TypeFlow,t: TypeSpec,count: u64) {
+    for l in mut flow.lines {
+        l.start = if l.start == flow.glyphs.len() { count } else { flow.glyphs[l.start].source }
+        l.end = if l.end == flow.glyphs.len() { count } else { flow.glyphs[l.end].source }
+    }
+    flow.ink = std.mem.replace(mut flow.glyphs,[])
+    let j = 0u64
+    let offset = 0u64
+    for ch in t.text.chars() {
+        let k = flow.glyphs.len()
+        if j < flow.ink.len() && flow.ink[j].source == k {
+            let g = flow.ink[j]
+            j += 1u64
+            while j < flow.ink.len() && flow.ink[j].source == k {
+                let next = flow.ink[j]
+                g.raw += next.raw
+                g.step += next.step
+                g.kern += next.kern
+                if !next.attached { g.metric = next.metric }
+                j += 1u64
+            }
+            flow.glyphs.push(g)
+        } else {
+            let g = flow.glyphs[k-1u64]
+            g.byte = offset
+            g.code = ch+0u32
+            if t.vertical { g.y += g.step } else { g.x += g.step }
+            g.raw = 0.0f32
+            g.step = 0.0
+            g.kern = 0.0f32
+            g.metric = 0.0f32
+            g.run_start = false
+            flow.glyphs.push(g)
+        }
+        offset += if ch < 128u32 { 1u64 } else if ch < 2048u32 { 2u64 } else if ch < 65536u32 { 3u64 } else { 4u64 }
+    }
+}

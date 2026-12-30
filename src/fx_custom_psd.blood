@@ -1,0 +1,54 @@
+namespace openshopblood
+
+priv fn fx_write_matrix(mut out: std.bytes.Bytes,item: SmartFilter) {
+    let m = item.matrix
+    if fx_private(item) {
+        ty_id(mut out,"matrixSettings")
+        out.push_str("TEXT")
+        smart_unicode(mut out,std.json.encode(m))
+        return
+    }
+    fx_long(mut out,"Scl ",m.scale.to_i32())
+    fx_long(mut out,"Ofst",m.offset.to_i32())
+    ty_id(mut out,"Mtrx")
+    out.push_str("VlLs")
+    out.push_u32_be(25u32)
+    for i in 0u64..25u64 {
+        let value = if i < m.kernel.len() { m.kernel[i].to_i64() } else { 0i64 }
+        out.push_str("long")
+        out.push_u32_be(if value < 0i64 { (value+4294967296i64).to_u32() } else { value.to_u32() })
+    }
+}
+
+priv fn fx_read_matrix(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64,hsb: bool) -> Option<()> {
+    if n == 1u64 {
+        if r.id(d,false)? != "matrixSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4096u64 { return .None }
+        item.matrix = std.json.decode<FxMatrix>(raw) catch { _ => return .None }
+        if !fx_matrix_valid(item.matrix) || (!hsb && fx_matrix_whole(item.matrix)) { return .None }
+        return .Some(())
+    }
+    if hsb || n != 3u64 { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "Scl " && tag == "long" {
+            item.matrix.scale = fx_read_num(d,mut r,tag)?.to_f64()
+            seen |= 1u32
+        } else if key == "Ofst" && tag == "long" {
+            item.matrix.offset = fx_read_num(d,mut r,tag)?.to_f64()
+            seen |= 2u32
+        } else if key == "Mtrx" && tag == "VlLs" {
+            if r.num(d,4u64)? != 25u64 { return .None }
+            for _k in 0..25 {
+                if r.id(d,true)? != "long" { return .None }
+                item.matrix.kernel.push(fx_read_num(d,mut r,"long")?.to_f64())
+            }
+            seen |= 4u32
+        } else { return .None }
+    }
+    if seen != 7u32 || !fx_matrix_valid(item.matrix) { return .None }
+    .Some(())
+}

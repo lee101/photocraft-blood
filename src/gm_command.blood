@@ -1,0 +1,162 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct GmStop {
+    t: f32,
+    rgb: [f32; 3],
+    mid: f32 = 0.5f32,
+}
+
+// Keep original editor stops distinct from the samples drawn in the image.
+pub struct GradientMap {
+    stops: Vec<GmStop> = [],
+    samples: Vec<GmStop> = [],
+    method: i32 = 0,
+    smooth: f32 = 0.0f32,
+    reverse: bool = false,
+    dither: bool = false,
+    original: bool = false,
+}
+
+@derive(std.Json)
+priv struct GmSource {
+    stops: Vec<std.json.Value>,
+    midpoints: Option<Vec<f32>> = .None,
+    smoothness: f32 = 0.0f32,
+    method: str = "classic",
+}
+
+@derive(std.Json)
+priv struct GmEntry {
+    location: f32,
+    color: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct GmEdit {
+    source: Option<GmSource> = .None,
+    stops: Option<Vec<std.json.Value>> = .None,
+    clear_source: bool = false,
+    reverse: Option<bool> = .None,
+    dither: Option<bool> = .None,
+}
+
+priv fn gm_keys(raw: std.json.Value) -> bool {
+    let .Object { keys,values } = raw else { return false }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "stops" || key == "source" || key == "dither" || key == "reverse" { return true }
+    }
+    false
+}
+
+priv fn gm_decode(raw: std.json.Value,json: str,pixel: bool,edit: bool) -> Option<PressAdjust> {
+    let .Object { keys,values } = raw else { return .None }
+    let params = std.json.decode<GmEdit>(json) catch { _ => return .None }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if pixel && (key == "layer" || key == "target") { continue }
+        if !pixel && !edit && (key == "name" || key == "mode" || key == "opacity") { continue }
+        if key == "source" && values[i] is .Null { params.clear_source = true }
+        if key != "op" && key != "stops" && key != "source" && key != "reverse" && key != "dither" { return .None }
+    }
+    let cmd = std.json.decode<PressAdjust>(json) catch { _ => return .None }
+    cmd.gm = .Some(move params)
+    .Some(move cmd)
+}
+
+priv fn gm_entry(v: std.json.Value) -> Option<GmEntry> {
+    let json = std.json.encode(v)
+    if v is .Object { keys: _,values: _ } {
+        let o = std.json.decode<GmEntry>(json) catch { _ => return .None }
+        return .Some(move o)
+    }
+    let pair = std.json.decode<Vec<std.json.Value>>(json) catch { _ => return .None }
+    if pair.len() != 2u64 { return .None }
+    .Some(GmEntry { location: pair[0].as_f64()?.to_f32(),color: pair[1].clone() })
+}
+
+priv fn gm_rgb(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .Str { value: _ } {
+        let color = paths_color(PathCommand { op: "path.fill",color: .Some(v.clone()) },0u32,0u32)?
+        let c = ramp_rgba(color)
+        return .Some([c[0],c[1],c[2]])
+    }
+    let a = std.json.decode<Vec<f32>>(std.json.encode(v)) catch { _ => return .None }
+    if a.len() < 3u64 { return .None }
+    .Some([ramp_unit(a[0]),ramp_unit(a[1]),ramp_unit(a[2])])
+}
+
+priv fn gm_sort(mut stops: Vec<GmStop>) {
+    for i in 1u64..stops.len() {
+        let j = i
+        while j > 0u64 && stops[j].t < stops[j-1u64].t {
+            stops.swap(j,j-1u64)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn gm_stops(entries: [std.json.Value]) -> Option<Vec<GmStop>> {
+    if entries.len == 0u64 || entries.len > 64u64 { return .None }
+    let stops: Vec<GmStop> = []
+    for item in entries {
+        let entry = gm_entry(item)?
+        stops.push(GmStop { t: ramp_unit(entry.location),rgb: gm_rgb(entry.color)? })
+    }
+    gm_sort(mut stops)
+    .Some(move stops)
+}
+
+priv fn gm_method(name: str) -> i32 {
+    let names = ["classic","linear","perceptual","smooth","stripes"]
+    for i in 0u64..5u64 {
+        if name.len() != names[i].len() { continue }
+        let same = true
+        for j in 0u64..name.len() { if ascii_lower(name.byte(j)) != names[i].byte(j) { same = false; break } }
+        if same { return i.to_i32() }
+    }
+    -1
+}
+
+priv fn gm_default() -> GradientMap {
+    let g = GradientMap { smooth: 1.0f32,stops: [GmStop { t: 0.0f32,rgb: [0.0f32; 3] },GmStop { t: 1.0f32,rgb: [1.0f32; 3] }] }
+    gm_bake(mut g)
+    g
+}
+
+priv fn gm_update(old: GradientMap,c: PressAdjust,smooth_default: bool) -> Option<GradientMap> {
+    let g = if old.stops.is_empty() { gm_default() } else { old.clone() }
+    if !smooth_default && old.stops.is_empty() { g.smooth = 0.0f32; g.samples = [] }
+    let .Some(e) = c.gm else { return .Some(move g) }
+    g.reverse = e.reverse ?? g.reverse
+    g.dither = e.dither ?? g.dither
+    if e.source is .Some(src) {
+        g.stops = gm_stops(src.stops)?
+        if src.midpoints is .Some(mids) {
+            if mids.len()+1u64 != g.stops.len() { return .None }
+            for i in 0u64..mids.len() {
+                if mids[i] > 0.95f32 { return .None }
+                g.stops[i+1u64].mid = std.num.max(0.05f32,mids[i])
+            }
+        }
+        if src.smoothness < 0.0f32 || src.smoothness > 1.0f32 { return .None }
+        g.method = std.num.max(0,gm_method(src.method))
+        g.smooth = src.smoothness
+    } else if e.stops is .Some(stops) {
+        g.stops = gm_stops(stops)?
+        g.method = 0
+        g.smooth = 0.0f32
+    } else if e.clear_source {
+        if !old.stops.is_empty() && !g.samples.is_empty() { g.stops = g.samples.clone() }
+        g.method = 0
+        g.smooth = 0.0f32
+    } else { return .Some(move g) }
+    if g.stops.len() == 1u64 {
+        let rgb = g.stops[0].rgb
+        g.stops[0].t = 0.0f32
+        g.stops.push(GmStop { t: 1.0f32,rgb })
+    }
+    gm_bake(mut g)
+    .Some(move g)
+}

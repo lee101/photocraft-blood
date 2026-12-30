@@ -1,0 +1,94 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct MixerSettings {
+    mono: bool = false,
+    rows: [f32; 20] = [1.0f32,0.0f32,0.0f32,0.0f32,0.0f32,
+        0.0f32,1.0f32,0.0f32,0.0f32,0.0f32,
+        0.0f32,0.0f32,1.0f32,0.0f32,0.0f32,
+        0.0f32,0.0f32,0.0f32,1.0f32,0.0f32],
+}
+
+priv fn mixer_percent(x: f32) -> i32 {
+    let v = std.num.min(200.0f32,std.num.max(-200.0f32,x))
+    if v < 0.0f32 { (v-0.5f32).to_i32() } else { (v+0.5f32).to_i32() }
+}
+
+priv fn mixer_toggle(mut m: MixerSettings,mono: bool) {
+    if mono && !m.mono {
+        m.rows[0] = 0.4f32
+        m.rows[1] = 0.4f32
+        m.rows[2] = 0.2f32
+        m.rows[4] = 0.0f32
+    }
+    m.mono = mono
+}
+
+priv fn mixer_update(mut m: MixerSettings,c: PressAdjust,rgb: bool) -> bool {
+    let mono = c.monochrome ?? m.mono
+    if mono && !rgb { return false }
+    mixer_toggle(mut m,mono)
+    let n = if rgb { 3u64 } else { 4u64 }
+    for i in 0u64..=n {
+        let input = if i == n { c.gray.clone() }
+            else if i == 0u64 { if rgb { c.red.clone() } else { c.cyan.clone() } }
+            else if i == 1u64 { if rgb { c.green.clone() } else { c.magenta.clone() } }
+            else if i == 2u64 { if rgb { c.blue.clone() } else { c.yellow.clone() } }
+            else { c.black.clone() }
+        let .Some(v) = input else { continue }
+        let row = std.json.decode<Vec<f32>>(std.json.encode(v)) catch { _ => return false }
+        if row.len() != n+1u64 { return false }
+        let at = if i == n { 0u64 } else { i*5u64 }
+        for j in 0u64..=n {
+            m.rows[at+(if j == n { 4u64 } else { j })] = mixer_percent(row[j]).to_f32()/100.0f32
+        }
+    }
+    true
+}
+
+priv fn mixer_output(m: MixerSettings,v: [f32; 4],rgb: bool) -> [f32; 4] {
+    let out = [0.0f32; 4]
+    let count = if m.mono { 1u64 } else if rgb { 3u64 } else { 4u64 }
+    for i in 0u64..count {
+        let k = i*5u64
+        out[i] = ramp_unit(openshopblood.press_math.mixer(m.rows[k],m.rows[k+1u64],m.rows[k+2u64],
+            m.rows[k+3u64],v[0],v[1],v[2],v[3],m.rows[k+4u64]))
+    }
+    if !m.mono { return out }
+    if rgb { [out[0],out[0],out[0],0.0f32] } else { [0.0f32,0.0f32,0.0f32,out[0]] }
+}
+
+priv fn mixer_write(m: MixerSettings,rgb: bool,mut out: std.bytes.Bytes) {
+    out.push_str("8BIMmixr")
+    out.push_u32_be(44u32)
+    out.push_u16_be(1u16)
+    out.push_u16_be(if m.mono { 1u16 } else { 0u16 })
+    for i in 0u64..20u64 {
+        let j = if rgb && i >= 15u64 { i-15u64 } else { i }
+        let value = mixer_percent(m.rows[j]*100.0f32)
+        out.push_u16_be((value & 65535).to_u16())
+    }
+}
+
+priv fn mixer_read(data: [u8],mut r: PsdCursor,rgb: bool) -> Option<MixerSettings> {
+    if psd_take(data,mut r,2u64) != 1u32 { return .None }
+    let m = MixerSettings { mono: psd_take(data,mut r,2u64) != 0u32 }
+    let n = (r.end-r.pos)/10u64
+    if r.bad || n == 0u64 || (!m.mono && n < (if rgb { 3u64 } else { 4u64 })) { return .None }
+    if rgb && m.mono { m.rows = [0.0f32; 20] }
+    let legacy = !rgb && n == 4u64
+    for i in 0u64..std.num.min(4u64,n)*5u64 {
+        let value = psd_take(data,mut r,2u64).to_i32()
+        if value >= 32768 { value -= 65536 }
+        if i%5u64 == 3u64 && value != 0 {
+            if rgb { return .None }
+            legacy = false
+        }
+        m.rows[i] = mixer_percent(value.to_f32()).to_f32()/100.0f32
+        if i >= 15u64 && m.rows[i] != m.rows[i-15u64] { legacy = false }
+    }
+    // Old RGB records in a CMYK file duplicate red as the fourth output.
+    // Do not misinterpret that layout as four ink outputs.
+    if r.bad || legacy { return .None }
+    .Some(m)
+}

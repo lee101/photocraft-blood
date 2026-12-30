@@ -1,0 +1,36 @@
+namespace openshopblood
+
+test "Dodge and Burn rewind tone limits with each provisional deposit" {
+    for burn in [false,true] {
+        let .Some(d) = Document.new(180,128,0x80b84a64u32) else { assert false }
+        d.layers.layers[0].canvas.draw_rect_filled(63,0,96,127,0xff344279u32)
+        let base = d.clone()
+        let op = if burn { "paint.burn" } else { "paint.dodge" }
+        let c = InkPaint { op,points: [],size: 23.0,hardness: 0.7,flow: 0.43,exposure: 31.0f32 }
+        let cache: Option<MixWork> = .None
+        for point in [[21.5f64,51.5f64],[42.5,59.5],[85.5,35.5],[109.5,50.5],[45.5,63.5],[124.5,50.5]] {
+            c.points.push([point[0],point[1]])
+            let .Some(run) = ink_centers(c) else { assert false }
+            let .Some(grain) = grain_prepare(c) else { assert false }
+            let full = base.clone()
+            assert sample_stroke(mut full,c,BgSettings {},0u32,0u32).is_some()
+            assert sample_replay(mut d,c,BgSettings {},0u32,0u32,grain,run,mut cache,true).is_some()
+            assert d.layers.layers[0].canvas.pixels == full.layers.layers[0].canvas.pixels
+            assert d.layers.layers[0].canvas.pixels != base.layers.layers[0].canvas.pixels
+        }
+    }
+}
+
+test "Same-centre tone deposits share the first curve and a moving stroke approaches its limit" {
+    let p = [0.25f32,0.36f32,0.57f32,0.0f32,0.5f32]
+    let w = MixWork { layer: 0u64,locked: false,pixels: [p],cover: [0.5f32],samples: [],stamp: DabTile {},
+        original: [[0x80405c91u32,0u32]],keys: [0u64],tones: [ToneCell {}] }
+    let b = ToneBrush { exposure: 0.3f32 }
+    tone_deposit(mut w,b,1u64,0)
+    let first = w.pixels[0]
+    tone_deposit(mut w,b,1u64,0)
+    assert !w.tones[0].again && w.tones[0].group == 0.75f32
+    assert w.pixels[0][0] > first[0] && w.pixels[0][4] == 0.5f32
+    for i in 1i32..100i32 { tone_deposit(mut w,b,1u64,i) }
+    assert w.tones[0].again && w.tones[0].now == w.tones[0].limit
+}

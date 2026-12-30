@@ -1,0 +1,9 @@
+namespace openshopblood.type_mask_math
+
+pub fn over(v_previous: f32, v_glyph: f32) -> f32 {
+    (v_glyph + (v_previous * (1.0 - v_glyph)))
+}
+
+pub fn byte_level(v_alpha: f32) -> f32 {
+    ((v_alpha * 255.0) + 0.5)
+}

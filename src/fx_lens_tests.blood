@@ -1,0 +1,34 @@
+namespace openshopblood
+
+test "Lens Blur rejects smart channel depth even when that channel exists" {
+    let .Some(d) = Document.new(12,13,0xff804030u32) else { assert false }
+    assert d.channels.add("Depth") == 0
+    assert d.smart_convert()
+    let p = FxDetailArgs { depthMap:.Some("channel"),depthChannel:.Some(.Str { value:"Depth" }) }
+    assert !fx_detail_command(mut d,.LensBlur,p).is_some()
+    assert fx_detail_command(mut d,.LensBlur,FxDetailArgs { radius:.Some(4.0),depthMap:.Some("transparency") }).is_some()
+    for replace in [true,false] {
+        let edit = FxEdit { op:"layer.smartFilter.setParams",index:.Some(0),replace,params:.Some(p.clone()) }
+        assert !fx_edit_command(mut d,edit).is_some()
+        let .Some(stack) = d.fx_stack() else { assert false }
+        assert stack.items.len() == 1u64
+        assert stack.items[0].lens.radius == 4.0 && stack.items[0].lens.depth == "transparency"
+    }
+}
+
+test "Lens Blur focus preserves solid pixels across strips and repeated rows" {
+    let .Some(c) = Canvas.new(530,48) else { assert false }
+    c.clear(0xff001122u32)
+    c.set_pixel_raw(511,33,0xffff0000u32)
+    let src = c.pixels.clone()
+    let item = fx_default(.LensBlur,os_filter_default_params(.LensBlur))
+    item.lens.depth = "transparency"
+    item.lens.focalDistance = 255.0
+    assert fx_lens_render(src,mut c,item)
+    assert c.pixels == src
+    item.lens.invertDepth = true
+    item.lens.radius = 2.0
+    assert fx_lens_render(src,mut c,item)
+    assert c.get_pixel(512,33) != 0xff001122u32
+    assert c.get_pixel(512,33) == c.get_pixel(510,33)
+}

@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "CMYK Invert converts selection to mask and keeps original process bytes" {
+    let .Some(d) = Document.new(92,51,0xff305faeu32) else { assert false }
+    assert cmyk_finish(mut d)
+    let raw = d.channels.cmyk.clone()
+    d.selection.select_rect(20,10,50,30,.Replace)
+    let cmd = PressAdjust { op: "layer.newAdjustmentLayer.invert" }
+    assert press_adjust_edit(mut d,cmd) == 1
+    assert !d.selection.active && d.layers.layers[1].has_mask && d.layers.layers[1].process.is_empty()
+    assert d.layers.layers[0].process == raw && d.channels.cmyk[0] == raw[0]
+    assert d.channels.cmyk[1870] == ~raw[1870]
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.enabled",enabled: .Some(false) })
+    assert d.channels.cmyk[0] == ~raw[0]
+    assert d.duplicate_layer(1,"") == 2 && d.channels.cmyk == raw
+    let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    let .Some(copy) = native_psd(bytes,4u32) else { assert false }
+    assert copy.layer_count() == 3 && copy.layers.layers[2].node.adjustment.kind == .Invert
+    assert copy.channels.cmyk == raw && copy.layers.layers[0].process == raw
+}
+
+test "CMYK posterize validates settings, preserves live opacity and renders repeated samples exactly" {
+    let .Some(d) = Document.new(92,51,0xff4163aau32) else { assert false }
+    assert cmyk_finish(mut d)
+    let post = PressAdjust { op: "layer.newAdjustmentLayer.posterize",levels: 3,opacity: 0.413 }
+    assert press_adjust_edit(mut d,post) == 1
+    assert press_strength(d.layers.layers[1]) == 0.413f32 && press_opacity(d.layers.layers[1]) == 105u8
+    let plates = d.channels.cmyk.clone()
+    let display = d.composite.pixels.clone()
+    for levels in [1i32,256] {
+        assert press_adjust_edit(mut d,PressAdjust { op: "layer.setAdjustment",levels }) < 0
+        assert d.channels.cmyk == plates && press_levels(d) == 3
+    }
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.setAdjustment",levels: 7 }) == 1
+    assert press_bands(d.layers,mut plates,mut display,false,false)
+    assert d.channels.cmyk == plates && d.composite.pixels == display
+    assert d.set_layer_opacity(1,62) && press_strength(d.layers.layers[1]) == 0.62f32
+    for levels in 2u32..256u32 {
+        for x in 0u32..256u32 {
+            let q = openshopblood.press_math.posterize(x,levels)
+            assert q == ((x*levels)>>8)*255u32/(levels-1u32)
+        }
+    }
+}

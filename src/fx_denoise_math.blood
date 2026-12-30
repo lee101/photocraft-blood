@@ -1,0 +1,21 @@
+namespace openshopblood.fx_denoise_math
+
+pub fn covariance(v_product: f32, v_a: f32, v_b: f32) -> f32 {
+    (v_product - (v_a * v_b))
+}
+
+pub fn guided(v_value: f32, v_a: f32, v_guide: f32, v_b: f32, v_amount: f32) -> f32 {
+    (v_value + ((((v_a * v_guide) + v_b) - v_value) * v_amount))
+}
+
+pub fn green(v_luma: f32, v_r: f32, v_b: f32) -> f32 {
+    (((v_luma - (0.299 * v_r)) - (0.114 * v_b)) / 0.587)
+}
+
+pub fn excess(v_p1: f32, v_p0: f32, v_q0: f32, v_q1: f32) -> f32 {
+    ((v_q0 - v_p0) - (((v_p0 - v_p1) + (v_q1 - v_q0)) / 2.0))
+}
+
+pub fn fade(v_value: f32, v_delta: f32, v_brightness: f32, v_coverage: f32) -> f32 {
+    (v_value - ((v_delta - v_brightness) * (1.0 - v_coverage)))
+}

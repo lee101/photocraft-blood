@@ -1,0 +1,64 @@
+namespace openshopblood
+
+priv fn fx_mask_visible(fx: SmartFilters) -> bool {
+    if !fx.enabled || !fx.mask_enabled || fx.mask.is_empty() { return false }
+    for item in fx.items { if item.visible { return true } }
+    false
+}
+
+// A PSD layer record stores the filtered image *before* the filter mask.
+// Mix and recover in premultiplied color, even when the filter changes alpha.
+priv fn fx_mask_pixel(base: u32,pixel: u32,mask: u8,recover: bool) -> u32 {
+    if mask == 255u8 { return pixel }
+    if mask == 0u8 { return if base>>24 == 0u32 { 0u32 } else { base } }
+    let a = warp_unpack(base)
+    let b = warp_unpack(pixel)
+    let m = mask.to_f32()/255.0f32
+    for i in 0u64..4u64 {
+        let x = a[i].to_f32()
+        let y = b[i].to_f32()
+        b[i] = (if recover { x+(y-x)/m } else { x*(1.0f32-m)+y*m }).to_f64()
+    }
+    b[3] = std.num.min(1.0,b[3])
+    warp_pack(b)
+}
+
+priv fn fx_record(l: Layer) -> Option<Vec<u32>> {
+    let .Some(obj) = l.smart else { return .Some([]) }
+    if !fx_mask_visible(obj.fx) { return .Some([]) }
+    if obj.fx.mask.len() != l.canvas.pixels.len() { return .None }
+    let src = smart_source(obj.data)?
+    let base = smart_draw(src,obj.quad,l.canvas.width,l.canvas.height,obj.warp,obj.interpolation,obj.basis)?
+    for i in 0u64..base.pixels.len() {
+        base.pixels[i] = fx_mask_pixel(base.pixels[i],l.canvas.pixels[i],obj.fx.mask[i],true)
+    }
+    .Some(move base.pixels)
+}
+
+priv fn fx_restore_base(item: [u8],little: bool,channels: u64,mut l: Layer,mask: [u8],mut budget: u64) -> Option<()> {
+    if channels < 3u64 || mask.len() != l.canvas.pixels.len() { return .None }
+    let cursor = PsdCursor { pos: 0u64,end: 16u64,little,bad: false }
+    let rect = psd_bounds(item,mut cursor)?
+    let cost = rect.w.to_u64()*rect.h.to_u64()+mask.len()
+    if cost > budget { return .None }
+    budget -= cost
+    let base = Canvas.new(l.canvas.width,l.canvas.height)?
+    let r = TyReader { pos: 24u64,little }
+    let found = 0i32
+    for k in 0u64..(channels+2u64) {
+        if r.num(item,4u64)? == 0u64 { continue }
+        let len = r.num(item,8u64)?
+        let pos = r.take(item,len)?
+        if k > 2u64 && k != channels+1u64 { continue }
+        let part = PsdCursor { pos,end: pos+len,little,bad: false }
+        let decoded = psd_plane_counts(item,mut part,rect,4u64)?
+        psd_place(mut base,rect,decoded,if k < 3u64 { k.to_i32() } else { -1 },false)
+        found += 1
+    }
+    if found == 4 {
+        for i in 0u64..mask.len() {
+            l.canvas.pixels[i] = fx_mask_pixel(base.pixels[i],l.canvas.pixels[i],mask[i],false)
+        }
+    }
+    .Some(())
+}

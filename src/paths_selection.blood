@@ -1,0 +1,150 @@
+namespace openshopblood
+
+// Integrate each constant run against the Gaussian CDF. Interior spans take
+// one store per pixel and only edge pixels need contributions from other runs.
+priv fn paths_blur_axis(input: [f32], mut out: Vec<f32>, width: i32, height: i32, stride: u64, row: u64, cdf: [f64], reach: i32) {
+    let kernel: Vec<f32> = []
+    for i in 1u64..cdf.len { kernel.push((cdf[i]-cdf[i-1u64]).to_f32()) }
+    // Accumulate the vertical pass in a contiguous scratch line rather than
+    // repeatedly crossing cache lines for every overlapping kernel tap.
+    let line = Vec.filled(width.to_u64(),0.0f32)
+    for y in 0..height {
+        let base = row*y.to_u64()
+        let start = 0i32
+        while start < width {
+            let value = input[base+start.to_u64()*stride]
+            let end = start+1
+            // Match the direct f32 tap order at small radii, including ties
+            // at the selection-to-shape contour threshold.
+            if reach > 12 || value == 0.0f32 {
+                while end < width && input[base+end.to_u64()*stride] == value { end += 1 }
+            }
+            if value > 0.0f32 {
+                let lo = std.num.max(0,start-reach)
+                let hi = std.num.min(width,end+reach)
+                if end == start+1 {
+                    let offset = (start+reach).to_u64()
+                    for x in lo.to_u64()..hi.to_u64() { line[x] += value*kernel[offset-x] }
+                } else {
+                    for x in lo..hi {
+                        let a = std.num.max(0,start-x+reach)
+                        let b = std.num.min(2*reach+1,end-x+reach)
+                        line[x.to_u64()] += value*(cdf[b.to_u64()]-cdf[a.to_u64()]).to_f32()
+                    }
+                }
+            }
+            start = end
+        }
+        for x in 0u64..line.len() {
+            out[base+x*stride] = line[x]
+            line[x] = 0.0f32
+        }
+    }
+}
+
+priv fn paths_gaussian(sigma: f64,reach: i32) -> Vec<f64> {
+    let cdf: Vec<f64> = [0.0]
+    let sum = 0.0
+    for i in -reach..=reach {
+        let x = i.to_f64()/sigma
+        sum += std.f64.exp(-0.5*x*x)
+        cdf.push(sum)
+    }
+    for value in mut cdf { value /= sum }
+    cdf
+}
+
+priv fn paths_blur(mut pixels: Vec<f32>, w: i32, h: i32, sigma: f64, reach: i32, trim: bool) {
+    let cdf = paths_gaussian(sigma,reach)
+    let tmp = Vec.filled(pixels.len(),0.0f32)
+    let out = Vec.filled(pixels.len(),0.0f32)
+    paths_blur_axis(pixels,mut tmp,w,h,1u64,w.to_u64(),cdf,reach)
+    paths_blur_axis(tmp,mut out,h,w,w.to_u64(),1u64,cdf,reach)
+    if trim && sigma <= 20.0 {
+        for i in 0u64..pixels.len() {
+            if pixels[i] == 0.0f32 && out[i] < 0.96f32/255.0f32 { out[i] = 0.0f32 }
+        }
+    }
+    pixels = out
+}
+
+priv fn paths_subset(mut vm: VectorMask, cmd: PathCommand) -> bool {
+    if cmd.subpaths is .Some(indices) {
+        if indices.is_empty() { return false }
+        let keep = Vec.filled(vm.contours.len(),false)
+        for i in indices { if i >= keep.len() { return false }; keep[i] = true }
+        let parts: Vec<VectorContour> = []
+        for i in 0u64..keep.len() { if keep[i] { parts.push(vm.contours[i].clone()) } }
+        vm.contours = parts
+        vm.inverted = false
+    }
+    true
+}
+
+priv fn paths_select(mut sel: Selection, move vm: VectorMask, cmd: PathCommand) -> bool {
+    if !sel.is_valid() || !std.f64.is_finite(cmd.feather) || cmd.feather > 1000.0 { return false }
+    let mode: i32 = match cmd.op {
+        "path.addToSelection" => 1, "path.subtractFromSelection" => 2, "path.intersectWithSelection" => 3,
+        _ => match cmd.mode { "" | "replace" => 0, "add" => 1, "subtract" => 2, "intersect" => 3, _ => return false }
+    }
+    if !sel.active { mode = 0 }
+    if !paths_subset(mut vm,cmd) { return false }
+    let sigma = std.num.min(250.0,cmd.feather)
+    if sigma >= 0.1 && sigma < 1.0 { sigma = std.f64.pow(sigma,0.57) }
+    let reach = if sigma < 0.1 { 0i32 } else { std.f64.ceil(3.0*sigma).to_i32() }
+    let pad = 0i32
+    if !vm.inverted && reach > 0 {
+        for sub in vm.contours {
+            for k in sub.knots {
+                for p in [k.anchor,k.incoming,k.outgoing] {
+                    if p.x < 0.0 || p.x > sel.width.to_f64() || p.y < 0.0 || p.y > sel.height.to_f64() { pad = reach }
+                }
+            }
+        }
+    }
+    if pad > 0 {
+        for sub in mut vm.contours {
+            for k in mut sub.knots {
+                k.anchor.x += pad.to_f64(); k.anchor.y += pad.to_f64()
+                k.incoming.x += pad.to_f64(); k.incoming.y += pad.to_f64()
+                k.outgoing.x += pad.to_f64(); k.outgoing.y += pad.to_f64()
+            }
+        }
+    }
+    let w = sel.width+2*pad
+    let h = sel.height+2*pad
+    if w.to_u64()*h.to_u64() > PSD_MAX_PIXELS { return false }
+    let .Some(pixels) = vm_coverage(vm,w,h,false) else { return false }
+    for v in mut pixels {
+        if vm.inverted { v = 1.0f32-v }
+        if !cmd.antiAlias { v = if v >= 0.5f32 { 1.0f32 } else { 0.0f32 } }
+    }
+    if reach > 0 {
+        if mode == 0 && pad > 0 {
+            let visible = false
+            for y in pad..(h-pad) {
+                for x in pad..(w-pad) {
+                    if pixels[(y*w+x).to_u64()] > 0.0f32 { visible = true; break }
+                }
+                if visible { break }
+            }
+            if !visible { sel.deselect(); return true }
+        }
+        paths_blur(mut pixels,w,h,sigma,reach,true)
+    }
+    let any = false
+    for y in 0..sel.height {
+        let src = ((y+pad)*w+pad).to_u64()
+        let dst = (y*sel.width).to_u64()
+        for x in 0u64..sel.width.to_u64() {
+            let old = sel.mask[dst+x]
+            let value = (std.num.min(1.0f32,pixels[src+x])*255.0f32+0.5f32).to_u8()
+            let next = selection_combine(old,value,mode)
+            sel.mask[dst+x] = next
+            if next != 0u8 { any = true }
+        }
+    }
+    sel.outside = .None
+    sel.active = any
+    true
+}

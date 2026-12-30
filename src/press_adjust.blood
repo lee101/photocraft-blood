@@ -1,0 +1,416 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct PressAdjust {
+    op: str,
+    name: str = "",
+    layer: Option<i32> = .None,
+    target: Option<std.json.Value> = .None,
+    brightness: Option<f32> = .None,
+    contrast: Option<f32> = .None,
+    legacy: Option<bool> = .None,
+    gm: Option<GmEdit> = .None,
+    hs: Option<HueEdit> = .None,
+    vib: Option<VibEdit> = .None,
+    light: Option<LightEdit> = .None,
+    bw: Option<BwEdit> = .None,
+    filter: Option<str> = .None,
+    color: Option<std.json.Value> = .None,
+    density: Option<f32> = .None,
+    selective: Option<SelectiveEdit> = .None,
+    shadows: Option<Vec<f32>> = .None,
+    midtones: Option<Vec<f32>> = .None,
+    highlights: Option<Vec<f32>> = .None,
+    preserveLuminosity: Option<bool> = .None,
+    monochrome: Option<bool> = .None,
+    exposure: Option<f32> = .None,
+    offset: Option<f32> = .None,
+    level: i32 = 128,
+    red: Option<std.json.Value> = .None,
+    green: Option<std.json.Value> = .None,
+    blue: Option<std.json.Value> = .None,
+    levels: i32 = 4,
+    inBlack: Option<f32> = .None,
+    inWhite: Option<f32> = .None,
+    outBlack: Option<f32> = .None,
+    outWhite: Option<f32> = .None,
+    gamma: Option<f32> = .None,
+    pencil: Option<bool> = .None,
+    smooth: i32 = 0,
+    points: Option<std.json.Value> = .None,
+    gray: Option<std.json.Value> = .None,
+    cyan: Option<std.json.Value> = .None,
+    magenta: Option<std.json.Value> = .None,
+    yellow: Option<std.json.Value> = .None,
+    black: Option<std.json.Value> = .None,
+    opacity: f64 = 1.0,
+    mode: str = "",
+}
+
+priv fn press_adjust_edit(mut d: Document,c: PressAdjust) -> i32 {
+    let active = d.active_layer()
+    let rgb = rgb_editable(d)
+    let selective = c.op == "layer.newAdjustmentLayer.selectiveColor"
+    if rgb && !selective && c.selective.is_none() && (c.cyan.is_some() || c.magenta.is_some() || c.yellow.is_some() || c.black.is_some()) { return -1 }
+    if !rgb && (c.red.is_some() || c.green.is_some() || c.blue.is_some()) { return -1 }
+    let cut = std.num.min(255,std.num.max(1,c.level))
+    if (!rgb && d.channels.cmyk.is_empty()) || active < 0 || active >= d.layer_count()
+        || c.levels < 2 || c.levels > 255 || !(c.opacity >= 0.0 && c.opacity <= 1.0) { return -1 }
+    let a = active.to_u64()
+    let node = d.layers.layers[a].node
+    if !selective && c.selective.is_some() && node.adjustment.kind != .SelectiveColor { return -1 }
+    let gradient = c.op == "layer.newAdjustmentLayer.gradientMap"
+    if !gradient && c.gm.is_some() && !(c.op == "layer.setAdjustment" && node.adjustment.kind == .GradientMap) { return -1 }
+    let hue = c.op == "layer.newAdjustmentLayer.hueSaturation"
+    let hue_edit = c.op == "layer.setAdjustment" && node.adjustment.kind == .HueSaturation
+    if !hue && !hue_edit && c.hs.is_some() { return -1 }
+    let hue_params = if hue_edit { node.adjustment.hs } else { HueSettings {} }
+    if (hue || hue_edit) && !hs_update(mut hue_params,c) { return -1 }
+    let vib = rgb && c.op == "layer.newAdjustmentLayer.vibrance"
+    if !vib && !hue_edit && c.vib.is_some() && !(c.op == "layer.setAdjustment" && node.adjustment.kind == .Vibrance) { return -1 }
+    let light = c.op == "layer.newAdjustmentLayer.light"
+    if c.op == "layer.setAdjustment" && node.adjustment.kind == .Light {
+        if !rgb || !node.rgb_adjust || node.kind != .Adjustment || mask_locked(d.layers,active) { return -1 }
+        if c.light.is_none() && (c.brightness.is_some() || c.legacy.is_some() || c.offset.is_some() || (c.exposure.is_none() && c.contrast.is_none())) { return -1 }
+        d.layers.layers[a].node.adjustment.light = lt_update(node.adjustment.light,c)
+        if !d.refresh_composite() { d.layers.layers[a].node.adjustment = node.adjustment; return -1 }
+        d.dirty = true
+        return active
+    }
+    if !light && c.light.is_some() { return -1 }
+    let bright = c.op == "layer.newAdjustmentLayer.brightnessContrast"
+    if !bright && !(c.op == "layer.setAdjustment" && node.adjustment.kind == .BrightnessContrast)
+        && (c.brightness.is_some() || c.contrast.is_some() || c.legacy.is_some()) { return -1 }
+    let bw = rgb && c.op == "layer.newAdjustmentLayer.blackWhite"
+    if c.bw.is_some() && !bw && !(c.op == "layer.setAdjustment" && node.adjustment.kind == .BlackWhite) { return -1 }
+    let photo = c.op == "layer.newAdjustmentLayer.photoFilter"
+    let filter_edit = photo || (c.op == "layer.setAdjustment" && node.adjustment.kind == .PhotoFilter)
+    if !filter_edit && (c.filter.is_some() || c.color.is_some() || c.density.is_some()) { return -1 }
+    let balance = c.op == "layer.newAdjustmentLayer.colorBalance"
+    if !balance && node.adjustment.kind != .ColorBalance && (c.shadows.is_some() || c.midtones.is_some()
+        || c.highlights.is_some() || (!filter_edit && c.preserveLuminosity.is_some())) { return -1 }
+    let mixer = c.op == "layer.newAdjustmentLayer.channelMixer"
+    let exposure = rgb && c.op == "layer.newAdjustmentLayer.exposure"
+    if !exposure && !(rgb && c.op == "layer.setAdjustment" && node.adjustment.kind == .Exposure)
+        && (c.exposure.is_some() || c.offset.is_some()) { return -1 }
+    if c.op == "layer.setAdjustment" {
+        if node.rgb_adjust != rgb || node.kind != .Adjustment || mask_locked(d.layers,active) { return -1 }
+        if node.adjustment.kind == .GradientMap {
+            let .Some(g) = gm_update(d.layers.layers[a].gradient_map,c,rgb) else { return -1 }
+            let old = std.mem.replace(mut d.layers.layers[a].gradient_map,move g)
+            if !d.refresh_composite() { d.layers.layers[a].gradient_map = move old; return -1 }
+            d.dirty = true
+            return active
+        }
+        if node.adjustment.kind == .Levels || node.adjustment.kind == .Curves {
+            let rows = tone_settings(d.layers.layers[a].tones)
+            if !tone_update(mut rows,c,node.adjustment.kind == .Curves) { return -1 }
+            let old = std.mem.replace(mut d.layers.layers[a].tones,move rows)
+            if !d.refresh_composite() { d.layers.layers[a].tones = move old; return -1 }
+            d.dirty = true
+            return active
+        }
+        if node.adjustment.kind == .BrightnessContrast {
+            d.layers.layers[a].node.adjustment.bright = bright_update(node.adjustment.bright,c)
+        } else if node.adjustment.kind == .BlackWhite {
+            let settings = node.adjustment.bw
+            if c.bw is .Some(params) {
+                if !bw_update(mut settings,params) { return -1 }
+            }
+            d.layers.layers[a].node.adjustment.bw = settings
+        } else if hue_edit {
+            d.layers.layers[a].node.adjustment.hs = hue_params
+        } else if node.adjustment.kind == .Vibrance {
+            let p = vib_update(node.adjustment.vib,c)
+            if c.vib is .Some(params) && params.eyedropper is .Some(drop) {
+                let .Some(sample) = vib_input(d,drop) else { return -1 }
+                p = vib_balance(sample,p)
+            }
+            d.layers.layers[a].node.adjustment.vib = p
+        } else if node.adjustment.kind == .PhotoFilter {
+            let p = node.adjustment.photo
+            if !photo_update(mut p,c) { return -1 }
+            d.layers.layers[a].node.adjustment.photo = p
+        } else if node.adjustment.kind == .SelectiveColor {
+            let sc = node.adjustment.selective
+            if c.selective is .Some(params) {
+                if !selective_update(mut sc,params) { return -1 }
+            }
+            d.layers.layers[a].node.adjustment.selective = sc
+        } else if node.adjustment.kind == .ColorBalance {
+            let b = node.adjustment.balance
+            if !balance_update(mut b,c) { return -1 }
+            d.layers.layers[a].node.adjustment.balance = b
+        } else if node.adjustment.kind == .ChannelMixer {
+            let m = node.adjustment.mixer
+            if !mixer_update(mut m,c,rgb) { return -1 }
+            d.layers.layers[a].node.adjustment.mixer = m
+        } else if node.adjustment.kind == .Exposure {
+            d.layers.layers[a].node.adjustment.exposure = exposure_update(node.adjustment.exposure,c)
+        } else if node.adjustment.kind == .Threshold { d.layers.layers[a].node.adjustment.values[0] = cut }
+        else if node.adjustment.kind == .Posterize { d.layers.layers[a].node.adjustment.values[0] = c.levels }
+        else if node.adjustment.kind != .Invert { return -1 }
+        if !d.refresh_composite() { d.layers.layers[a].node.adjustment = node.adjustment; return -1 }
+        d.dirty = true
+        return active
+    }
+    let threshold = rgb && c.op == "layer.newAdjustmentLayer.threshold"
+    let invert = c.op == "layer.newAdjustmentLayer.invert"
+    let curves = c.op == "layer.newAdjustmentLayer.curves"
+    let levels = c.op == "layer.newAdjustmentLayer.levels"
+    let mono = BwSettings {}
+    if c.bw is .Some(params) {
+        if !bw_update(mut mono,params) { return -1 }
+    }
+    let p = PhotoSettings {}
+    if photo && !photo_update(mut p,c) { return -1 }
+    let sc = SelectiveSettings {}
+    if c.selective is .Some(params) {
+        if !selective_update(mut sc,params) { return -1 }
+    }
+    let settings = BalanceSettings {}
+    if balance && !balance_update(mut settings,c) { return -1 }
+    let mix = MixerSettings {}
+    if mixer && !mixer_update(mut mix,c,rgb) { return -1 }
+    let rows: Vec<PressRow> = []
+    if curves || levels {
+        rows = tone_rows()
+        rows[0].rgb = rgb
+        if !tone_update(mut rows,c,curves) { return -1 }
+    } else if !gradient && !hue && !vib && !light && !bright && !invert && !bw && !photo && !selective && !balance && !mixer && !exposure && !threshold && c.op != "layer.newAdjustmentLayer.posterize" { return -1 }
+    let map = GradientMap {}
+    if gradient {
+        let .Some(params) = gm_update(map,c,rgb) else { return -1 }
+        map = move params
+    }
+    let mode = if c.mode == "dissolve" { BlendMode.Dissolve } else {
+        let .Some(m) = paths_mode(c.mode) else { return -1 }
+        m
+    }
+    if !working_fill_mode(mode,true) { return -1 }
+    let flat = !rgb && !press_stack(d.layers)
+    if (flat && !cmyk_valid(d)) || (!rgb && !flat && !press_valid(d)) { return -1 }
+    if !stack_fits(d.layers,d.width(),d.height(),if flat { 3u64 } else { 2u64 }) { return -1 }
+    let .Some(mask) = Canvas.new(d.width(),d.height()) else { return -1 }
+    if d.selection.active {
+        if !d.selection.is_valid() { return -1 }
+        for k in 0u64..mask.pixels.len() { mask.pixels[k] = mask_color(d.selection.mask[k]) }
+    } else { mask.clear(0xffffffffu32) }
+    let title = c.name.clone()
+    if title.is_empty() {
+        let base = if gradient { "Gradient Map" } else if hue { "Hue/Saturation" } else if vib { "Color and vibrance" } else if light { "Light" } else if bright { "Brightness/Contrast" } else if bw { "Black & White" } else if photo { "Photo Filter" } else if selective { "Selective Color" } else if balance { "Color Balance" } else if mixer { "Channel Mixer" } else if exposure { "Exposure" } else if threshold { "Threshold" } else if curves { "Curves" } else if levels { "Levels" } else if invert { "Invert" } else { "Posterize" }
+        for num in 1..=(d.layer_count()+1) {
+            title = "$base $num"
+            if !layer_name_exists(d.layers,title,-1) { break }
+        }
+    }
+    let inside = node.kind == .Group && node.expanded
+    let index = d.layers.insert(if inside { active } else { active+1 },title,0u32)
+    if index < 0 { return -1 }
+    if flat { d.layers.layers[0].process = d.channels.cmyk.clone() }
+    let j = index.to_u64()
+    d.layers.layers[j].node.kind = .Adjustment
+    d.layers.layers[j].node.parent_id = if inside { node.id } else { node.parent_id }
+    let adj = LayerAdjustment.default(.Invert)
+    if curves || levels {
+        adj = LayerAdjustment.default(if curves { LayerAdjustmentKind.Curves } else { LayerAdjustmentKind.Levels })
+        d.layers.layers[j].tones = move rows
+    } else if gradient {
+        adj.kind = .GradientMap
+        d.layers.layers[j].gradient_map = move map
+    } else if hue {
+        adj.kind = .HueSaturation
+        adj.hs = hue_params
+    } else if vib {
+        adj.kind = .Vibrance
+        adj.vib = vib_update(VibSettings {},c)
+    } else if light {
+        let params = lt_update(LightSettings {},c)
+        if rgb {
+            adj.kind = .Light
+            adj.light = params
+        } else {
+            adj.kind = .BrightnessContrast
+            adj.bright = BrightSettings { contrast: std.num.max(-50.0f32,params.values[1]) }
+        }
+    } else if bright {
+        adj.kind = .BrightnessContrast
+        adj.bright = bright_update(BrightSettings {},c)
+    } else if bw {
+        adj.kind = .BlackWhite
+        adj.bw = mono
+    } else if photo {
+        adj.kind = .PhotoFilter
+        adj.photo = p
+    } else if selective {
+        adj.kind = .SelectiveColor
+        adj.selective = sc
+    } else if balance {
+        adj.kind = .ColorBalance
+        adj.balance = settings
+    } else if mixer {
+        adj.kind = .ChannelMixer
+        adj.mixer = mix
+    } else if exposure {
+        adj.kind = .Exposure
+        adj.exposure = exposure_update(ExposureSettings {},c)
+    } else if threshold { adj.kind = .Threshold; adj.values[0] = cut }
+    else if !invert { adj.kind = .Posterize; adj.values[0] = c.levels }
+    d.layers.layers[j].node.adjustment = adj
+    d.layers.layers[j].node.rgb_adjust = rgb
+    d.layers.layers[j].process_alpha = !rgb
+    d.layers.layers[j].process_strength = c.opacity.to_f32()
+    d.layers.layers[j].opacity_percent = (c.opacity*100.0+0.5).to_i32()
+    d.layers.layers[j].blend_mode = mode
+    d.layers.layers[j].has_mask = true
+    d.layers.layers[j].mask_default = if d.selection.active { 0u8 } else { 255u8 }
+    d.layers.layers[j].mask = move mask
+    if !d.refresh_composite() { return -1 }
+    if d.selection.active { d.selection.deselect() }
+    d.dirty = true
+    index
+}
+
+priv fn press_tone(adj: LayerAdjustment,v: f32) -> f32 {
+    if adj.kind == .Invert { return 1.0f32-v }
+    openshopblood.press_math.posterize(ink_byte8(v).to_u32(),adj.values[0].to_u32()).to_f32()/255.0f32
+}
+
+priv fn press_adjust_content(base: [f32; 5],l: Layer,t: PressTree,index: u64,display: [f32],separate: [f32]) -> [f32; 5] {
+    if base[4] <= 0.0f32 { return base }
+    if l.node.adjustment.kind == .BrightnessContrast && l.node.kind == .Adjustment {
+        return bright_content(base,l.node.adjustment.bright,t,index,display,separate)
+    }
+    if l.node.adjustment.kind == .BlackWhite { return bw_content(base,l.node.adjustment.bw) }
+    if l.node.adjustment.kind == .HueSaturation {
+        let p = l.node.adjustment.hs
+        if !t.rgb && !p.colorize {
+            let ink = if t.color { coated_inks(separate,[base[0],base[1],base[2]]) }
+                else { [base[0],base[1],base[2],base[3]] }
+            let rgb = hs_color([1.0f32-ink[0],1.0f32-ink[1],1.0f32-ink[2]],p,t.hue_tables[index])
+            for i in 0u64..3u64 { ink[i] = ramp_unit(1.0f32-rgb[i]) }
+            if !t.color { return [ink[0],ink[1],ink[2],ink[3],base[4]] }
+            let result = coated_rgb(display,ink)
+            return [result[0],result[1],result[2],base[3],base[4]]
+        }
+        let v = hs_color([base[0],base[1],base[2]],p,t.hue_tables[index])
+        return [v[0],v[1],v[2],base[3],base[4]]
+    }
+    if l.node.adjustment.kind == .Vibrance {
+        return vib_content(base,l.node.adjustment.vib,t.vib_grids[index],t.photo_decode)
+    }
+    if l.node.adjustment.kind == .PhotoFilter {
+        return photo_content(base,t.photo_matrices[index],l.node.adjustment.photo.preserve,t.photo_decode)
+    }
+    if l.node.adjustment.kind == .SelectiveColor {
+        return selective_value(base,t.selective_bands[t.selective_indices[index]],l.node.adjustment.selective.relative)
+    }
+    if l.node.adjustment.kind == .ColorBalance { return balance_content(base,t,index,display,separate) }
+    if t.rgb {
+        if l.node.adjustment.kind == .Exposure && !t.transfer_rows.is_empty() {
+            let out = base
+            let row = t.transfer_rows[index]
+            for u in 0u64..3u64 {
+                let b = ink_byte8(base[u])
+                // Only original byte levels use the table. Intermediate blends
+                // can be fractional, particularly close to the shadow cutoff.
+                out[u] = if b.to_f32()/255.0f32 == base[u] { t.transfer_values[row+b.to_u64()] }
+                    else { exposure_value(l.node.adjustment.exposure,base[u]) }
+            }
+            return out
+        }
+        return rgb_adjust_content(base,l)
+    }
+    let adj = l.node.adjustment
+    if adj.kind == .ChannelMixer {
+        let v = [base[0],base[1],base[2],base[3]]
+        if t.color { v = coated_inks(separate,[base[0],base[1],base[2]]) }
+        else if t.split { for u in 0u64..4u64 { v[u] = 1.0f32-v[u] } }
+        let mixed = mixer_output(adj.mixer,v,false)
+        if t.color {
+            let result = coated_rgb(display,mixed)
+            return [result[0],result[1],result[2],0.0f32,base[4]]
+        }
+        if t.split { for u in 0u64..4u64 { mixed[u] = 1.0f32-mixed[u] } }
+        return [mixed[0],mixed[1],mixed[2],mixed[3],base[4]]
+    }
+    let mapped = !l.tones.is_empty()
+    if t.color {
+        // A nonseparable blend requires RGB, but the adjustment
+        // itself still operates on the four stored channels.
+        let tones = coated_inks(separate,[base[0],base[1],base[2]])
+        if mapped {
+            let before = coated_rgb(display,tones)
+            for u in 0u64..4u64 { tones[u] = 1.0f32-tone_lookup(l.tones[u+1u64].table,1.0f32-tones[u]) }
+            let after = coated_rgb(display,tones)
+            let result = base
+            for u in 0u64..3u64 { result[u] = ramp_unit(base[u]+after[u]-before[u]) }
+            return result
+        }
+        for u in 0u64..4u64 {
+            tones[u] = if adj.kind == .Invert { 1.0f32-ramp_unit(tones[u]) }
+                else { 1.0f32-press_tone(adj,1.0f32-tones[u]) }
+        }
+        let result = coated_rgb(display,tones)
+        return [result[0],result[1],result[2],0.0f32,base[4]]
+    }
+    let content = base
+    for u in 0u64..4u64 {
+        let b = if t.split { base[u] } else { 1.0f32-base[u] }
+        let r = if mapped { tone_lookup(l.tones[u+1u64].table,b) } else { press_tone(adj,b) }
+        if r != b { content[u] = if t.split { r } else { 1.0f32-r } }
+    }
+    content
+}
+
+// Adjustment coverage mixes colour, not alpha. Only an unclipped
+// adjustment rounds the accumulated backdrop to document precision.
+priv fn press_adjust_mix(base: [f32; 5],ink: [f32; 4],l: Layer,k: u64,rgb: bool,clipped: bool) -> [f32; 5] {
+    let out = base
+    let fill = if l.process_fill >= 0 { l.process_fill.to_f32()/100.0f32 } else { l.fill_alpha.to_f32()/255.0f32 }
+    let mode = l.blend_mode
+    let special = !clipped && fill < 1.0f32 && fill_special(mode)
+    let w = press_strength(l)
+    if !special || fill <= 0.0f32 { w *= fill }
+    if l.has_mask && l.mask_enabled { w *= mask_value(l,k) }
+    if mode == .Dissolve {
+        let width = l.canvas.width.to_u64()
+        w = if shadow_grain(k%width,k/width).to_f32() < w { 1.0f32 } else { 0.0f32 }
+        mode = .Normal
+    }
+    if base[4] > 0.0f32 && w > 0.0f32 {
+        let b = [0.0f32; 4]
+        let top = [0.0f32; 4]
+        for u in 0u64..4u64 {
+            b[u] = if rgb { base[u] } else { 1.0f32-base[u] }
+            top[u] = if rgb { ink[u] } else { 1.0f32-ink[u] }
+        }
+        let whole = rgb && (mode == .DarkerColor || mode == .LighterColor || mode == .Color
+            || mode == .Hue || mode == .Saturation || mode == .Luminosity)
+        let mixed = [0.0f32; 3]
+        if l.node.rgb_adjust && (mode == .DarkerColor || mode == .LighterColor) {
+            mixed = rgb_extreme(b,top,mode)
+        } else if whole { mixed = working_blend([b[0],b[1],b[2]],top,mode,1.0f32) }
+        for u in 0u64..4u64 {
+            let value = if whole && u < 3u64 { mixed[u] }
+                else if special && l.node.rgb_adjust && mode == .LinearBurn {
+                    // Move the source toward white before blending, preserving
+                    // both floating-point roundings at a half-level boundary.
+                    press_channel(mode,b[u],1.0f32+(top[u]-1.0f32)*fill)
+                } else if special { fill_channel(mode,b[u],top[u],fill) }
+                else if rgb && mode == .HardMix { rgb_hard_mix(b[u],top[u]) }
+                else { press_channel(mode,b[u],top[u]) }
+            let target = if rgb { value } else if value == top[u] { ink[u] }
+                else if value == b[u] { base[u] } else { 1.0f32-value }
+            out[u] = if w >= 1.0f32 { target } else if rgb && !clipped { base[u]*(1.0f32-w)+target*w } else { openshopblood.press_math.adjusted(base[u],target,w) }
+        }
+    }
+    if !clipped {
+        for u in 0u64..4u64 {
+            out[u] = if rgb { ink_byte8(out[u]).to_f32()/255.0f32 }
+                else { (255u8-ink_byte8(1.0f32-out[u])).to_f32()/255.0f32 }
+        }
+        out[4] = ink_byte8(out[4]).to_f32()/255.0f32
+    }
+    out
+}

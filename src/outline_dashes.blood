@@ -1,0 +1,108 @@
+namespace openshopblood
+
+priv fn ol_dash(mut mesh: OutlineMesh, pts: [OutlinePoint], closed: bool, radius: f64, st: Outline) {
+    let n = if st.count%2u64 == 1u64 { st.count*2u64 } else { st.count }
+    let pat: Vec<f64> = []
+    let total = 0.0
+    for i in 0u64..n {
+        let v = st.pattern[i%st.count].to_f64()*st.width.to_f64()
+        pat.push(v)
+        total += v
+    }
+    if total <= 1e-9 || pts.len < 2u64 { return }
+    let offset = st.offset.to_f64()*st.width.to_f64()
+    let skip = offset-std.f64.floor(offset/total)*total
+    let index = 0u64
+    let left = pat[0]
+    while skip > 0.0 {
+        if skip < left { left -= skip; break }
+        skip -= left
+        index = (index+1u64)%n
+        left = pat[index]
+    }
+    // Keep the first dash until we know whether it joins the last at the seam.
+    let first: Vec<OutlinePoint> = []
+    let run: Vec<OutlinePoint> = []
+    if index%2u64 == 0u64 { run.push(pts[0]) }
+    for i in 1u64..pts.len {
+        let a = pts[i-1u64].p
+        let delta = tr_sub(pts[i].p,a)
+        let length = tr_len(delta)
+        let pos = 0.0
+        while length-pos > 1e-12 {
+            if mesh.steps >= 200000u64 || mesh.failed { mesh.failed = true; return }
+            mesh.steps += 1u64
+            let step = std.num.min(length-pos,left)
+            if step > 0.0 && pos+step == pos { mesh.failed = true; return }
+            pos += step
+            left -= step
+            let end = length-pos <= 1e-12
+            let p = if end { pts[i].p } else { tr_add(a,tr_mul(delta,pos/length)) }
+            if index%2u64 == 0u64 { run.push(OutlinePoint { p,knot: !end || pts[i].knot }) }
+            if left <= 1e-12 {
+                index = (index+1u64)%n
+                left = pat[index]
+                if index%2u64 == 1u64 {
+                    if closed && first.is_empty() && run[0].p == pts[0].p {
+                        first = move run
+                        run = []
+                    } else if closed && i+1u64 == pts.len && end { break }
+                    else { ol_piece(mut mesh,run,false,radius,st); run.clear() }
+                } else { run.push(OutlinePoint { p,knot: true }) }
+            }
+        }
+    }
+    if run.len() > 1u64 {
+        if closed && run[run.len()-1u64].p == pts[0].p {
+            if !first.is_empty() {
+                for i in 1u64..first.len() { run.push(first[i]) }
+                ol_piece(mut mesh,run,false,radius,st)
+                return
+            }
+            if run[0].p == pts[0].p { ol_piece(mut mesh,run,true,radius,st); return }
+        }
+        ol_piece(mut mesh,run,false,radius,st)
+    }
+    if !first.is_empty() { ol_piece(mut mesh,first,first[first.len()-1u64].p == pts[0].p,radius,st) }
+}
+
+priv fn ol_path(vm: VectorMask, st: Outline, width: f64) -> Option<VectorMask> {
+    let bounds = EdgeBox {}
+    let mesh = ol_flatten(vm,st,width,std.num.max(0.001,std.num.min(0.04,width*0.1)),false,mut bounds)?
+    .Some(mesh.path)
+}
+
+priv fn ol_flatten(vm: VectorMask, st: Outline, width: f64, tolerance: f64, measure: bool, mut bounds: EdgeBox) -> Option<OutlineMesh> {
+    let mesh = OutlineMesh { measure,path: VectorMask.new(),vertices: 0u64,steps: 0u64,failed: false }
+    let budget = 100000u64
+    for sub in vm.contours {
+        let n = sub.knots.len()
+        if n == 0u64 { continue }
+        let pts: Vec<OutlinePoint> = [OutlinePoint { p: sub.knots[0].anchor,knot: true }]
+        let segs = if sub.closed { n } else { n-1u64 }
+        for k in 0u64..segs {
+            let a = sub.knots[k].anchor
+            let b = sub.knots[k].outgoing
+            let c = sub.knots[(k+1u64)%n].incoming
+            let d = sub.knots[(k+1u64)%n].anchor
+            let pieces = vm_pieces_at(a,b,c,d,tolerance)
+            if pieces.to_u64() > budget { return .None }
+            budget -= pieces.to_u64()
+            for j in 1..=pieces {
+                let t = j.to_f64()/pieces.to_f64()
+                let p = if j == pieces { d } else { PathPoint {
+                    x: openshopblood.vector_curve.axis(a.x,b.x,c.x,d.x,t),
+                    y: openshopblood.vector_curve.axis(a.y,b.y,c.y,d.y,t) } }
+                pts.push(OutlinePoint { p,knot: j == pieces })
+            }
+        }
+        if measure {
+            for point in pts { edge_include(mut bounds,point.p) }
+            if width == 0.0 { continue }
+        }
+        if st.count == 0u64 { ol_piece(mut mesh,pts,sub.closed,width/2.0,st) }
+        else { ol_dash(mut mesh,pts,sub.closed,width/2.0,st) }
+        if mesh.failed { return .None }
+    }
+    .Some(move mesh)
+}

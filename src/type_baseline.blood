@@ -1,0 +1,65 @@
+namespace openshopblood
+
+priv fn text_draw_size(style: TypeStyle) -> f32 {
+    openshopblood.type_baseline_math.drawn_size(style.size.to_f32(),style.baseline)
+}
+
+priv fn text_shift(style: TypeStyle) -> f32 {
+    openshopblood.type_baseline_math.shift(style.size.to_f32(),style.baseline,style.shift)
+}
+
+priv fn baseline_kind(name: str) -> Option<u8> {
+    match name {
+        "normal" => .Some(0u8),
+        "superscript" => .Some(1u8),
+        "subscript" => .Some(2u8),
+        _ => .None,
+    }
+}
+
+priv fn apply_glyph_style(mut styles: Vec<TypeStyle>,empty: bool,a: u64,b: u64,run: TypeRun,by: f64) -> bool {
+    let lo = if empty { 0u64 } else { std.num.min(a,styles.len()) }
+    let hi = if empty { 1u64 } else { std.num.min(b,styles.len()) }
+    let kerning: Option<(u8,f32)> = .None
+    if run.kerning is .Some(raw) {
+        kerning = kern_mode(raw)
+        if kerning.is_none() { return false }
+    }
+    let baseline = baseline_kind(run.baseline)
+    if !run.baseline.is_empty() && baseline.is_none() { return false }
+    if run.baselineShift is .Some(v) && !(v >= -5000.0 && v <= 5000.0) { return false }
+    if !(by >= -10000.0 && by <= 10000.0) { return false }
+    if run.horizontalScale is .Some(v) && !(v >= 0.0 && v <= 1000.0) { return false }
+    if run.verticalScale is .Some(v) && !(v >= 0.0 && v <= 1000.0) { return false }
+    for i in lo..hi {
+        if !run.caps.is_empty() {
+            styles[i].caps = match run.caps {
+                "small" | "smallCaps" => 1u8,
+                "all" | "allCaps" => 2u8,
+                _ => 0u8,
+            }
+        }
+        if kerning is .Some(k) { styles[i].kern_mode = k.0; styles[i].kern = k.1 }
+        if run.rotateRoman is .Some(v) { styles[i].rotate = v }
+        if run.fauxBold is .Some(v) { styles[i].bold = v }
+        if baseline is .Some(kind) { styles[i].baseline = kind }
+        if run.baselineShift is .Some(v) { styles[i].shift = v.to_f32() }
+        if by != 0.0 { styles[i].shift = openshopblood.type_baseline_math.step(styles[i].shift,by.to_f32()) }
+        if run.horizontalScale is .Some(v) { styles[i].hs = openshopblood.type_baseline_math.scale(v.to_f32()) }
+        if run.verticalScale is .Some(v) && v > 0.0 { styles[i].vs = openshopblood.type_baseline_math.scale(v.to_f32()) }
+    }
+    true
+}
+
+priv fn type_set_glyph_style(mut t: TypeSpec,a: u64,b: u64,run: TypeRun,by: f64) -> bool {
+    if run.caps.is_empty() && run.kerning.is_none() && run.rotateRoman.is_none() && run.fauxBold.is_none() && run.baseline.is_empty() && run.baselineShift.is_none() && by == 0.0
+        && run.horizontalScale.is_none() && run.verticalScale.is_none() { return true }
+    let styles = std.mem.replace(mut t.marks,[])
+    if styles.is_empty() { styles = Vec.filled(std.num.max(1u64,mark_count(t.text)),mark_base(t)) }
+    if !apply_glyph_style(mut styles,t.text.is_empty(),std.num.min(a,b),std.num.max(a,b),run,by) {
+        marks_store(mut t,move styles)
+        return false
+    }
+    marks_store(mut t,move styles)
+    true
+}

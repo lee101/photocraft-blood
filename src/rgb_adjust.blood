@@ -1,0 +1,158 @@
+namespace openshopblood
+
+// Compare whole levels with half levels rounded down, not floating luminance.
+priv fn rgb_adjust_lum(r: f32,g: f32,b: f32) -> i32 {
+    let y = 30.0*r.to_f64()+59.0*g.to_f64()+11.0*b.to_f64()
+    ((y*4080.0+0.5).to_i32()+799)/1600
+}
+
+priv fn rgb_hard_mix(b: f32,s: f32) -> f32 {
+    let vivid = 0.0f32
+    if s <= 0.5f32 {
+        if b >= 0.9999f32 { return 1.0f32 }
+        if s <= 0.0f32 { return 0.0f32 }
+        vivid = 1.0f32 - (1.0f32 - b) / (2.0f32 * s)
+    } else {
+        if b <= 0.0001f32 { return 0.0f32 }
+        if s >= 1.0f32 { return 1.0f32 }
+        vivid = b / (2.0f32 * (1.0f32 - s))
+    }
+    if vivid >= 0.499999f32 { 1.0f32 } else { 0.0f32 }
+}
+
+priv fn rgb_editable(d: Document) -> bool {
+    !d.channels.gray && !d.channels.inks && d.channels.cmyk.is_empty()
+        && d.channels.lab.is_empty() && d.palette.is_none()
+}
+
+// Keep straight floating RGB up to the adjustment boundary. Other layer
+// types still use the general compositor for styles, vectors and knockout.
+priv fn rgb_adjust_stack(s: LayerStack) -> bool {
+    rgb_float_stack(s,false)
+}
+
+priv fn rgb_float_stack(s: LayerStack,plain: bool) -> bool {
+    // Plain RGB raster stacks need the same straight float compositor
+    // before adding an adjustment and after removing the last one.
+    let simple = plain && s.layers.len() > 1u64
+    let found = false
+    if s.solo_index >= 0 { return false }
+    for l in s.layers {
+        if !l.process.is_empty() { return false }
+        if l.node.kind != .Raster || l.node.clipped || !l.transparency_shapes || l.fill_alpha != 255u8 {
+            simple = false
+        }
+        if l.node.rgb_adjust { found = true }
+        else if l.node.kind != .Raster && l.node.kind != .Group { return false }
+        if l.style.active() || l.advanced.active() || l.advanced.knockout != 0u32
+            || l.vector.is_some() || !working_fill_mode(l.blend_mode,true) { return false }
+    }
+    found || simple
+}
+
+priv fn rgb_adjust_content(base: [f32; 5],l: Layer) -> [f32; 5] {
+    let adj = l.node.adjustment
+    let result = base
+    if adj.kind == .BrightnessContrast && !l.tones.is_empty() {
+        for i in 0u64..3u64 { result[i] = bright_value(l,base[i]) }
+        return result
+    }
+    if adj.kind == .ChannelMixer {
+        let mixed = mixer_output(adj.mixer,[base[0],base[1],base[2],0.0f32],true)
+        return [mixed[0],mixed[1],mixed[2],0.0f32,base[4]]
+    }
+    if adj.kind == .Exposure {
+        for i in 0u64..3u64 { result[i] = exposure_value(adj.exposure,base[i]) }
+        return result
+    }
+    if adj.kind == .Threshold {
+        let white = openshopblood.press_math.threshold(ink_byte8(base[0]).to_u32(),ink_byte8(base[1]).to_u32(),
+            ink_byte8(base[2]).to_u32(),adj.values[0].to_u32())
+        let x = if white { 1.0f32 } else { 0.0f32 }
+        return [x,x,x,0.0f32,base[4]]
+    }
+    for u in 0u64..3u64 {
+        result[u] = if l.tones.is_empty() { press_tone(adj,base[u]) }
+            else { tone_lookup(l.tones[u+1u64].table,base[u]) }
+    }
+    result
+}
+
+priv fn rgb_adjust_pixel(l: Layer,p: u32) -> u32 {
+    let v = ramp_rgba(p)
+    let r = rgb_adjust_content([v[0],v[1],v[2],0.0f32,v[3]],l)
+    (p&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+}
+
+// 0: straight preview, 1: premultiplied compositor, 2: white-matted PSD.
+// Matte the floating channels before rounding instead of adding white
+// to an already rounded premultiplied buffer.
+priv fn rgb_adjust_render(s: LayerStack,mut pixels: Vec<u32>,background: u32,output: i32,reuse: bool) -> bool {
+    let n = s.width.to_u64()*s.height.to_u64()
+    if n == 0u64 || pixels.len() != n { return false }
+    for l in s.layers {
+        if l.canvas.pixels.len() != n || (l.has_mask && l.mask.pixels.len() != n) { return false }
+        if l.node.rgb_adjust && (l.node.adjustment.kind == .Levels || l.node.adjustment.kind == .Curves) {
+            if l.tones.len() != 5u64 { return false }
+            for u in 1u64..4u64 { if l.tones[u].table.len() != 4096u64 { return false } }
+        }
+    }
+    if reuse && rgb_normal_stack(s,mut pixels,background,output) { return true }
+    if reuse && n >= 65536u64 && hs_opaque(s,mut pixels) { return true }
+    let .Some(tree) = press_render_tree(s) else { return false }
+    if tree.first.is_empty() { return false }
+    tree.rgb = true
+    tree.split = false
+    if reuse && n >= 1024u64 {
+        if !tree.vib_grids.is_empty() || !tree.photo_matrices.is_empty() { tree.photo_decode = photo_table() }
+        for c in tree.balance_curves {
+            for b in 0u32..256u32 { tree.balance_bytes.push(balance_value(c,b.to_f32()/255.0f32)) }
+        }
+        for j in 0u64..s.layers.len() {
+            let node = s.layers[j].node
+            if node.rgb_adjust && node.adjustment.kind == .HueSaturation && node.adjustment.hs.colorize && j < tree.hue_tables.len() {
+                tree.hue_tables[j] = hs_tints(node.adjustment.hs)
+            }
+            if node.rgb_adjust && node.adjustment.kind == .Light && tree.photo_decode.is_empty() { tree.photo_decode = photo_table() }
+            if !node.rgb_adjust || (node.adjustment.kind != .Exposure && node.adjustment.kind != .BrightnessContrast) { continue }
+            if node.adjustment.kind == .BrightnessContrast && !node.adjustment.bright.legacy
+                && (tree.bright_tables.is_empty() || tree.bright_tables[j].is_empty()) { continue }
+            if tree.transfer_rows.is_empty() { tree.transfer_rows = Vec.filled(s.layers.len(),0u64) }
+            tree.transfer_rows[j] = tree.transfer_values.len()
+            for b in 0u32..256u32 {
+                let v = b.to_f32()/255.0f32
+                let y = if node.adjustment.kind == .Exposure { exposure_value(node.adjustment.exposure,v) }
+                    else { bright_rgb_value(node.adjustment.bright,tree,j,v) }
+                tree.transfer_values.push(y)
+            }
+        }
+    }
+    let blank: Vec<f32> = []
+    let bg = ramp_rgba(background)
+    let initial = [bg[0],bg[1],bg[2],0.0f32,bg[3]]
+    lt_prepare(s,mut tree,initial)
+    for k in 0u64..n {
+        if reuse && !tree.spatial && k > 0u64 && press_repeat(s,0u64,s.layers.len(),k) {
+            pixels[k] = pixels[k-1u64]
+            continue
+        }
+        let p = press_scope(s,tree,s.layers.len(),k,initial,blank,blank)
+        let a = p[4]
+        let value = ink_byte8(a).to_u32()<<24
+        for u in 0u64..3u64 {
+            let c = if output == 2 { openshopblood.press_math.rgb_matte(p[u],a) }
+                else if output == 1 { p[u]*a } else { p[u] }
+            value |= ink_byte8(c).to_u32()<<((2u64-u)*8u64).to_u32()
+        }
+        pixels[k] = value
+    }
+    true
+}
+
+priv fn rgb_extreme(b: [f32; 4],top: [f32; 4],mode: BlendMode) -> [f32; 3] {
+    let x = rgb_adjust_lum(b[0],b[1],b[2])
+    let y = rgb_adjust_lum(ink_byte8(top[0]).to_f32()/255.0f32,ink_byte8(top[1]).to_f32()/255.0f32,ink_byte8(top[2]).to_f32()/255.0f32)
+    if (mode == .DarkerColor && y < x) || (mode == .LighterColor && y > x) {
+        [top[0],top[1],top[2]]
+    } else { [b[0],b[1],b[2]] }
+}

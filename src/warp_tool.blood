@@ -1,0 +1,119 @@
+namespace openshopblood
+
+priv fn outline_mode(e: OutlineEditor) -> str {
+    if e.text_mode { return "Text: ${warp_style(e.style)}   Bend ${type_round(e.text_bend)}%   H ${type_round(e.text_h)}   V ${type_round(e.text_v)}" }
+    if e.smart && e.style == 0 { return "Clear Smart Object warp" }
+    if e.style == 0 { return "Transform Selection   [ ] Rotate   Arrows: move   X/Y: flip" }
+    if e.style == 17 { return "Custom: drag pins   H/V/C: split" }
+    let name = warp_style(e.style)
+    let direction = if e.vertical { "vertical" } else { "horizontal" }
+    if e.style == 16 { return "Cylinder   Up/Down: wrap ${e.bend}%" }
+    "$name   Up/Down: bend ${e.bend}%   V: $direction"
+}
+
+priv fn outline_warp_refresh(mut s: AppState,b: SelectionBounds) {
+    let e = s.outline_editor
+    let cmd = OutlineCommand { style: .Some(warp_style(e.style)),bend: e.bend.to_f64(),vertical: e.vertical }
+    if e.style == 17 {
+        cmd.mesh = .Some(WarpMesh { us: e.us.clone(),vs: e.vs.clone(),points: e.corners.clone() })
+    } else if e.style == 16 {
+        let depth = 0.25*(b.y1-b.y0+1).to_f64()/(b.x1-b.x0+1).to_f64()
+        cmd.values = [b.x0.to_f64(),b.y1.to_f64()+1.0,b.x1.to_f64()+1.0,b.y0.to_f64(),depth,depth,e.bend.to_f64()/100.0]
+    }
+    let .Some(spec) = warp_parameters(cmd,b) else { return }
+    spec.content_knots = false
+    let .Some(g) = warp_spec_grid(spec) else { return }
+    if e.layer_frame.is_some() {
+        let .Some(i) = warp_target(s.doc,cmd) else { return }
+        let .Some(changed) = warp_changes(s.doc.layers.layers[i],spec,g) else { return }
+        if changed && !layer_warp_preview(mut s,b,g,spec) { return }
+        s.outline_editor.changed = changed
+        s.outline_editor.valid = true
+        s.status = if s.outline_editor.smart { "Smart Object   |   Warp stored separately from source   Shift+W: previous style" }
+            else { "Warp layer pixels   |   Shift+W: previous style   Shift+Up/Down: step by 10" }
+        return
+    }
+    if !g.points.is_empty() {
+        let .Some(preview) = warp_selection(s.doc.selection,g,e.filter) else { return }
+        s.outline_editor.preview = move preview
+    }
+    s.outline_editor.changed = !g.points.is_empty()
+    s.outline_editor.valid = true
+    s.status = "Warp original selection   |   Shift+W: previous style   Shift+Up/Down: step by 10"
+}
+
+priv fn outline_warp_key(mut s: AppState,key: i32,shift: bool) {
+    let k = s.outline_editor.style
+    if key == SDLK_w {
+        let next = (k+if shift { 17 } else { 1 })%18
+        let filter = s.outline_editor.filter
+        if s.outline_editor.layer_frame is .Some(b) {
+            if next == 0 { next = if shift { 17 } else { 1 } }
+            outline_reset(mut s,b,true)
+        } else { outline_begin(mut s) }
+        s.outline_editor.filter = filter
+        if next == 0 { return }
+        s.outline_editor.style = next
+        if next == 17 {
+            let a = s.outline_editor.corners[0].clone()
+            let b = s.outline_editor.corners[2].clone()
+            s.outline_editor.corners.clear()
+            for j in 0i32..4i32 {
+                for i in 0i32..4i32 {
+                    s.outline_editor.corners.push([a[0]+(b[0]-a[0])*i.to_f64()/3.0,a[1]+(b[1]-a[1])*j.to_f64()/3.0])
+                }
+            }
+        }
+    } else if k == 17 {
+        if key != SDLK_c && key != SDLK_h && key != SDLK_v { return }
+        if !warp_split_editor(mut s,key) { s.status = "Cannot split this patch"; return }
+    }
+    else if key == SDLK_v && k != 16 { s.outline_editor.vertical = !s.outline_editor.vertical }
+    else if key == SDLK_UP || key == SDLK_DOWN {
+        let step = if shift { 10i32 } else { 1i32 }
+        let delta = if key == SDLK_UP { step } else { -step }
+        let lower = if k == 16 { 0i32 } else { -100i32 }
+        s.outline_editor.bend = std.num.min(100,std.num.max(lower,s.outline_editor.bend+delta))
+    } else { return }
+    outline_refresh(mut s)
+}
+
+priv fn outline_mesh_overlay(s: AppState,tint: u32) needs { Sdl,std.Unsafe } {
+    let cols = s.outline_editor.cols
+    let size = s.outline_editor.corners.len()
+    for i in 0u64..size {
+        let a = outline_screen(s,i)
+        sdl_fill_rect(s.renderer,a.0-5,a.1-5,11,11,0xff101520u32)
+        sdl_fill_rect(s.renderer,a.0-4,a.1-4,9,9,tint)
+        for offset in [1u64,cols] {
+            if i+offset >= size || (offset == 1u64 && i%cols == cols-1u64) { continue }
+            let b = outline_screen(s,i+offset)
+            let _ = Sdl.render_draw_line(s.renderer,a.0,a.1,b.0,b.1)
+        }
+    }
+}
+
+priv fn test_ui_warp(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let original = s.doc.selection.mask.clone()
+    outline_begin(mut s)
+    handle_key(mut s,SDLK_w,0u16)
+    handle_key(mut s,SDLK_v,0u16)
+    handle_key(mut s,SDLK_DOWN,KMOD_SHIFT)
+    if !s.outline_editor.preview.active || !s.outline_editor.vertical || s.outline_editor.bend != 40 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.selection.mask != original { return false }
+    outline_begin(mut s)
+    handle_key(mut s,SDLK_w,KMOD_SHIFT)
+    if s.outline_editor.style != 17 || s.outline_editor.changed { return false }
+    let pin = outline_screen(s,5u64)
+    handle_mouse_down(mut s,pin.0,pin.1,0u16)
+    handle_mouse_move(mut s,pin.0-58,pin.1-36)
+    handle_mouse_up(mut s,pin.0-58,pin.1-36)
+    if !s.outline_editor.changed || !s.outline_editor.preview.active { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/warp-selection.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.selection.mask == original { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    s.doc.selection.mask == original
+}

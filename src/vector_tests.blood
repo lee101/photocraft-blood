@@ -1,0 +1,90 @@
+namespace openshopblood
+
+priv fn vm_test_rect() -> VectorMask {
+    let vm = VectorMask.new()
+    vm.contours.push(vm_shape(PathPoint { x: 1.25, y: 2.5 },PathPoint { x: 5.0, y: 5.0 },false))
+    vm
+}
+
+test "Vector coverage uses fractional areas, winding, empty paths and inversion" {
+    let vm = vm_test_rect()
+    let .Some(plane) = vm_raster(vm,8,8) else { assert false }
+    assert plane[17] == 0.375f32 && plane[18] == 0.5f32 && plane[27] == 1.0f32 && plane[29] == 0.0f32
+    let inner = vm_shape(PathPoint { x: 2.0, y: 3.0 },PathPoint { x: 4.0, y: 4.0 },false)
+    inner.op = -1
+    vm.contours.push(inner)
+    let .Some(full) = vm_raster(vm,8,8) else { assert false }
+    vm.even_odd = true
+    let .Some(hole) = vm_raster(vm,8,8) else { assert false }
+    assert full[27] == 1.0f32 && hole[27] == 0.0f32
+    vm.contours = [VectorContour { knots: [], closed: true, op: 1 }]
+    let .Some(white) = vm_raster(vm,8,8) else { assert false }
+    let .Some(d) = Document.new(8,8,0xffffffffu32) else { assert false }
+    vm.inverted = true
+    assert vm_install(mut d,0,move vm)
+    assert white[0] == 1.0f32 && vm_value(d.layers.layers[0],0u64) == 0.0f32
+}
+
+test "Vector geometry and cached coverage follow moves, copies, canvas and image resize" {
+    let .Some(d) = Document.new(16,8,0u32) else { assert false }
+    assert d.layers.add("A",0xff445566u32) == 1
+    assert vm_install(mut d,1,vm_test_rect())
+    assert d.translate_active(3,0)
+    assert d.composite.get_pixel(3,3) == 0u32 && d.composite.get_pixel(6,3) == 0xff445566u32
+    assert d.vector_command(ScriptCommand { op: "layer.vectorMask.linked", linked: .Some(false) })
+    assert d.translate_active(2,0)
+    assert d.layers.layers[1].vector_pixels[53] == 1.0f32
+    assert d.layers.duplicate(1,"B") == 2
+    assert d.vector_command(ScriptCommand { op: "layer.vectorMask.edit", layer: .Some(3), invert: true })
+    assert d.layers.layers[1].vector_pixels[53] == 1.0f32 && vm_value(d.layers.layers[2],53u64) == 0.0f32
+    assert !d.vector_command(ScriptCommand { op: "layer.vectorMask.moveTo", layer: .Some(2), to: 3 })
+    assert d.vector_command(ScriptCommand { op: "layer.vectorMask.moveTo", layer: .Some(2), to: 3, copy: true, replace: true })
+    assert d.layers.layers[2].vector_pixels[53] == 1.0f32
+    assert d.layers.resize_canvas(20,10,1,2,0u32)
+    assert d.layers.layers[1].vector_pixels[106] == 1.0f32
+    assert d.layers.resize_image(40,20)
+    assert d.layers.layers[1].vector_pixels[412] == 1.0f32
+    let .Some(vm) = d.layers.layers[1].vector else { assert false }
+    assert vm.contours[0].knots[0].anchor.x == 10.5 && vm.contours[0].knots[0].anchor.y == 9.0
+}
+
+test "Vectors follow Smart Object transforms exactly once" {
+    let .Some(d) = Document.new(32,20,0u32) else { assert false }
+    let .Some(c) = Canvas.new(8,8) else { assert false }
+    c.clear(0xff887766u32)
+    let .Ok(bytes) = encode_png(c,true,0,true) else { assert false }
+    assert d.smart_place(bytes,"square.png",[0.0,0.0,8.0,0.0,8.0,8.0,0.0,8.0])
+    assert vm_install(mut d,1,vm_test_rect())
+    assert d.translate_active(5,2)
+    assert d.composite.get_pixel(7,5) == 0xff887766u32 && d.composite.get_pixel(12,7) == 0u32
+    assert d.smart_transform([0.0,0.0,16.0,0.0,16.0,16.0,0.0,16.0])
+    assert d.composite.get_pixel(4,6) == 0xff887766u32 && d.composite.get_pixel(11,6) == 0u32
+}
+
+test "PSD vector records preserve controls, reject unknown versions and truncated knot lists" {
+    let .Some(d) = Document.new(16,8,0xffabcdefu32) else { assert false }
+    let vm = vm_test_rect()
+    vm.contours[0].knots[0].incoming.x = -2.25
+    vm.contours[0].knots[0].smooth = true
+    vm.properties.feather = 1.25f32
+    vm.even_odd = true
+    assert vm_install(mut d,0,move vm)
+    let .Some(data) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(again) = psd_decode_layers(data) else { assert false }
+    let .Some(path) = again.layers[0].vector else { assert false }
+    assert path.contours[0].knots[0].incoming.x == -2.25 && path.contours[0].knots[0].smooth
+    assert path.even_odd && path.properties.feather == 1.25f32 && !again.layers[0].has_mask
+    let found = false
+    for i in 0u64..(data.len()-80u64) {
+        if data[i] == 118u8 && data[i+1] == 109u8 && data[i+2] == 115u8 && data[i+3] == 107u8 {
+            data[i+11] = 4u8
+            assert psd_decode_layers(data).is_none()
+            data[i+11] = 3u8
+            data[i+71] = 99u8
+            assert psd_decode_layers(data).is_none()
+            found = true
+            break
+        }
+    }
+    assert found
+}

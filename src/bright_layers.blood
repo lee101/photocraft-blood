@@ -1,0 +1,73 @@
+namespace openshopblood
+
+priv fn bright_update(p: BrightSettings,c: PressAdjust) -> BrightSettings {
+    let legacy = c.legacy ?? p.legacy
+    let limit = if legacy { 100.0f32 } else { 150.0f32 }
+    let low = if legacy { -100.0f32 } else { -50.0f32 }
+    BrightSettings { legacy,brightness: std.num.max(-limit,std.num.min(limit,c.brightness ?? p.brightness)),
+        contrast: std.num.max(low,std.num.min(100.0f32,c.contrast ?? p.contrast)) }
+}
+
+// A layer pivots at 127 rather than the pixel command's 128. Only RGB
+// quantizes the legacy contrast slider to whole input levels.
+priv fn bright_layer_value(p: BrightSettings,v: f32,rgb: bool) -> f32 {
+    let pivot = 127.0f32/255.0f32
+    if p.contrast >= 100.0f32 {
+        let edge = pivot-0.5f32/255.0f32
+        return ramp_unit(openshopblood.press_math.legacy_line(v,std.f32.round(p.brightness)/255.0f32,
+            1000000000.0f32,edge,0.0f32))
+    }
+    let q = p
+    if rgb {
+        let k = std.f32.floor(std.f32.abs(p.contrast)*255.0f32/100.0f32)*100.0f32/255.0f32
+        q.contrast = if p.contrast < 0.0f32 { -k } else { k }
+    }
+    bright_legacy(q,v,pivot)
+}
+
+priv fn bright_rgb_value(p: BrightSettings,t: PressTree,index: u64,v: f32) -> f32 {
+    if p.legacy { return bright_layer_value(p,v,true) }
+    tone_lookup(t.bright_tables[index],v)
+}
+
+priv fn bright_content(base: [f32; 5],p: BrightSettings,t: PressTree,index: u64,display: [f32],separate: [f32]) -> [f32; 5] {
+    let out = base
+    if t.rgb {
+        for j in 0u64..3u64 {
+            let b = ink_byte8(base[j])
+            out[j] = if !t.transfer_rows.is_empty() && b.to_f32()/255.0f32 == base[j] {
+                t.transfer_values[t.transfer_rows[index]+b.to_u64()]
+            } else { bright_rgb_value(p,t,index,base[j]) }
+        }
+        return out
+    }
+    let ink = if t.color { coated_inks(separate,[base[0],base[1],base[2]]) }
+        else { [base[0],base[1],base[2],base[3]] }
+    for j in 0u64..4u64 {
+        let v = 1.0f32-ink[j]
+        let y = if p.legacy { bright_layer_value(p,v,false) } else { tone_lookup(t.bright_tables[index],v) }
+        ink[j] = 1.0f32-y
+    }
+    if t.color {
+        let rgb = coated_rgb(display,ink)
+        for j in 0u64..3u64 { out[j] = rgb[j] }
+    } else {
+        for j in 0u64..4u64 { out[j] = ink[j] }
+    }
+    out
+}
+
+priv fn bright_pixels(mut pixels: Vec<u32>,p: BrightSettings) {
+    let lut: Vec<f32> = []
+    if !p.legacy { lut = bright_table(p) }
+    let table = Vec.filled(256u64,0u32)
+    for j in 0u64..256u64 {
+        let v = j.to_f32()/255.0f32
+        let y = if p.legacy { bright_layer_value(p,v,true) } else { tone_lookup(lut,v) }
+        table[j] = ink_byte8(y).to_u32()
+    }
+    for px in mut pixels {
+        px = (px&0xff000000u32) | (table[((px>>16)&255u32).to_u64()]<<16)
+            | (table[((px>>8)&255u32).to_u64()]<<8) | table[(px&255u32).to_u64()]
+    }
+}

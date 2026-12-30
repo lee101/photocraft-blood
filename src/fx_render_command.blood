@@ -1,0 +1,92 @@
+namespace openshopblood
+
+priv fn fx_cloud_kind(f: OsFilter) -> bool { f == .Clouds || f == .DifferenceClouds }
+priv fn fx_texture_kind(f: OsFilter) -> bool { fx_cloud_kind(f) || f == .Fibers }
+
+priv fn fx_new_cloud_seed() -> u32 {
+    let n = std.perf.now_ns()
+    std.num.max(1u32,((n^(n>>32))&0xffffffffu64).to_u32())
+}
+
+priv fn fx_seed_bits(seed: i64) -> u32 {
+    let low = seed%4294967296i64
+    if low < 0i64 { (low+4294967296i64).to_u32() } else { low.to_u32() }
+}
+
+priv fn fx_texture_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace {
+        item.params = os_filter_default_params(item.kind)
+        item.radius_px = .None
+        item.strength = .None
+        item.ink = [0.0,0.0,0.0,1.0]
+        item.paper = [1.0f64; 4]
+    }
+    if p.seed is .Some(seed) { item.params.seed = fx_seed_bits(seed) }
+    if p.foreground is .Some(fg) { item.ink = fx_paper(fg) ?? [0.0,0.0,0.0,1.0] }
+    if p.background is .Some(bg) { item.paper = fx_paper(bg) ?? [1.0f64; 4] }
+    if item.kind == .Fibers {
+        if p.variance is .Some(v) {
+            if !(v >= 1.0 && v <= 64.0) { return false }
+            item.radius_px = .Some(v)
+            item.params.radius = type_round(v)
+        }
+        if p.strength is .Some(v) {
+            if !(v >= 1.0 && v <= 64.0) { return false }
+            item.strength = .Some(v)
+            item.params.amount_percent = type_round(v)
+        }
+    }
+    fx_valid(item)
+}
+
+priv fn fx_texture_reply(item: SmartFilter) -> str {
+    let seed = item.params.seed
+    let fg = fx_pattern_color(item.ink)
+    let bg = fx_pattern_color(item.paper)
+    if item.kind == .Fibers {
+        let variance = fx_distort_num(fx_detail_radius(item))
+        let strength = fx_distort_num(fx_strength(item))
+        return "{\"filter\":\"fibers\",\"variance\":$variance,\"strength\":$strength,\"seed\":$seed,\"foreground\":$fg,\"background\":$bg}"
+    }
+    let difference = item.kind == .DifferenceClouds
+    "{\"filter\":\"clouds\",\"difference\":$difference,\"seed\":$seed,\"foreground\":$fg,\"background\":$bg}"
+}
+
+priv fn fx_render_object(mut out: std.bytes.Bytes,key: str,class: str,name: str,count: u32) {
+    ty_id(mut out,key)
+    out.push_str("Objc")
+    smart_unicode(mut out,name)
+    ty_id(mut out,class)
+    out.push_u32_be(count)
+}
+
+priv fn fx_write_texture(mut out: std.bytes.Bytes,item: SmartFilter) {
+    let fiber = item.kind == .Fibers
+    if fiber {
+        fx_long(mut out,"Vrnc",type_round(fx_detail_radius(item)))
+        fx_long(mut out,"Strg",type_round(fx_strength(item)))
+    }
+    ty_id(mut out,if fiber { "RndS" } else { "FlRs" })
+    out.push_str("long")
+    out.push_u32_be(item.params.seed)
+}
+
+priv fn fx_read_texture(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64,fiber: bool) -> Option<()> {
+    if n != (if fiber { 3u64 } else { 1u64 }) { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        if r.id(d,true)? != "long" { return .None }
+        let v = r.num(d,4u64)?.to_u32()
+        if (fiber && key == "RndS") || (!fiber && key == "FlRs") {
+            item.params.seed = v
+            seen |= 1u32
+        } else if fiber && v >= 1u32 && v <= 64u32 {
+            if key == "Vrnc" { item.params.radius = v.to_i32(); seen |= 2u32 }
+            else if key == "Strg" { item.params.amount_percent = v.to_i32(); seen |= 4u32 }
+            else { return .None }
+        } else { return .None }
+    }
+    if seen != (if fiber { 7u32 } else { 1u32 }) { return .None }
+    .Some(())
+}

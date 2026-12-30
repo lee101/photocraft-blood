@@ -1,0 +1,142 @@
+namespace openshopblood
+
+@derive(Copy,std.Json)
+pub struct FxKeyColor {
+    pub red: f64 = 1.0,
+    pub green: f64 = 1.0,
+    pub blue: f64 = 1.0,
+    pub clear: f64 = 0.0,
+    pub opaque: f64 = 1.0,
+}
+
+priv fn fx_key_valid(v: FxKeyColor) -> bool {
+    for x in [v.red,v.green,v.blue,v.clear,v.opaque] {
+        if !(x >= 0.0 && x <= 1.0) { return false }
+    }
+    true
+}
+
+priv fn fx_key_rgb(raw: std.json.Value) -> Option<[f64; 3]> {
+    if raw is .Str { value: text } {
+        let i = 0u64
+        while i < text.len() && text.byte(i) == 35u8 { i += 1u64 }
+        let n = text.len()-i
+        if n != 6u64 && n != 8u64 { return .None }
+        let rgb = [0.0f64; 3]
+        for k in 0u64..n/2u64 {
+            let a = fx_hex_digit(text.byte(i+2u64*k))?
+            let b = fx_hex_digit(text.byte(i+2u64*k+1u64))?
+            if k < 3u64 { rgb[k] = (a*16u32+b).to_f64()/255.0 }
+        }
+        return .Some(rgb)
+    }
+    let v = std.json.decode<Vec<f64>>(std.json.encode(raw)) catch { _ => return .None }
+    if v.len() != 3u64 && v.len() != 4u64 { return .None }
+    for x in v { if !(x >= 0.0 && x <= 1.0) { return .None } }
+    .Some([v[0],v[1],v[2]])
+}
+
+priv fn fx_key_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxKeyColor {} } else { item.key_color }
+    if p.color is .Some(raw) {
+        let .Some(rgb) = fx_key_rgb(raw) else { return false }
+        v.red = rgb[0]
+        v.green = rgb[1]
+        v.blue = rgb[2]
+    }
+    v.clear = p.transparencyThreshold ?? v.clear
+    v.opaque = p.opacityThreshold ?? v.opaque
+    item.key_color = v
+    fx_valid(item)
+}
+
+priv fn fx_key_reply(v: FxKeyColor) -> str {
+    let color = fx_pattern_color([v.red,v.green,v.blue,1.0])
+    let clear = fx_distort_num(v.clear)
+    let opaque = fx_distort_num(v.opaque)
+    "{\"filter\":\"colorToAlpha\",\"color\":$color,\"transparencyThreshold\":$clear,\"opacityThreshold\":$opaque}"
+}
+
+priv fn fx_key_target(d: Document) -> Option<u64> {
+    let ch = d.channels
+    if ch.inks || !ch.cmyk.is_empty() || !ch.lab.is_empty() || d.palette.is_some() ||
+        ch.target >= 0 || quick_on(ch) || (ch.components != 0u32 && ch.components != color_bits(ch)) { return .None }
+    let i = d.active_layer()
+    if i < 0 || i >= d.layer_count() { return .None }
+    let k = i.to_u64()
+    let layer = d.layers.layers[k]
+    if layer.node.kind != .Raster && layer.node.kind != .Smart { return .None }
+    if (layer.protection&3u32) != 0u32 || layer.locked {
+        if !(k == 0u64 && layer.protection == 5u32 && opaque_background(d)) { return .None }
+    }
+    if layer.node.kind == .Smart { return d.fx_target() }
+    if !layer.canvas.is_valid() { return .None }
+    .Some(k)
+}
+
+priv fn fx_key_factor(value: f32,key: f32,t: f32,o: f32) -> f32 {
+    let room = if value > key { 1.0f32-key } else { key }
+    openshopblood.fx_keycolor_math.remap(std.f32.abs(value-key),t,std.num.min(o,room))
+}
+
+priv fn fx_key_pixel(pixel: u32,key: [f32; 3],factor: f32,mask: u8) -> u32 {
+    if factor >= 1.0f32 || mask == 0u8 { return pixel }
+    let rgb = fx_rgba(pixel)
+    let a = rgb[3]*factor
+    let k = mask.to_f32()/255.0f32
+    let mix = mask < 255u8 && a != rgb[3]
+    let alpha = if mix { rgb[3]+(a-rgb[3])*k } else { a }
+    for j in 0u64..3u64 {
+        let v = openshopblood.fx_keycolor_math.unmix(rgb[j],key[j],factor)
+        let color = std.num.max(0.0f32,std.num.min(1.0f32,v))
+        if mix && alpha > 0.0f32 {
+            rgb[j] = openshopblood.fx_keycolor_math.mix(rgb[j],color,rgb[3]*(1.0f32-k),a*k,alpha)
+        } else if mask < 255u8 { rgb[j] += (color-rgb[j])*k }
+        else { rgb[j] = color }
+    }
+    rgb[3] = alpha
+    fx_straight_pack(rgb)
+}
+
+// Only the largest channel factor is needed; a byte table avoids three
+// threshold remaps and their divisions per pixel on large edits.
+priv fn fx_key_render(mut c: Canvas,p: FxKeyColor,gray: bool,b: SelectionBounds,mask: [u8],cache: bool) {
+    let key = [p.red.to_f32(),p.green.to_f32(),p.blue.to_f32()]
+    if gray {
+        let g = openshopblood.fx_lighting_math.luminance(key[0],key[1],key[2])
+        key = [g; 3]
+    }
+    let t = p.clear.to_f32()
+    let o = p.opaque.to_f32()
+    let use_table = cache && (b.x1-b.x0+1)*(b.y1-b.y0+1) >= 1024
+    let values = Vec.filled(if use_table { 256u64 } else { 0u64 },[0.0f32; 3])
+    for i in 0u64..values.len() {
+        for j in 0u64..3u64 { values[i][j] = fx_key_factor(i.to_f32()/255.0f32,key[j],t,o) }
+    }
+    for y in b.y0..b.y1+1 {
+        let start = (y*c.width).to_u64()
+        for x in b.x0..b.x1+1 {
+            let i = start+x.to_u64()
+            let amount = if mask.is_empty() { 255u8 } else { mask[i] }
+            if amount == 0u8 { continue }
+            let pixel = c.pixels[i]
+            let factor = 0.0f32
+            if use_table {
+                factor = std.num.max(values[((pixel>>16)&255u32).to_u64()][0],
+                    std.num.max(values[((pixel>>8)&255u32).to_u64()][1],values[(pixel&255u32).to_u64()][2]))
+            } else {
+                let rgb = fx_rgba(pixel)
+                for j in 0u64..3u64 { factor = std.num.max(factor,fx_key_factor(rgb[j],key[j],t,o)) }
+            }
+            c.pixels[i] = fx_key_pixel(pixel,key,factor,amount)
+        }
+    }
+}
+
+priv fn fx_key_layer(mut c: Canvas,p: FxKeyColor,gray: bool,s: Selection) {
+    if s.active {
+        if s.bounds() is .Some(b) { fx_key_render(mut c,p,gray,b,s.mask,true) }
+    } else {
+        fx_key_render(mut c,p,gray,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 },[],true)
+    }
+}

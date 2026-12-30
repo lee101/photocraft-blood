@@ -1,0 +1,51 @@
+namespace openshopblood
+
+test "Reduce Noise keeps the 8 pixel JPEG grid in document coordinates" {
+    let .Some(src) = Canvas.new(299,91) else { assert false }
+    for i in 0u64..src.pixels.len() {
+        let x = i%299u64
+        let y = i/299u64
+        let v = (45u64+12u64*(x/8u64%4u64)+8u64*(y/8u64%5u64)).to_u32()
+        src.pixels[i] = (v*0x10101u32)|((i%256u64).to_u32()<<24)
+    }
+    let full = SelectionBounds { x0:0,y0:0,x1:298,y1:90 }
+    let roi = SelectionBounds { x0:13,y0:9,x1:294,y1:85 }
+    for p in [FxDenoise { removeJpegArtifact:true },FxDenoise { strength:0.0,sharpenDetails:0.0,reduceColorNoise:0.0,removeJpegArtifact:true }] {
+        let a = src.clone()
+        let b = src.clone()
+        fx_denoise_render(src.pixels,mut a,p,full,[],true)
+        fx_denoise_render(src.pixels,mut b,p,roi,[],false)
+        assert a.pixels != src.pixels
+        for i in 0u64..src.pixels.len() {
+            let x = i%299u64
+            let y = i/299u64
+            assert a.pixels[i]>>24 == src.pixels[i]>>24
+            if x >= 13u64 && x <= 294u64 && y >= 9u64 && y <= 85u64 {
+                assert a.pixels[i] == b.pixels[i]
+            } else { assert b.pixels[i] == src.pixels[i] }
+        }
+    }
+}
+
+test "Reduce Noise feather attenuates brightness once and color twice" {
+    let orig = [0.25f32,0.25f32,0.25f32,0.5f32]
+    let out = noise_fade([0.75f32,0.25f32,0.25f32,0.5f32],orig,0.5f32)
+    let delta = openshopblood.fx_lighting_math.luminance(out[0]-orig[0],out[1]-orig[1],out[2]-orig[2])
+    assert std.f32.abs(delta-0.07475f32) < 0.000001f32
+    assert std.f32.abs(out[0]-out[1]-0.125f32) < 0.000001f32
+    assert out[3] == orig[3]
+}
+
+test "Reduce Noise private settings preserve fractional color and JPEG choices" {
+    let item = fx_default(.ReduceNoise,os_filter_default_params(.ReduceNoise))
+    item.denoise = FxDenoise { strength:5.25,reduceColorNoise:33.75,sharpenDetails:0.5,removeJpegArtifact:true }
+    assert fx_private(item) && fx_valid(item)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut out,item)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert back.kind == .ReduceNoise && std.json.encode(back.denoise) == std.json.encode(item.denoise)
+    item.denoise.strength = 11.0
+    assert !fx_valid(item)
+}

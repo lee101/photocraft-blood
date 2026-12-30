@@ -1,0 +1,367 @@
+namespace openshopblood
+
+pub struct ToneDialog {
+    pixel: Option<PixelEdit> = .None,
+    before: Option<Snapshot> = .None,
+    dirty: bool = false,
+    channel: u64 = 0u64,
+    control: i32 = -1,
+    dragging: bool = false,
+    ramp_drag: bool = false,
+    picking_balance: bool = false,
+    kind: LayerAdjustmentKind = .Levels,
+}
+
+priv fn tone_begin(mut s: AppState,row: i32) {
+    let a = s.doc.active_layer().to_u64()
+    if a >= s.doc.layers.layers.len() || (s.doc.channels.cmyk.is_empty() && !rgb_editable(s.doc)) { return }
+    let op = match row {
+        7 => "layer.newAdjustmentLayer.levels",
+        8 => "layer.newAdjustmentLayer.curves",
+        10 => "",
+        11 => "layer.newAdjustmentLayer.exposure",
+        12 => "layer.newAdjustmentLayer.channelMixer",
+        13 => "layer.newAdjustmentLayer.colorBalance",
+        21 => "layer.newAdjustmentLayer.gradientMap",
+        20 => "layer.newAdjustmentLayer.hueSaturation",
+        19 => "layer.newAdjustmentLayer.vibrance",
+        18 => "layer.newAdjustmentLayer.light",
+        17 => "layer.newAdjustmentLayer.brightnessContrast",
+        16 => "layer.newAdjustmentLayer.blackWhite",
+        15 => "layer.newAdjustmentLayer.photoFilter",
+        14 => "layer.newAdjustmentLayer.selectiveColor",
+        _ => return,
+    }
+    if row == 10 {
+        let kind = s.doc.layers.layers[a].node.adjustment.kind
+        let bright = kind == .BrightnessContrast && s.doc.layers.layers[a].node.kind == .Adjustment
+            && (s.doc.layers.layers[a].node.rgb_adjust || press_virtual(s.doc.layers.layers[a]))
+        let hue = (kind == .HueSaturation || kind == .GradientMap) && (s.doc.layers.layers[a].node.rgb_adjust || press_virtual(s.doc.layers.layers[a]))
+        if (!hue && !bright && kind != .Vibrance && kind != .Light && kind != .BlackWhite && kind != .PhotoFilter && kind != .SelectiveColor && kind != .ColorBalance && kind != .ChannelMixer && kind != .Exposure
+            && s.doc.layers.layers[a].tones.len() != 5u64) || mask_locked(s.doc.layers,a.to_i32()) {
+            s.status = "Select an editable tone adjustment"
+            return
+        }
+    }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.channels_change = .Some(s.doc.channels.clone())
+    before.selection = .Some(s.doc.selection.clone())
+    let dirty = s.doc.dirty
+    if row != 10 {
+        if press_adjust_edit(mut s.doc,PressAdjust { op }) < 0 { s.status = "Cannot add tone layer"; return }
+    }
+    if row == 21 && rgb_editable(s.doc) {
+        let map = gm_swatches(s)
+        s.doc.layers.layers[s.doc.active_layer().to_u64()].gradient_map = move map
+    }
+    let kind = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.adjustment.kind
+    s.tone_dialog = ToneDialog { before: .Some(move before),dirty,kind,
+        channel: if kind == .ColorBalance { 1u64 } else { 0u64 },control: if kind == .Curves { -1 } else { 0 } }
+    s.status = "Previewing adjustment layer"
+    s.file_mode = .PressTone
+    s.needs_composite = true
+    reveal_active_layer(mut s)
+}
+
+priv fn tone_finish(mut s: AppState,commit: bool) {
+    let apply = commit
+    if apply && s.tone_dialog.pixel.is_some() && s.needs_composite && !pixel_preview(mut s) {
+        apply = false
+    }
+    if std.mem.replace(mut s.tone_dialog.pixel,.None) is .Some(edit) {
+        let a = s.doc.active_layer().to_u64()
+        s.doc.layers.layers[a].node.adjustment = edit.saved
+        s.doc.layers.layers[a].gradient_map = GradientMap {}
+        s.doc.layers.layers[a].tones = []
+    }
+    let .Some(before) = std.mem.replace(mut s.tone_dialog.before,.None) else { return }
+    s.file_mode = .None
+    s.tone_dialog.dragging = false
+    if apply {
+        s.history.record(move before)
+        s.doc.dirty = true
+        s.status = "Tone adjustment applied"
+    } else {
+        let _ = before.apply(mut s.doc.layers)
+        if std.mem.replace(mut before.channels_change,.None) is .Some(channels) { s.doc.channels = move channels }
+        if std.mem.replace(mut before.selection,.None) is .Some(sel) { s.doc.selection = move sel }
+        s.doc.dirty = s.tone_dialog.dirty
+        s.status = "Tone adjustment cancelled"
+    }
+    s.needs_composite = true
+    reveal_active_layer(mut s)
+}
+
+priv fn tone_left(s: AppState) -> i32 { std.num.max(0,s.layout.window_width-335) }
+priv fn tone_top(s: AppState) -> i32 { std.num.max(0,(s.layout.window_height-420)/2) }
+
+priv fn tone_preview(mut s: AppState) {
+    let a = s.doc.active_layer().to_u64()
+    if tone_refresh(mut s.doc.layers.layers[a].tones,s.tone_dialog.kind == .Curves,s.tone_dialog.channel) { s.needs_composite = true }
+}
+
+priv fn tone_drag(mut s: AppState,mx: i32,my: i32) {
+    if !s.tone_dialog.dragging || s.tone_dialog.control < 0 { return }
+    let j = s.tone_dialog.channel
+    let a = s.doc.active_layer().to_u64()
+    let i = s.tone_dialog.control.to_u64()
+    if s.tone_dialog.kind == .GradientMap { gm_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .HueSaturation { hs_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .Vibrance { vib_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .Light { lt_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .BrightnessContrast { bright_drag(mut s,mx); return }
+    if pixel_single(s.tone_dialog.kind) { pixel_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .BlackWhite { bw_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .PhotoFilter { photo_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .SelectiveColor { selective_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .ColorBalance { balance_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .ChannelMixer { mixer_drag(mut s,mx); return }
+    if s.tone_dialog.kind == .Exposure { exposure_drag(mut s,mx); return }
+    let x = std.num.min(255,std.num.max(0,mx-tone_left(s)-28))
+    if s.tone_dialog.kind == .Curves {
+        let y = std.num.min(255,std.num.max(0,tone_top(s)+335-my))
+        if s.doc.layers.layers[a].tones[j].pencil {
+            let next = x.to_u64()
+            let v = y.to_f32()/255.0f32
+            let start = s.doc.layers.layers[a].tones[j].curve.points[i].y
+            if next != i {
+                for k in std.num.min(i,next)..=std.num.max(i,next) {
+                    let f = (k.to_i32()-i.to_i32()).to_f32()/(next.to_i32()-i.to_i32()).to_f32()
+                    s.doc.layers.layers[a].tones[j].curve.points[k].y = ink_byte8(start+(v-start)*f).to_f32()/255.0f32
+                }
+            }
+            s.doc.layers.layers[a].tones[j].curve.points[next].y = v
+            s.tone_dialog.control = x
+            tone_preview(mut s)
+            return
+        }
+        let n = s.doc.layers.layers[a].tones[j].curve.points.len()
+        if i >= n { return }
+        if i > 0u64 { x = std.num.max(x,ink_byte8(s.doc.layers.layers[a].tones[j].curve.points[i-1u64].x).to_i32()+1) }
+        if i+1u64 < n { x = std.num.min(x,ink_byte8(s.doc.layers.layers[a].tones[j].curve.points[i+1u64].x).to_i32()-1) }
+        let point = FxPoint { x: x.to_f32()/255.0f32,y: y.to_f32()/255.0f32 }
+        s.doc.layers.layers[a].tones[j].curve.points[i] = point
+    } else {
+        let values = s.doc.layers.layers[a].tones[j].levels
+        if i == 0u64 { x = std.num.max(0,std.num.min(x,ink_byte8(values[1]).to_i32()-2)) }
+        if i == 1u64 { x = std.num.min(255,std.num.max(x,ink_byte8(values[0]).to_i32()+2)) }
+        let f = x.to_f32()/255.0f32
+        if i == 4u64 {
+            let g = if x < 128 { 0.01f32+0.99f32*x.to_f32()/128.0f32 }
+                else { 1.0f32+8.99f32*(x-128).to_f32()/127.0f32 }
+            f = (g*100.0f32+0.5f32).to_i32().to_f32()/100.0f32
+        }
+        s.doc.layers.layers[a].tones[j].levels[i] = f
+    }
+    tone_preview(mut s)
+}
+
+priv fn tone_click(mut s: AppState,mx: i32,my: i32) {
+    let x = mx-tone_left(s)
+    let y = my-tone_top(s)
+    if x < 0 || x >= 312 || y < 0 || y >= 420 {
+        if s.tone_dialog.picking_balance { vib_pick(mut s,mx,my) }
+        return
+    }
+    s.tone_dialog.picking_balance = false
+    s.tone_dialog.dragging = false
+    let a = s.doc.active_layer().to_u64()
+    let j = s.tone_dialog.channel
+    if s.tone_dialog.kind == .GradientMap && y < 375 { gm_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .HueSaturation && y < 375 { hs_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .Vibrance && y < 375 { vib_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .Light && y < 375 { lt_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .BrightnessContrast && y < 375 { bright_click(mut s,x,y); return }
+    if pixel_single(s.tone_dialog.kind) && y < 375 {
+        if y >= 245 && y < 310 && x >= 20 && x <= 292 {
+            s.tone_dialog.dragging = true
+            pixel_drag(mut s,mx)
+        }
+        return
+    }
+    if s.tone_dialog.kind == .BlackWhite && y < 375 { bw_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .PhotoFilter && y < 375 { photo_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .SelectiveColor && y < 375 { selective_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .ColorBalance && y < 375 { balance_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .ChannelMixer && y < 375 { mixer_click(mut s,x,y); return }
+    if s.tone_dialog.kind == .Exposure && y < 375 {
+        if x >= 20 && x <= 292 && y >= 76 && y < 292 {
+            s.tone_dialog.control = (y-76)/72
+            s.tone_dialog.dragging = true
+            exposure_drag(mut s,mx)
+        }
+        return
+    }
+    if y >= 38 && y < 68 && x >= 16 && x < 296 {
+        s.tone_dialog.channel = ((x-16)/(if rgb_editable(s.doc) { 70 } else { 56 })).to_u64()
+        s.tone_dialog.control = -1
+        return
+    }
+    if y >= 375 && y < 410 {
+        if x >= 211 { tone_finish(mut s,true) }
+        else if x >= 124 { tone_finish(mut s,false) }
+        else if x < 106 {
+            if s.tone_dialog.kind == .GradientMap {
+                let map = gm_swatches(s)
+                s.doc.layers.layers[a].gradient_map = move map
+                s.tone_dialog.channel = 0u64
+                s.tone_dialog.control = 0
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .HueSaturation {
+                s.doc.layers.layers[a].node.adjustment.hs = HueSettings {}
+                s.tone_dialog.channel = 0u64
+                s.tone_dialog.control = 0
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .Vibrance {
+                s.doc.layers.layers[a].node.adjustment.vib = VibSettings { legacy: s.tone_dialog.pixel.is_some() }
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .Light {
+                s.doc.layers.layers[a].node.adjustment.light = LightSettings {}
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .BrightnessContrast {
+                s.doc.layers.layers[a].node.adjustment.bright = BrightSettings {}
+                s.needs_composite = true
+                return
+            }
+            if pixel_single(s.tone_dialog.kind) {
+                pixel_level(mut s,if s.tone_dialog.kind == .Posterize { 4 } else { 128 })
+                return
+            }
+            if s.tone_dialog.kind == .BlackWhite {
+                s.doc.layers.layers[a].node.adjustment.bw = BwSettings {}
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .PhotoFilter {
+                s.doc.layers.layers[a].node.adjustment.photo = PhotoSettings {}
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .SelectiveColor {
+                s.doc.layers.layers[a].node.adjustment.selective = SelectiveSettings {}
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .ColorBalance {
+                s.doc.layers.layers[a].node.adjustment.balance = BalanceSettings {}
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .ChannelMixer {
+                s.doc.layers.layers[a].node.adjustment.mixer = MixerSettings {}
+                s.needs_composite = true
+                return
+            }
+            if s.tone_dialog.kind == .Exposure {
+                s.doc.layers.layers[a].node.adjustment.exposure = ExposureSettings {}
+                s.needs_composite = true
+                return
+            }
+            let defaults = tone_rows()
+            defaults[0].rgb = rgb_editable(s.doc)
+            if s.doc.layers.layers[a].tones[j].pencil {
+                for k in 0u64..256u64 { s.doc.layers.layers[a].tones[j].curve.points[k].y = k.to_f32()/255.0f32 }
+            } else { s.doc.layers.layers[a].tones[j] = defaults[j].clone() }
+            s.tone_dialog.control = -1
+            tone_preview(mut s)
+        }
+        return
+    }
+    if x < 22 || x > 289 || y < 74 || y > 341 { return }
+    if s.tone_dialog.kind == .Curves {
+        let p = std.num.max(0,std.num.min(255,x-28)).to_f32()/255.0f32
+        let q = std.num.max(0,std.num.min(255,335-y)).to_f32()/255.0f32
+        let curve = s.doc.layers.layers[a].tones[j].curve.clone()
+        let pencil = s.doc.layers.layers[a].tones[j].pencil
+        let i = 0u64
+        while i < curve.points.len() && curve.points[i].x < p { i += 1u64 }
+        if pencil { i = ink_byte8(p).to_u64() }
+        else if i > 0u64 && p-curve.points[i-1u64].x < 0.02f32 { i -= 1u64 }
+        else if i == curve.points.len() || curve.points[i].x-p >= 0.02f32 {
+            if curve.points.len() >= 19u64 || !fx_curve_add(mut curve,FxPoint { x: p,y: q }) { return }
+            s.doc.layers.layers[a].tones[j].curve = move curve
+        }
+        s.tone_dialog.control = i.to_i32()
+    } else {
+        let order = [0i32,4,1,2,3]
+        s.tone_dialog.control = order[std.num.min(4,(y-74)/54).to_u64()]
+    }
+    s.tone_dialog.dragging = true
+    tone_drag(mut s,mx,my)
+}
+
+priv fn tone_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_ESCAPE { tone_finish(mut s,false); return }
+    if key == SDLK_RETURN { tone_finish(mut s,true); return }
+    if pixel_single(s.tone_dialog.kind) {
+        if key == SDLK_LEFT || key == SDLK_RIGHT {
+            let step: i32 = if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+            let v = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.adjustment.values[0]
+            pixel_level(mut s,if key == SDLK_LEFT { v-step } else { v+step })
+        }
+        return
+    }
+    if s.tone_dialog.kind == .GradientMap { gm_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .HueSaturation { hs_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .Vibrance { vib_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .Light { lt_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .BrightnessContrast { bright_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .BlackWhite { bw_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .PhotoFilter { photo_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .SelectiveColor { selective_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .ColorBalance { balance_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .ChannelMixer { mixer_key(mut s,key,mods); return }
+    if s.tone_dialog.kind == .Exposure { exposure_key(mut s,key,mods); return }
+    if key == SDLK_TAB {
+        s.tone_dialog.channel = (s.tone_dialog.channel+1u64)%(if rgb_editable(s.doc) { 4u64 } else { 5u64 })
+        s.tone_dialog.control = -1
+        s.tone_dialog.dragging = false
+        return
+    }
+    if s.tone_dialog.kind == .Curves && (key == SDLK_p || key == SDLK_s) {
+        let a = s.doc.active_layer().to_u64()
+        let pencil = s.doc.layers.layers[a].tones[0].pencil
+        if key == SDLK_p {
+            for row in mut s.doc.layers.layers[a].tones { tone_switch(mut row,!pencil) }
+            s.doc.layers.layers[a].tones[0].table = []
+        } else if pencil { tone_smooth(mut s.doc.layers.layers[a].tones[s.tone_dialog.channel],1) }
+        else { return }
+        s.tone_dialog.control = -1
+        s.tone_dialog.dragging = false
+        tone_preview(mut s)
+        return
+    }
+    if s.tone_dialog.control < 0 { return }
+    let i = s.tone_dialog.control.to_u64()
+    let a = s.doc.active_layer().to_u64()
+    let j = s.tone_dialog.channel
+    if s.tone_dialog.kind == .Curves {
+        if key != SDLK_BACKSPACE && key != 127 { return }
+        if s.doc.layers.layers[a].tones[j].pencil || s.doc.layers.layers[a].tones[j].curve.points.len() <= 2u64 { return }
+        let _ = s.doc.layers.layers[a].tones[j].curve.points.remove(i) catch { std.NotFound { .. } => return }
+        s.tone_dialog.control = -1
+    } else {
+        if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+        let amount: i32 = if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+        if key == SDLK_LEFT { amount = -amount }
+        let v = s.doc.layers.layers[a].tones[j].levels[i]
+        if i == 4u64 {
+            let g = std.num.min(999,std.num.max(1,(v*100.0f32+0.5f32).to_i32()+amount))
+            s.doc.layers.layers[a].tones[j].levels[i] = g.to_f32()/100.0f32
+        } else {
+            s.tone_dialog.dragging = true
+            tone_drag(mut s,tone_left(s)+28+ink_byte8(v).to_i32()+amount,0)
+            s.tone_dialog.dragging = false
+            return
+        }
+    }
+    tone_preview(mut s)
+}

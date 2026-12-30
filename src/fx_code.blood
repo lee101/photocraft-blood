@@ -1,0 +1,5 @@
+namespace openshopblood.fx_code
+
+pub fn code(v_a: u64, v_b: u64, v_c: u64, v_d: u64) -> u64 {
+    ((((((v_a * 256) + v_b) * 256) + v_c) * 256) + v_d)
+}

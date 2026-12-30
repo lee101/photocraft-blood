@@ -1,0 +1,52 @@
+namespace openshopblood
+
+priv fn test_preset_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(d) = Document.new(240,160,0x80665544u32) else { return false }
+    if !add_tab(mut s,move d,"") { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    let saved = std.mem.replace(mut s.pen,PenInput {})
+    let radius = s.brush_radius
+    let opacity = s.brush_opacity
+    let hardness = s.brush_hardness
+    let fg = s.fg_rgb
+    let mode = s.rgb_brush_mode
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let .Ok(_) = s.doc.save("test-artifacts/preset-base.psd") else { return false }
+    s.fg_rgb = 0x5429cdu32
+    s.brush_opacity = 100
+    s.rgb_brush_mode = 0
+    s.brush_radius = 9
+    let a = app_layout_canvas_to_screen(s.layout,107,76)
+    let b = app_layout_canvas_to_screen(s.layout,128,84)
+    for i in 0u64..39u64 {
+        handle_key(mut s,SDLK_k,KMOD_ALT)
+        if !s.abr.factory { handle_key(mut s,SDLK_f,0u16) }
+        if s.file_mode != .AbrPick || !s.abr.factory || s.abr.presets.len() != 39u64 { return false }
+        if i != 0u64 { handle_key(mut s,SDLK_RIGHT,0u16) }
+        if s.abr.index != i || s.abr.preview.is_empty() { return false }
+        if i == 15u64 {
+            render_frame(mut s)
+            if !capture_renderer_bmp(s,"test-artifacts/editor-ui-factory.bmp") { return false }
+        }
+        handle_key(mut s,SDLK_RETURN,0u16)
+        if s.file_mode != .None || s.abr.factory { return false }
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        if s.ink_drag.is_none() { return false }
+        handle_mouse_move(mut s,b.0,b.1)
+        let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        handle_mouse_up(mut s,b.0,b.1)
+        if preview != s.doc.layers.layers[0].canvas.pixels { return false }
+        let .Ok(_) = s.doc.save("test-artifacts/preset-$i.psd") else { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    s.pen = move saved
+    s.brush_radius = radius
+    s.brush_opacity = opacity
+    s.brush_hardness = hardness
+    s.fg_rgb = fg
+    s.rgb_brush_mode = mode
+    s.other_brushes.index = 0u64
+    close_tab(mut s,true)
+    true
+}

@@ -1,0 +1,52 @@
+namespace openshopblood
+
+test "Reset Transform brings off-canvas linked mask data back into the canvas" {
+    let .Some(d) = Document.new(16,16,0xff2468acu32) else { assert false }
+    assert d.smart_convert()
+    assert d.smart_transform([-8.0,-8.0,24.0,-8.0,24.0,24.0,-8.0,24.0])
+    assert d.layers.add_mask(0,255u8)
+    d.layers.layers[0].mask_linked = true
+    d.layers.layers[0].spill = MaskSpill { x: -6i64,y: 0i64,w: 4i64,h: 4i64,bytes: Vec.filled(16u64,0u8) }
+    let .Some(r) = smart_reset(mut d,0) else { assert false }
+    assert r.changed && d.layers.layers[0].spill.bytes.is_empty()
+    assert spill_sample(d.layers.layers[0],1i64,4i64) == 0u8
+    assert spill_sample(d.layers.layers[0],3i64,4i64) == 255u8
+}
+
+test "Reset Transform keeps another shared instance and a clean no-op untouched" {
+    let .Some(d) = Document.new(100,80,0u32) else { assert false }
+    let .Some(src) = Canvas.new(16,8) else { assert false }
+    src.clear(0xff072aedu32)
+    let .Ok(png) = encode_png(src,true,0,true) else { assert false }
+    assert d.smart_place(png,"Tile.png",[14.0,18.0,70.0,22.0,74.0,54.0,18.0,50.0])
+    assert d.smart_copy(false)
+    assert smart_set_sampling(mut d,1,0)
+    let old = d.layers.layers[2].canvas.pixels.clone()
+    let .Some(r) = smart_reset(mut d,1) else { assert false }
+    assert r.changed && r.x == 36.0 && r.y == 32.0 && d.active_layer() == 2
+    let .Some(first) = d.layers.layers[1].smart else { assert false }
+    let .Some(second) = d.layers.layers[2].smart else { assert false }
+    assert first.id == second.id && first.interpolation == 0 && first.quad[4] == 52.0
+    assert second.quad[0] == 14.0 && d.layers.layers[2].canvas.pixels == old
+    d.dirty = false
+    let .Some(again) = smart_reset(mut d,1) else { assert false }
+    assert !again.changed && !d.dirty
+    d.layers.layers[1].locked = true
+    assert smart_reset(mut d,1).is_none()
+    assert smart_reset(mut d,0).is_none()
+    assert !d.dirty
+}
+
+test "Reset Transform refuses a damaged source before changing the placement or preview" {
+    let .Some(d) = Document.new(20,20,0xff135790u32) else { assert false }
+    assert d.smart_convert()
+    assert d.smart_transform([3.0,1.0,18.0,1.0,18.0,18.0,3.0,18.0])
+    let .Some(obj) = std.mem.replace(mut d.layers.layers[0].smart,.None) else { assert false }
+    obj.data = [0u8]
+    d.layers.layers[0].smart = .Some(move obj)
+    d.dirty = false
+    let preview = d.composite.checksum_fnv1a()
+    assert smart_reset(mut d,0).is_none()
+    let .Some(left) = d.layers.layers[0].smart else { assert false }
+    assert left.quad[0] == 3.0 && d.composite.checksum_fnv1a() == preview && !d.dirty
+}

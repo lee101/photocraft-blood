@@ -1,0 +1,72 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct ArtStep {
+    filter: str = "",
+    visible: bool = true,
+    params: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct ArtSingle {
+    op: str,
+    foreground: Option<std.json.Value> = .None,
+    background: Option<std.json.Value> = .None,
+    layer: Option<i32> = .None,
+    target: Option<std.json.Value> = .None,
+}
+
+priv fn art_single(json: str,raw: std.json.Value) -> Option<FxDetailArgs> {
+    let p = std.json.decode<ArtSingle>(json) catch { _ => return .None }
+    .Some(FxDetailArgs { op:p.op.clone(),foreground:move p.foreground,background:move p.background,
+        layer:p.layer,target:move p.target,effects:.Some([raw.clone()]) })
+}
+
+priv fn art_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace { item.ink = [0.0,0.0,0.0,1.0]; item.paper = [1.0f64; 4] }
+    if p.foreground is .Some(raw) { item.ink = fx_paper(raw) ?? item.ink }
+    if p.background is .Some(raw) { item.paper = fx_paper(raw) ?? item.paper }
+    if p.op.starts_with("filter.gallery.") {
+        let .Some(rows) = p.effects else { return false }
+        if rows.len() != 1u64 { return false }
+        let .Some(e) = art_parse(art_lookup(p.op),rows[0],false) else { return false }
+        item.art = [e]
+    } else if p.effects is .Some(rows) {
+        if rows.len() > 32u64 { return false }
+        item.art = []
+        for raw in rows {
+            let step = std.json.decode<ArtStep>(std.json.encode(raw)) catch { _ => return false }
+            let id = art_lookup(step.filter)
+            let parsed = if step.params is .Some(obj) { art_parse(id,obj,true) } else { art_parse(id,raw,true) }
+            let .Some(e) = parsed else { return false }
+            e.visible = step.visible
+            item.art.push(e)
+        }
+    } else if replace { return false }
+    if !fx_valid(item) { return false }
+    for e in item.art { if e.visible { return true } }
+    false
+}
+
+priv fn art_reply(item: SmartFilter) -> str {
+    let rows = ""
+    for e in item.art {
+        if !e.visible { continue }
+        if !rows.is_empty() { rows = "$rows," }
+        let fg = fx_pattern_color(art_rgba(e.ink,item.ink))
+        let bg = fx_pattern_color(art_rgba(e.paper,item.paper))
+        let color = fx_pattern_color(art_glow_color(e))
+        let key = art_key_at(art_id(e))
+        let fields = art_fields(art_id(e))
+        let values = "{"
+        for i in 0u64..fields.len() {
+            let name = fields[i].key
+            let v = fx_distort_num(art_get(e,i))
+            if i > 0u64 { values = "$values," }
+            values = "$values\"$name\":$v"
+        }
+        values = "$values}"
+        rows = "$rows{\"filter\":\"$key\",\"foreground\":$fg,\"background\":$bg,\"color\":$color,\"values\":$values}"
+    }
+    "{\"filter\":\"filterGallery\",\"effects\":[$rows]}"
+}

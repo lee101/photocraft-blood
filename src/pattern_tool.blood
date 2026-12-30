@@ -1,0 +1,138 @@
+namespace openshopblood
+
+priv fn pat_open(mut s: AppState,path: str) -> bool needs { std.sys.Fs } {
+    let n = path.len()
+    if n < 4u64 || path.byte(n-4u64) != 46u8 || ascii_lower(path.byte(n-3u64)) != 112u8 ||
+        ascii_lower(path.byte(n-2u64)) != 97u8 || ascii_lower(path.byte(n-1u64)) != 116u8 { return false }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { s.status = "Cannot open PAT"; return true } }
+    let .Some(tiles) = pat_library(data) else { s.status = "Expected RGB8 PAT library"; return true }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return true }
+    let count = s.doc.layers.patterns.len()
+    if !pat_add(mut s.doc.layers,tiles) { s.status = "Pattern library exceeds limit"; return true }
+    if count == s.doc.layers.patterns.len() { s.status = "No new patterns"; return true }
+    s.history.record(move before)
+    s.doc.dirty = true
+    s.status = "Imported patterns: Layer > Fill Layer > Pattern"
+    true
+}
+
+priv fn pat_preview(mut s: AppState,pt: PatternPlacement) {
+    let old = std.mem.replace(mut s.shape_panel.placement,.Some(pt.clone()))
+    let sh = s.shape_panel.spec.clone()
+    if !s.shape_panel.standalone {
+        if s.shape_panel.stroke_page {
+            sh.stroke.enabled = true
+            sh.stroke.ramp = .None
+            sh.stroke.texture = .Some(pt.clone())
+        } else {
+            sh.fill_on = true
+            sh.ramp = .None
+            sh.texture = .Some(pt.clone())
+        }
+        if !ol_preview(mut s,sh) { s.shape_panel.placement = move old; s.status = "Cannot preview shape pattern"; return }
+        s.shape_panel.spec = move sh
+        s.shape_panel.changed = true
+        return
+    }
+    sh.ramp = .None
+    let n = s.doc.layers.patterns.len()
+    if s.shape_panel.pending is .Some(tile) && tile.id == pt.id && !pat_add(mut s.doc.layers,[tile.clone()]) {
+        s.status = "Pattern library exceeds limit"
+        s.shape_panel.placement = move old
+        return
+    }
+    let ok = fill_or_shape_preview(mut s,sh)
+    if s.doc.layers.patterns.len() > n { let _ = s.doc.layers.patterns.pop() catch { std.NotFound { .. } => { s.status = "Cannot restore pattern library"; return } } }
+    if !ok { s.shape_panel.placement = move old; s.status = "Cannot preview pattern"; return }
+    s.shape_panel.spec = move sh
+    s.shape_panel.changed = true
+}
+
+priv fn pat_select(mut s: AppState,pt: PatternPlacement,step: i32) {
+    let next = pt.clone()
+    let count = s.doc.layers.patterns.len()
+    let names: Vec<str> = []
+    for k in 0u64..7u64 {
+        let name = pat_builtin_name(k)
+        if pat_find(s.doc.layers.patterns,name).is_none() { names.push(move name) }
+    }
+    let index = pat_find(s.doc.layers.patterns,pt.id) ?? count
+    if index == count && !s.shape_panel.standalone {
+        for k in 0u64..names.len() { if pt.id == names[k] { index += k; break } }
+    } else if index == count && s.shape_panel.pending is .Some(tile) {
+        for k in 0u64..names.len() { if tile.name == names[k] { index += k; break } }
+    }
+    let i = pat_wrap(index.to_i64()+step.to_i64(),count.to_i64()+names.len().to_i64())
+    if i < count { next.id = s.doc.layers.patterns[i].id.clone() }
+    else if !s.shape_panel.standalone { next.id = names[i-count].clone() }
+    else {
+        let .Some(tile) = pat_builtin(names[i-count]) else { return }
+        next.id = tile.id.clone()
+        s.shape_panel.pending = .Some(move tile)
+    }
+    pat_preview(mut s,next)
+}
+
+priv fn pat_click(mut s: AppState,pt: PatternPlacement,row: i32,x: i32,mods: u16) {
+    if row == 1 { pat_select(mut s,pt,if x < 151 { -1 } else { 1 }); return }
+    let b = s.shape_panel.fill_bounds
+    let next = pt.clone()
+    let delta = (if x < 250 { -1.0f32 } else { 1.0f32 })*(if (mods & KMOD_SHIFT) != 0u16 { 10.0f32 } else { 1.0f32 })
+    if row == 6 {
+        if x < 151 {
+            let sign = if pt.link { 1.0f32 } else { -1.0f32 }
+            next.dx += sign*b[0].to_f32()
+            next.dy += sign*b[1].to_f32()
+            next.link = !pt.link
+        } else {
+            next.dx = if pt.link { -b[0].to_f32() } else { 0.0f32 }
+            next.dy = if pt.link { -b[1].to_f32() } else { 0.0f32 }
+        }
+    } else if x < 209 { return }
+    else if row == 2 { next.scale = std.num.max(0.01f32,std.num.min(10.0f32,pt.scale+delta/100.0f32)) }
+    else if row == 3 { next.angle = std.num.max(-180.0f32,std.num.min(180.0f32,pt.angle+delta)) }
+    else if row == 4 { next.dx += delta }
+    else if row == 5 { next.dy += delta }
+    else { return }
+    pat_preview(mut s,next)
+}
+
+priv fn pat_draw(s: AppState,x: i32,pt: PatternPlacement) needs { Sdl, std.Unsafe } {
+    let name = "Pattern"
+    if pat_find(s.doc.layers.patterns,pt.id) is .Some(k) { name = s.doc.layers.patterns[k].name.clone() }
+    else if !s.shape_panel.standalone { name = pt.id.clone() }
+    else if s.shape_panel.pending is .Some(tile) { name = tile.name.clone() }
+    if name.len() > 25u64 { name = "Custom pattern" }
+    shape_button(s,x+12,134,278,"<   $name   >",false)
+    ol_stepper(s,x,170,"Scale (%)",pt.scale*100.0f32)
+    ol_stepper(s,x,206,"Angle",pt.angle)
+    let b = s.shape_panel.fill_bounds
+    ol_stepper(s,x,242,"Phase X",pt.dx+(if pt.link { b[0].to_f32() } else { 0.0f32 }))
+    ol_stepper(s,x,278,"Phase Y",pt.dy+(if pt.link { b[1].to_f32() } else { 0.0f32 }))
+    shape_button(s,x+12,314,136,"Link to layer",pt.link)
+    shape_button(s,x+154,314,136,"Snap to origin",false)
+}
+
+priv fn texture_buttons(s: AppState,x: i32,y: i32,enabled: bool) needs { Sdl, std.Unsafe } {
+    shape_button(s,x+12,y,89,"FG",false)
+    shape_button(s,x+105,y,89,"Pattern",enabled)
+    shape_button(s,x+198,y,92,"BG",false)
+}
+
+priv fn texture_begin(mut s: AppState) {
+    let sh = s.shape_panel.spec
+    let vm = s.shape_panel.draft
+    let w = s.doc.width()
+    let h = s.doc.height()
+    let a = texture_anchor(vm,w,h)
+    if sh.aligned && !vm.inverted && edge_fit(sh,vm) is .Some(fitted) && !fitted.contours.is_empty() {
+        a = texture_anchor(fitted,w,h)
+    }
+    s.shape_panel.fill_bounds = [a[0].to_i32(),a[1].to_i32(),w,h]
+    let current = if s.shape_panel.stroke_page { sh.stroke.texture.clone() } else { sh.texture.clone() }
+    if current is .Some(pt) { pat_preview(mut s,pt) }
+    else {
+        let key = if s.doc.layers.patterns.is_empty() { "Checkerboard" } else { s.doc.layers.patterns[0].id.clone() }
+        pat_preview(mut s,PatternPlacement { id: key })
+    }
+}

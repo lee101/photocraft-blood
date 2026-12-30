@@ -1,0 +1,138 @@
+namespace openshopblood
+
+priv fn cut_diff(a: [f32; 2],b: [f32; 2]) -> [f32; 2] { [a[0]-b[0],a[1]-b[1]] }
+priv fn cut_length(d: [f32; 2]) -> f32 { std.f32.sqrt(d[0]*d[0]+d[1]*d[1]) }
+priv fn cut_cross(a: [f32; 2],b: [f32; 2]) -> f32 {
+    openshopblood.fx_sketch_math.cut_cross(a[0],a[1],b[0],b[1])
+}
+
+priv fn cut_area(p: [[f32; 2]]) -> f64 {
+    let area = 0.0
+    for i in 0u64..p.len {
+        let j = (i+1u64)%p.len
+        let ax = p[i][0].to_f64()-p[0][0].to_f64()
+        let ay = p[i][1].to_f64()-p[0][1].to_f64()
+        let bx = p[j][0].to_f64()-p[0][0].to_f64()
+        let by = p[j][1].to_f64()-p[0][1].to_f64()
+        area += ax*by-bx*ay
+    }
+    area*0.5
+}
+
+priv fn cut_simplify(p: [[f32; 2]],a: u64,b: u64,tol: f32,mut marks: Vec<bool>) {
+    let stack: Vec<[u64; 2]> = [[a,b]]
+    while !stack.is_empty() {
+        let pair = stack.pop() catch { _ => break }
+        let start = pair[0]
+        let end = pair[1]
+        if end <= start+1u64 { continue }
+        let origin = p[start%p.len]
+        let d = cut_diff(p[end%p.len],origin)
+        let length = cut_length(d)
+        let best = start
+        let far = 0.0f32
+        for j in start+1u64..end {
+            let v = cut_diff(p[j%p.len],origin)
+            let dist = if length < 0.000001f32 { cut_length(v) } else { std.f32.abs(cut_cross(v,d))/length }
+            if dist > far { best = j; far = dist }
+        }
+        if far > tol {
+            marks[best%p.len] = true
+            stack.push([start,best])
+            stack.push([best,end])
+        }
+    }
+}
+
+priv fn cut_fit(mut pts: Vec<[f32; 2]>,closed: bool,e: ArtEffect) {
+    let n = pts.len()
+    if n < 3u64 { return }
+    let fidelity = e.c.to_f32()
+    let radius = std.num.max(0.0,std.f64.round(((2.0f32-fidelity)*3.0f32).to_f64())).to_i32()
+    let smooth = pts.clone()
+    if radius > 0 {
+        for pass in 0..2 {
+            let src = smooth.clone()
+            for i in 0u64..n {
+                let span = if closed { (n-1u64)/2u64 } else { std.num.min(i,n-1u64-i) }
+                let r = std.num.min(radius,span.to_i32())
+                let sum = [0.0f32; 2]
+                for j in -r..=r {
+                    let v = src[((i+n).to_i32()+j).to_u64()%n]
+                    sum[0] += v[0]
+                    sum[1] += v[1]
+                }
+                for k in 0u64..2u64 { smooth[i][k] = sum[k]/(2*r+1).to_f32() }
+            }
+        }
+    }
+    let margin = if closed { 0u64 } else { 3u64 }
+    let turn = Vec.filled(n,0.0f32)
+    for i in margin..n-margin {
+        let a = cut_diff(smooth[i],smooth[(i+n-3u64)%n])
+        let b = cut_diff(smooth[(i+3u64)%n],smooth[i])
+        let la = cut_length(a)
+        let lb = cut_length(b)
+        if la < 0.000001f32 || lb < 0.000001f32 { continue }
+        let cosine = (a[0]*b[0]+a[1]*b[1])/(la*lb)
+        turn[i] = std.f64.acos(std.num.max(-1.0,std.num.min(1.0,cosine.to_f64()))).to_f32()
+    }
+    let limit = (100.0f32-22.5f32*fidelity)*0.017453292519943295f32
+    let p = smooth.clone()
+    let keep: Vec<u64> = []
+    if !closed { keep.push(0u64) }
+    for i in margin..n-margin {
+        if turn[i] <= limit { continue }
+        let sharp = true
+        for j in -3i32..=3i32 {
+            let t = turn[((i+n).to_i32()+j).to_u64()%n]
+            if t > turn[i] || (t == turn[i] && j < 0) { sharp = false; break }
+        }
+        if !sharp { continue }
+        keep.push(i)
+        let a = smooth[(i+n-3u64)%n]
+        let b = smooth[(i+1u64)%n]
+        let da = cut_diff(smooth[(i+n-1u64)%n],a)
+        let db = cut_diff(smooth[(i+3u64)%n],b)
+        let den = cut_cross(da,db)
+        if std.f32.abs(den) < 0.000001f32 { continue }
+        let t = cut_cross(cut_diff(b,a),db)/den
+        let q = [a[0]+da[0]*t,a[1]+da[1]*t]
+        if cut_length(cut_diff(q,smooth[i])) <= 1.0f32 { p[i] = q }
+    }
+    if !closed { keep.push(n-1u64) }
+    if closed && keep.len() < 2u64 {
+        let a = if keep.is_empty() { 0u64 } else { keep[0] }
+        let far = a
+        let dist = 0.0f32
+        for i in 0u64..n {
+            let d = cut_length(cut_diff(p[i],p[a]))
+            if d >= dist { far = i; dist = d }
+        }
+        if far == a { keep = [a,(a+n/2u64)%n] }
+        else { keep = [std.num.min(a,far),std.num.max(a,far)] }
+    }
+    let tol = cut_table(e.b.to_f32(),[0.5f32,0.5,0.6,0.8,1.0,1.5,2.5,4.0,7.0,12.0,20.0])*std.f32.pow(2.0f32,2.0f32-fidelity)
+    let marks = Vec.filled(n,false)
+    for j in 0u64..keep.len() {
+        marks[keep[j]] = true
+        if j+1u64 < keep.len() { cut_simplify(p,keep[j],keep[j+1u64],tol,mut marks) }
+        else if closed { cut_simplify(p,keep[j],keep[0]+n,tol,mut marks) }
+    }
+    let out: Vec<[f32; 2]> = []
+    for j in 0u64..n {
+        let i = (keep[0]+j)%n
+        if marks[i] { out.push(p[i]) }
+    }
+    if closed {
+        out.push(p[keep[0]])
+        let before = cut_area(pts)
+        let after = cut_area(out)
+        if before*after <= 0.0 || std.f64.abs(after) < std.f64.abs(before)*0.5 {
+            let first = pts[0]
+            pts.push(first)
+            return
+        }
+    }
+    std.mem.swap(mut pts,mut out)
+}

@@ -1,0 +1,207 @@
+namespace openshopblood
+
+priv fn ink_byte8(v: f32) -> u8 {
+    (std.num.min(1.0f32,std.num.max(0.0f32,v))*255.0f32+0.5f32).to_u8()
+}
+
+// One power evaluation per possible 8-bit density, not per pixel.
+priv fn dot_gain(amount: u8) -> f32 {
+    let paper = 1.0f32-amount.to_f32()/255.0f32
+    1.0f32-std.f64.pow(paper.to_f64(),1.736965537071228).to_f32()
+}
+
+priv fn ink_gain() -> Vec<f32> {
+    let table: Vec<f32> = []
+    for k in 0..256 {
+        table.push(dot_gain(k.to_u8()))
+    }
+    table
+}
+
+priv fn ink_preview(s: ChannelSet,mut c: Canvas) -> bool {
+    ink_render(s,mut c,false,false)
+}
+
+priv fn ink_render(s: ChannelSet,mut c: Canvas,verify: bool,spots_only: bool) -> bool {
+    if !s.inks || s.width != c.width || s.height != c.height || !c.is_valid() { return false }
+    let gain = ink_gain()
+    let n = c.pixels.len()
+    for ch in s.items { if ch.coverage.mask.len() != n { return false } }
+    // Keep the intermediate print in floating point until every ink has
+    // overprinted the paper. Work in strips to bound scratch memory.
+    let block = std.num.min(4096u64,n)
+    let strip = Vec.filled(block,[1.0f32,1.0f32,1.0f32])
+    let start = 0u64
+    while start < n {
+        let count = std.num.min(n-start,block)
+        if !ink_span(s,mut c,verify,spots_only,gain,mut strip,start,count) { return false }
+        start += count
+    }
+    true
+}
+
+priv fn ink_span(s: ChannelSet,mut c: Canvas,verify: bool,spots_only: bool,gain: [f32],mut strip: Vec<[f32; 3]>,start: u64,count: u64) -> bool {
+    for k in 0u64..count { strip[k] = [1.0f32,1.0f32,1.0f32] }
+    for ch in s.items {
+        let spot = ch.kind == 2u8
+        if spots_only && !spot { continue }
+        let color = if spot { ch.display } else { [0.0f32,0.0f32,0.0f32] }
+        let solid = if spot { ch.solidity } else { 0.0f32 }
+        for k in 0u64..count {
+            let sample = ch.coverage.mask[start+k]
+            let amount = if spot { sample } else { 255u8-sample }
+            if amount == 0u8 { continue }
+            let v = gain[amount.to_u64()]
+            for j in 0u64..3u64 {
+                strip[k][j] = openshopblood.ink_math.print(strip[k][j],color[j],solid,v)
+            }
+        }
+    }
+    for k in 0u64..count {
+        let rgb = strip[k]
+        let pixel = 0xff000000u32 | (ink_byte8(rgb[0]).to_u32() << 16)
+            | (ink_byte8(rgb[1]).to_u32() << 8) | ink_byte8(rgb[2]).to_u32()
+        if verify {
+            if c.pixels[start+k] != pixel { return false }
+        } else { c.pixels[start+k] = pixel }
+    }
+    true
+}
+
+priv fn ink_stack(s: ChannelSet) -> Option<LayerStack> {
+    let stack = LayerStack.new(s.width,s.height,0u32)?
+    if !ink_preview(s,mut stack.layers[0].canvas) { return .None }
+    stack.layers[0].name = "Ink preview"
+    stack.layers[0].locked = true
+    stack.layers[0].protection = 0x80000000u32
+    .Some(move stack)
+}
+
+priv fn ink_convert(mut d: Document) -> bool {
+    if d.channels.gray || !d.channels.cmyk.is_empty() || !d.channels.lab.is_empty() { return false }
+    if quick_on(d.channels) { return false }
+    if d.palette.is_some() || d.channels.inks || d.channels.items.len()+3u64 > CHANNELS_MAX
+        || (d.channels.items.len()+3u64)*d.composite.pixels.len() > 134217728u64 || !d.refresh_composite() { return false }
+    let s = ChannelSet.new(d.width(),d.height()) ?? ChannelSet.empty()
+    s.inks = true
+    s.all_inks = true
+    for name in ["Cyan","Magenta","Yellow"] {
+        let index = s.add(name)
+        if index < 0 { return false }
+        let j = index.to_u64()
+        s.items[j].shown = true
+        s.items[j].kind = 2u8
+        s.items[j].display = if index == 0 { [0.0f32,0.682f32,0.937f32] }
+            else if index == 1 { [0.925f32,0.0f32,0.549f32] }
+            else { [1.0f32,0.949f32,0.0f32] }
+        for k in 0u64..d.composite.pixels.len() {
+            let p = ramp_rgba(d.composite.pixels[k])
+            s.items[j].coverage.mask[k] = ink_byte8(openshopblood.ink_math.flatten(p[j],p[3]))
+        }
+    }
+    for ch in d.channels.items {
+        if ch.coverage.mask.len() != d.composite.pixels.len() { return false }
+        s.items.push(ch.clone())
+    }
+    let .Some(stack) = ink_stack(s) else { return false }
+    stack.paths = std.mem.replace(mut d.layers.paths,PathBook.new())
+    stack.dpi = d.layers.dpi
+    stack.light = d.layers.light
+    d.layers = move stack
+    d.channels = move s
+    d.dirty = true
+    d.refresh_composite()
+}
+
+// Three plates are channel data. Other counts become a print without
+// alpha overlays; those alpha channels survive in their original order.
+priv fn ink_to_rgb(mut d: Document) -> Option<str> {
+    if quick_on(d.channels) { return .None }
+    if !ink_valid(d) { return .None }
+    let spots: Vec<u64> = []
+    for j in 0u64..d.channels.items.len() {
+        if d.channels.items[j].kind == 2u8 { spots.push(j) }
+    }
+    let stack = LayerStack.new(d.width(),d.height(),0u32)?
+    let direct = spots.len() == 3u64
+    if direct {
+        for k in 0u64..d.composite.pixels.len() {
+            let r = d.channels.items[spots[0]].coverage.mask[k].to_u32()
+            let g = d.channels.items[spots[1]].coverage.mask[k].to_u32()
+            let b = d.channels.items[spots[2]].coverage.mask[k].to_u32()
+            stack.layers[0].canvas.pixels[k] = 0xffffffffu32 ^ ((r << 16) | (g << 8) | b)
+        }
+    } else if spots.len() == d.channels.items.len() {
+        // ink_valid already verified every preview pixel; there is no alpha overlay.
+        stack.layers[0].canvas.pixels = d.layers.layers[0].canvas.pixels.clone()
+    } else if !ink_render(d.channels,mut stack.layers[0].canvas,false,true) { return .None }
+    stack.layers[0].name = "Background"
+    stack.layers[0].locked = true
+    stack.layers[0].protection = 5u32
+    stack.paths = std.mem.replace(mut d.layers.paths,PathBook.new())
+    stack.dpi = d.layers.dpi
+    stack.light = d.layers.light
+    for j in 0u64..spots.len() {
+        let i = spots[spots.len()-1u64-j].to_i32()
+        if d.channels.target == i { d.channels.target = -1 }
+        else if d.channels.target > i { d.channels.target -= 1 }
+        let _ = d.channels.remove(i)
+    }
+    d.channels.inks = false
+    d.channels.all_inks = false
+    d.layers = move stack
+    d.dirty = true
+    if !d.refresh_composite() { return .None }
+    .Some(if direct { "channels" } else { "appearance" })
+}
+
+priv fn ink_label(s: ChannelSet) -> str {
+    if quick_on(s) { return "Quick Mask" }
+    if component_active(s) {
+        let label = if component_single(s.components) { plane_name(s,component_first(s.components)) }
+            else if !s.cmyk.is_empty() { "CMYK plates" }
+            else if !s.lab.is_empty() {
+                if s.components == 3u32 { "L + a" } else if s.components == 5u32 { "L + b" } else if s.components == 6u32 { "a + b" } else { "Lab" }
+            } else if s.components == 3u32 { "Red + Green" } else if s.components == 5u32 { "Red + Blue" }
+            else if s.components == 6u32 { "Green + Blue" } else { "RGB" }
+        if s.joint >= 0 { return "$label + ${s.items[s.joint.to_u64()].name}" }
+        return label
+    }
+    if s.target < 0 || s.target >= s.count() { return if s.inks { "All inks" } else if s.gray { "Gray" } else if !s.cmyk.is_empty() { "CMYK composite" } else if !s.lab.is_empty() { "Lab composite" } else { "RGB composite" } }
+    s.items[s.target.to_u64()].name.clone()
+}
+
+priv fn ink_available(s: ChannelSet) -> bool {
+    if !s.inks { return false }
+    for j in 0..s.count() {
+        if (s.target == -1 || j == s.target) && s.items[j.to_u64()].kind == 2u8 { return true }
+    }
+    false
+}
+
+priv fn ink_type(mut d: Document,move t: TypeSpec,operation: str) -> bool {
+    if !ink_available(d.channels) || !ink_valid(d) || t.vertical || t.width != 0.0 { return false }
+    let paint = GlyphPaint {}
+    let .Some(plane) = type_ink_plane(move t,mut paint) else { return false }
+    let .Some(next) = mask_combine_plane(d.selection,plane.clone(),operation) else { return false }
+    let b = plane.bounds
+    let w = d.width()
+    let h = d.height()
+    for j in 0..d.channels.count() {
+        if (d.channels.target != -1 && d.channels.target != j) || d.channels.items[j.to_u64()].kind != 2u8 { continue }
+        for y in std.num.max(0,b.y0)..std.num.min(h,b.y1+1) {
+            for x in std.num.max(0,b.x0)..std.num.min(w,b.x1+1) {
+                let coverage = plane.data[((y-plane.y)*plane.stride+x-plane.x).to_u64()]
+                if coverage == 0u8 { continue }
+                let k = (y*w+x).to_u64()
+                let clip = if d.selection.active { d.selection.mask[k] } else { 255u8 }
+                let old = d.channels.items[j.to_u64()].coverage.mask[k]
+                let v = openshopblood.ink_math.fill(old.to_f32()/255.0f32,coverage.to_f32()/255.0f32,clip.to_f32()/255.0f32)
+                d.channels.items[j.to_u64()].coverage.mask[k] = ink_byte8(v)
+            }
+        }
+    }
+    d.selection = move next
+    d.dirty = true
+    ink_preview(d.channels,mut d.layers.layers[0].canvas)
+}

@@ -1,0 +1,38 @@
+namespace openshopblood.tone_math
+
+pub fn shadow_burn(v_v: f32, v_below: f32, v_b: f32) -> f32 {
+    let v_result = (v_v - ((v_below * v_b) / (2.0 - v_b)))
+    if (v_result < 0.0) {
+        return 0.0
+    }
+    v_result
+}
+
+pub fn middle(v_v: f32, v_raised: f32) -> f32 {
+    let v_weight = ((4.0 * v_v) * (1.0 - v_v))
+    (v_v + (v_weight * (v_raised - v_v)))
+}
+
+pub fn build_share(v_step: f32, v_add: f32, v_before: f32, v_group: f32) -> f32 {
+    if (v_before <= 0.0) {
+        return (v_step * v_add)
+    }
+    let v_left = (1.0 - (v_step * v_before))
+    let v_safe = if (v_left < 0.000001) {
+        0.000001
+    } else {
+        v_left
+    }
+    ((v_step * (v_group - v_before)) / v_safe)
+}
+
+pub fn smooth(v_value: f32, v_lo: f32, v_hi: f32) -> f32 {
+    let v_t = ((v_value - v_lo) / (v_hi - v_lo))
+    if (v_t <= 0.0) {
+        return 0.0
+    }
+    if (v_t >= 1.0) {
+        return 1.0
+    }
+    ((v_t * v_t) * (3.0 - (2.0 * v_t)))
+}

@@ -1,0 +1,5 @@
+namespace openshopblood.match_math
+
+pub fn close(v_a: i32, v_b: i32, v_tolerance: i32) -> bool {
+    (((v_a - v_b) <= v_tolerance) && ((v_b - v_a) <= v_tolerance))
+}

@@ -1,0 +1,167 @@
+namespace openshopblood
+
+priv struct EdgeFields {
+    inner: Vec<f32> = [],
+    outer: Vec<f32> = [],
+    exact: Vec<f32> = [],
+    narrow_limit: f32 = 0.0f32,
+    wide_limit: f32 = 0.0f32,
+    count: u64 = 0u64,
+}
+
+priv fn edge_inside(e: OverlayEffect) -> f32 {
+    if e.stroke == 0 { e.size } else if e.stroke == 1 { e.size*0.5f32 } else { 0.0f32 }
+}
+
+priv fn edge_outside(e: OverlayEffect) -> f32 {
+    if e.stroke == 2 { e.size } else if e.stroke == 1 { e.size*0.5f32 } else { 0.0f32 }
+}
+
+priv fn edge_fields(l: Layer,emboss_outside: bool) -> EdgeFields {
+    let result = EdgeFields {}
+    let inner = false
+    for e in l.style.items {
+        if e.bevel != 0 { continue }
+        if e.stroke < 0 { break }
+        result.count += 1u64
+        if !e.enabled || (!emboss_outside && e.opacity <= 0.0f32) { continue }
+        if edge_inside(e) > 0.0f32 { inner = true }
+        let out = edge_outside(e)
+        if out >= 20.0f32 { result.wide_limit = std.num.max(result.wide_limit,out+1.0f32) }
+        else if out > 0.0f32 { result.narrow_limit = std.num.max(result.narrow_limit,out+1.0f32) }
+    }
+    let outer = result.narrow_limit > 0.0f32
+    let exact = result.wide_limit > 0.0f32
+    if (!inner && !outer && !exact) || !l.canvas.is_valid() { return result }
+    let w = l.canvas.width
+    let h = l.canvas.height
+    let a = Vec.filled(l.canvas.pixels.len(),0.0f32)
+    for p in 0u64..a.len() {
+        let shape = if l.transparency_shapes { l.canvas.pixels[p] >> 24 } else { 255u32 }
+        // Rounding a feathered mask to a byte here can remove the
+        // only seed of an entire outside stroke at a soft corner.
+        a[p] = shape.to_f32()/255.0f32*vm_combined(l,p)
+        if a[p] <= 0.5f32/255.0f32 { a[p] = 0.0f32 }
+    }
+    if exact { result.exact = edge_exact(a,w.to_u64(),h.to_u64()) }
+    if outer { result.outer = edge_chamfer(a,w,h,false,false) }
+    if inner { result.inner = edge_chamfer(a,w,h,true,l.node.kind == .Raster) }
+    result
+}
+
+// Narrow bands use an eight-neighbour sweep mirrored on the return pass.
+// Canvas edges contribute transparent neighbours to the inside field.
+priv fn edge_chamfer(a: [f32],w: i32,h: i32,inner: bool,raster: bool) -> Vec<f32> {
+    let d = Vec.filled(a.len,1e20f32)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y*w+x).to_u64()
+            if !inner {
+                if a[i] > 0.0f32 { d[i] = 1.0f32-a[i] }
+            } else if a[i] == 0.0f32 { d[i] = 0.0f32 }
+            else {
+                if x == 0 || x == w-1 || y == 0 || y == h-1 { d[i] = 1.0f32 }
+                if a[i] < 1.0f32 {
+                    let mx = a[i]
+                    for yy in std.num.max(0,y-1)..std.num.min(h,y+2) {
+                        for xx in std.num.max(0,x-1)..std.num.min(w,x+2) {
+                            mx = std.num.max(mx,a[(yy*w+xx).to_u64()])
+                        }
+                    }
+                    let cov = a[i]/mx
+                    if cov < 1.0f32-0.5f32/255.0f32 { d[i] = cov }
+                }
+            }
+        }
+    }
+    let dx = [-1i32,-1,0,1,-1,1,-2,2]
+    let dy = [0i32,-1,-1,-1,-2,-2,-1,-1]
+    let cost = [1.0f32,1.41421356f32,1.0f32,1.41421356f32,2.236068f32,2.236068f32,2.236068f32,2.236068f32]
+    for sign in [1i32,-1] {
+        for row in 0..h {
+            let y = if sign == 1 { row } else { h-1-row }
+            for col in 0..w {
+                let x = if sign == 1 { col } else { w-1-col }
+                let i = (y*w+x).to_u64()
+                let best = d[i]
+                if best <= 1.0f32 { continue }
+                for k in 0u64..8u64 {
+                    let nx = x+sign*dx[k]
+                    let ny = y+sign*dy[k]
+                    if nx < 0 || nx >= w || ny < 0 || ny >= h { continue }
+                    best = std.num.min(best,d[(ny*w+nx).to_u64()]+cost[k])
+                }
+                d[i] = best
+            }
+        }
+    }
+    for i in 0u64..a.len {
+        if !inner && a[i] > 0.0f32 { d[i] = 0.0f32 }
+        if inner && raster && a[i] > 0.0f32 && a[i] < 1.0f32 && d[i] > 1.0f32 { d[i] = 0.5f32 }
+    }
+    d
+}
+
+// Wide outside strokes use the exact nearest covered pixel. Vertical
+// nearest rows plus the lower envelope of parabolas keep work linear.
+priv fn edge_exact(a: [f32],w: u64,h: u64) -> Vec<f32> {
+    let unused: Vec<i32> = []
+    edge_nearest(a,w,h,mut unused)
+}
+
+priv fn edge_nearest(a: [f32],w: u64,h: u64,mut nearest: Vec<i32>) -> Vec<f32> {
+    let row = Vec.filled(a.len,h.to_i32())
+    // Keep both vertical sweeps contiguous even on wide canvases.
+    let below = Vec.filled(w,h.to_i32())
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let i = y*w+x
+            if a[i] > 0.0f32 { row[i] = y.to_i32() }
+            else if y > 0u64 { row[i] = row[i-w] }
+        }
+    }
+    for j in 0u64..h {
+        let y = (h-1u64-j).to_i32()
+        for x in 0u64..w {
+            let i = y.to_u64()*w+x
+            if row[i] == y { below[x] = y }
+            else if below[x] < h.to_i32() && (row[i] == h.to_i32() || below[x]-y < y-row[i]) { row[i] = below[x] }
+        }
+    }
+    let d = Vec.filled(a.len,1e20f32)
+    let v = Vec.filled(w,0u64)
+    let z = Vec.filled(w,0.0f64)
+    let f = Vec.filled(w,0.0f64)
+    for y in 0u64..h {
+        let n = 0u64
+        for x in 0u64..w {
+            let sy = row[y*w+x]
+            if sy == h.to_i32() { continue }
+            let dy = y.to_f64()-sy.to_f64()
+            f[x] = dy*dy
+            let start = -1e20f64
+            while n > 0u64 {
+                let p = v[n-1u64]
+                start = openshopblood.edge_math.crossing(p.to_f64(),x.to_f64(),f[p],f[x])
+                if start > z[n-1u64] { break }
+                n -= 1u64
+            }
+            v[n] = x
+            z[n] = start
+            n += 1u64
+        }
+        if n == 0u64 { continue }
+        let k = 0u64
+        for x in 0u64..w {
+            let i = y*w+x
+            if a[i] > 0.0f32 { d[i] = 0.0f32; continue }
+            while k+1u64 < n && z[k+1u64] < x.to_f64() { k += 1u64 }
+            let p = v[k]
+            let dx = x.to_f64()-p.to_f64()
+            let near = row[y*w+p].to_u64()*w+p
+            if !nearest.is_empty() { nearest[i] = near.to_i32() }
+            d[i] = std.f64.sqrt(dx*dx+f[p]).to_f32()+(1.0f32-a[near])
+        }
+    }
+    d
+}

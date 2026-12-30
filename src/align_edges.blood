@@ -1,0 +1,52 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct EdgeBox {
+    left: f64 = 1e30,
+    top: f64 = 1e30,
+    right: f64 = -1e30,
+    bottom: f64 = -1e30,
+}
+
+priv fn edge_include(mut box: EdgeBox, p: PathPoint) {
+    box.left = std.num.min(box.left,p.x)
+    box.top = std.num.min(box.top,p.y)
+    box.right = std.num.max(box.right,p.x)
+    box.bottom = std.num.max(box.bottom,p.y)
+}
+
+priv fn edge_axis(lo: f64, hi: f64, outer: f64, far: f64) -> (f64,f64) {
+    let size = far-outer
+    let target = std.f64.floor(size+0.5)
+    if target < 1.0 { target = size }
+    let scale = openshopblood.outline_math.fit_scale(hi-lo,target,lo-outer,far-hi)
+    let offset = openshopblood.outline_math.fit_offset(std.f64.floor(outer+0.5),lo-outer,lo,scale)
+    (scale,offset)
+}
+
+// Measure the whole path, not each component separately. Empty means no
+// change; None means measurement or transformation exceeded the path limits.
+priv fn edge_fit(sh: ShapeSpec, vm: VectorMask) -> Option<VectorMask> {
+    let st = sh.stroke
+    let width = 0.0
+    if st.enabled && st.width > 0.0f32 && st.opacity > 0.0f32 {
+        let align = st.align
+        for sub in vm.contours { if !sub.closed { align = 0; break } }
+        if align != 1 { width = st.width.to_f64()*(if align == 2 { 2.0 } else { 1.0 }) }
+    }
+    let path = EdgeBox {}
+    let outline = ol_flatten(vm,st,width,0.01,true,mut path)?
+    if path.left > path.right { return .Some(VectorMask.new()) }
+    let painted = path
+    if outline.outer.left <= outline.outer.right {
+        edge_include(mut painted,PathPoint { x: outline.outer.left,y: outline.outer.top })
+        edge_include(mut painted,PathPoint { x: outline.outer.right,y: outline.outer.bottom })
+    }
+    let x = edge_axis(path.left,path.right,painted.left,painted.right)
+    let y = edge_axis(path.top,path.bottom,painted.top,painted.bottom)
+    if x == (1.0,0.0) && y == (1.0,0.0) { return .Some(VectorMask.new()) }
+    let fitted = vm.clone()
+    let cmd = PathCommand { op: "path.transform",matrix: .Some([x.0,0.0,0.0,y.0,x.1,y.1]) }
+    if !paths_transform(mut fitted,cmd) { return .None }
+    .Some(move fitted)
+}

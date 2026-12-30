@@ -1,0 +1,174 @@
+namespace openshopblood
+
+priv struct OverlayRamp {
+    g: Ramp,
+    frame: RampFrame,
+    axis: Vec<[f32; 4]>,
+}
+
+priv fn overlay_rank(c: OverlayEffect) -> i32 {
+    if c.bevel != 0 { return 0 }
+    if c.stroke >= 0 { return 1 }
+    if c.glow == 1 { return 3 }
+    if c.glow == 2 { return 8 }
+    if c.satin { return 4 }
+    if c.shadow == 1 { return 2 }
+    if c.shadow == 2 { return 9 }
+    if !c.pattern.is_none() { return 7 }
+    if !c.gradient.is_none() { return 6 }
+    5
+}
+
+priv fn overlay_start(style: LayerStyle,rank: i32) -> u64 {
+    let i = 0u64
+    while i < style.items.len() && overlay_rank(style.items[i]) < rank { i += 1u64 }
+    i
+}
+
+priv fn overlay_put(mut style: LayerStyle,move e: OverlayEffect,add: bool) -> bool {
+    let rank = overlay_rank(e)
+    let first = overlay_start(style,rank)
+    let end = overlay_start(style,rank+1)
+    if !add && first < end { style.items[first] = move e; return true }
+    if (rank == 0 && end > first) || end-first >= 10u64 { return false }
+    style.items.insert(end,move e) catch { std.NotFound { .. } => return false }
+    true
+}
+
+priv fn overlay_gradient(p: OverlayParams,stroke: bool) -> Option<Ramp> {
+    let factory = !stroke && p.from.is_none() && p.to.is_none() && p.stops.is_none()
+    let method = if p.method == "" { if factory { "smooth" } else { "classic" } }
+        else if p.method == "custom" { "classic" } else { p.method.clone() }
+    let raw = p.method == "custom" || (!factory && p.method == "")
+    let first = if factory { 0xffd7d7d7u32 } else { 0xff000000u32 }
+    let a = fill_color(p.from,first)?
+    let b = fill_color(p.to,0xffffffffu32)?
+    if p.opacityStops is .Some(v) { if v.len() == 1u64 { return .None } }
+    let cmd = FillCommand { op: "overlay",stops: p.stops.clone(),transparency: p.opacityStops.clone(),
+        angle: p.angle,style: if stroke && p.style == "shapeburst" { "linear" } else { p.style.clone() },reverse: p.reverse,dither: p.dither,align: p.align,
+        method: move method,smoothness: .Some(if raw { 0.0f32 } else { p.smoothness ?? 100.0f32 }) }
+    let box = [0i32,0,1,1]
+    let g = fill_gradient(cmd,.None,box,box)?
+    if p.stops.is_none() {
+        g.stops = [RampStop { t: 0.0f32,color: a },RampStop { t: 1.0f32,color: b }]
+        if p.opacityStops.is_none() { g.opacity.clear() }
+    } else {
+        if !p.from.is_none() { g.stops[0].color = a }
+        if !p.to.is_none() { g.stops[g.stops.len()-1u64].color = b }
+    }
+    if p.offset is .Some(o) {
+        if o.len() != 2u64 { return .None }
+        g.dx = o[0]
+        g.dy = o[1]
+    }
+    if stroke && p.style == "shapeburst" { g.style = 5 }
+    if p.scale is .Some(v) { g.scale = std.num.max(0.1f32,std.num.min(1.5f32,v/100.0f32)) }
+    .Some(move g)
+}
+
+// A translucent vector fill does not shrink its effects. At an
+// anti-aliased boundary only add coverage missing from the local fill.
+priv fn overlay_outline(l: Layer,mut coverage: Vec<f32>) {
+    let w = l.canvas.width.to_u64()
+    let h = l.canvas.height.to_u64()
+    for i in 0u64..coverage.len() {
+        if coverage[i] >= 0.999f32 { coverage[i] = 1.0f32; continue }
+        if coverage[i] <= 0.0f32 { continue }
+        let x = i%w
+        let y = i/w
+        let peak = 0u32
+        for v in (std.num.max(y,1u64)-1u64)..std.num.min(h,y+2u64) {
+            for u in (std.num.max(x,1u64)-1u64)..std.num.min(w,x+2u64) {
+                peak = std.num.max(peak,l.canvas.pixels[v*w+u]>>24)
+            }
+        }
+        let a = (l.canvas.pixels[i]>>24).to_f32()/255.0f32
+        coverage[i] = std.num.min(1.0f32,a+(1.0f32-peak.to_f32()/255.0f32)*coverage[i])
+    }
+}
+
+priv fn overlay_prepare(l: Layer,tiles: [PatternTile],light: GlobalLight) -> OverlayPlan {
+    let plan = OverlayPlan {}
+    if !l.style.active() { return plan }
+    if l.shape is .Some(sh) && sh.texture.is_some() && !sh.masked_pattern && !sh.stroke.enabled && l.vector is .Some(vm) {
+        if ol_area(sh,vm,l.canvas.width,l.canvas.height) is .Some(coverage) {
+            overlay_outline(l,mut coverage)
+            plan.outline = move coverage
+        }
+    }
+    plan.bevel_count = overlay_start(l.style,1)
+    plan.exterior_start = overlay_start(l.style,8)
+    if plan.bevel_count != 0u64 || plan.exterior_start < l.style.items.len() || overlay_start(l.style,5) > edge_end(l.style) {
+        shadow_prepare(mut plan,l,light,tiles)
+    }
+    plan.fields = edge_fields(l,plan.bevel == 5)
+    if plan.fields.count == 0u64 && overlay_start(l.style,6) == l.style.items.len() { return plan }
+    let w = l.canvas.width
+    let h = l.canvas.height
+    let full = [w,h,0,0]
+    let solid = full
+    let n = l.canvas.pixels.len()
+    if n > 0u64 && l.canvas.pixels[0] >> 24 >= 128u32 && l.canvas.pixels[n-1u64] >> 24 >= 128u32 {
+        full = [0i32,0,w,h]
+        solid = full
+    }
+    let bounds = false
+    let linked = false
+    for item in l.style.items {
+        if !item.enabled { continue }
+        if item.glow == 0 && !item.gradient.is_none() { bounds = true }
+        if item.pattern is .Some(pt) && pt.link && l.style.reference.is_none() { linked = true }
+    }
+    let scan = if full[0] < full[2] || !l.transparency_shapes || (!bounds && !linked) { 0u64 } else { n }
+    // Linked tiles follow non-default content, including RGB under zero alpha.
+    let origin = if scan == 0u64 { [0i32,0] } else { [w,h] }
+    for p in 0u64..scan {
+        let a = l.canvas.pixels[p] >> 24
+        if l.canvas.pixels[p] == 0u32 { continue }
+        let x = (p%w.to_u64()).to_i32()
+        let y = (p/w.to_u64()).to_i32()
+        if linked {
+            origin[0] = std.num.min(origin[0],x)
+            origin[1] = std.num.min(origin[1],y)
+            if !bounds && origin[0] == 0 { break }
+        }
+        if a == 0u32 { continue }
+        full[0] = std.num.min(full[0],x)
+        full[1] = std.num.min(full[1],y)
+        full[2] = std.num.max(full[2],x+1)
+        full[3] = y+1
+        if a >= 128u32 {
+            solid[0] = std.num.min(solid[0],x)
+            solid[1] = std.num.min(solid[1],y)
+            solid[2] = std.num.max(solid[2],x+1)
+            solid[3] = y+1
+        }
+    }
+    if full[2] <= full[0] || !l.transparency_shapes { full = [0i32,0,w,h] }
+    for e in l.style.items {
+        if e.bevel != 0 { continue }
+        if e.pattern is .Some(pt) {
+            let anchor = l.style.reference ?? [origin[0].to_f64(),origin[1].to_f64()]
+            let texture: Option<TextureBrush> = if e.enabled { overlay_texture(tiles,pt,anchor,w,h,e.stroke >= 0) } else { .None }
+            plan.textures.push(move texture)
+            continue
+        }
+        if e.glow != 0 { continue }
+        let .Some(src) = e.gradient else { continue }
+        let b = if src.align && l.node.kind == .Raster && l.transparency_shapes && solid[2] > solid[0] { solid } else { full }
+        if e.stroke >= 0 {
+            let grow = std.num.max(0,std.f64.ceil(edge_outside(e).to_f64()).to_i32()-1)
+            b = [full[0]-grow,full[1]-grow,full[2]+grow,full[3]+grow]
+        }
+        let corner = e.stroke < 0 && (b[2]-b[0])%2 == 0 && (b[3]-b[1])%2 == 0
+        let g = ramp_prepare(src)
+        let f = ramp_layout_for(g,b[0].to_f64(),b[1].to_f64(),b[2].to_f64(),b[3].to_f64(),corner)
+        if corner {
+            if g.style == 1 || g.style == 2 || g.style == 4 { f.cx += 0.5; f.cy += 0.5 }
+            if g.style == 4 { f.radius = std.num.max(0.5,f.radius-1.0) }
+        } else { f.fill_layer = true }
+        let axis = ramp_axis_samples(g,f,w.to_u64(),h.to_u64())
+        plan.ramps.push(OverlayRamp { g: move g,frame: f,axis: move axis })
+    }
+    plan
+}

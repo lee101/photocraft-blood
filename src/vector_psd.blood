@@ -1,0 +1,155 @@
+namespace openshopblood
+
+priv fn vm_write_fixed(mut out: std.bytes.Bytes, value: f64, size: i32) -> bool {
+    let units = value/size.to_f64()*16777216.0
+    if !std.f64.is_finite(units) || units < -2147483648.0 || units > 2147483647.0 { return false }
+    let v = if units < 0.0 { -std.f64.floor(-units+0.5) } else { std.f64.floor(units+0.5) }
+    out.push_u32_be(if v < 0.0 { (4294967296.0+v).to_u32() } else { v.to_u32() })
+    true
+}
+
+priv fn vm_write(mut out: std.bytes.Bytes, vm: VectorMask, w: i32, h: i32) -> bool {
+    let flags = if !vm.enabled { 4u32 } else { 0u32 }
+    if !vm.linked { flags = flags | 2u32 }
+    if vm.inverted && !vm.contours.is_empty() { flags = flags | 1u32 }
+    out.push_str("8BIMvmsk")
+    let pos = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(3u32)
+    out.push_u32_be(flags)
+    if !path_records_write(mut out,vm,w,h,true) { return false }
+    patch_u32_be(mut out,pos,(out.len()-pos-4u64).to_u32())
+    if vm.even_odd {
+        out.push_str("8BIMosVe")
+        out.push_u32_be(4u32)
+        out.push_u32_be(1u32)
+    }
+    true
+}
+
+priv fn path_records_write(mut out: std.bytes.Bytes, vm: VectorMask, w: i32, h: i32, layer: bool) -> bool {
+    out.push_u16_be(6u16)
+    for _zero in 0..6 { out.push_u32_be(0u32) }
+    out.push_u16_be(8u16)
+    out.push_u16_be(if (layer && vm.contours.is_empty() && !vm.inverted) || (!layer && vm.inverted) { 1u16 } else { 0u16 })
+    for _zero in 0..11 { out.push_u16_be(0u16) }
+    let first = true
+    for sub in vm.contours {
+        if sub.knots.len() > 65535u64 { return false }
+        let op = if layer && first && sub.op == 2 { 1 } else { sub.op }
+        first = false
+        out.push_u16_be(if sub.closed { 0u16 } else { 3u16 })
+        out.push_u16_be(sub.knots.len().to_u16())
+        out.push_u16_be(if op == -1 { 65535u16 } else { op.to_u16() })
+        out.push_u16_be(1u16)
+        for _zero in 0..9 { out.push_u16_be(0u16) }
+        for k in sub.knots {
+            let kind = if sub.closed { 1u16 } else { 4u16 }
+            out.push_u16_be(if k.smooth { kind } else { kind+1u16 })
+            for p in [k.incoming,k.anchor,k.outgoing] {
+                if !vm_write_fixed(mut out,p.y,h) || !vm_write_fixed(mut out,p.x,w) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn vm_read_point(data: [u8], mut r: PsdCursor, w: i32, h: i32) -> PathPoint {
+    let y = psd_coord(data,mut r).to_f64()*h.to_f64()/16777216.0
+    let x = psd_coord(data,mut r).to_f64()*w.to_f64()/16777216.0
+    PathPoint { x, y }
+}
+
+priv fn vm_read(data: [u8], r: PsdCursor, w: i32, h: i32) -> Option<VectorMask> {
+    let cur = r
+    if psd_take(data,mut cur,4u64) != 3u32 { return .None }
+    let flags = psd_take(data,mut cur,4u64)
+    if cur.bad || flags > 7u32 { return .None }
+    path_records_read(data,cur,w,h,true,flags)
+}
+
+priv fn path_records_read(data: [u8], r: PsdCursor, w: i32, h: i32, layer: bool, flags: u32) -> Option<VectorMask> {
+    let cur = r
+    let vm = VectorMask.new()
+    vm.enabled = (flags & 4u32) == 0u32
+    vm.linked = (flags & 2u32) == 0u32
+    let leading_subtract = false
+    let initial = false
+    let count = 0u64
+    while cur.end-cur.pos >= 26u64 {
+        let kind = psd_take(data,mut cur,2u64)
+        if kind == 6u32 || kind == 7u32 { let _ = psd_sub(mut cur,24u64); continue }
+        if kind == 8u32 {
+            initial = psd_take(data,mut cur,2u64) != 0u32
+            let _ = psd_sub(mut cur,22u64)
+            continue
+        }
+        if (kind != 0u32 && kind != 3u32) || vm.contours.len() >= 4096u64 { return .None }
+        let n = psd_take(data,mut cur,2u64).to_u64()
+        let raw = psd_take(data,mut cur,2u64)
+        let _ = psd_sub(mut cur,20u64)
+        count += n
+        if count > 100000u64 || cur.end-cur.pos < n*26u64 { return .None }
+        let op = if raw == 65535u32 { -1 } else { raw.to_i32() }
+        if op > 3 { return .None }
+        if layer && vm.contours.is_empty() { leading_subtract = op == 2; if leading_subtract { op = 1 } }
+        else if leading_subtract && (op == 1 || op == 2) { op = 3-op }
+        let knots: Vec<VectorKnot> = []
+        for _k in 0u64..n {
+            let sel = psd_take(data,mut cur,2u64)
+            if sel != kind+1u32 && sel != kind+2u32 { return .None }
+            let incoming = vm_read_point(data,mut cur,w,h)
+            let anchor = vm_read_point(data,mut cur,w,h)
+            let outgoing = vm_read_point(data,mut cur,w,h)
+            knots.push(VectorKnot { incoming, anchor, outgoing, smooth: sel == kind+1u32 })
+        }
+        vm.contours.push(VectorContour { knots, closed: kind == 0u32, op })
+    }
+    if cur.bad || cur.end-cur.pos > 3u64 { return .None }
+    while cur.pos < cur.end { if psd_take(data,mut cur,1u64) != 0u32 { return .None } }
+    vm.inverted = ((flags & 1u32) != 0u32) != (if vm.contours.is_empty() { !initial } else { leading_subtract })
+    if !layer { vm.inverted = initial }
+    .Some(move vm)
+}
+
+priv fn vm_write_params(mut out: std.bytes.Bytes, l: Layer,b: MaskBox) {
+    let p = if l.has_mask { l.properties } else { MaskProperties.new() }
+    let v = match l.vector { .Some(vm) => vm.properties, .None => MaskProperties.new() }
+    let flags = 0u8
+    let bytes = 19u32
+    if p.density < 1.0f32 { flags = flags | 1u8; bytes += 1u32 }
+    if p.feather > 0.0f32 { flags = flags | 2u8; bytes += 8u32 }
+    if v.density < 1.0f32 { flags = flags | 4u8; bytes += 1u32 }
+    if v.feather > 0.0f32 { flags = flags | 8u8; bytes += 8u32 }
+    if !l.has_mask && flags == 0u8 { out.push_u32_be(0u32); return }
+    out.push_u32_be(if flags == 0u8 { 20u32 } else { bytes })
+    out.push_u32_be(spill_coord(b.y))
+    out.push_u32_be(spill_coord(b.x))
+    out.push_u32_be(spill_coord(b.bottom))
+    out.push_u32_be(spill_coord(b.right))
+    out.push_byte(if l.has_mask { l.mask_default } else { 255u8 })
+    let info = if flags == 0u8 { 0u8 } else { 16u8 }
+    if l.has_mask && !l.mask_linked { info = info | 1u8 }
+    if l.has_mask && !l.mask_enabled { info = info | 2u8 }
+    out.push_byte(info)
+    if flags == 0u8 { out.push_u16_be(0u16); return }
+    out.push_byte(flags)
+    for item in [p,v] {
+        if item.density < 1.0f32 { out.push_byte((item.density*255.0f32+0.5f32).to_u8()) }
+        if item.feather > 0.0f32 { out.push_u64_be(item.feather.to_f64().to_bits()) }
+    }
+}
+
+priv fn vm_read_params(data: [u8], mut r: PsdCursor, flags: u32) -> Option<MaskProperties> {
+    let p = MaskProperties.new()
+    if (flags & 1u32) != 0u32 { p.density = psd_take(data,mut r,1u64).to_f32()/255.0f32 }
+    if (flags & 2u32) != 0u32 {
+        let a = psd_take(data,mut r,4u64).to_u64()
+        let b = psd_take(data,mut r,4u64).to_u64()
+        let px = std.f64.from_bits(if r.little { (b << 32) | a } else { (a << 32) | b })
+        if !std.f64.is_finite(px) || px < 0.0 || px > 1000.0 { return .None }
+        p.feather = px.to_f32()
+    }
+    if r.bad { return .None }
+    .Some(p)
+}

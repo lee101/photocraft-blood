@@ -1,0 +1,115 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct RecolorDefaults {
+    tolerance: f32 = 30.0f32,
+    mode: str = "color",
+}
+
+priv fn recolor_rgb(f: MixFormat,p: [f32; 5]) -> [f32; 5] {
+    if !f.lab && !f.press { return p }
+    let c = mix_rgba(f,p)
+    [c[0],c[1],c[2],0.0f32,c[3]]
+}
+
+priv fn recolor_blend(f: MixFormat,p: [f32; 5],fg: [f32; 5],mode: BlendMode) -> [f32; 5] {
+    let out = p
+    if f.lab {
+        if mode == .Luminosity { out[0] = fg[0]; return out }
+        if mode == .Color { out[1] = fg[1]; out[2] = fg[2]; return out }
+        let a = if mode == .Hue { fg } else { p }
+        let b = if mode == .Hue { p } else { fg }
+        let x = a[1]*255.0f32-128.0f32
+        let y = a[2]*255.0f32-128.0f32
+        let level = std.num.max(std.f32.abs(x),std.f32.abs(y))
+        let to = std.num.max(std.f32.abs(b[1]*255.0f32-128.0f32),std.f32.abs(b[2]*255.0f32-128.0f32))
+        out[1] = ((if level < 0.5f32 { 0.0f32 } else { x*to/level })+128.0f32)/255.0f32
+        out[2] = ((if level < 0.5f32 { 0.0f32 } else { y*to/level })+128.0f32)/255.0f32
+        return out
+    }
+    let a = p
+    let b = fg
+    if f.press {
+        for k in 0u64..3u64 { a[k] = 1.0f32-a[k]; b[k] = 1.0f32-b[k] }
+        if mode == .Luminosity { out[3] = fg[3] }
+    }
+    let rgb = blend_whole_float(mode,BlendRgb { r: a[0],g: a[1],b: a[2] },BlendRgb { r: b[0],g: b[1],b: b[2] })
+    for k in 0u64..3u64 { out[k] = if f.press { 1.0f32-rgb[k] } else { rgb[k] } }
+    out
+}
+
+// A colour step costs strength only beyond the local ramp's slope.
+// The pixel at the step receives the incoming strength before that cost.
+priv fn recolor_edges(mut g: EraseGrid,seed: i32,span: f32) {
+    if g.reach[seed.to_u64()] <= 0.0f32 { return }
+    g.best[seed.to_u64()] = 1.0f32
+    g.limited[seed.to_u64()] = g.reach[seed.to_u64()]
+    g.queue.push(seed)
+    while !g.queue.is_empty() {
+        let i = erase_dequeue(mut g)
+        let u = i.to_u64()
+        let adj = erase_adjacent(i,g.width,g.count)
+        for axis in 0u64..4u64 {
+            let j = adj[axis]
+            if j < 0 { continue }
+            let v = j.to_u64()
+            let reached = std.num.min(g.best[u],g.reach[v])
+            if reached <= 0.0f32 { continue }
+            g.limited[v] = std.num.max(g.limited[v],reached)
+            if reached <= g.best[v] { continue }
+            let b = adj[axis^1u64]
+            let a = if b >= 0 { erase_adjacent(b,g.width,g.count)[axis^1u64] } else { -1 }
+            if a < 0 { a = j; b = erase_adjacent(j,g.width,g.count)[axis] }
+            let slope = b >= 0 && g.source[a.to_u64()][4] > 0.0f32 && g.source[b.to_u64()][4] > 0.0f32
+            let hi = 0.0f32
+            let lo = 0.0f32
+            for ch in 0u64..3u64 {
+                let before = if slope { g.source[b.to_u64()][ch]-g.source[a.to_u64()][ch] } else { 0.0f32 }
+                let ahead = g.source[v][ch]-g.source[u][ch]
+                let extra = openshopblood.recolor_math.extra(before,ahead)
+                if ahead > 0.0f32 { hi = std.num.max(hi,extra) } else { lo = std.num.max(lo,extra) }
+            }
+            let rest = if hi+lo > 0.0f32 { reached-(hi+lo)/span } else { reached }
+            if rest > g.best[v] { g.best[v] = rest; erase_enqueue(mut g,j) }
+        }
+    }
+}
+
+priv fn recolor_apply(mut w: MixWork,mut g: EraseGrid,seed: i32,target: [f32; 5],fg: [f32; 5],tol: f32,b: BgSettings,flow: f32,mode: BlendMode) {
+    let edges = b.antiAlias && b.limits == "findEdges"
+    let direct = b.limits == "discontiguous"
+    let full = std.num.min(tol/10.0f32,8.0f32/255.0f32)
+    for i in 0u64..g.count.to_u64() {
+        if !direct { g.best[i] = 0.0f32 }
+        if !edges && w.cover[i] <= 0.0f32 { g.reach[i] = 0.0f32; continue }
+        let p = recolor_rgb(w.fmt,mix_unpack(w.fmt,w.original[w.keys[i]]))
+        if edges { g.source[i] = p; g.limited[i] = 0.0f32 }
+        let d = erase_distance(p,target,3u64,false)
+        g.reach[i] = if w.cover[i] <= 0.0f32 || p[4] <= 0.0f32 || d > tol { 0.0f32 }
+            else if edges { openshopblood.recolor_math.edge_weight(d,tol,full) }
+            else if b.antiAlias && tol > 0.0f32 { ramp_unit(1.0f32-std.f32.pow(d/tol,1.15f32)) }
+            else { 1.0f32 }
+    }
+    if edges { recolor_edges(mut g,seed,tol-full) }
+    else if !direct { erase_connect(mut g,seed,b.limits == "contiguous") }
+    for i in 0u64..g.count.to_u64() {
+        let wt = if direct || i == seed.to_u64() { g.reach[i] } else if edges { g.limited[i] } else { g.best[i] }
+        let k = wt*w.cover[i]
+        if k <= 0.0f32 { continue }
+        let key = w.keys[i]
+        let p = w.pixels[key]
+        let out = recolor_blend(w.fmt,p,fg,mode)
+        if !b.antiAlias {
+            // Adding 0.5 before truncation rounds the float just below 0.5 up to 1.
+            // That one bit can decide whether a hard dab is applied at all.
+            let changed = false
+            for ch in 0u64..w.fmt.channels {
+                if std.f32.round(ramp_unit(p[ch]+(out[ch]-p[ch])*k)*255.0f32) != std.f32.round(ramp_unit(p[ch])*255.0f32) { changed = true; break }
+            }
+            if !changed { continue }
+            k = (if w.modulation.is_empty() { flow } else { w.modulation[i] })*wt
+        }
+        for ch in 0u64..w.fmt.channels { p[ch] += (out[ch]-p[ch])*k }
+        w.pixels[key] = p
+    }
+}

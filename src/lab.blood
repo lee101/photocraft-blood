@@ -1,0 +1,174 @@
+namespace openshopblood
+
+priv fn lab_inverse(t: f32) -> f32 {
+    let d = 6.0f32/29.0f32
+    if t > d { t*t*t } else { 3.0f32*(d*d)*(t-4.0f32/29.0f32) }
+}
+
+priv fn lab_linear(p: u32) -> [f32; 3] {
+    let v = ramp_rgba(p)
+    lab_linear_samples([v[0],v[1],v[2]])
+}
+
+priv fn lab_linear_samples(samples: [f32; 3]) -> [f32; 3] {
+    let fy = openshopblood.lab_math.lightness(samples[0])
+    let x = lab_inverse(fy+openshopblood.lab_math.chroma(samples[1])/500.0f32)*0.96422f32
+    let y = lab_inverse(fy)
+    let z = lab_inverse(fy-openshopblood.lab_math.chroma(samples[2])/200.0f32)*0.82521f32
+    [openshopblood.lab_math.red(x,y,z),openshopblood.lab_math.green(x,y,z),openshopblood.lab_math.blue(x,y,z)]
+}
+
+priv fn lab_gamma(v: f32) -> f32 {
+    if v <= 0.0031308f32 { v*12.92f32 }
+    else { 1.055f32*std.f64.pow(v.to_f64(),(1.0f32/2.4f32).to_f64()).to_f32()-0.055f32 }
+}
+
+priv fn lab_display(v: f32) -> u32 {
+    if v <= 0.0f32 { return 0u32 }
+    if v >= 1.0f32 { return 255u32 }
+    ink_byte8(lab_gamma(v)).to_u32()
+}
+
+// Use a table only when both endpoints of a bin quantize identically.
+// Boundary bins retain the original transfer function and rounding.
+priv fn lab_table(size: u64) -> Vec<u32> {
+    let levels: Vec<u32> = []
+    if size >= 32768u64 {
+        for i in 0..4097 { levels.push(lab_display(i.to_f32()/4096.0f32)) }
+    }
+    levels
+}
+
+priv fn lab_quantize(v: f32,levels: [u32]) -> u32 {
+    if v <= 0.0f32 { return 0u32 }
+    if v >= 1.0f32 { return 255u32 }
+    if levels.len > 0u64 {
+        let k = (v*4096.0f32).to_u64()
+        if levels[k] == levels[k+1u64] { return levels[k] }
+    }
+    lab_display(v)
+}
+
+priv fn lab_preview(p: u32,levels: [u32]) -> u32 {
+    let rgb = lab_linear(p)
+    (p&0xff000000u32) | (lab_quantize(rgb[0],levels)<<16) | (lab_quantize(rgb[1],levels)<<8) | lab_quantize(rgb[2],levels)
+}
+
+// The native layer retains out-of-gamut values. Only the composite and
+// Split Channels go through clipped linear sRGB, never the 8-bit preview.
+priv fn lab_merged(p: u32) -> u32 {
+    let rgb = lab_linear(p)
+    let r = ramp_unit(rgb[0])
+    let g = ramp_unit(rgb[1])
+    let b = ramp_unit(rgb[2])
+    if r == rgb[0] && g == rgb[1] && b == rgb[2] { return p }
+    let samples = lab_samples(r,g,b)
+    // The reference compositor encodes then decodes float sRGB. Only
+    // resolve the round-trip error near a byte quantization boundary.
+    for sample in samples {
+        let v = sample*255.0f32
+        let fraction = v-v.to_i32().to_f32()
+        if fraction > 0.499f32 && fraction < 0.501f32 {
+            samples = lab_swatch([lab_gamma(r),lab_gamma(g),lab_gamma(b),1.0f32])
+            break
+        }
+    }
+    let l = ink_byte8(samples[0])
+    let a = ink_byte8(samples[1])
+    let bb = ink_byte8(samples[2])
+    0xff000000u32 | (l.to_u32()<<16) | (a.to_u32()<<8) | bb.to_u32()
+}
+
+// The merged PSD goes through display RGB, unlike the straight layer
+// channels and TIFF. Apply paper white before the final byte quantization.
+priv fn lab_psd_preview(p: u32,white: [f32; 3]) -> u32 {
+    if p>>24 == 255u32 { return lab_merged(p) }
+    let v = ramp_rgba(p)
+    let values = lab_swatch(lab_render([v[0],v[1],v[2]]))
+    let out = p&0xff000000u32
+    for j in 0u64..3u64 {
+        let value = values[j]*v[3]+white[j]*(1.0f32-v[3])
+        out |= ink_byte8(value).to_u32()<<((2u64-j)*8u64).to_u32()
+    }
+    out
+}
+
+// Mode conversion uses the ICC header white and inverse of range_math's
+// quantized sRGB matrix, distinct from the raster display transform.
+priv fn lab_rgb(p: u32) -> u32 {
+    let fy = (((p>>16)&255u32).to_f32()/255.0f32*100.0f32+16.0f32)/116.0f32
+    let x = (lab_inverse(fy+(((p>>8)&255u32).to_f32()-128.0f32)/500.0f32)*0.9642f32).to_f64()
+    let y = lab_inverse(fy).to_f64()
+    let z = (lab_inverse(fy-((p&255u32).to_f32()-128.0f32)/200.0f32)*0.8249f32).to_f64()
+    let r = lab_display((3.1342748454368565*x-1.6172757316112594*y-0.4907242769515818*z).to_f32())
+    let g = lab_display((1.9161617133580544*y-0.978795611067183*x+0.03345333265573755*z).to_f32())
+    let b = lab_display((0.07197700741557535*x-0.2289849788715294*y+1.4057182160288257*z).to_f32())
+    (p&0xff000000u32) | (r<<16) | (g<<8) | b
+}
+
+priv fn lab_convert(mut d: Document,to_lab: bool) -> bool {
+    if !single_plane_layer(d) || !d.channels.cmyk.is_empty() || d.channels.gray || quick_on(d.channels) || d.channels.lab.is_empty() != to_lab { return false }
+    if !d.channels.icc.is_empty() {
+        let expected = if to_lab { srgb_icc() } else { lab_icc() }
+        if d.channels.icc != expected { return false }
+    }
+    if to_lab {
+        let lut: Vec<f64> = []
+        for i in 0..256 { lut.push(range_decode(i.to_f32()/255.0f32)) }
+        for p in mut d.layers.layers[0].canvas.pixels {
+            let rgb = p.to_u64()
+            let lab = range_linear_lab(lut[(rgb>>16)&255u64],lut[(rgb>>8)&255u64],lut[rgb&255u64])
+            let l = ink_byte8(lab[0]/100.0f32).to_u32()
+            p = (p&0xff000000u32) | (l<<16) | ((lab[1]+128.0f32).to_u32()<<8) | (lab[2]+128.0f32).to_u32()
+        }
+        if !lab_finish(mut d) { return false }
+    } else {
+        if !lab_valid(d) { return false }
+        for k in 0u64..d.channels.lab.len() { d.layers.layers[0].canvas.pixels[k] = lab_rgb(d.channels.lab[k]) }
+        d.channels.lab = []
+        if !d.refresh_composite() { return false }
+    }
+    d.channels.icc = if to_lab { lab_icc() } else { srgb_icc() }
+    channel_pick(mut d.channels,-1)
+    d.dirty = true
+    true
+}
+
+priv fn lab_display_pixels(raw: [u32],mut pixels: Vec<u32>) {
+    let levels = lab_table(raw.len)
+    let prev = 0u32
+    let color = 0u32
+    for k in 0u64..raw.len {
+        let p = raw[k]
+        if k == 0u64 || p != prev { color = lab_preview(p,levels); prev = p }
+        pixels[k] = color
+    }
+}
+
+priv fn lab_finish(mut d: Document) -> bool {
+    if !single_plane_layer(d) { return false }
+    let raw = d.layers.layers[0].canvas.pixels.clone()
+    lab_display_pixels(raw,mut d.layers.layers[0].canvas.pixels)
+    d.channels.lab = move raw
+    d.refresh_composite()
+}
+
+priv fn lab_valid(d: Document) -> bool {
+    if !single_plane_layer(d) || d.channels.gray || d.channels.lab.len() != d.composite.pixels.len() { return false }
+    let levels = lab_table(d.composite.pixels.len())
+    let prev = 0u32
+    let color = 0u32
+    for k in 0u64..d.channels.lab.len() {
+        let p = d.channels.lab[k]
+        if k == 0u64 || p != prev { color = lab_preview(p,levels); prev = p }
+        if color != d.layers.layers[0].canvas.pixels[k] { return false }
+    }
+    true
+}
+
+priv fn lab_encode(d: Document) -> Option<Vec<u8>> {
+    if !lab_valid(d) { return .None }
+    let stack = d.layers.clone()
+    for k in 0u64..d.channels.lab.len() { stack.layers[0].canvas.pixels[k] = d.channels.lab[k] }
+    psd_encode_rgb(stack,0u32,d.channels)
+}

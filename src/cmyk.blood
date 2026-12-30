@@ -1,0 +1,108 @@
+namespace openshopblood
+
+priv fn cmyk_name(i: i32) -> str {
+    if i == 0 { "Cyan" } else if i == 1 { "Magenta" } else if i == 2 { "Yellow" } else { "Black" }
+}
+
+priv fn cmyk_flat(d: Document) -> bool {
+    !d.channels.gray && d.channels.lab.is_empty() && single_plane_layer(d) && d.layers.layers[0].process.is_empty()
+}
+
+priv fn cmyk_install(mut d: Document,move raw: Vec<u32>,table: [f32]) -> bool {
+    cmyk_render(raw,mut d.layers.layers[0].canvas.pixels,table,0u32)
+    d.channels.cmyk = move raw
+    d.channels.eyes = 15u32
+    d.refresh_composite()
+}
+
+priv fn cmyk_render(raw: [u32],mut pixels: Vec<u32>,table: [f32],paper: u32) {
+    let previous = 0u32
+    let display = 0u32
+    for k in 0u64..raw.len() {
+        let p = raw[k] | paper
+        if k == 0u64 || previous != p {
+            display = coated_display(table,p)
+            previous = p
+        }
+        pixels[k] = display
+    }
+}
+
+priv fn cmyk_finish(mut d: Document) -> bool {
+    if !cmyk_flat(d) { return false }
+    if !d.channels.icc.is_empty() {
+        let .Some(profile) = coated_profile() else { return false }
+        if d.channels.icc != profile { return false }
+    }
+    let .Some(table) = coated_table(true) else { return false }
+    let raw = d.layers.layers[0].canvas.pixels.clone()
+    cmyk_install(mut d,move raw,table)
+}
+
+priv fn cmyk_valid(d: Document) -> bool {
+    let .Some(table) = coated_table(true) else { return false }
+    cmyk_matches(d,table)
+}
+
+priv fn cmyk_matches(d: Document,table: [f32]) -> bool {
+    if !cmyk_flat(d) || d.channels.cmyk.len() != d.composite.pixels.len() { return false }
+    let previous = 0u32
+    let display = 0u32
+    for k in 0u64..d.channels.cmyk.len() {
+        let p = d.channels.cmyk[k]
+        if k == 0u64 || previous != p {
+            display = coated_display(table,p)
+            previous = p
+        }
+        if display != d.layers.layers[0].canvas.pixels[k] { return false }
+    }
+    true
+}
+
+priv fn cmyk_convert(mut d: Document,to_press: bool) -> bool {
+    if !cmyk_flat(d) || quick_on(d.channels) || d.channels.cmyk.is_empty() != to_press { return false }
+    if to_press {
+        if !d.channels.icc.is_empty() && d.channels.icc != srgb_icc() { return false }
+        for p in d.layers.layers[0].canvas.pixels { if p>>24 != 255u32 { return false } }
+        let .Some(separate) = coated_table(false) else { return false }
+        let .Some(table) = coated_table(true) else { return false }
+        let .Some(profile) = coated_profile() else { return false }
+        let raw = d.layers.layers[0].canvas.pixels.clone()
+        let previous = 0u32
+        let plates = 0u32
+        for p in mut raw {
+            if p != previous { previous = p; plates = coated_separate(separate,p) }
+            p = plates
+        }
+        if !cmyk_install(mut d,move raw,table) { return false }
+        d.channels.icc = move profile
+    } else {
+        if !cmyk_valid(d) { return false }
+        d.channels.cmyk = []
+        d.channels.icc = srgb_icc()
+    }
+    channel_pick(mut d.channels,-1)
+    d.dirty = true
+    true
+}
+
+priv fn run_cmyk_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0u32) else { return 1u8 }
+    let .Some(table) = coated_table(true) else { return 1u8 }
+    let raw = d.composite.pixels.clone()
+    let cached = raw.clone()
+    for k in 0u64..raw.len() {
+        raw[k] = (((k/16u64)*137119u64)&0xffffffffu64).to_u32()
+    }
+    let a = std.perf.now_ns()
+    for k in 0u64..raw.len() { d.composite.pixels[k] = coated_display(table,raw[k]) }
+    let b = std.perf.now_ns()
+    cmyk_render(raw,mut cached,table,0u32)
+    let end = std.perf.now_ns()
+    if cached != d.composite.pixels { return 1u8 }
+    let full = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let reuse = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1024x1024 coated CMYK, 16-pixel runs: direct $full ms, identical cached preview $reuse ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_cmyk_paint_benchmark()
+}

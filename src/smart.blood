@@ -1,0 +1,421 @@
+namespace openshopblood
+
+pub const SMART_MAX_BYTES: u64 = 134217728u64
+
+pub struct SmartObject {
+    pub basis: Option<[f64; 9]> = .None,
+    // -1 inherits the default. Explicit Bicubic is a distinct undoable choice.
+    pub interpolation: i32 = -1,
+    pub warp: Option<WarpSpec> = .None,
+    pub id: str,
+    pub placed: str,
+    pub fx: SmartFilters,
+    pub name: str,
+    pub data: Vec<u8>,
+    pub quad: Vec<f64>,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn smart_bytes(s: LayerStack) -> u64 {
+    let total = 0u64
+    for l in s.layers {
+        if l.smart is .Some(obj) { total += obj.data.len() }
+    }
+    total
+}
+
+priv fn smart_id(s: LayerStack, data: [u8]) -> str {
+    let a = fmt_hex8(std.hash.crc32(data))
+    let tick = std.perf.now_ns()
+    let b = fmt_hex8((tick >> 32).to_u32())
+    let counter = (tick & 0xffffffffu64).to_u32()
+    loop {
+        let c = fmt_hex8(counter)
+        let id = "$a-${b[0u64..4u64]}-4${b[5u64..8u64]}-a${c[0u64..3u64]}-$b${c[4u64..8u64]}"
+        let seen = false
+        for l in s.layers { if l.smart is .Some(obj) && (obj.id == id || obj.placed == id) { seen = true; break } }
+        if !seen { return id }
+        counter = if counter == 0xffffffffu32 { 0u32 } else { counter + 1u32 }
+    }
+}
+
+pub fn smart_source(data: [u8]) -> Option<Canvas> {
+    if data.len() < 8u64 || data.len() > SMART_MAX_BYTES { return .None }
+    if data[0] == 56u8 && data[1] == 66u8 { return psd_decode_canvas(data) }
+    if data[0] == 137u8 {
+        let .Ok(c) = decode_png(data) else { return .None }
+        return .Some(move c)
+    }
+    if data[0] == 255u8 {
+        let image = jpeg_decode(data)?
+        return .Some(move image.canvas)
+    }
+    if data[0] == 73u8 || data[0] == 77u8 {
+        let stack = tiff_decode(data, false)?
+        let c = Canvas.empty()
+        std.mem.swap(mut c, mut stack.layers[0u64].canvas)
+        return .Some(move c)
+    }
+    .None
+}
+
+pub fn smart_map_quad(q: [f64], sx: f64, sy: f64, dx: i32, dy: i32) -> Vec<f64> {
+    let result: Vec<f64> = []
+    for i in 0u64..q.len() {
+        result.push(if i % 2u64 == 0u64 { q[i] * sx + dx.to_f64() } else { q[i] * sy + dy.to_f64() })
+    }
+    result
+}
+
+pub fn smart_valid(q: [f64]) -> bool {
+    if q.len() != 8u64 { return false }
+    for v in q { if !std.f64.is_finite(v) || std.f64.abs(v) > 1000000.0 { return false } }
+    let sign = 0.0
+    for k in 0u64..4u64 {
+        let a = 2u64 * k
+        let b = (a + 2u64) % 8u64
+        let c = (a + 4u64) % 8u64
+        let cross = (q[b] - q[a]) * (q[c+1u64] - q[b+1u64]) - (q[b+1u64] - q[a+1u64]) * (q[c] - q[b])
+        if std.f64.abs(cross) < 0.000001 || cross * sign < 0.0 { return false }
+        sign = cross
+    }
+    true
+}
+
+priv fn smart_sample(src: Canvas, x: f64, y: f64) -> u32 {
+    let ix = std.f64.floor(x).to_i32()
+    let iy = std.f64.floor(y).to_i32()
+    let fx = x - ix.to_f64()
+    let fy = y - iy.to_f64()
+    let a = 0.0
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    for j in 0i32..2i32 {
+        let row = std.num.min(src.height - 1, std.num.max(0, iy + j))
+        let wy = if j == 0 { 1.0 - fy } else { fy }
+        for i in 0i32..2i32 {
+            let col = std.num.min(src.width - 1, std.num.max(0, ix + i))
+            let px = src.get_pixel(col, row)
+            let weight = (px >> 24).to_f64() * wy * (if i == 0 { 1.0 - fx } else { fx })
+            a += weight
+            r += ((px >> 16) & 255u32).to_f64() * weight
+            g += ((px >> 8) & 255u32).to_f64() * weight
+            b += (px & 255u32).to_f64() * weight
+        }
+    }
+    if a < 0.5 { return 0u32 }
+    ((a + 0.5).to_u32() << 24) | (((r / a) + 0.5).to_u32() << 16) | (((g / a) + 0.5).to_u32() << 8) | ((b / a) + 0.5).to_u32()
+}
+
+priv fn quad_terms(q: [f64]) -> [f64; 6] {
+    let dx = q[0] - q[2] + q[4] - q[6]
+    let dy = q[1] - q[3] + q[5] - q[7]
+    let den = (q[2] - q[4]) * (q[7] - q[5]) - (q[6] - q[4]) * (q[3] - q[5])
+    let g = (dx * (q[7] - q[5]) - dy * (q[6] - q[4])) / den
+    let h = (dy * (q[2] - q[4]) - dx * (q[3] - q[5])) / den
+    let a = (q[2] - q[0]) * (1.0 + g)
+    let b = (q[6] - q[0]) * (1.0 + h)
+    let c = (q[3] - q[1]) * (1.0 + g)
+    let d = (q[7] - q[1]) * (1.0 + h)
+    [a, b, c, d, g, h]
+}
+
+// Invert the unit-square to quad homography at destination pixel centres.
+// Sampling always starts from the embedded original, never the last preview.
+pub fn smart_render(src: Canvas, q: [f64], width: i32, height: i32) -> Option<Canvas> {
+    smart_render_basis(src,q,width,height,src.width,src.height,-1,.None)
+}
+
+// Preserve composition order through canvas offsets and source replacement.
+// Re-solving a translated quad can change nearest-neighbour ties by one pixel.
+priv fn smart_basis(q: [f64],w: i32,h: i32,saved: Option<[f64; 9]>) -> Option<[f64; 9]> {
+    if saved is .Some(m) { return .Some(m) }
+    let m = warp_placement(q,warp_rect(w,h))?
+    if m[6] == 0.0 && m[7] == 0.0 {
+        m[0] = (q[2]-q[0])/w.to_f64()
+        m[1] = (q[6]-q[0])/h.to_f64()
+        m[3] = (q[3]-q[1])/w.to_f64()
+        m[4] = (q[7]-q[1])/h.to_f64()
+    }
+    .Some(m)
+}
+
+priv fn smart_rebase(m: [f64; 9],sx: f64,sy: f64) -> [f64; 9] {
+    outline_mul(m,[sx,0.0,0.0,0.0,sy,0.0,0.0,0.0,1.0])
+}
+
+priv fn smart_render_basis(src: Canvas,q: [f64],width: i32,height: i32,old_w: i32,old_h: i32,method: i32,saved: Option<[f64; 9]>) -> Option<Canvas> {
+    if !smart_valid(q) || !src.is_valid() || old_w <= 0 || old_h <= 0 { return .None }
+    let dst = Canvas.new(width, height)?
+    let left = width
+    let top = height
+    let right = 0
+    let bottom = 0
+    for i in 0u64..4u64 {
+        let x = q[i*2u64]
+        let y = q[i*2u64 + 1u64]
+        left = std.num.min(left, std.f64.floor(x).to_i32())
+        top = std.num.min(top, std.f64.floor(y).to_i32())
+        right = std.num.max(right, std.f64.ceil(x).to_i32())
+        bottom = std.num.max(bottom, std.f64.ceil(y).to_i32())
+    }
+    // A slanted edge contributes fractional coverage past the last
+    // integer corner. Axis-aligned placements instead clip to a snapped box.
+    let axis = q[0] == q[6] && q[1] == q[3] && q[2] == q[4] && q[5] == q[7]
+    if !axis { left -= 1; top -= 1; right += 1; bottom += 1 }
+    let frame = AppRect { x:left,y:top,width:right-left,height:bottom-top }
+    left = std.num.max(0, left)
+    top = std.num.max(0, top)
+    right = std.num.min(width, right)
+    bottom = std.num.min(height, bottom)
+    if right <= left || bottom <= top { return .Some(move dst) }
+    if axis
+        && q[2] - q[0] == src.width.to_f64() && q[5] - q[1] == src.height.to_f64()
+        && q[0] == std.f64.floor(q[0]) && q[1] == std.f64.floor(q[1]) {
+        for row in top..bottom {
+            let offset = (row - q[1].to_i32()).to_u64() * src.width.to_u64()
+            let out = row.to_u64() * width.to_u64()
+            for col in left..right { dst.pixels[out + col.to_u64()] = src.pixels[offset + (col - q[0].to_i32()).to_u64()] }
+        }
+        return .Some(move dst)
+    }
+    let direct = method == 0 || method == 1
+    let m = if direct {
+        smart_rebase(smart_basis(q,old_w,old_h,saved)?,old_w.to_f64()/src.width.to_f64(),old_h.to_f64()/src.height.to_f64())
+    } else { warp_placement(q,warp_rect(src.width,src.height))? }
+    if axis && !direct {
+        m[0] = ((q[2]-q[0])/old_w.to_f64())*(old_w.to_f64()/src.width.to_f64())
+        m[4] = ((q[5]-q[1])/old_h.to_f64())*(old_h.to_f64()/src.height.to_f64())
+    }
+    let inv = outline_inverse(m)?
+    let box = AppRect { x:left,y:top,width:right-left,height:bottom-top }
+    if method == 0 && axis && inv[1] == 0.0 && inv[3] == 0.0 && inv[6] == 0.0 && inv[7] == 0.0 && std.f64.abs(inv[8]) >= 1e-12 {
+        smart_nearest_axis(src,mut dst,box,inv)
+        return .Some(move dst)
+    }
+    if direct {
+        smart_direct(src,mut dst,box,frame,inv,method)
+        return .Some(move dst)
+    }
+    if std.f64.abs(m[6])*src.width.to_f64()+std.f64.abs(m[7])*src.height.to_f64() < 1e-9 {
+        let (sx,sy) = smart_factors(smart_jacobian(m,0.0,0.0,q[0],q[1]),true)
+        if sx == 1.0 && sy == 1.0 { smart_affine(src,mut dst,box,inv,sx,sy,true) }
+        else {
+            let reduced = smart_reduce(src,sx,sy)?
+            smart_affine(reduced,mut dst,box,inv,sx,sy,true)
+        }
+    } else if !smart_perspective(src,mut dst,box,m,inv) { return .None }
+    .Some(move dst)
+}
+
+pub fn smart_resize(mut stack: LayerStack, w: i32, h: i32, sx: f64, sy: f64, dx: i32, dy: i32) -> bool {
+    let pending: Vec<(u64, Vec<f64>, Canvas, SmartFilters)> = []
+    for i in 0u64..stack.layers.len() {
+        if stack.layers[i].smart is .Some(obj) {
+            let q = smart_map_quad(obj.quad, sx, sy, dx, dy)
+            let .Some(src) = smart_source(obj.data) else { return false }
+            let .Some(c) = smart_draw(src,q,w,h,obj.warp,obj.interpolation,.None) else { return false }
+            let fx = obj.fx.resized(stack.width, stack.height, w, h, sx, sy, dx, dy)
+            if !fx.render(mut c) { return false }
+            pending.push((i, q, c, fx))
+        }
+    }
+    for item in move pending {
+        let .Some(obj) = std.mem.replace(mut stack.layers[item.0].smart, .None) else { return false }
+        obj.basis = .None
+        obj.quad = item.1
+        obj.fx = item.3
+        stack.layers[item.0].smart = .Some(move obj)
+        stack.layers[item.0].extent = SizePlane {}
+        stack.layers[item.0].canvas = item.2
+    }
+    true
+}
+
+pub fn Document.smart_transform(mut d: Document, q: [f64]) -> bool {
+    let i = d.active_layer().to_u64()
+    if i >= d.layers.layers.len() || d.layers.layers[i].locked || !smart_valid(q) { return false }
+    let .Some(old) = d.layers.layers[i].smart else { return false }
+    let .Some(src) = smart_source(old.data) else { return false }
+    smart_commit_transform(mut d, q, src)
+}
+
+priv fn smart_commit_transform(mut d: Document, q: [f64], src: Canvas) -> bool {
+    let i = d.active_layer().to_u64()
+    if i >= d.layers.layers.len() || mask_locked(d.layers, d.active_layer()) { return false }
+    let .Some(current) = d.layers.layers[i].smart else { return false }
+    let .Some(c) = smart_draw(src,q,d.width(),d.height(),current.warp,current.interpolation,.None) else { return false }
+    let .Some(paths) = vm_prepare(d.layers,d.active_layer(),d.width(),d.height(),1.0,1.0,0,0,q) else { return false }
+    let .Some(mask) = smart_layer_mask(d.layers.layers[i], q) else { return false }
+    let .Some(obj) = std.mem.replace(mut d.layers.layers[i].smart, .None) else { return false }
+    if !obj.fx.render(mut c) { d.layers.layers[i].smart = .Some(move obj); return false }
+    obj.basis = .None
+    obj.quad = smart_map_quad(q, 1.0, 1.0, 0, 0)
+    d.layers.layers[i].smart = .Some(move obj)
+    d.layers.layers[i].extent = SizePlane {}
+    d.layers.layers[i].canvas = c
+    vm_commit(mut d.layers,move paths)
+    if mask.is_valid() { d.layers.layers[i].mask = mask; mask_rebuild(mut d.layers.layers[i]) }
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.smart_place(mut d: Document, move data: Vec<u8>, name: str, quad: [f64]) -> bool {
+    if !d.layers.can_insert() || smart_bytes(d.layers) + data.len() > SMART_MAX_BYTES || name.len() >= LAYER_NAME_MAX { return false }
+    let .Some(src) = smart_source(data) else { return false }
+    let q = smart_map_quad(quad, 1.0, 1.0, 0, 0)
+    if q.is_empty() {
+        let scale = std.num.min(1.0, std.num.min(d.width().to_f64() / src.width.to_f64(), d.height().to_f64() / src.height.to_f64()))
+        let w = src.width.to_f64() * scale
+        let h = src.height.to_f64() * scale
+        let x = std.f64.floor((d.width().to_f64() - w) * 0.5)
+        let y = std.f64.floor((d.height().to_f64() - h) * 0.5)
+        q = [x, y, x + w, y, x + w, y + h, x, y + h]
+    }
+    let .Some(c) = smart_render(src, q, d.width(), d.height()) else { return false }
+    let id = smart_id(d.layers, data)
+    let index = d.layers.add(name, 0u32)
+    if index < 0 { return false }
+    let i = index.to_u64()
+    d.layers.layers[i].node.kind = .Smart
+    let placed = smart_id(d.layers, [])
+    d.layers.layers[i].smart = .Some(SmartObject { fx: SmartFilters.new(), id, placed, name: name.clone(), data, quad: q, width: src.width, height: src.height })
+    d.layers.layers[i].extent = SizePlane {}
+    d.layers.layers[i].canvas = c
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.smart_convert(mut d: Document) -> bool {
+    let .Some(i) = doc_active_editable(d) else { return false }
+    let .Ok(data) = encode_png(d.layers.layers[i].canvas, true, 0, true) else { return false }
+    if smart_bytes(d.layers) + data.len() > SMART_MAX_BYTES { return false }
+    let id = smart_id(d.layers, data)
+    let w = d.width().to_f64()
+    let h = d.height().to_f64()
+    let obj = SmartObject { fx: SmartFilters.new(), id, placed: smart_id(d.layers, []), name: "Contents.png", data, width: d.width(), height: d.height(),
+        quad: [0.0, 0.0, w, 0.0, w, h, 0.0, h] }
+    d.layers.layers[i].smart = .Some(move obj)
+    d.layers.layers[i].node.kind = .Smart
+    d.dirty = true
+    true
+}
+
+pub fn Document.smart_replace(mut d: Document, data: [u8], name: str) -> bool {
+    let active = d.active_layer().to_u64()
+    if active >= d.layers.layers.len() || name.len() >= LAYER_NAME_MAX { return false }
+    let .Some(old) = d.layers.layers[active].smart else { return false }
+    let id = old.id.clone()
+    let .Some(src) = smart_source(data) else { return false }
+    let pending: Vec<(u64, Canvas,Option<WarpSpec>)> = []
+    let bytes = smart_bytes(d.layers)
+    for i in 0u64..d.layers.layers.len() {
+        if d.layers.layers[i].smart is .Some(obj) && obj.id == id {
+            bytes = bytes - obj.data.len() + data.len()
+            if bytes > SMART_MAX_BYTES || d.layers.layers[i].locked { return false }
+            let warp = obj.warp.clone()
+            if obj.warp is .Some(w) && (obj.width != src.width || obj.height != src.height) {
+                let sx = src.width.to_f64()/obj.width.to_f64()
+                let sy = src.height.to_f64()/obj.height.to_f64()
+                let .Some(new_warp) = smart_replace_warp(w,sx,sy) else { return false }
+                warp = .Some(move new_warp)
+            }
+            let .Some(c) = if warp.is_none() {
+                smart_render_basis(src,obj.quad,d.width(),d.height(),obj.width,obj.height,obj.interpolation,obj.basis)
+            } else { smart_draw(src,obj.quad,d.width(),d.height(),warp,obj.interpolation,obj.basis) } else { return false }
+            if !obj.fx.render(mut c) { return false }
+            pending.push((i, c, move warp))
+        }
+    }
+    for item in move pending {
+        let i = item.0
+        let .Some(obj) = std.mem.replace(mut d.layers.layers[i].smart, .None) else { return false }
+        obj.warp = item.2
+        if smart_basis(obj.quad,obj.width,obj.height,obj.basis) is .Some(m) {
+            obj.basis = .Some(smart_rebase(m,obj.width.to_f64()/src.width.to_f64(),obj.height.to_f64()/src.height.to_f64()))
+        }
+        obj.name = name.clone()
+        obj.data = Vec.filled(data.len(), 0u8)
+        obj.data.copy_from_slice(0u64, data, 0u64, data.len())
+        obj.width = src.width
+        obj.height = src.height
+        d.layers.layers[i].smart = .Some(move obj)
+        d.layers.layers[i].extent = SizePlane {}
+        d.layers.layers[i].canvas = item.1
+    }
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.smart_copy(mut d: Document, independent: bool) -> bool {
+    let i = d.active_layer()
+    if i < 0 || i >= d.layer_count() { return false }
+    let .Some(old) = d.layers.layers[i.to_u64()].smart else { return false }
+    let id = if independent { smart_id(d.layers, old.data) } else { old.id.clone() }
+    let idx = d.duplicate_layer(i, "")
+    if idx < 0 { return false }
+    let .Some(obj) = std.mem.replace(mut d.layers.layers[idx.to_u64()].smart, .None) else { return false }
+    obj.id = id
+    d.layers.layers[idx.to_u64()].smart = .Some(move obj)
+    d.select_layer(idx)
+}
+
+pub fn Document.smart_rasterize(mut d: Document) -> bool {
+    let i = d.active_layer().to_u64()
+    if i >= d.layers.layers.len() || d.layers.layers[i].locked || d.layers.layers[i].node.kind != .Smart { return false }
+    d.layers.layers[i].smart = .None
+    d.layers.layers[i].node.kind = .Raster
+    d.dirty = true
+    true
+}
+
+pub fn Document.smart_file(mut d: Document, path: str, replace: bool, quad: [f64]) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    let start = 0u64
+    for k in 0u64..path.len() {
+        if path.byte(k) == 47u8 || path.byte(k) == 92u8 { start = k + 1u64 }
+    }
+    let name = path[start..path.len()].clone()
+    if replace { d.smart_replace(data, name) } else { d.smart_place(move data, name, quad) }
+}
+
+pub fn Document.smart_export(d: Document, path: str) -> bool needs { std.sys.Fs } {
+    let i = d.active_layer().to_u64()
+    if i >= d.layers.layers.len() { return false }
+    let .Some(obj) = d.layers.layers[i].smart else { return false }
+    std.sys.Fs.write(path, obj.data) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn smart_duplicate(s: LayerStack, source: Option<SmartObject>) -> Option<SmartObject> {
+    let obj = source?.clone()
+    obj.placed = smart_id(s, [])
+    .Some(move obj)
+}
+
+// An old clipboard can hold the same source ID with different bytes after a
+// replacement. Detach those contents, keeping sharing within the pasted tree.
+priv fn smart_reconcile(s: LayerStack, mut clip: LayerStack) {
+    let remaps: Vec<(str, str)> = []
+    for i in 0u64..clip.layers.len() {
+        let .Some(obj) = std.mem.replace(mut clip.layers[i].smart, .None) else { continue }
+        obj.placed = smart_id(s, [])
+        for l in s.layers {
+            if l.smart is .Some(existing) && existing.id == obj.id {
+                if existing.name != obj.name || existing.data != obj.data {
+                    let id = ""
+                    for pair in remaps { if pair.0 == obj.id { id = pair.1.clone(); break } }
+                    if id.is_empty() {
+                        id = smart_id(s, obj.data)
+                        remaps.push((obj.id.clone(), id.clone()))
+                    }
+                    obj.id = id
+                }
+                break
+            }
+        }
+        clip.layers[i].smart = .Some(move obj)
+    }
+}

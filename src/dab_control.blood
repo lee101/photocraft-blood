@@ -1,0 +1,152 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct DabControl {
+    jitter: f64 = 0.0,
+    minimum: f64 = 0.0,
+    control: str = "off",
+    fadeSteps: u32 = 25u32,
+    curve: Vec<Vec<f64>> = [],
+}
+
+@derive(std.Json)
+priv struct DabTransfer {
+    wetness: DabControl = DabControl {},
+    mix: DabControl = DabControl {},
+    enabled: bool = false,
+    opacity: DabControl = DabControl {},
+    flow: DabControl = DabControl {},
+}
+
+@derive(std.Json)
+priv struct DabShape {
+    tiltScale: f64 = 0.0,
+    brushProjection: bool = false,
+    angle: DabControl = DabControl {},
+    roundness: DabControl = DabControl {},
+    flipXJitter: bool = false,
+    flipYJitter: bool = false,
+    enabled: bool = false,
+    size: DabControl = DabControl {},
+}
+
+@derive(Copy)
+priv struct DabKnot {
+    x: f32,
+    y: f32,
+    order: u64,
+    tangent: f32 = 0.0f32,
+}
+
+priv struct DabAxis {
+    sensor: i32 = 0,
+    knots: Vec<DabKnot> = [],
+    steps: u64 = 1u64,
+    minimum: f32 = 0.0f32,
+    jitter: f32 = 0.0f32,
+    pressure: bool = false,
+    fade: bool = false,
+}
+
+priv fn dab_curve(raw: Vec<Vec<f64>>) -> Option<Vec<DabKnot>> {
+    let points: Vec<DabKnot> = []
+    for i in 0u64..raw.len() {
+        if raw[i].len() != 2u64 { return .None }
+        points.push(DabKnot { x: ramp_unit(raw[i][0].to_f32()),y: ramp_unit(raw[i][1].to_f32()),order: i })
+    }
+    points.sort_by { (a: DabKnot,b: DabKnot) -> Ordering =>
+        if a.x < b.x || (a.x == b.x && a.order < b.order) { .Less }
+        else if a.x == b.x && a.order == b.order { .Equal } else { .Greater }
+    }
+    let k: Vec<DabKnot> = []
+    for p in points {
+        let n = k.len()
+        if n > 0u64 && p.x-k[n-1u64].x < 0.000001f32 { k[n-1u64].y = p.y }
+        else if n == 16u64 { break }
+        else { k.push(p) }
+    }
+    let n = k.len()
+    if n < 2u64 || (n == 2u64 && k[0].x == 0.0f32 && k[1].x == 1.0f32 && k[0].y == 0.0f32 && k[1].y == 1.0f32) {
+        return .Some([])
+    }
+    let slopes = Vec.filled(n,0.0f32)
+    for i in 1u64..n {
+        k[i].y = std.num.max(k[i].y,k[i-1u64].y)
+        slopes[i] = (k[i].y-k[i-1u64].y)/(k[i].x-k[i-1u64].x)
+    }
+    k[0].tangent = slopes[1]
+    k[n-1u64].tangent = slopes[n-1u64]
+    for i in 1u64..(n-1u64) {
+        if slopes[i]*slopes[i+1u64] > 0.0f32 { k[i].tangent = (slopes[i]+slopes[i+1u64])*0.5f32 }
+    }
+    // Fritsch-Carlson limiter keeps the interpolated response monotone.
+    for i in 1u64..n {
+        let d = slopes[i]
+        if d == 0.0f32 {
+            k[i-1u64].tangent = 0.0f32
+            k[i].tangent = 0.0f32
+            continue
+        }
+        let a = k[i-1u64].tangent/d
+        let b = k[i].tangent/d
+        let s = a*a+b*b
+        if s > 9.0f32 {
+            let t = 3.0f32/std.f32.sqrt(s)
+            k[i-1u64].tangent = t*a*d
+            k[i].tangent = t*b*d
+        }
+    }
+    .Some(move k)
+}
+
+priv fn dab_response(k: [DabKnot],x: f32) -> f32 {
+    if k.len == 0u64 { return x }
+    if x <= k[0].x { return k[0].y }
+    for i in 1u64..k.len {
+        if x >= k[i].x { continue }
+        let a = k[i-1u64]
+        let b = k[i]
+        let h = b.x-a.x
+        let y = openshopblood.dab_math.hermite((x-a.x)/h,h,a.y,b.y,a.tangent,b.tangent)
+        return std.num.max(a.y,std.num.min(b.y,y))
+    }
+    k[k.len-1u64].y
+}
+
+priv fn dab_axis(d: DabControl,enabled: bool) -> Option<DabAxis> {
+    if !enabled { return .Some(DabAxis {}) }
+    .Some(DabAxis { sensor: stylus_axis(d.control),knots: dab_curve(d.curve)?,steps: std.num.max(1u64,d.fadeSteps.to_u64()),
+        minimum: ramp_unit(d.minimum.to_f32()),jitter: ramp_unit(d.jitter.to_f32()),
+        pressure: d.control == "penPressure",fade: d.control == "fade" })
+}
+
+priv fn dab_input(a: DabAxis,index: u64,pressure: Stylus,reverse: bool) -> f32 {
+    if a.pressure { return dab_response(a.knots,pressure.force) }
+    if a.sensor == 1 { return dab_response(a.knots,1.0f32-ramp_unit(std.f32.hypot(pressure.x,pressure.y)/90.0f32)) }
+    if a.sensor == 2 { return dab_response(a.knots,barrel(pressure.rotation)/360.0f32) }
+    if a.sensor == 3 { return dab_response(a.knots,ramp_unit(pressure.wheel)) }
+    if !a.fade { return 1.0f32 }
+    let step = std.num.min(a.steps,index)
+    if reverse { step = a.steps-step }
+    dab_response(a.knots,1.0f32-step.to_f32()/a.steps.to_f32())
+}
+
+@overflow(wrap)
+priv fn dab_random(seed: u64,index: u64,stream: u64) -> f32 {
+    let key = index*0xD1B54A32D192ED03u64 ^ (stream*0x8CB92BA72F3D8DD7u64)
+    (stroke_mix64(seed^stroke_mix64(key))>>40).to_f32()/16777216.0f32
+}
+
+priv fn dab_factor(a: DabAxis,seed: u64,index: u64,step: u64,pressure: Stylus,stream: u64) -> f32 {
+    if !a.fade && !a.pressure && a.sensor == 0 && a.jitter == 0.0f32 { return 1.0f32 }
+    // Only texture depth fades upward, from minimum to full strength.
+    let cv = dab_input(a,step,pressure,stream == 15u64)
+    let random = if a.jitter > 0.0f32 { dab_random(seed,index,stream) } else { 0.0f32 }
+    openshopblood.dab_math.scalar(a.minimum,cv,a.jitter,random)
+}
+
+priv fn dab_size(a: DabAxis,index: u64,pressure: Stylus,override_size: bool) -> f32 {
+    if override_size { return pressure.force }
+    if !a.pressure && !a.fade && a.sensor < 2 { return 1.0f32 }
+    a.minimum+(1.0f32-a.minimum)*dab_input(a,index,pressure,false)
+}

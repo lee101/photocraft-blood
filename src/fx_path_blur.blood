@@ -1,0 +1,146 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxSegment {
+    x: f32, y: f32, sx: f32, sy: f32,
+    squared: f32, length: f32, speed: f32, taper: f32,
+}
+
+@derive(Copy)
+priv struct FxStreak {
+    steep: bool, slope: f32, half: f32, fade: f32,
+}
+
+priv fn fx_path_segments(g: FxGallery,b: SelectionBounds) -> Vec<FxSegment> {
+    let segments: Vec<FxSegment> = []
+    let w = (b.x1-b.x0+1).to_f32()
+    let h = (b.y1-b.y0+1).to_f32()
+    for path in g.paths {
+        let x = 0.0f32
+        let y = 0.0f32
+        for i in 0u64..path.points.len() {
+            let xx = b.x0.to_f32()+path.points[i][0].to_f32()*w
+            let yy = b.y0.to_f32()+path.points[i][1].to_f32()*h
+            if i > 0u64 {
+                let sx = xx-x
+                let sy = yy-y
+                let squared = std.num.max(0.000001f32,sx*sx+sy*sy)
+                let length = std.f64.sqrt(squared.to_f64()).to_f32()
+                segments.push(FxSegment { x,y,sx,sy,squared,length,speed:path.speed.to_f32(),
+                    taper:std.num.max(0.0f32,std.num.min(100.0f32,path.taper.to_f32())) })
+            }
+            x = xx
+            y = yy
+        }
+    }
+    segments
+}
+
+priv fn fx_path_streak(segments: [FxSegment],x: f32,y: f32) -> Option<FxStreak> {
+    let dx = 0.0f32
+    let dy = 0.0f32
+    let len = 0.0f32
+    let taper = 0.0f32
+    let ws = 0.0f32
+    for s in segments {
+        let ax = x-s.x
+        let ay = y-s.y
+        let along = openshopblood.fx_blur_math.projection(ax,ay,s.sx,s.sy,s.squared)
+        let t = std.num.min(1.0f32,std.num.max(0.0f32,along))
+        let w = openshopblood.fx_blur_math.field_weight(ax-s.sx*t,ay-s.sy*t)
+        dx += w*s.sx/s.length
+        dy += w*s.sy/s.length
+        len += w*s.speed
+        taper += w*s.taper/100.0f32
+        ws += w
+    }
+    let length = std.f64.hypot(dx.to_f64(),dy.to_f64()).to_f32()
+    if length < 0.000001f32 { return .None }
+    let steep = std.num.max(dy,-dy) > std.num.max(dx,-dx)
+    let along = if steep { dy } else { dx }
+    let slope = (if steep { dx } else { dy })/along
+    let projected = (len/ws)*std.num.max(along,-along)/length
+    let half = openshopblood.fx_blur_math.streak_half(projected)
+    if half <= 0.5f32 { return .None }
+    .Some(FxStreak { steep,slope,half,fade:openshopblood.fx_blur_math.streak_fade(taper/ws,projected) })
+}
+
+priv fn fx_streak_over(fade: f32,d: f32) -> f32 {
+    if fade <= 0.0f32 { return d }
+    let z = -fade*d
+    if z > -0.000001f32 { return -(z*(1.0f32+0.5f32*z))/fade }
+    (1.0-std.f64.exp(z.to_f64())).to_f32()/fade
+}
+
+priv fn fx_streak_add(mut acc: [f32; 4],pixel: u32,weight: f32) {
+    let p = fx_rgba(pixel)
+    let a = p[3]*weight
+    for k in 0u64..3u64 { acc[k] += p[k]*a }
+    acc[3] += a
+}
+
+priv fn fx_streak_sample(mut acc: [f32; 4],src: [u32],w: i32,b: SelectionBounds,x: i32,y: i32,s: FxStreak,d: i32,weight: f32) {
+    if weight <= 0.0f32 { return }
+    let side = s.slope*d.to_f32()
+    let near = std.f64.floor(side.to_f64()).to_i32()
+    let between = side-near.to_f32()
+    let xx = if s.steep { x+near } else { x+d }
+    let yy = if s.steep { y+d } else { y+near }
+    let u = std.num.max(b.x0,std.num.min(b.x1,xx))
+    let v = std.num.max(b.y0,std.num.min(b.y1,yy))
+    fx_streak_add(mut acc,src[(v*w+u).to_u64()],weight*(1.0f32-between))
+    if between > 0.0f32 {
+        if s.steep { u = std.num.max(b.x0,std.num.min(b.x1,xx+1)) }
+        else { v = std.num.max(b.y0,std.num.min(b.y1,yy+1)) }
+        fx_streak_add(mut acc,src[(v*w+u).to_u64()],weight*between)
+    }
+}
+
+priv fn fx_path_render(src: [u32],mut c: Canvas,g: FxGallery,b: SelectionBounds,fast: bool) {
+    let segments = fx_path_segments(g,b)
+    if segments.is_empty() { return }
+    // The halo grows from the current stage's coverage. Sampling instead
+    // clamps to the selection or the original placed object's pin frame.
+    let .Some(area) = warp_content_bounds(c,0u32,24u32) else { return }
+    let reach = 0
+    for path in g.paths {
+        reach = std.num.max(reach,std.f64.ceil((path.speed.to_f32()*0.5f32+1.0f32).to_f64()).to_i32()+1)
+    }
+    let w = c.width
+    for y in std.num.max(0,area.y0-reach)..=std.num.min(c.height-1,area.y1+reach) {
+        for x in std.num.max(0,area.x0-reach)..=std.num.min(w-1,area.x1+reach) {
+            let i = (y*w+x).to_u64()
+            let .Some(s) = fx_path_streak(segments,x.to_f32()+0.5f32,y.to_f32()+0.5f32) else {
+                c.pixels[i] = src[i]
+                continue
+            }
+            let acc = [0.0f32; 4]
+            let total = 2.0f32*fx_streak_over(s.fade,0.5f32)
+            fx_streak_sample(mut acc,src,w,b,x,y,s,0,total)
+            let last = (s.half+0.5f32).to_i32()
+            let whole = std.f64.exp((-s.fade*0.5f32).to_f64()).to_f32()*fx_streak_over(s.fade,1.0f32)
+            let fall = std.f64.exp(-s.fade.to_f64()).to_f32()
+            let axis = fast && s.slope == 0.0f32 && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1
+            let stride = if s.steep { w } else { 1 }
+            let back = if s.steep { y-b.y0 } else { x-b.x0 }
+            let ahead = if s.steep { b.y1-y } else { b.x1-x }
+            for d in 1..=last {
+                let start = d.to_f32()-0.5f32
+                let weight = if d == last {
+                    std.f64.exp((-s.fade*start).to_f64()).to_f32()*fx_streak_over(s.fade,s.half-start)
+                } else { whole }
+                if axis {
+                    fx_streak_add(mut acc,src[i+(stride*std.num.min(ahead,d)).to_u64()],weight)
+                    fx_streak_add(mut acc,src[i-(stride*std.num.min(back,d)).to_u64()],weight)
+                } else {
+                    fx_streak_sample(mut acc,src,w,b,x,y,s,d,weight)
+                    fx_streak_sample(mut acc,src,w,b,x,y,s,-d,weight)
+                }
+                total += 2.0f32*weight
+                whole *= fall
+            }
+            for k in 0u64..4u64 { acc[k] /= total }
+            c.pixels[i] = size_pack(acc,false)
+        }
+    }
+}

@@ -1,0 +1,66 @@
+namespace openshopblood
+
+priv fn test_press_edge_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(d) = Document.new(240,160,0xff804725u32) else { return false }
+    if !cmyk_convert(mut d,true) || press_new(mut d,"Edge",-1) != 1 || !add_tab(mut s,move d,"") { return false }
+    let old = std.mem.replace(mut s.pigment,MixerTool {})
+    let pen = std.mem.replace(mut s.pen,PenInput { diameter: 23 })
+    let fg = s.fg_rgb
+    s.fg_rgb = 0x2478afu32
+    handle_key(mut s,SDLK_b,0u16)
+    handle_key(mut s,SDLK_x,KMOD_ALT)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if !mix_active(s) { return false }
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,2,40)
+    let b = app_layout_canvas_to_screen(s.layout,66,71)
+    let base = s.doc.layers.layers[0].process.clone()
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        if s.ink_drag.is_none() || press_edge(s.doc.layers.layers[1],-1i64,40i64)[1] == 0u32 { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,b.0,b.1)
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if !s.doc.layers.layers[1].extent.alpha.is_empty() || s.doc.layers.layers[0].process != base { return false }
+    }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    let raw = press_edge(s.doc.layers.layers[1],-1i64,40i64)
+    if raw[1] == 0u32 || s.doc.layers.layers[1].extent.alpha.len() > 2048u64 { return false }
+    for path in ["test-artifacts/press-edge.psd","test-artifacts/press-edge.tif"] {
+        let .Ok(_) = s.doc.save(path) else { return false }
+        let .Ok(copy) = Document.open(path) else { return false }
+        if copy.layer_count() != 2 || copy.layers.layers[0].process != base || copy.composite.pixels != s.doc.composite.pixels
+            || press_edge(copy.layers.layers[1],-1i64,40i64) != raw { return false }
+    }
+    handle_key(mut s,SDLK_b,0u16)
+    s.fg_rgb = 0xfa2451u32
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        if s.ink_drag.is_none() || press_edge(s.doc.layers.layers[1],-1i64,40i64) == raw { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,b.0,b.1)
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if press_edge(s.doc.layers.layers[1],-1i64,40i64) != raw { return false }
+    }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let ink = press_edge(s.doc.layers.layers[1],-1i64,40i64)
+    if ink == raw || s.doc.layers.layers[0].process != base { return false }
+    for path in ["test-artifacts/brush-edge.psd","test-artifacts/brush-edge.tif"] {
+        let .Ok(_) = s.doc.save(path) else { return false }
+        let .Ok(copy) = Document.open(path) else { return false }
+        if press_edge(copy.layers.layers[1],-1i64,40i64) != ink { return false }
+    }
+    close_tab(mut s,true)
+    handle_key(mut s,SDLK_b,0u16)
+    s.pigment = move old
+    s.pen = move pen
+    s.fg_rgb = fg
+    true
+}

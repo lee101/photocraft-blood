@@ -1,0 +1,88 @@
+namespace openshopblood
+
+// Photoshop rejects more than 16 points. Like PhotoCraft, keep the endpoints
+// and repeatedly add the point furthest from the retained polyline.
+priv fn fx_curve_subset(curve: FxCurve) -> Vec<FxPoint> {
+    let n = curve.points.len()
+    if n == 0u64 { return [FxPoint { x: 0.0f32,y: 0.0f32 },FxPoint { x: 1.0f32,y: 1.0f32 }] }
+    if n <= 16u64 { return curve.points.clone() }
+    let kept = Vec.filled(n,false)
+    kept[0] = true
+    kept[n-1u64] = true
+    for _ in 2..16 {
+        let best = -1.0f32
+        let pick = 0u64
+        let start = 0u64
+        for end in 1u64..n {
+            if !kept[end] { continue }
+            let a = curve.points[start]
+            let b = curve.points[end]
+            for k in (start+1u64)..end {
+                let p = curve.points[k]
+                let t = (p.x-a.x)/(b.x-a.x)
+                let off = p.y-(a.y+t*(b.y-a.y))
+                let dist = if off < 0.0f32 { -off } else { off }
+                if dist > best { best = dist; pick = k }
+            }
+            start = end
+        }
+        kept[pick] = true
+    }
+    let out: Vec<FxPoint> = []
+    for i in 0u64..n { if kept[i] { out.push(curve.points[i]) } }
+    out
+}
+
+priv fn fx_curve_write(mut out: std.bytes.Bytes,key: str,c: FxCurve) {
+    let points = fx_curve_subset(c)
+    shape_obj(mut out,key,"ShpC",2u32)
+    ty_id(mut out,"Nm  ")
+    out.push_str("TEXT")
+    smart_unicode(mut out,c.name)
+    ty_id(mut out,"Crv ")
+    out.push_str("VlLs")
+    out.push_u32_be(points.len().to_u32())
+    for p in points {
+        out.push_str("Objc")
+        smart_desc(mut out,"CrPt",if p.corner { 3u32 } else { 2u32 })
+        shape_num(mut out,"Hrzn",(p.x*255.0f32).to_f64(),false)
+        shape_num(mut out,"Vrtc",(p.y*255.0f32).to_f64(),false)
+        if p.corner { fx_bool(mut out,"Cnty",false) }
+    }
+}
+
+priv fn fx_curve_read(data: [u8],mut r: TyReader) -> Option<FxCurve> {
+    let n = ramp_header(data,mut r)?
+    let c = FxCurve { name: "" }
+    for _ in 0u64..n {
+        let key = r.id(data,false)?
+        let tag = r.id(data,true)?
+        if key == "Nm  " && tag == "TEXT" {
+            c.name = r.text(data)?
+            if c.name.len() > 1024u64 { return .None }
+        } else if key == "Crv " && tag == "VlLs" {
+            let count = r.num(data,4u64)?
+            if count > 64u64 || !c.points.is_empty() { return .None }
+            for _i in 0u64..count {
+                if r.id(data,true)? != "Objc" { return .None }
+                let fields = ramp_header(data,mut r)?
+                let p = FxPoint { x: 0.0f32,y: 0.0f32 }
+                for _j in 0u64..fields {
+                    let k = r.id(data,false)?
+                    let t = r.id(data,true)?
+                    if k == "Cnty" && t == "bool" { p.corner = r.num(data,1u64)? == 0u64 }
+                    else if k == "Hrzn" { p.x = ramp_unit(ol_number(data,mut r,t)?.to_f32()/255.0f32) }
+                    else if k == "Vrtc" { p.y = ramp_unit(ol_number(data,mut r,t)?.to_f32()/255.0f32) }
+                    else { return .None }
+                }
+                if !fx_curve_add(mut c,p) { return .None }
+            }
+        } else { return .None }
+    }
+    if c.points.is_empty() { return .Some(FxCurve {}) }
+    if c.points.len() < 2u64 { return .None }
+    if c.points.len() == 2u64 && (c.name == "" || c.name == "Linear") &&
+        c.points[0].x == 0.0f32 && c.points[0].y == 0.0f32 &&
+        c.points[1].x == 1.0f32 && c.points[1].y == 1.0f32 { return .Some(FxCurve {}) }
+    .Some(move c)
+}

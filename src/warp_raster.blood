@@ -1,0 +1,179 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct WarpVertex { p: PathPoint,s: PathPoint,rest: PathPoint }
+
+priv fn warp_vertex(g: WarpGrid,b: SelectionBounds,i: i32,j: i32,nx: i32,ny: i32) -> Option<WarpVertex> {
+    let x = b.x0.to_f64()+(b.x1-b.x0+1).to_f64()*i.to_f64()/nx.to_f64()
+    let y = b.y0.to_f64()+(b.y1-b.y0+1).to_f64()*j.to_f64()/ny.to_f64()
+    let p = warp_map(g,x,y)
+    let rest = PathPoint { x,y }
+    if g.placement is .Some(m) {
+        p = warp_project(m,p.x,p.y)?
+        rest = warp_project(m,x,y)?
+    }
+    if !(std.f64.abs(p.x) <= 1048576.0 && std.f64.abs(p.y) <= 1048576.0) { return .None }
+    .Some(WarpVertex { p,rest,s: PathPoint { x,y } })
+}
+
+priv fn warp_cells(g: WarpGrid,b: SelectionBounds) -> Option<(i32,i32)> {
+    let w = (b.x1-b.x0+1).to_f64()
+    let h = (b.y1-b.y0+1).to_f64()
+    let cols = Vec.filled(17u64,0.0f64)
+    let prev = Vec.filled(17u64,PathPoint { x: 0.0,y: 0.0 })
+    for j in 0i32..17i32 {
+        let row = 0.0f64
+        for i in 0i32..17i32 {
+            let q = warp_vertex(g,b,i,j,16,16)?
+            let k = i.to_u64()
+            if i > 0 { row += tr_len(tr_sub(q.p,prev[k-1u64])) }
+            if j > 0 { cols[k] += tr_len(tr_sub(q.p,prev[k])) }
+            h = std.num.max(h,cols[k])
+            prev[k] = q.p
+        }
+        w = std.num.max(w,row)
+    }
+    .Some((std.num.min(512,std.f64.ceil(w/4.0).to_i32()),std.num.min(512,std.f64.ceil(h/4.0).to_i32())))
+}
+
+priv fn warp_triangle(mut out: OutlinePlane,mut stack: WarpStack,mut budget: u64,data: [u8],canvas: Canvas,src: OutlineSource,filter: i32,a: WarpVertex,b: WarpVertex,c: WarpVertex) -> bool {
+    let u = tr_sub(b.p,a.p)
+    let v = tr_sub(c.p,a.p)
+    let det = openshopblood.warp_math.cross(u.x,u.y,v.x,v.y)
+    if std.f64.abs(det) < 1e-12 { return true }
+    // Pixel centres only. Allow for both negative barycentric weights
+    // at the inclusive edge tolerance, even for very large triangles.
+    let pad = (std.f64.abs(u.x)+std.f64.abs(u.y)+std.f64.abs(v.x)+std.f64.abs(v.y))*2e-9+1e-8
+    let x0 = std.f64.ceil(std.num.min(a.p.x,std.num.min(b.p.x,c.p.x))-0.5-pad).to_i32()
+    let y0 = std.f64.ceil(std.num.min(a.p.y,std.num.min(b.p.y,c.p.y))-0.5-pad).to_i32()
+    let x1 = std.f64.floor(std.num.max(a.p.x,std.num.max(b.p.x,c.p.x))-0.5+pad).to_i32()+1
+    let y1 = std.f64.floor(std.num.max(a.p.y,std.num.max(b.p.y,c.p.y))-0.5+pad).to_i32()+1
+    if !stack.heads.is_empty() {
+        x0 = std.num.max(x0,out.x)
+        x1 = std.num.min(x1,out.x+out.stride)
+        y0 = std.num.max(y0,out.y)
+        y1 = std.num.min(y1,stack.bottom)
+    }
+    if x0 >= x1 || y0 >= y1 { return true }
+    let work = (x1-x0).to_u64()*(y1-y0).to_u64()
+    if work > budget { return false }
+    budget -= work
+    let d = tr_sub(b.s,a.s)
+    let e = tr_sub(c.s,a.s)
+    let jx = warp_axis(d,e,v.y/det,-u.y/det)
+    let jy = warp_axis(d,e,-v.x/det,u.x/det)
+    let face = WarpFace { x: jx,y: jy,turned: stack.turned,distance: stack.distance }
+    if !stack.heads.is_empty() && !stack.direct {
+        stack.faces.push(face)
+    }
+    for y in y0..y1 {
+        let py = y.to_f64()+0.5-a.p.y
+        for x in x0..x1 {
+            let px = x.to_f64()+0.5-a.p.x
+            let l = openshopblood.warp_math.cross(px,py,v.x,v.y)/det
+            let m = openshopblood.warp_math.cross(u.x,u.y,px,py)/det
+            if l < -1e-9 || m < -1e-9 || 1.0-l-m < -1e-9 { continue }
+            let sx = openshopblood.warp_math.triangle(a.s.x,b.s.x,c.s.x,l,m)
+            let sy = openshopblood.warp_math.triangle(a.s.y,b.s.y,c.s.y,l,m)
+            let at = ((y-out.y)*out.stride+x-out.x).to_u64()
+            if stack.heads.is_empty() { out.data[at] = warp_sample(data,src,sx,sy,filter,jx,jy) }
+            else if stack.direct {
+                let h = WarpHit { x: sx,y: sy,face: 0u32,next: 0u32 }
+                stack.heads[at] = warp_pack(warp_rgba_sample(canvas,src.b,h,face,filter))
+            }
+            else if !warp_insert(mut stack,at,sx,sy) { return false }
+        }
+    }
+    true
+}
+
+priv fn warp_render(data: [u8],src: OutlineSource,g: WarpGrid,filter: i32) -> Option<OutlinePlane> {
+    let mesh = warp_geometry(src.b,g)?
+    let left = mesh.left
+    let top = mesh.top
+    let right = mesh.right
+    let bottom = mesh.bottom
+    let x = std.f64.floor(left).to_i32()-1
+    let y = std.f64.floor(top).to_i32()-1
+    let w = std.f64.ceil(right).to_i32()+1-x
+    let h = std.f64.ceil(bottom).to_i32()+1-y
+    let size = w.to_u64()*h.to_u64()
+    if size > 67108864u64 { return .None }
+    let budget = size*256u64+65536u64
+    let bounds = SelectionBounds { x0: x+w,x1: x-1,y0: y+h,y1: y-1 }
+    let out = OutlinePlane { x,y,stride: w,bounds,data: Vec.filled(size,0u8) }
+    // Row folds are last-writer-wins, including writes of zero.
+    let stack = WarpStack {}
+    if !warp_scan(mesh,mut out,mut stack,mut budget,data,Canvas.empty(),src,filter) { return .None }
+    for j in 0i32..h {
+        for i in 0i32..w {
+            if out.data[(j*w+i).to_u64()] == 0u8 { continue }
+            bounds.x0 = std.num.min(bounds.x0,x+i)
+            bounds.y0 = std.num.min(bounds.y0,y+j)
+            bounds.x1 = std.num.max(bounds.x1,x+i)
+            bounds.y1 = std.num.max(bounds.y1,y+j)
+        }
+    }
+    out.bounds = bounds
+    .Some(move out)
+}
+
+priv fn warp_selection(s: Selection,g: WarpGrid,filter: i32) -> Option<Selection> {
+    let b = outline_bounds(s)?
+    let p = if s.outside is .Some(old) {
+        warp_render(old.data,OutlineSource { x: old.x,y: old.y,stride: old.stride,b },g,filter)?
+    } else {
+        warp_render(s.mask,OutlineSource { x: 0,y: 0,stride: s.width,b },g,filter)?
+    }
+    outline_from_plane(s,move p)
+}
+
+
+priv struct WarpGeometry {
+    n: (i32,i32),
+    vertices: Vec<WarpVertex>,
+    left: f64,top: f64,right: f64,bottom: f64,
+}
+
+priv fn warp_geometry(b: SelectionBounds,g: WarpGrid) -> Option<WarpGeometry> {
+    let n = warp_cells(g,b)?
+    let vertices: Vec<WarpVertex> = Vec.with_capacity(((n.0+1)*(n.1+1)).to_u64())
+    let left = 1048576.0f64
+    let top = left
+    let right = -left
+    let bottom = -left
+    for j in 0i32..(n.1+1) {
+        for i in 0i32..(n.0+1) {
+            let q = warp_vertex(g,b,i,j,n.0,n.1)?
+            left = std.num.min(left,q.p.x)
+            top = std.num.min(top,q.p.y)
+            right = std.num.max(right,q.p.x)
+            bottom = std.num.max(bottom,q.p.y)
+            vertices.push(q)
+        }
+    }
+    .Some(WarpGeometry { n,vertices: move vertices,left,top,right,bottom })
+}
+
+priv fn warp_scan(mesh: WarpGeometry,mut out: OutlinePlane,mut stack: WarpStack,mut budget: u64,data: [u8],canvas: Canvas,src: OutlineSource,filter: i32) -> bool {
+    let n = mesh.n
+    let vertices = mesh.vertices
+    let step = (n.0+1).to_u64()
+    for j in 0i32..n.1 {
+        for i in 0i32..n.0 {
+            let k = j.to_u64()*step+i.to_u64()
+            let a = vertices[k]
+            let c = vertices[k+step+1u64]
+            if !stack.heads.is_empty() {
+                let b = vertices[k+1u64]
+                let d = vertices[k+step]
+                if std.num.max(std.num.max(a.p.y,b.p.y),std.num.max(c.p.y,d.p.y)) < out.y.to_f64()
+                    || std.num.min(std.num.min(a.p.y,b.p.y),std.num.min(c.p.y,d.p.y)) >= stack.bottom.to_f64() { continue }
+                if !stack.direct { warp_rank(mut stack,a,b,c,d) }
+            }
+            if !warp_triangle(mut out,mut stack,mut budget,data,canvas,src,filter,a,vertices[k+1u64],c)
+                || !warp_triangle(mut out,mut stack,mut budget,data,canvas,src,filter,a,c,vertices[k+step]) { return false }
+        }
+    }
+    true
+}

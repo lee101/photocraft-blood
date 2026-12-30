@@ -1,0 +1,507 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct FxDetailArgs {
+    op: str = "",
+    list: bool = false,
+    effects: Option<Vec<std.json.Value>> = .None,
+    detail: Option<f64> = .None,
+    smoothness: Option<f64> = .None,
+    contrast: Option<f64> = .None,
+    patternType: Option<std.json.Value> = .None,
+    layer: Option<i32> = .None,
+    height: Option<f64> = .None,
+    level: Option<f64> = .None,
+    edge: Option<str> = .None,
+    count: Option<f64> = .None,
+    maxOffset: Option<f64> = .None,
+    fill: Option<str> = .None,
+    foreground: Option<std.json.Value> = .None,
+    background: Option<std.json.Value> = .None,
+    cellSize: Option<f64> = .None,
+    maxRadius: Option<f64> = .None,
+    channel1: Option<f64> = .None,
+    channel2: Option<f64> = .None,
+    channel3: Option<f64> = .None,
+    channel4: Option<f64> = .None,
+    eliminate: Option<str> = .None,
+    createBy: Option<str> = .None,
+    target: Option<std.json.Value> = .None,
+    kernel: Option<Vec<f64>> = .None,
+    stylization: Option<f64> = .None,
+    cleanliness: Option<f64> = .None,
+    bristleDetail: Option<f64> = .None,
+    lighting: Option<bool> = .None,
+    shine: Option<f64> = .None,
+    scale: Option<f64> = .None,
+    offset: Option<f64> = .None,
+    inputMode: Option<str> = .None,
+    rowOrder: Option<str> = .None,
+    preserve: Option<str> = .None,
+    radius: Option<f64> = .None,
+    distance: Option<f64> = .None,
+    type: Option<str> = .None,
+    generators: Option<f64> = .None,
+    wavelengthMin: Option<f64> = .None,
+    wavelengthMax: Option<f64> = .None,
+    amplitudeMin: Option<f64> = .None,
+    amplitudeMax: Option<f64> = .None,
+    size: Option<std.json.Value> = .None,
+    depth: Option<f64> = .None,
+    depthMode: Option<str> = .None,
+    solidFrontFaces: Option<bool> = .None,
+    maskIncompleteBlocks: Option<bool> = .None,
+    ridges: Option<f64> = .None,
+    style: Option<str> = .None,
+    points: Option<Vec<Vec<f64>>> = .None,
+    undefinedAreas: Option<str> = .None,
+    horizontal: Option<f64> = .None,
+    vertical: Option<f64> = .None,
+    fit: Option<str> = .None,
+    mapPath: Option<str> = .None,
+    mapDocument: Option<i32> = .None,
+    mapLayer: Option<i32> = .None,
+    speed: Option<f64> = .None,
+    taper: Option<f64> = .None,
+    startX: Option<f64> = .None,
+    startY: Option<f64> = .None,
+    endX: Option<f64> = .None,
+    endY: Option<f64> = .None,
+    paths: Option<Vec<FxPath>> = .None,
+    blur: Option<f64> = .None,
+    radiusX: Option<f64> = .None,
+    radiusY: Option<f64> = .None,
+    feather: Option<f64> = .None,
+    roundness: Option<f64> = .None,
+    focus: Option<f64> = .None,
+    transition: Option<f64> = .None,
+    blurAngle: Option<f64> = .None,
+    pins: Option<Vec<std.json.Value>> = .None,
+    pinSpace: Option<str> = .None,
+    elevation: Option<f64> = .None,
+    intensity: Option<f64> = .None,
+    ambient: Option<f64> = .None,
+    warmth: Option<f64> = .None,
+    softness: Option<f64> = .None,
+    lightType: Option<str> = .None,
+    lightX: Option<f64> = .None,
+    lightY: Option<f64> = .None,
+    lightZ: Option<f64> = .None,
+    targetX: Option<f64> = .None,
+    targetY: Option<f64> = .None,
+    cone: Option<f64> = .None,
+    hotspot: Option<f64> = .None,
+    gloss: Option<f64> = .None,
+    metallic: Option<f64> = .None,
+    exposure: Option<f64> = .None,
+    ambience: Option<f64> = .None,
+    texture: Option<str> = .None,
+    whiteIsHigh: Option<bool> = .None,
+    color: Option<std.json.Value> = .None,
+    lights: Option<Vec<std.json.Value>> = .None,
+    angle: Option<f64> = .None,
+    mode: Option<str> = .None,
+    shape: Option<str> = .None,
+    bladeCurvature: Option<f64> = .None,
+    rotation: Option<f64> = .None,
+    depthMap: Option<str> = .None,
+    depthChannel: Option<std.json.Value> = .None,
+    focalDistance: Option<f64> = .None,
+    invert: Option<bool> = .None,
+    lens: Option<str> = .None,
+    brightness: Option<f64> = .None,
+    noise: Option<f64> = .None,
+    distribution: Option<str> = .None,
+    monochromatic: Option<bool> = .None,
+    seed: Option<i64> = .None,
+    variance: Option<f64> = .None,
+    transparencyThreshold: Option<f64> = .None,
+    opacityThreshold: Option<f64> = .None,
+    preserveDetails: Option<f64> = .None,
+    reduceColorNoise: Option<f64> = .None,
+    sharpenDetails: Option<f64> = .None,
+    removeJpegArtifact: Option<bool> = .None,
+    strength: Option<f64> = .None,
+    shapeId: Option<std.json.Value> = .None,
+    shapeName: Option<std.json.Value> = .None,
+    shapePath: Option<std.json.Value> = .None,
+    direction: Option<str> = .None,
+    method: Option<str> = .None,
+    quality: Option<str> = .None,
+    centerX: Option<f64> = .None,
+    centerY: Option<f64> = .None,
+    reduceNoise: Option<f64> = .None,
+    threshold: Option<f64> = .None,
+    amount: Option<f64> = .None,
+}
+
+priv fn fx_detail_kind(op: str) -> Option<OsFilter> {
+    if op.starts_with("filter.gallery.") && art_lookup(op) >= 0 { return .Some(.FilterGallery) }
+    match op {
+        "filter.sharpen.sharpen" => .Some(.Sharpen),
+        "filter.sharpen.sharpenEdges" => .Some(.SharpenEdges),
+        "filter.sharpen.sharpenMore" => .Some(.SharpenMore),
+        "filter.sharpen.smartSharpen" => .Some(.SmartSharpen),
+        "filter.sharpen.unsharpMask" => .Some(.UnsharpMask),
+        "filter.other.highPass" => .Some(.HighPass),
+        "filter.blur.boxBlur" => .Some(.BoxBlur),
+        "filter.blur.gaussianBlur" => .Some(.GaussianBlur),
+        "filter.blurGallery.tiltShift" => .Some(.TiltShift),
+        "filter.blurGallery.irisBlur" => .Some(.IrisBlur),
+        "filter.distort.wave" => .Some(.Wave),
+        "filter.distort.twirl" => .Some(.Twirl),
+        "filter.distort.pinch" => .Some(.Pinch),
+        "filter.distort.spherize" => .Some(.Spherize),
+        "filter.distort.polarCoordinates" => .Some(.PolarCoordinates),
+        "filter.distort.ripple" => .Some(.Ripple),
+        "filter.distort.shear" => .Some(.Shear),
+        "filter.distort.zigZag" => .Some(.ZigZag),
+        "filter.distort.displace" => .Some(.Displace),
+        "filter.blurGallery.spinBlur" => .Some(.SpinBlur),
+        "filter.blurGallery.pathBlur" => .Some(.PathBlur),
+        "filter.blurGallery.fieldBlur" => .Some(.FieldBlur),
+        "filter.blur.lensBlur" => .Some(.LensBlur),
+        "filter.blur.shapeBlur" => .Some(.ShapeBlur),
+        "filter.blur.average" => .Some(.Average),
+        "filter.blur.blur" => .Some(.Blur),
+        "filter.blur.blurMore" => .Some(.BlurMore),
+        "filter.blur.smartBlur" => .Some(.SmartBlur),
+        "filter.blur.radialBlur" => .Some(.RadialBlur),
+        "filter.noise.addNoise" => .Some(.AddNoise),
+        "filter.stylize.emboss" => .Some(.Emboss),
+        "filter.stylize.findEdges" => .Some(.FindEdges),
+        "filter.stylize.solarize" => .Some(.Solarize),
+        "filter.render.clouds" => .Some(.Clouds),
+        "filter.render.differenceClouds" => .Some(.DifferenceClouds),
+        "filter.render.lensFlare" => .Some(.LensFlare),
+        "filter.render.lightingEffects" => .Some(.LightingEffects),
+        "filter.filterGallery" => .Some(.FilterGallery),
+        "filter.other.colorToAlpha" => .Some(.ColorToAlpha),
+        "filter.noise.reduceNoise" => .Some(.ReduceNoise),
+        "filter.render.relight" => .Some(.Relight),
+        "filter.render.fibers" => .Some(.Fibers),
+        "filter.stylize.oilPaint" => .Some(.OilPaint),
+        "filter.stylize.extrude" => .Some(.Extrude),
+        "filter.stylize.tiles" => .Some(.Tiles),
+        "filter.stylize.wind" => .Some(.Wind),
+        "filter.stylize.diffuse" => .Some(.Diffuse),
+        "filter.stylize.traceContour" => .Some(.TraceContour),
+        "filter.pixelate.crystallize" => .Some(.Crystallize),
+        "filter.pixelate.mezzotint" => .Some(.Mezzotint),
+        "filter.pixelate.pointillize" => .Some(.Pointillize),
+        "filter.pixelate.fragment" => .Some(.Fragment),
+        "filter.pixelate.facet" => .Some(.Facet),
+        "filter.pixelate.mosaic" => .Some(.Pixelate),
+        "filter.pixelate.colorHalftone" => .Some(.ColorHalftone),
+        "filter.video.deInterlace" => .Some(.DeInterlace),
+        "filter.video.ntscColors" => .Some(.NtscColors),
+        "filter.other.custom" => .Some(.Custom),
+        "filter.other.hsbHsl" => .Some(.HsbHsl),
+        "filter.other.minimum" => .Some(.Minimum),
+        "filter.other.maximum" => .Some(.Maximum),
+        "filter.other.offset" => .Some(.Offset),
+        "filter.noise.median" => .Some(.Median),
+        "filter.noise.dustAndScratches" => .Some(.DustScratches),
+        "filter.noise.despeckle" => .Some(.Despeckle),
+        "filter.blur.surfaceBlur" => .Some(.SurfaceBlur),
+        "filter.blur.motionBlur" => .Some(.MotionBlur),
+        _ => .None,
+    }
+}
+
+priv fn fx_detail_update(d: Document,k: u64,mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if p.seed is .Some(seed) {
+        if !fx_texture_kind(item.kind) && (seed > 4294967295i64 || seed < 0i64) { return false }
+    }
+    if item.kind == .LensFlare { return fx_flare_update(mut item,p,replace) }
+    if fx_texture_kind(item.kind) { return fx_texture_update(mut item,p,replace) }
+    if item.kind == .LightingEffects { return fx_lighting_update(mut item,p,replace) }
+    if item.kind == .FilterGallery { return art_update(mut item,p,replace) }
+    if item.kind == .ColorToAlpha { return fx_key_update(mut item,p,replace) }
+    if item.kind == .ReduceNoise { return fx_denoise_update(mut item,p,replace) }
+    if item.kind == .Relight { return fx_relight_update(mut item,p,replace) }
+    if item.kind == .OilPaint { return fx_oil_update(mut item,p,replace) }
+    if fx_style_editor(item.kind) { return fx_style_update(mut item,p,replace) }
+    if fx_pattern_kind(item.kind) { return fx_pattern_update(mut item,p,replace) }
+    if item.kind == .Pixelate || item.kind == .ColorHalftone { return fx_pixel_update(mut item,p,replace,d.fx_target().is_some()) }
+    if item.kind == .DeInterlace { return fx_field_update(mut item,p,replace) }
+    if fx_matrix_kind(item.kind) { return fx_matrix_update(mut item,p,replace) }
+    if fx_extreme_kind(item.kind) || item.kind == .Offset { return fx_other_update(mut item,p,replace) }
+    if item.kind == .AddNoise { return fx_noise_update(mut item,p,replace) }
+    if fx_distort_kind(item.kind) { return fx_distort_update(mut item,p,replace) }
+    if fx_gallery_kind(item.kind) { return fx_gallery_update(mut item,p,replace) }
+    if item.kind == .LensBlur { return fx_lens_update(d,k,mut item,p,replace) }
+    if item.kind == .SmartBlur { return fx_smart_update(mut item,p,replace) }
+    if item.kind == .RadialBlur { return fx_radial_update(mut item,p,replace) }
+    if item.kind == .DustScratches {
+        let radius = p.radius ?? (if replace { 1.0 } else { fx_detail_radius(item) })
+        let threshold = p.threshold ?? (if replace { 0.0 } else { item.threshold })
+        if !std.f64.is_finite(radius) || !std.f64.is_finite(threshold) { return false }
+        item.radius_px = .Some(std.num.max(1.0,std.num.min(500.0,radius)))
+        item.params.radius = type_round(fx_detail_radius(item))
+        item.threshold = std.num.max(0.0,std.num.min(255.0,threshold))
+        return fx_valid(item)
+    }
+    if item.kind == .Median || item.kind == .GaussianBlur || item.kind == .BoxBlur {
+        let radius = p.radius ?? (if replace { 1.0 } else { fx_detail_radius(item) })
+        if !std.f64.is_finite(radius) { return false }
+        if item.kind == .GaussianBlur && (radius < 0.1 || radius > 1000.0) { return false }
+        item.radius_px = .Some(radius)
+        item.params.radius = type_round(fx_detail_radius(item))
+        return fx_valid(item)
+    }
+    if item.kind == .ShapeBlur {
+        if (p.shapeId.is_some() || p.shapeName.is_some()) && !p.shapePath.is_some() { return false }
+        let radius = p.radius ?? (if replace { 10.0 } else { fx_detail_radius(item) })
+        if !std.f64.is_finite(radius) || radius < 5.0 || radius > 1000.0 { return false }
+        if replace { item.shape = 0; item.shape_path = "" }
+        if p.shapePath is .Some(path) {
+            let raw = std.json.encode(path)
+            if raw.len() > TYPE_MAX_BYTES { return false }
+            item.shape_path = raw
+        }
+        if p.shape is .Some(name) {
+            let .Some(id) = fx_shape_id(name) else { return false }
+            item.shape = id
+        }
+        item.radius_px = .Some(radius)
+        item.params.radius = type_round(radius)
+        return fx_valid(item)
+    }
+    if item.kind == .SurfaceBlur {
+        let radius = p.radius ?? (if replace { 5.0 } else { fx_detail_radius(item) })
+        if !std.f64.is_finite(radius) || radius < 1.0 || radius > 100.0 { return false }
+        item.radius_px = .Some(radius)
+        item.params.radius = type_round(radius)
+        item.threshold = p.threshold ?? (if replace { 15.0 } else { item.threshold })
+        return fx_valid(item)
+    }
+    let motion = item.kind == .MotionBlur
+    let unsharp = item.kind == .UnsharpMask
+    let smart = item.kind == .SmartSharpen
+    if !motion && !smart && !unsharp && item.kind != .HighPass { return false }
+    if motion && p.radius.is_some() || !motion && (p.angle.is_some() || p.distance.is_some()) { return false }
+    if !smart && p.reduceNoise.is_some() || !unsharp && p.threshold.is_some() || !smart && !unsharp && p.amount.is_some() { return false }
+    let current = if replace { if unsharp || smart { 1.0 } else { 10.0 } } else { fx_detail_radius(item) }
+    let radius = if motion { p.distance ?? current } else { p.radius ?? current }
+    if !std.f64.is_finite(radius) || radius < 0.1 || radius > 2000.0 { return false }
+    item.radius_px = .Some(radius)
+    item.params.radius = type_round(radius)
+    if motion {
+        let angle = p.angle ?? (if replace { 0.0 } else { item.params.angle_degrees.to_f64() })
+        if angle < -360.0 || angle > 360.0 || angle != std.f64.round(angle) { return false }
+        item.params.angle_degrees = angle.to_i32()
+    }
+    if smart { item.reduce_noise = p.reduceNoise ?? (if replace { 10.0 } else { item.reduce_noise }) }
+    if unsharp || smart {
+        let gain = p.amount ?? (if replace { if smart { 100.0 } else { 50.0 } } else { fx_strength(item) })
+        if !std.f64.is_finite(gain) || gain < 1.0 || gain > 500.0 { return false }
+        item.strength = .Some(gain)
+        item.params.amount_percent = type_round(gain)
+        item.threshold = p.threshold ?? (if replace { 0.0 } else { item.threshold })
+    }
+    fx_valid(item)
+}
+
+priv fn fx_hsb_available(d: Document) -> bool {
+    !d.channels.gray && !d.channels.inks && d.channels.cmyk.is_empty() && d.channels.lab.is_empty()
+        && d.palette.is_none() && d.channels.target < 0 && !component_single(d.channels.components)
+}
+
+priv fn fx_detail_apply(mut d: Document,item: SmartFilter) -> bool {
+    if item.kind == .FilterGallery && (d.channels.inks || !d.channels.lab.is_empty() || !d.channels.cmyk.is_empty() || d.palette.is_some()) { return false }
+    if item.kind == .Solarize && !d.channels.lab.is_empty() { return false }
+    if item.kind == .DeInterlace && (!d.channels.cmyk.is_empty() || d.palette.is_some()) { return false }
+    if (item.kind == .NtscColors || item.kind == .HsbHsl) && !fx_hsb_available(d) { return false }
+    if !fx_valid(item) { return false }
+    if item.kind == .ColorToAlpha {
+        let .Some(k) = fx_key_target(d) else { return false }
+        if d.layers.layers[k].node.kind == .Raster {
+            if opaque_background(d) {
+                d.layers.layers[k].protection = 0u32
+                d.layers.layers[k].locked = false
+                d.layers.layers[k].name = "Layer 0"
+            }
+            if k == 0u64 { d.background_color = 0u32 }
+            fx_key_layer(mut d.layers.layers[k].canvas,item.key_color,d.channels.gray,d.selection)
+            doc_finish_edit(mut d,k,.None)
+            return true
+        }
+    }
+    if d.fx_target().is_some() {
+        let .Some(fx) = d.fx_stack() else { return false }
+        if fx.items.len() >= FX_LIMIT { return false }
+        if d.selection.active && fx.mask.is_empty() { fx.mask = d.selection.mask.clone() }
+        fx.items.push(item.clone())
+        return d.fx_store(move fx)
+    }
+    let .Some(k) = doc_active_editable(d) else { return false }
+    if item.kind == .FilterGallery {
+        if d.selection.active { art_render_mode(mut d.layers.layers[k].canvas,item,d.selection.mask,d.selection.bounds(),true,d.channels.gray) }
+        else { art_render_mode(mut d.layers.layers[k].canvas,item,[],.None,true,d.channels.gray) }
+        doc_finish_edit(mut d,k,.None)
+        return true
+    }
+    if item.kind == .Average {
+        if d.selection.active { fx_average(mut d.layers.layers[k].canvas,d.selection.mask) }
+        else { fx_average(mut d.layers.layers[k].canvas,[]) }
+        doc_finish_edit(mut d,k,.None)
+        return true
+    }
+    if item.kind == .LensFlare || item.kind == .DifferenceClouds || item.kind == .OilPaint || fx_pattern_kind(item.kind) || item.kind == .NtscColors || item.kind == .HsbHsl || item.kind == .BoxBlur || item.kind == .Median {
+        let empty = true
+        for pixel in d.layers.layers[k].canvas.pixels {
+            if pixel>>24 != 0u32 { empty = false; break }
+        }
+        if empty { return false }
+    }
+    if item.kind == .Pixelate && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_mosaic_selected(mut d.layers.layers[k].canvas,item.params.radius,b,d.selection.mask) }
+        doc_finish_edit(mut d,k,.None)
+        return true
+    }
+    if fx_in_place(item.kind) {
+        let backup = doc_maybe_backup(d,k)
+        if item.kind == .LensFlare && d.selection.active {
+            if d.selection.bounds() is .Some(b) { fx_flare_render(mut d.layers.layers[k].canvas,item.flare,b,128) }
+        } else if fx_texture_kind(item.kind) && d.selection.active {
+            if d.selection.bounds() is .Some(b) { fx_render_texture(mut d.layers.layers[k].canvas,item,b,.None,true) }
+        } else if item.kind == .DeInterlace && d.selection.active {
+            let bounds = d.selection.bounds()
+            fx_deinterlace(mut d.layers.layers[k].canvas,item.field,bounds)
+        } else if !fx_detail_render([],mut d.layers.layers[k].canvas,item) { return false }
+        doc_finish_edit(mut d,k,backup)
+        return true
+    }
+    let src = d.layers.layers[k].canvas.pixels.clone()
+    if d.selection.active && fx_selected_render(src,mut d.layers.layers[k].canvas,item,d.selection) {
+        doc_finish_edit(mut d,k,.None)
+        return true
+    }
+    if item.kind == .ReduceNoise && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_denoise_render(src,mut d.layers.layers[k].canvas,item.denoise,b,d.selection.mask,false) }
+        doc_finish_edit(mut d,k,.None)
+        return true
+    }
+    if item.kind == .LightingEffects && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_lighting_render(src,mut d.layers.layers[k].canvas,item.lamps,b) }
+    } else if item.kind == .Relight && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_relight_render(src,mut d.layers.layers[k].canvas,item.relight,b,b,1024) }
+    } else if item.kind == .OilPaint && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_oil_render(src,mut d.layers.layers[k].canvas,item.oil,b) }
+    } else if item.kind == .Extrude && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_extrude(src,mut d.layers.layers[k].canvas,item,b,true) }
+    } else if item.kind == .Tiles && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_tiles(src,mut d.layers.layers[k].canvas,item,b) }
+    } else if fx_wind_kind(item.kind) && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_wind(src,mut d.layers.layers[k].canvas,item,b) }
+    } else if item.kind == .TraceContour && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_contour(src,mut d.layers.layers[k].canvas,item,b) }
+    } else if fx_cell_kind(item.kind) && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_cells_render(src,mut d.layers.layers[k].canvas,item,b,true) }
+    } else if item.kind == .ColorHalftone && d.selection.active {
+        if d.selection.bounds() is .Some(b) { fx_halftone(src,mut d.layers.layers[k].canvas,item,b) }
+    } else if fx_distort_kind(item.kind) && d.selection.active {
+        let bounds = d.selection.bounds()
+        fx_distort_render(src,mut d.layers.layers[k].canvas,item,bounds)
+    } else if fx_gallery_kind(item.kind) && d.selection.active {
+        let bounds = d.selection.bounds()
+        fx_gallery_render(src,mut d.layers.layers[k].canvas,item,bounds)
+    } else if !fx_detail_render(src,mut d.layers.layers[k].canvas,item) { return false }
+    if item.kind == .DustScratches && d.selection.active {
+        for i in 0u64..src.len() {
+            if d.selection.mask[i] == 0u8 { d.layers.layers[k].canvas.pixels[i] = src[i] }
+        }
+        doc_finish_edit(mut d,k,.None)
+    } else { doc_finish_edit(mut d,k,.Some(move src)) }
+    true
+}
+
+priv fn fx_detail_command(mut d: Document,kind: OsFilter,p: FxDetailArgs) -> Option<str> {
+    fx_detail_with_map(mut d,kind,p,FxMap {})
+}
+
+priv fn fx_detail_with_map(mut d: Document,kind: OsFilter,p: FxDetailArgs,move map: FxMap) -> Option<str> {
+    if p.target is .Some(raw) {
+        let value = std.json.encode(raw)
+        if value != "\"pixels\"" {
+            let obj = std.json.decode<ComponentRef>(value) catch { _ => return .None }
+            let .Some(group) = obj.colors else { return .None }
+            if plane_indices(group,false) != 7u32 { return .None }
+        }
+    }
+    let i = d.active_layer()
+    if i < 0 { return .None }
+    let id = d.layers.layers[i.to_u64()].node.id
+    let item = fx_default(kind,os_filter_default_params(kind))
+    item.map_data = move map
+    if fx_params_count(kind) != 0u32 && !fx_detail_update(d,i.to_u64(),mut item,p,true) { return .None }
+    if fx_cloud_kind(kind) && item.params.seed == 0u32 { item.params.seed = fx_new_cloud_seed() }
+    if kind == .Crystallize && p.cellSize.is_none() { item.params.radius = d.last_crystal }
+    if !fx_detail_apply(mut d,item) { return .None }
+    if kind == .Crystallize { d.last_crystal = item.params.radius }
+    let radius = std.json.encode(fx_detail_radius(item).to_f32().to_f64())
+    let amount = std.json.encode(fx_strength(item).to_f32().to_f64())
+    let threshold = std.json.encode(item.threshold.to_f32().to_f64())
+    let body = if fx_distort_kind(kind) { fx_distort_reply(item) }
+    else if fx_gallery_kind(kind) { fx_gallery_reply(item) }
+    else if kind == .LensBlur { std.json.encode(item.lens) }
+    else if kind == .LensFlare { fx_flare_reply(item.flare) }
+    else if fx_texture_kind(kind) { fx_texture_reply(item) }
+    else if kind == .LightingEffects { fx_lighting_reply(item.lamps) }
+    else if kind == .FilterGallery { art_reply(item) }
+    else if kind == .ColorToAlpha { fx_key_reply(item.key_color) }
+    else if kind == .ReduceNoise { fx_denoise_reply(item.denoise) }
+    else if kind == .Relight { fx_relight_reply(item.relight) }
+    else if kind == .OilPaint { fx_oil_reply(item.oil) }
+    else if fx_style_editor(kind) { fx_style_reply(item,radius,amount,threshold) }
+    else if kind == .FindEdges { "{\"filter\":\"findEdges\"}" }
+    else if kind == .Solarize { "{\"filter\":\"solarize\"}" }
+    else if fx_pattern_kind(kind) { fx_pattern_reply(item,radius) }
+    else if kind == .Fragment { "{\"filter\":\"fragment\"}" }
+    else if kind == .Facet { "{\"filter\":\"facet\"}" }
+    else if kind == .Pixelate { "{\"filter\":\"mosaic\",\"cellSize\":$radius}" }
+    else if kind == .ColorHalftone { fx_screen_reply(item,radius) }
+    else if kind == .NtscColors { "{\"filter\":\"ntscColors\"}" }
+    else if kind == .DeInterlace { fx_field_reply(item.field) }
+    else if fx_matrix_kind(kind) { fx_matrix_reply(item) }
+    else if fx_extreme_kind(kind) || kind == .Offset { fx_other_reply(item,radius) }
+    else if kind == .AddNoise { fx_noise_reply(item,amount) }
+    else if kind == .Median { "{\"filter\":\"median\",\"radius\":$radius}" }
+    else if kind == .DustScratches { "{\"filter\":\"dustAndScratches\",\"radius\":$radius,\"threshold\":$threshold}" }
+    else if kind == .Despeckle { "{\"filter\":\"surfaceBlur\",\"radius\":2.0,\"threshold\":12.0}" }
+    else if kind == .Average { "{\"filter\":\"average\"}" }
+    else if kind == .Blur { "{\"filter\":\"blur\",\"transparencyLocked\":false}" }
+    else if kind == .BlurMore {
+        "{\"filter\":\"custom\",\"kernel\":[0,0,0,0,0,0,0.5,1,0.5,0,0,1,1,1,0,0,0.5,1,0.5,0,0,0,0,0,0],\"scale\":7,\"offset\":0}"
+    } else if kind == .SmartBlur {
+        let quality = fx_smart_quality(item.quality)
+        let mode = fx_smart_mode(item.edge_mode)
+        "{\"filter\":\"smartBlur\",\"radius\":$radius,\"threshold\":$threshold,\"quality\":\"$quality\",\"mode\":\"$mode\"}"
+    } else if kind == .ShapeBlur && !item.shape_path.is_empty() {
+        "{\"filter\":\"customShapeBlur\",\"radius\":$radius}"
+    } else if kind == .ShapeBlur {
+        let shape = fx_shape_name(item.shape)
+        "{\"filter\":\"shapeBlur\",\"radius\":$radius,\"shape\":\"$shape\"}"
+    } else if kind == .BoxBlur { "{\"filter\":\"boxBlur\",\"radius\":$radius}" }
+    else if kind == .GaussianBlur { "{\"filter\":\"gaussianBlur\",\"radius\":$radius}" }
+    else if kind == .MotionBlur {
+        "{\"filter\":\"motionBlur\",\"angle\":${item.params.angle_degrees},\"distance\":$radius}"
+    } else if kind == .SmartSharpen {
+        let noise = std.json.encode(item.reduce_noise.to_f32().to_f64())
+        "{\"filter\":\"smartSharpen\",\"radius\":$radius,\"amount\":$amount,\"reduceNoise\":$noise}"
+    } else if kind == .RadialBlur {
+        let method = if item.zoom { "zoom" } else { "spin" }
+        let quality = fx_quality(item.quality)
+        let x = std.json.encode(item.center_x.to_f32().to_f64())
+        let y = std.json.encode(item.center_y.to_f32().to_f64())
+        "{\"filter\":\"radialBlur\",\"amount\":$amount,\"method\":\"$method\",\"quality\":\"$quality\",\"centerX\":$x,\"centerY\":$y}"
+    } else if kind == .SurfaceBlur {
+        "{\"filter\":\"surfaceBlur\",\"radius\":$radius,\"threshold\":$threshold}"
+    } else if kind == .HighPass {
+        "{\"filter\":\"highPass\",\"radius\":$radius}"
+    } else {
+        "{\"filter\":\"unsharpMask\",\"radius\":$radius,\"amount\":$amount,\"threshold\":$threshold}"
+    }
+    .Some("{\"layer\":$id,\"filter\":$body}")
+}

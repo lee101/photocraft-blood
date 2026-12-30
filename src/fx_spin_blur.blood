@@ -1,0 +1,216 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct FxSpinPin {
+    x: f64 = 0.5,
+    y: f64 = 0.5,
+    radiusX: f64 = 0.3,
+    radiusY: f64 = 0.3,
+    angle: f64 = 0.0,
+    blurAngle: f64 = 15.0,
+}
+
+priv fn fx_spin_reply(g: FxGallery) -> str {
+    let list: Vec<FxSpinPin> = []
+    for p in g.pins {
+        list.push(FxSpinPin { x:p.x.to_f32().to_f64(),y:p.y.to_f32().to_f64(),
+            radiusX:p.radiusX.to_f32().to_f64(),radiusY:p.radiusY.to_f32().to_f64(),
+            angle:p.angle.to_f32().to_f64(),blurAngle:p.blur.to_f32().to_f64() })
+    }
+    "{\"filter\":\"spinBlur\",\"pins\":${std.json.encode(list)}}"
+}
+
+// Rotate in normalized ellipse space, then sample in canvas space. Alpha
+// multiplies each bilinear tap before the colour channels are accumulated.
+priv fn fx_spin_add(mut acc: [f32; 4],src: [u32],w: i32,b: SelectionBounds,p: FxGalleryPin,u: f32,v: f32) {
+    let dx = u*p.rx
+    let dy = v*p.ry
+    let x = std.num.min(b.x1.to_f32(),std.num.max(b.x0.to_f32(),p.x+dx*p.cs-dy*p.sn-0.5f32))
+    let y = std.num.min(b.y1.to_f32(),std.num.max(b.y0.to_f32(),p.y+dx*p.sn+dy*p.cs-0.5f32))
+    let x0 = x.to_i32()
+    let y0 = y.to_i32()
+    let ax = x-x0.to_f32()
+    let ay = y-y0.to_f32()
+    let i = (y0*w+x0).to_u64()
+    fx_streak_add(mut acc,src[i],(1.0f32-ax)*(1.0f32-ay))
+    if ax > 0.0f32 { fx_streak_add(mut acc,src[i+1u64],ax*(1.0f32-ay)) }
+    if ay > 0.0f32 {
+        let j = i+w.to_u64()
+        fx_streak_add(mut acc,src[j],(1.0f32-ax)*ay)
+        if ax > 0.0f32 { fx_streak_add(mut acc,src[j+1u64],ax*ay) }
+    }
+}
+
+priv fn fx_spin_put(original: u32,e: f32,acc: [f32; 4]) -> u32 {
+    let fade = 1.0f32-fx_gallery_ramp(0.85f32,1.0f32,e)
+    let p = fx_rgba(original)
+    for k in 0u64..4u64 {
+        let v = if k == 3u64 { acc[3] } else if acc[3] > 0.0000001f32 { acc[k]/acc[3] } else { 0.0f32 }
+        p[k] += (v-p[k])*fade
+    }
+    (ink_byte8(p[3]).to_u32()<<24)|(ink_byte8(p[0]).to_u32()<<16)|(ink_byte8(p[1]).to_u32()<<8)|ink_byte8(p[2]).to_u32()
+}
+
+@derive(Copy)
+priv struct FxArcPixel {
+    index: u64, distance: f32, direction: f32, fraction: f32,
+}
+
+priv struct FxRing {
+    density: f64 = 0.0,
+    start: f64 = 0.0,
+    arc: f64 = 0.0,
+    sums: Vec<[f64; 4]> = [],
+}
+
+priv fn fx_spin_walk(mut ring: FxRing,src: [u32],w: i32,b: SelectionBounds,p: FxGalleryPin,turn: f64,number: u64,lo: f32,hi: f32) {
+    let tau = 2.0*std.f64.PI
+    let radius = std.num.max(p.rx,p.ry).to_f64()
+    let dist = number.to_f64()/(2.0*radius)
+    let around = std.num.min(tau*dist*radius,4096.0*tau/turn)
+    ring.density = std.num.max(8.0,std.f64.ceil(around))/tau
+    ring.arc = turn*ring.density
+    ring.start = std.f64.floor(lo.to_f64()*ring.density-ring.arc*0.5)
+    let n = std.num.max(1.0,std.f64.ceil(hi.to_f64()*ring.density+ring.arc*0.5-ring.start)).to_u64()
+    let step = 1.0/ring.density
+    let ds = std.f64.sin(step)
+    let dc = std.f64.cos(step)
+    let a = (ring.start+0.5)/ring.density
+    let sn = std.f64.sin(a)
+    let cs = std.f64.cos(a)
+    let sum = [0.0f64; 4]
+    ring.sums.clear()
+    ring.sums.push(sum)
+    for _j in 0u64..n {
+        let sample = [0.0f32; 4]
+        fx_spin_add(mut sample,src,w,b,p,(dist*cs).to_f32(),(dist*sn).to_f32())
+        for k in 0u64..4u64 { sum[k] += sample[k].to_f64() }
+        ring.sums.push(sum)
+        let next = sn*dc+cs*ds
+        cs = cs*dc-sn*ds
+        sn = next
+    }
+}
+
+priv fn fx_spin_prefix(ring: FxRing,count: f64) -> [f64; 4] {
+    let i = std.num.min(ring.sums.len()-2u64,std.num.max(0.0,count).to_u64())
+    let part = count-i.to_f64()
+    let sum = ring.sums[i]
+    for k in 0u64..4u64 { sum[k] += (ring.sums[i+1u64][k]-sum[k])*part }
+    sum
+}
+
+priv fn fx_spin_mean(ring: FxRing,direction: f32) -> [f64; 4] {
+    let first = direction.to_f64()*ring.density-ring.arc*0.5-ring.start
+    let lo = fx_spin_prefix(ring,first)
+    let hi = fx_spin_prefix(ring,first+ring.arc)
+    for k in 0u64..4u64 { hi[k] = (hi[k]-lo[k])/ring.arc }
+    hi
+}
+
+priv fn fx_spin_long(src: [u32],mut c: Canvas,b: SelectionBounds,p: FxGalleryPin,theta: f32,groups: [Vec<FxArcPixel>]) {
+    let inner = FxRing {}
+    let outer = FxRing {}
+    let ready = 0u64
+    for j in 0u64..groups.len {
+        if groups[j].is_empty() { continue }
+        let lo = 4.0f32
+        let hi = -4.0f32
+        for pt in groups[j] {
+            lo = std.num.min(lo,pt.direction)
+            hi = std.num.max(hi,pt.direction)
+        }
+        if ready == j && j > 0u64 { std.mem.swap(mut inner,mut outer) }
+        else { fx_spin_walk(mut inner,src,c.width,b,p,theta.to_f64(),j,lo,hi) }
+        if j+1u64 < groups.len {
+            for pt in groups[j+1u64] {
+                lo = std.num.min(lo,pt.direction)
+                hi = std.num.max(hi,pt.direction)
+            }
+        }
+        fx_spin_walk(mut outer,src,c.width,b,p,theta.to_f64(),j+1u64,lo,hi)
+        ready = j+1u64
+        for pt in groups[j] {
+            let a = fx_spin_mean(inner,pt.direction)
+            let z = fx_spin_mean(outer,pt.direction)
+            let acc = [0.0f32; 4]
+            for k in 0u64..4u64 { acc[k] = (a[k]+(z[k]-a[k])*pt.fraction.to_f64()).to_f32() }
+            c.pixels[pt.index] = fx_spin_put(src[pt.index],pt.distance,acc)
+        }
+    }
+}
+
+priv fn fx_spin_render(src: [u32],mut c: Canvas,g: FxGallery,b: SelectionBounds) {
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let claimed = Vec.filled(if g.pins.len() > 1u64 { (w*h).to_u64() } else { 0u64 },false)
+    for pin in g.pins {
+        let p = fx_gallery_pin(pin,w,h)
+        p.x += b.x0.to_f32()
+        p.y += b.y0.to_f32()
+        let theta = pin.blur.to_f32()*(std.f64.PI.to_f32()/180.0f32)
+        let radius = std.num.max(p.rx,p.ry)
+        let groups: Vec<Vec<FxArcPixel>> = []
+        let table: Vec<Vec<[f32; 2]>> = []
+        for _i in 0..65 { table.push([]) }
+        // Only the first ellipse containing this pixel owns its blur.
+        let x0 = std.num.max(b.x0,(p.x-radius).to_i32())
+        let x1 = std.num.min(b.x1,(p.x+radius).to_i32())
+        let y0 = std.num.max(b.y0,(p.y-radius).to_i32())
+        let y1 = std.num.min(b.y1,(p.y+radius).to_i32())
+        // Bound the long-arc queues on large photos and split at zero so
+        // directions near -pi and pi do not force a full turn of samples.
+        if x1 < x0 || y1 < y0 { continue }
+        let rows = std.num.max(1,262144/(x1-x0+1))
+        let top = y0
+        let negative: Vec<Vec<FxArcPixel>> = []
+        while top <= y1 {
+            let stop = std.num.min(y1+1,top+rows)
+            for y in top..stop {
+                for x in x0..=x1 {
+                    let at = ((y-b.y0)*w+x-b.x0).to_u64()
+                    if !claimed.is_empty() && claimed[at] { continue }
+                    let dx = x.to_f32()+0.5f32-p.x
+                    let dy = y.to_f32()+0.5f32-p.y
+                    let u = (dx*p.cs+dy*p.sn)/p.rx
+                    let v = (-dx*p.sn+dy*p.cs)/p.ry
+                    let e = std.f64.sqrt((u*u+v*v).to_f64()).to_f32()
+                    if e >= 1.0f32 { continue }
+                    if !claimed.is_empty() { claimed[at] = true }
+                    let i = (y*c.width+x).to_u64()
+                    let arc = theta*(e*radius)
+                    if arc > 32.0f32 {
+                        let ring = e*(2.0f32*radius)
+                        let j = ring.to_u64()
+                        let dir = std.f64.atan2(v.to_f64(),u.to_f64()).to_f32()
+                        let pt = FxArcPixel { index:i,distance:e,direction:dir,fraction:ring-j.to_f32() }
+                        if dir < 0.0f32 {
+                            while negative.len() <= j { negative.push([]) }
+                            negative[j].push(pt)
+                        } else {
+                            while groups.len() <= j { groups.push([]) }
+                            groups[j].push(pt)
+                        }
+                        continue
+                    }
+                    let n = std.num.max(2u64,std.f64.ceil((arc*2.0f32).to_f64()).to_u64())
+                    if table[n].is_empty() {
+                        for j in 0u64..n {
+                            let a = openshopblood.fx_blur_math.spin_midpoint(theta,j.to_f32(),n.to_f32()).to_f64()
+                            table[n].push([std.f64.sin(a).to_f32(),std.f64.cos(a).to_f32()])
+                        }
+                    }
+                    let acc = [0.0f32; 4]
+                    for r in table[n] { fx_spin_add(mut acc,src,c.width,b,p,u*r[1]-v*r[0],u*r[0]+v*r[1]) }
+                    for k in 0u64..4u64 { acc[k] /= n.to_f32() }
+                    c.pixels[i] = fx_spin_put(src[i],e,acc)
+                }
+            }
+            fx_spin_long(src,mut c,b,p,theta,groups)
+            fx_spin_long(src,mut c,b,p,theta,negative)
+            groups.clear()
+            negative.clear()
+            top = stop
+        }
+    }
+}

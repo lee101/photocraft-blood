@@ -1,0 +1,85 @@
+namespace openshopblood
+
+priv fn path_map_point(p: PathPoint, m: [f64], frame: [f64]) -> Option<PathPoint> {
+    if m.len == 8u64 { return vm_project(p,frame,m) }
+    .Some(PathPoint {
+        x: openshopblood.path_affine.coord(m[0],m[2],m[4],p.x,p.y),
+        y: openshopblood.path_affine.coord(m[1],m[3],m[5],p.x,p.y) })
+}
+
+priv fn paths_transform(mut vm: VectorMask, cmd: PathCommand) -> bool {
+    let selected: Vec<Vec<bool>> = []
+    for sub in vm.contours { selected.push(Vec.filled(sub.knots.len(),cmd.anchors.is_none())) }
+    if cmd.anchors is .Some(list) {
+        if list.is_empty() { return false }
+        for pair in list {
+            if pair.len() != 2u64 || pair[0] >= selected.len() || pair[1] >= selected[pair[0]].len() { return false }
+            selected[pair[0]][pair[1]] = true
+        }
+    }
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1 = -1e30
+    let y1 = -1e30
+    for i in 0u64..vm.contours.len() {
+        for j in 0u64..vm.contours[i].knots.len() {
+            if !selected[i][j] { continue }
+            let k = vm.contours[i].knots[j]
+            for p in [k.anchor,k.incoming,k.outgoing] {
+                x0 = std.num.min(x0,p.x)
+                y0 = std.num.min(y0,p.y)
+                x1 = std.num.max(x1,p.x)
+                y1 = std.num.max(y1,p.y)
+            }
+        }
+    }
+    if x0 > x1 { return false }
+    let m: Vec<f64> = []
+    if cmd.matrix is .Some(values) {
+        if values.len() != 6u64 { return false }
+        m = values.clone()
+    } else if cmd.quad is .Some(value) {
+        let raw = std.json.encode(value)
+        let flat = std.json.decode<Vec<f64>>(raw) catch { std.json.Bad { .. } => [] }
+        if !flat.is_empty() { m = flat }
+        else {
+            let pairs = std.json.decode<Vec<Vec<f64>>>(raw) catch { std.json.Bad { .. } => return false }
+            for pair in pairs {
+                if pair.len() != 2u64 { return false }
+                m.push(pair[0])
+                m.push(pair[1])
+            }
+        }
+        if cmd.rect is .Some(r) {
+            if r.len() != 4u64 { return false }
+            x0 = r[0]; y0 = r[1]; x1 = r[2]; y1 = r[3]
+        }
+        if x1 <= x0 || y1 <= y0 || m.len() != 8u64 || !smart_valid(m) { return false }
+    } else {
+        if cmd.translateX.is_none() && cmd.translateY.is_none() && cmd.scaleX.is_none() && cmd.scaleY.is_none() && cmd.angle.is_none() { return false }
+        let cx = (x0+x1)*0.5
+        let cy = (y0+y1)*0.5
+        let theta = (cmd.angle ?? 0.0)*0.017453292519943295
+        let sx = cmd.scaleX ?? 1.0
+        let sy = cmd.scaleY ?? 1.0
+        let a = sx*std.f64.cos(theta)
+        let b = sx*std.f64.sin(theta)
+        let c = -sy*std.f64.sin(theta)
+        let d = sy*std.f64.cos(theta)
+        m = [a,b,c,d,openshopblood.path_affine.offset(a,c,cx,cy,cx+(cmd.translateX ?? 0.0)),
+            openshopblood.path_affine.offset(b,d,cx,cy,cy+(cmd.translateY ?? 0.0))]
+    }
+    for v in m { if !std.f64.is_finite(v) || std.f64.abs(v) > 1000000.0 { return false } }
+    let frame = [x0,y0,x1,y0,x1,y1,x0,y1]
+    for i in 0u64..vm.contours.len() {
+        for j in 0u64..vm.contours[i].knots.len() {
+            if !selected[i][j] { continue }
+            let k = vm.contours[i].knots[j]
+            let .Some(a) = path_map_point(k.anchor,m,frame) else { return false }
+            let .Some(b) = path_map_point(k.incoming,m,frame) else { return false }
+            let .Some(c) = path_map_point(k.outgoing,m,frame) else { return false }
+            vm.contours[i].knots[j] = VectorKnot { anchor: a, incoming: b, outgoing: c, smooth: k.smooth }
+        }
+    }
+    path_valid(vm)
+}

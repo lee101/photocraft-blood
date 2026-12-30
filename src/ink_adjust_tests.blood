@@ -1,0 +1,28 @@
+namespace openshopblood
+
+test "CMYK threshold uses paper or black alone; single plates are independent" {
+    let .Some(d) = Document.new(3,1,0xffffffffu32) else { assert false }
+    d.layers.layers[0].canvas.pixels = [0xff00ff00u32,0xffff0000u32,0x12edf235u32]
+    assert cmyk_finish(mut d)
+    let cmd = PressAdjust { op: "layer.newAdjustmentLayer.threshold",level: 128 }
+    d.channels.components = 8u32
+    assert pixel_command(mut d,cmd)
+    assert d.channels.cmyk == [0xff00ff00u32,0xffff0000u32,0x00edf235u32]
+    d.channels.components = 0u32
+    assert pixel_command(mut d,cmd)
+    assert d.channels.cmyk == [0xffffffffu32,0x00ffffffu32,0x00ffffffu32]
+    assert cmyk_valid(d)
+}
+
+test "Unsupported process pixel commands leave plates and display intact" {
+    let .Some(d) = Document.new(2,1,0xff100040u32) else { assert false }
+    assert cmyk_finish(mut d)
+    let raw = d.channels.cmyk.clone()
+    let pixels = d.composite.pixels.clone()
+    for op in ["layer.newAdjustmentLayer.blackWhite","layer.newAdjustmentLayer.exposure"] {
+        assert !pixel_command(mut d,PressAdjust { op: op.clone() })
+    }
+    d.channels.components = 8u32
+    assert !pixel_command(mut d,PressAdjust { op: "layer.newAdjustmentLayer.selectiveColor" })
+    assert raw == d.channels.cmyk && pixels == d.composite.pixels && cmyk_valid(d)
+}

@@ -1,0 +1,9 @@
+namespace openshopblood.type_size_math
+
+pub fn place(v_value: f64, v_origin: f64, v_factor: f64) -> f64 {
+    (v_origin + ((v_value - v_origin) * v_factor))
+}
+
+pub fn local(v_value: f64, v_origin: f64, v_factor: f64) -> f64 {
+    (v_origin + ((v_value - v_origin) / v_factor))
+}

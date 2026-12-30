@@ -1,0 +1,165 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct MarqueeCommand {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    ellipse: bool = false,
+    antiAlias: bool = true,
+    feather: f32 = 0.0f32,
+    mode: str = "replace",
+    line: Option<str> = .None,
+}
+
+priv fn marquee_valid(c: MarqueeCommand) -> bool {
+    if c.line is .Some(line) { if line != "row" && line != "column" { return false } }
+    c.mode == "replace" || c.mode == "add" || c.mode == "subtract" || c.mode == "intersect"
+}
+
+priv struct MarqueeEllipse {
+    cx: f32, cy: f32, rx: f32, ry: f32,
+    ix: f64, iy: f64, ix2: f64, iy2: f64,
+    tiny: Vec<u8>,
+}
+
+// Measured levels from PhotoCraft selection/marquee.rs. The 2x4 and 4x2
+// hard-edged variants use pixel centres instead of thresholding the table.
+priv fn marquee_tiny(w: i32,h: i32,aa: bool) -> Vec<u8> {
+    if w == 2 && h == 2 { return [128,128,128,128] }
+    if w == 3 && h == 3 { return [112,224,112,224,255,224,112,224,112] }
+    if w == 2 && h == 3 { return [120,120,227,227,120,120] }
+    if w == 3 && h == 2 { return [120,227,120,120,227,120] }
+    if aa && w == 2 && h == 4 { return [110,110,204,204,204,204,110,110] }
+    if aa && w == 4 && h == 2 { return [110,204,204,110,110,204,204,110] }
+    if w == 4 && h == 4 { return [85,192,192,85,192,255,255,192,192,255,255,192,85,192,192,85] }
+    []
+}
+
+priv fn marquee_ellipse(c: MarqueeCommand) -> MarqueeEllipse {
+    let rx = std.num.max(c.width,1).to_f64()*0.5
+    let ry = std.num.max(c.height,1).to_f64()*0.5
+    MarqueeEllipse {
+        cx: (c.x.to_f64()+rx).to_f32(),cy: (c.y.to_f64()+ry).to_f32(),
+        rx: rx.to_f32(),ry: ry.to_f32(),ix: 1.0/rx,iy: 1.0/ry,ix2: 1.0/(rx*rx),iy2: 1.0/(ry*ry),
+        tiny: marquee_tiny(c.width,c.height,c.antiAlias),
+    }
+}
+
+priv fn marquee_level(e: MarqueeEllipse,c: MarqueeCommand,x: i32,y: i32) -> u8 {
+    if c.width <= 1 || c.height <= 1 { return 0u8 }
+    if !e.tiny.is_empty() {
+        let v = e.tiny[((y-c.y)*c.width+x-c.x).to_u64()]
+        return if c.antiAlias { v } else if v >= 128u8 { 255u8 } else { 0u8 }
+    }
+    if !c.antiAlias {
+        let u = (x.to_f32()+0.5f32-e.cx)/e.rx
+        let v = (y.to_f32()+0.5f32-e.cy)/e.ry
+        return if u*u+v*v <= 1.0f32 { 255u8 } else { 0u8 }
+    }
+    if c.width <= 3 || c.height <= 3 {
+        let count = 0u32
+        for j in 0i32..4i32 {
+            let v = (y.to_f32()+(j.to_f32()+0.5f32)*0.25f32-e.cy)/e.ry
+            for i in 0i32..4i32 {
+                let u = (x.to_f32()+(i.to_f32()+0.5f32)*0.25f32-e.cx)/e.rx
+                if u*u+v*v <= 1.0f32 { count += 1u32 }
+            }
+        }
+        return ((count*255u32+8u32)/16u32).to_u8()
+    }
+    let dx = x.to_f64()+0.5-e.cx.to_f64()
+    let dy = y.to_f64()+0.5-e.cy.to_f64()
+    let u = dx*e.ix
+    let v = dy*e.iy
+    let across = std.f64.abs(dx)*e.ix2+std.f64.abs(dy)*e.iy2
+    let level = openshopblood.marquee_math.coverage(std.f64.sqrt(u*u+v*v),across)
+    (ramp_unit(level.to_f32())*255.0f32+0.5f32).to_u8()
+}
+
+// Bound the curved edge from the nearest and farthest y of the row.
+// Check the span endpoints with the actual coverage rule before skipping
+// any samples: the hard test uses f32 while the ramp uses f64.
+priv fn marquee_row(mut row: Vec<u8>,e: MarqueeEllipse,c: MarqueeCommand,left: i32,right: i32,y: i32) {
+    if !c.ellipse {
+        for v in mut row { v = 255u8 }
+        return
+    }
+    if right-left >= 64 {
+        let cy = e.cy.to_f64()
+        let cx = e.cx.to_f64()
+        let dy = std.f64.abs(y.to_f64()+0.5-cy)
+        let near = std.num.max(0.0,dy-0.5)*e.iy
+        let far = (dy+0.5)*e.iy
+        let margin = 2.0+e.rx.to_f64()*0.001
+        let outer = e.rx.to_f64()*std.f64.sqrt(std.num.max(0.0,1.0-near*near))+margin
+        let inner = e.rx.to_f64()*std.f64.sqrt(std.num.max(0.0,1.0-far*far))-margin
+        let lo = std.num.min(right.to_f64(),std.num.max(left.to_f64(),cx-outer)).to_i32()
+        let hi = std.num.min(right.to_f64(),std.num.max(left.to_f64(),cx+outer+1.0)).to_i32()
+        let a = std.num.min(hi.to_f64(),std.num.max(lo.to_f64(),cx-inner+1.0)).to_i32()
+        let b = std.num.min(hi.to_f64(),std.num.max(lo.to_f64(),cx+inner)).to_i32()
+        if (lo == left || marquee_level(e,c,lo-1,y) == 0u8) && (hi == right || marquee_level(e,c,hi,y) == 0u8)
+            && (a >= b || (marquee_level(e,c,a,y) == 255u8 && marquee_level(e,c,b-1,y) == 255u8)) {
+            for x in left..lo { row[(x-left).to_u64()] = 0u8 }
+            for x in lo..a { row[(x-left).to_u64()] = marquee_level(e,c,x,y) }
+            for x in a..b { row[(x-left).to_u64()] = 255u8 }
+            for x in std.num.max(a,b)..hi { row[(x-left).to_u64()] = marquee_level(e,c,x,y) }
+            for x in hi..right { row[(x-left).to_u64()] = 0u8 }
+            return
+        }
+    }
+    for x in left..right { row[(x-left).to_u64()] = marquee_level(e,c,x,y) }
+}
+
+priv fn marquee_apply(mut sel: Selection,c: MarqueeCommand) {
+    let mode: i32 = match c.mode { "add" => 1,"subtract" => 2,"intersect" => 3,_ => 0 }
+    let left = std.num.max(0,c.x)
+    let top = std.num.max(0,c.y)
+    let right = std.num.min(sel.width.to_i64(),c.x.to_i64()+std.num.max(0,c.width).to_i64()).to_i32()
+    let bottom = std.num.min(sel.height.to_i64(),c.y.to_i64()+std.num.max(0,c.height).to_i64()).to_i32()
+    if right <= left || bottom <= top || (c.ellipse && (c.width <= 1 || c.height <= 1)) {
+        if mode == 0 || mode == 3 { sel.deselect() }
+        return
+    }
+    let e = marquee_ellipse(c)
+    let levels = Vec.filled((right-left).to_u64(),0u8)
+    if c.feather > 0.0f32 {
+        let sigma = selection_sigma(std.num.min(c.feather,1000.0f32))
+        let reach = selection_reach(sigma)
+        let x0 = std.num.max(0,left-reach)
+        let y0 = std.num.max(0,top-reach)
+        let w = std.num.min(sel.width,right+reach)-x0
+        let h = std.num.min(sel.height,bottom+reach)-y0
+        let pixels = Vec.filled(w.to_u64()*h.to_u64(),0.0f32)
+        for y in top..bottom {
+            marquee_row(mut levels,e,c,left,right,y)
+            let offset = (y-y0)*w
+            for x in left..right {
+                let v = levels[(x-left).to_u64()]
+                pixels[(offset+(x-x0)).to_u64()] = v.to_f32()/255.0f32
+            }
+        }
+        if reach > 0 { lasso_blur(mut pixels,w,h,sigma.to_f64(),reach) }
+        selection_band(mut sel,pixels,x0,y0,w,h,mode)
+        return
+    }
+    selection_clear_outside(mut sel,left,top,right,bottom,mode)
+    for y in top..bottom {
+        marquee_row(mut levels,e,c,left,right,y)
+        let row = (y*sel.width).to_u64()
+        for x in left..right {
+            let i = row+x.to_u64()
+            let v = levels[(x-left).to_u64()]
+            sel.mask[i] = if mode == 2 { openshopblood.marquee_math.subtract(sel.mask[i].to_u32(),v.to_u32()).to_u8() }
+                else { selection_combine(sel.mask[i],v,mode) }
+        }
+    }
+    selection_refresh(mut sel)
+}
+
+priv fn marquee_reply(sel: Selection,c: MarqueeCommand) -> str {
+    if !sel.active && (c.ellipse || c.line.is_some() || c.mode == "intersect") { return "{\"noPixels\":true}" }
+    if c.ellipse && selection_weak(sel) { return "{\"noPixelsAbove50Percent\":true}" }
+    "null"
+}

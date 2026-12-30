@@ -1,0 +1,102 @@
+namespace openshopblood
+
+priv fn fx_mosaic(mut c: Canvas,side: i32,b: SelectionBounds) {
+    fx_mosaic_selected(mut c,side,b,[])
+}
+
+priv fn fx_mosaic_selected(mut c: Canvas,side: i32,b: SelectionBounds,mask: [u8]) {
+    let y = b.y0
+    while y <= b.y1 {
+        let bottom = std.num.min(y+side,b.y1+1)
+        let x = b.x0
+        while x <= b.x1 {
+            let right = std.num.min(x+side,b.x1+1)
+            let sum = [0.0f32; 4]
+            for j in y..bottom {
+                for i in x..right {
+                    fx_remap_add(mut sum,c.pixels[(j*c.width+i).to_u64()],1.0f32)
+                }
+            }
+            let n = ((bottom-y)*(right-x)).to_f32()
+            for k in 0u64..4u64 { sum[k] /= n }
+            let p = size_pack(sum,false)
+            for j in y..bottom {
+                for i in x..right {
+                    let idx = (j*c.width+i).to_u64()
+                    c.pixels[idx] = if mask.is_empty() { p } else { fx_pack_selected(c.pixels[idx],sum,mask,idx) }
+                }
+            }
+            x = right
+        }
+        y = bottom
+    }
+}
+
+priv fn fx_fragment(src: [u32],mut c: Canvas) {
+    let w = c.width
+    for y in 0..c.height {
+        let top = std.num.max(y-4,0)*w
+        let bottom = std.num.min(y+4,c.height-1)*w
+        for x in 0..w {
+            let sum = [0.0f32; 4]
+            fx_remap_add(mut sum,src[(y*w+std.num.max(x-4,0)).to_u64()],0.25f32)
+            fx_remap_add(mut sum,src[(y*w+std.num.min(x+4,w-1)).to_u64()],0.25f32)
+            fx_remap_add(mut sum,src[(top+x).to_u64()],0.25f32)
+            fx_remap_add(mut sum,src[(bottom+x).to_u64()],0.25f32)
+            c.pixels[(y*w+x).to_u64()] = size_pack(sum,false)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FxQuadrant {
+    variance: f32 = 0.0f32,
+    pixel: u32 = 0u32,
+}
+
+priv fn fx_quadrant(src: [u32],w: i32,h: i32,x: i32,y: i32) -> FxQuadrant {
+    let sum = [0.0f32; 4]
+    let light = 0.0f32
+    let squares = 0.0f32
+    for j in y..y+3 {
+        let offset = std.num.max(0,std.num.min(h-1,j))*w
+        for i in x..x+3 {
+            let v = fx_rgba(src[(offset+std.num.max(0,std.num.min(w-1,i))).to_u64()])
+            for k in 0u64..4u64 { sum[k] += v[k] }
+            let l = openshopblood.fx_pixel_math.luma(v[0],v[1],v[2])
+            light += l
+            squares += l*l
+        }
+    }
+    let pixel = 0u32
+    for k in [3u64,0u64,1u64,2u64] { pixel = (pixel<<8)|ink_byte8(sum[k]/9.0f32).to_u32() }
+    FxQuadrant { pixel,variance:openshopblood.fx_pixel_math.variance(light,squares) }
+}
+
+priv fn fx_facet(src: [u32],mut c: Canvas,reuse: bool) {
+    let w = c.width
+    let h = c.height
+    let stride = (w+2).to_u64()
+    // Each 3x3 window competes at all four corners. Keep its exact
+    // row-major accumulation order so low-contrast ties stay stable.
+    let ring = Vec.filled(if reuse { 3u64*stride } else { 0u64 },FxQuadrant {})
+    for j in 0..h+2 {
+        let low = (j%3).to_u64()*stride
+        if reuse {
+            for i in 0..w+2 { ring[low+i.to_u64()] = fx_quadrant(src,w,h,i-2,j-2) }
+        }
+        if j < 2 { continue }
+        let high = ((j-2)%3).to_u64()*stride
+        for x in 0..w {
+            let i = x.to_u64()
+            let best = if reuse { ring[high+i] } else { fx_quadrant(src,w,h,x-2,j-4) }
+            let tr = if reuse { ring[high+i+2u64] } else { fx_quadrant(src,w,h,x,j-4) }
+            let bl = if reuse { ring[low+i] } else { fx_quadrant(src,w,h,x-2,j-2) }
+            let br = if reuse { ring[low+i+2u64] } else { fx_quadrant(src,w,h,x,j-2) }
+            if tr.variance < best.variance { best = tr }
+            if bl.variance < best.variance { best = bl }
+            if br.variance < best.variance { best = br }
+            c.pixels[((j-2)*w+x).to_u64()] = best.pixel
+        }
+    }
+}

@@ -1,0 +1,156 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct FxMatrix {
+    pub kernel: Vec<f64> = [],
+    pub scale: f64 = 1.0,
+    pub offset: f64 = 0.0,
+    pub input: i32 = 0,
+    pub output: i32 = 1,
+}
+
+priv fn fx_matrix_kind(f: OsFilter) -> bool { f == .Custom || f == .HsbHsl }
+
+priv fn fx_matrix_default(f: OsFilter) -> FxMatrix {
+    let m = FxMatrix {}
+    if f == .Custom {
+        m.kernel = Vec.filled(25u64,0.0)
+        m.kernel[12] = 1.0
+    }
+    move m
+}
+
+priv fn fx_matrix_valid(m: FxMatrix) -> bool {
+    if m.input < 0 || m.input > 2 || m.output < 0 || m.output > 2 || m.kernel.len() > 25u64 { return false }
+    for k in m.kernel { if !(std.f64.abs(k) <= 999.0) { return false } }
+    m.scale >= 1.0 && m.scale <= 9999.0 && std.f64.abs(m.offset) <= 9999.0
+}
+
+priv fn fx_matrix_whole(m: FxMatrix) -> bool {
+    if m.scale != std.f64.trunc(m.scale) || m.offset != std.f64.trunc(m.offset) { return false }
+    for k in m.kernel { if k != std.f64.trunc(k) { return false } }
+    true
+}
+
+priv fn fx_model(name: str) -> i32 {
+    match name { "rgb" => 0, "hsb" => 1, "hsl" => 2, _ => -1 }
+}
+
+priv fn fx_model_name(i: i32) -> str { if i == 0 { "rgb" } else if i == 1 { "hsb" } else { "hsl" } }
+
+priv fn fx_matrix_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let m = if replace { fx_matrix_default(item.kind) } else { item.matrix.clone() }
+    if item.kind == .Custom {
+        if p.kernel is .Some(values) {
+            m.kernel.clear()
+            for value in values {
+                if m.kernel.len() == 25u64 { break }
+                if !std.f64.is_finite(value) { return false }
+                m.kernel.push(std.num.max(-999.0,std.num.min(999.0,value)))
+            }
+        }
+        m.scale = p.scale ?? m.scale
+        m.offset = p.offset ?? m.offset
+    } else {
+        if p.inputMode is .Some(input) { m.input = fx_model(input) }
+        if p.rowOrder is .Some(output) { m.output = fx_model(output) }
+    }
+    if !fx_matrix_valid(m) { return false }
+    item.matrix = move m
+    true
+}
+
+priv fn fx_matrix_reply(item: SmartFilter) -> str {
+    let m = item.matrix
+    if item.kind == .HsbHsl {
+        let input = fx_model_name(m.input)
+        let output = fx_model_name(m.output)
+        return "{\"filter\":\"hsbHsl\",\"input\":\"$input\",\"output\":\"$output\"}"
+    }
+    let values = m.kernel.clone()
+    for v in mut values { v = v.to_f32().to_f64() }
+    let kernel = std.json.encode(values)
+    let scale = fx_distort_num(m.scale)
+    let offset = fx_distort_num(m.offset)
+    "{\"filter\":\"custom\",\"kernel\":$kernel,\"scale\":$scale,\"offset\":$offset}"
+}
+
+priv struct FxCell {
+    x: i32,
+    y: i32,
+    delta: i32,
+    weight: f32,
+    whole: i64,
+}
+
+priv fn fx_custom_level(sum: i64,scale: i64,factor: i64,bits: i64,offset: i64) -> u32 {
+    let v = openshopblood.fx_custom_math.divided(sum,scale,factor,bits,offset)
+    std.num.max(0i64,std.num.min(255i64,v)).to_u32()
+}
+
+priv fn fx_custom_sample(src: [u32],w: i32,h: i32,x: i32,y: i32,at: i32,tap: FxCell,inside: bool) -> u32 {
+    let index = if inside { at+tap.delta } else {
+        std.num.max(0,std.num.min(h-1,y+tap.y))*w+std.num.max(0,std.num.min(w-1,x+tap.x))
+    }
+    let p = src[index.to_u64()]
+    if p>>24 == 0u32 { src[at.to_u64()] } else { p }
+}
+
+// Only nonzero taps read samples. Whole RGB8 kernels use PhotoCraft's
+// weight-dependent reciprocal rather than ordinary rounded division.
+priv fn fx_custom_render(src: [u32],mut c: Canvas,m: FxMatrix,sparse: bool) {
+    let taps: Vec<FxCell> = []
+    let pos = 0i64
+    let neg = 0i64
+    let w = c.width
+    let h = c.height
+    let whole = m.scale.to_f32() == m.scale.to_i32().to_f32() && m.offset.to_f32() == m.offset.to_i32().to_f32()
+    for i in 0u64..m.kernel.len() {
+        let k = m.kernel[i].to_f32()
+        if sparse && k == 0.0f32 { continue }
+        let dx = i.to_i32()%5-2
+        let dy = i.to_i32()/5-2
+        let weight = k.to_i64()
+        if weight.to_f32() != k { whole = false }
+        if weight > 0i64 { pos += weight } else { neg -= weight }
+        taps.push(FxCell { x:dx,y:dy,delta:dy*w+dx,weight:k,whole:weight })
+    }
+    let scale = m.scale.to_f32().to_i64()
+    let offset = m.offset.to_f32().to_i64()
+    let bits = 16i64
+    let largest = 255i64*std.num.max(pos,neg)
+    while bits > 0i64 && (largest<<bits) >= 2147483648i64 { bits -= 1i64 }
+    let factor = (1i64<<bits)/scale
+    for y in 0..h {
+        for x in 0..w {
+            let at = y*w+x
+            let inside = sparse && x >= 2 && y >= 2 && x < w-2 && y < h-2
+            let out = src[at.to_u64()]&0xff000000u32
+            if whole && pos+neg > 0i64 {
+                let r = 0i64
+                let g = 0i64
+                let b = 0i64
+                for tap in taps {
+                    let p = fx_custom_sample(src,w,h,x,y,at,tap,inside)
+                    r += ((p>>16)&255u32).to_i64()*tap.whole
+                    g += ((p>>8)&255u32).to_i64()*tap.whole
+                    b += (p&255u32).to_i64()*tap.whole
+                }
+                out |= fx_custom_level(r,scale,factor,bits,offset)<<16
+                out |= fx_custom_level(g,scale,factor,bits,offset)<<8
+                out |= fx_custom_level(b,scale,factor,bits,offset)
+            } else {
+                let sum = [0.0f32; 3]
+                for tap in taps {
+                    let p = fx_rgba(fx_custom_sample(src,w,h,x,y,at,tap,inside))
+                    for k in 0u64..3u64 { sum[k] += p[k]*tap.weight }
+                }
+                for k in 0u64..3u64 {
+                    let v = openshopblood.fx_custom_math.channel(sum[k],m.scale.to_f32(),m.offset.to_f32())
+                    out |= ink_byte8(v).to_u32()<<(16u32-k.to_u32()*8u32)
+                }
+            }
+            c.pixels[at.to_u64()] = out
+        }
+    }
+}

@@ -1,0 +1,40 @@
+namespace openshopblood
+
+test "Grow uses original colors only, with no diagonal or row-wrap shortcut" {
+    let .Some(s) = Selection.new(3,3) else { assert false }
+    let a = 0xff0088ffu32
+    let b = 0xff1088ffu32
+    let c = 0xff2088ffu32
+    let pixels = [a,b,c,c,c,a,a,c,c]
+    s.select_rect(0,0,0,0,.Replace)
+    let all = s.clone()
+    assert match_mask(mut s,pixels,[],true,16*255)
+    assert s.mask[1] == 255u8 && s.mask[2] == 0u8
+    assert s.mask[5] == 0u8 && s.mask[6] == 0u8
+    assert match_mask(mut all,pixels,[],false,16*255)
+    assert all.mask[2] == 0u8 && all.mask[5] == 255u8 && all.mask[6] == 255u8
+}
+
+test "Similar keeps subthreshold input on failure and matches transparent colors regardless of hidden RGB" {
+    let .Some(s) = Selection.new(3,1) else { assert false }
+    let pixels = [0x00123456u32,0x00ff7700u32,0x01123456u32]
+    s.active = true
+    s.mask[0] = 127u8
+    assert !match_mask(mut s,pixels,[],false,0)
+    assert s.mask[0] == 127u8
+    s.mask[0] = 128u8
+    assert match_mask(mut s,pixels,[],false,0)
+    assert s.mask[0] == 255u8 && s.mask[1] == 255u8 && s.mask[2] == 0u8
+}
+
+test "Grow on a group selects all only if at least one seed reaches half coverage" {
+    let .Some(d) = Document.new(8,9,0u32) else { assert false }
+    assert d.add_group("Subjects") >= 0
+    let s = d.selection.clone()
+    s.select_rect(0,0,0,0,.Replace)
+    s.mask[0] = 1u8
+    assert !match_selection(d,mut s,MatchCommand { op: "select.grow" })
+    s.mask[0] = 128u8
+    assert match_selection(d,mut s,MatchCommand { op: "select.grow" })
+    for v in s.mask { assert v == 255u8 }
+}

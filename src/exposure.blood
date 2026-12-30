@@ -1,0 +1,31 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct ExposureSettings {
+    stops: f32 = 0.0f32,
+    offset: f32 = 0.0f32,
+    gamma: f32 = 1.0f32,
+    gain: f32 = 1.0f32,
+    power: f32 = 1.0f32,
+}
+
+priv fn exposure_settings(stops: f32,offset: f32,gamma: f32) -> ExposureSettings {
+    let e = std.num.min(20.0f32,std.num.max(-20.0f32,stops))
+    let o = std.num.min(0.5f32,std.num.max(-0.5f32,offset))
+    let g = std.num.min(9.99f32,std.num.max(0.01f32,gamma))
+    ExposureSettings { stops: e,offset: o,gamma: g,gain: tone_pow(2.0f32,e),power: 1.0f32/g }
+}
+
+priv fn exposure_update(old: ExposureSettings,c: PressAdjust) -> ExposureSettings {
+    exposure_settings(c.exposure ?? old.stops,c.offset ?? old.offset,c.gamma ?? old.gamma)
+}
+
+priv fn exposure_value(e: ExposureSettings,v: f32) -> f32 {
+    // Bypass the fitted shadow toe for neutral adjustments.
+    if e.gain == 1.0f32 && e.offset == 0.0f32 && e.gamma == 1.0f32 { return v }
+    let light = openshopblood.press_math.exposure_linear(tone_pow(v,2.2f32),e.gain,e.offset)
+    if light <= 0.0f32 { return 0.0f32 }
+    if light >= 1.0f32 { return 1.0f32 }
+    if e.gamma != 1.0f32 { light = tone_pow(light,e.power) }
+    if light < 0.000244f32 { light*93.4f32 } else { tone_pow(light,1.0f32/2.2f32) }
+}

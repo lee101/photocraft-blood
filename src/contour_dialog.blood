@@ -1,0 +1,165 @@
+namespace openshopblood
+
+priv fn contour_current(s: AppState,j: u64,i: u64) -> FxCurve {
+    let e = s.doc.layers.layers[j].style.items[i]
+    if e.bevel != 0 && s.ranges.profile { e.relief.profile.clone() } else { e.curve.clone() }
+}
+
+priv fn contour_apply(mut s: AppState,j: u64,i: u64,move next: FxCurve) {
+    if s.doc.layers.layers[j].style.items[i].bevel != 0 && s.ranges.profile {
+        s.doc.layers.layers[j].style.items[i].relief.profile = move next
+    } else { s.doc.layers.layers[j].style.items[i].curve = move next }
+}
+
+priv fn curve_coord(v: f32) -> i32 {
+    round_to_i32(v.to_f64()*224.0)
+}
+
+priv fn contour_drag(mut s: AppState,x: i32,y: i32) {
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    let k = s.ranges.curve_point
+    let curve = contour_current(s,j,i)
+    if curve.points.is_empty() { curve.points = fx_curve_subset(curve) }
+    if k >= curve.points.len() { return }
+    let p = curve.points[k]
+    let a = if k == 0u64 { 0.0f32 } else { curve.points[k-1u64].x+1e-5f32 }
+    let b = if k+1u64 == curve.points.len() { 1.0f32 } else { curve.points[k+1u64].x-1e-5f32 }
+    let u = if a <= b { std.num.max(a,std.num.min(b,(x-78).to_f32()/224.0f32)) } else { p.x }
+    let v = ramp_unit((316-y).to_f32()/224.0f32)
+    if (x == 78+curve_coord(p.x) && y == 316-curve_coord(p.y)) ||
+        (x == s.ranges.drag_x && y == s.ranges.drag_y) { return }
+    s.ranges.drag_x = x
+    s.ranges.drag_y = y
+    curve.points[k] = FxPoint { x: u,y: v,corner: p.corner }
+    curve.name = "Custom"
+    contour_apply(mut s,j,i,move curve)
+    s.needs_composite = true
+}
+
+priv fn contour_click(mut s: AppState,x: i32,y: i32) {
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    let curve = contour_current(s,j,i)
+    let k = s.ranges.curve_point
+    if y >= 44 && y < 75 {
+        let count = (FX_PICKER_COUNT+s.contours.len()).to_i32()
+        let idx = fx_preset_index(curve.name)
+        if idx >= FX_PICKER_COUNT.to_i32() { idx = -1 }
+        if shc_index(s.contours,curve.name) is .Some(at) { idx = (at+FX_PICKER_COUNT).to_i32() }
+        let next = if idx < 0 || idx >= count { 0i32 } else { (idx+(if x < 190 { count-1 } else { 1 } ))%count }
+        curve = if next < FX_PICKER_COUNT.to_i32() { fx_preset(next) }
+            else { s.contours[next.to_u64()-FX_PICKER_COUNT].clone() }
+        s.ranges.curve_point = 0u64
+    } else if x >= 71 && x <= 309 && y >= 85 && y <= 323 {
+        if curve.points.is_empty() { curve.points = fx_curve_subset(curve) }
+        let best = 65i32
+        for t in 0u64..curve.points.len() {
+            let p = curve.points[t]
+            let dx = x-78-curve_coord(p.x)
+            let dy = y-316+curve_coord(p.y)
+            let dist = dx*dx+dy*dy
+            if dist < best { best = dist; k = t }
+        }
+        s.ranges.dragging = true
+        s.ranges.drag_x = x
+        s.ranges.drag_y = y
+        if best < 65 { s.ranges.curve_point = k; return }
+        let p = FxPoint { x: ramp_unit((x-78).to_f32()/224.0f32),y: ramp_unit((316-y).to_f32()/224.0f32) }
+        k = 0u64
+        while k < curve.points.len() && curve.points[k].x < p.x { k += 1u64 }
+        if k < curve.points.len() && curve.points[k].x == p.x { curve.points[k].y = p.y }
+        else if !fx_curve_add(mut curve,p) { s.ranges.dragging = false; return }
+        s.ranges.curve_point = std.num.min(k,curve.points.len()-1u64)
+        curve.name = "Custom"
+    } else if y >= 365 && y < 396 {
+        if x >= 250 { curve = FxCurve {}; s.ranges.curve_point = 0u64 }
+        else if x < 132 {
+            if curve.points.is_empty() { curve.points = fx_curve_subset(curve) }
+            curve.points[k].corner = !curve.points[k].corner
+            curve.name = "Custom"
+        } else if curve.points.len() > 2u64 {
+            let _ = curve.points.remove(k) catch { std.NotFound { .. } => return }
+            s.ranges.curve_point = std.num.min(k,curve.points.len()-1u64)
+            curve.name = "Custom"
+        } else { return }
+    } else { return }
+    contour_apply(mut s,j,i,move curve)
+    s.needs_composite = true
+}
+
+priv fn contour_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.doc.active_layer().to_u64()
+    let c = contour_current(s,j,s.ranges.selected)
+    let k = s.ranges.curve_point
+    let name = if c.name.len() > 30u64 || c.name == "" { "Custom" } else { c.name.clone() }
+    sdl_draw_text(s.renderer,s.font,"Contour",x+16,y+13,0xfff1f2f6u32)
+    shape_button(s,x+210,y+5,156,if s.doc.layers.layers[j].style.items[s.ranges.selected].bevel != 0 { "< Bevel" } else if s.doc.layers.layers[j].style.items[s.ranges.selected].glow != 0 { "< Glow" } else if s.doc.layers.layers[j].style.items[s.ranges.selected].satin { "< Satin" } else { "< Shadow" },false)
+    shape_button(s,x+14,y+44,40,"<",false)
+    sdl_draw_text(s.renderer,s.font,name,x+64,y+51,0xfff1f2f6u32)
+    shape_button(s,x+326,y+44,40,">",false)
+    let ox = x+78
+    let oy = y+316
+    sdl_fill_rect(s.renderer,ox,oy-224,225,225,0xff1c1c22u32)
+    for t in 0i32..5i32 {
+        sdl_fill_rect(s.renderer,ox+t*56,oy-224,1,225,0xff494957u32)
+        sdl_fill_rect(s.renderer,ox,oy-224+t*56,225,1,0xff494957u32)
+    }
+    let lut = fx_curve_lut(c)
+    let prev = oy-curve_coord(fx_curve_at(lut,0.0f32))
+    let _ = Sdl.set_draw_color(s.renderer,103u8,193u8,255u8,255u8)
+    for u in 1i32..225i32 {
+        let next = oy-curve_coord(fx_curve_at(lut,u.to_f32()/224.0f32))
+        let _ = Sdl.render_draw_line(s.renderer,ox+u-1,prev,ox+u,next)
+        prev = next
+    }
+    let points = if c.points.is_empty() { fx_curve_subset(c) } else { c.points.clone() }
+    for t in 0u64..points.len() {
+        let p = points[t]
+        let px = ox+curve_coord(p.x)
+        let py = oy-curve_coord(p.y)
+        sdl_fill_rect(s.renderer,px-3,py-3,7,7,if p.corner { 0xffffbe71u32 } else { 0xffefeffbu32 })
+        if t == k { sdl_draw_rect(s.renderer,px-5,py-5,11,11,0xff178cf5u32) }
+    }
+    let a = round_to_i32(points[k].x.to_f64()*100.0)
+    let b = round_to_i32(points[k].y.to_f64()*100.0)
+    let note = if points.len() > 16u64 { "PSD saves 16 points" } else { "Click to add or drag" }
+    sdl_draw_text(s.renderer,s.font,"In $a%   Out $b%    $note",x+16,y+335,0xffd8dbe3u32)
+    shape_button(s,x+14,y+365,114,"Corner",points[k].corner)
+    shape_button(s,x+132,y+365,114,"Remove",false)
+    shape_button(s,x+250,y+365,116,"Reset",false)
+    shape_button(s,x+14,y+416,62,"Load",false)
+    shape_button(s,x+80,y+416,64,"Save",false)
+}
+
+priv fn contour_file(mut s: AppState) needs { std.sys.Fs } {
+    let load = s.file_mode == .LoadContour
+    s.file_mode = .Blending
+    let path = s.filename.clone()
+    s.filename = ""
+    let n = path.len()
+    if n < 5u64 || path.byte(n-4u64) != 46u8 || ascii_lower(path.byte(n-3u64)) != 115u8 ||
+        ascii_lower(path.byte(n-2u64)) != 104u8 || ascii_lower(path.byte(n-1u64)) != 99u8 {
+        s.status = "Choose a .shc filename"
+        return
+    }
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    if load {
+        let before = s.contours.len()
+        if !shc_command(mut s.contours,ContourCommand { op: "layer.layerStyle.contours.load",path }) || s.contours.len() == before {
+            s.status = "Cannot load contours; check the file and library size"
+            return
+        }
+        s.ranges.curve_point = 0u64
+        let next = s.contours[before].clone()
+        contour_apply(mut s,j,i,move next)
+        s.needs_composite = true
+        s.status = "Loaded ${s.contours.len()-before} contours"
+    } else {
+        let curve = contour_current(s,j,i)
+        let .Some(bytes) = shc_write([move curve]) else { s.status = "Cannot encode contour"; return }
+        std.sys.Fs.write(path,bytes) catch { _ => { s.status = "Cannot save contour"; return } }
+        s.status = "Saved contour to $path"
+    }
+}

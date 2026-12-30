@@ -1,0 +1,95 @@
+namespace openshopblood
+
+priv fn bw_slider(p: BwSettings,i: i32) -> i32 {
+    if i < 6 { std.f32.round(p.weights[i.to_u64()]).to_i32() }
+    else { ink_byte8(p.color[(i-6).to_u64()]).to_i32() }
+}
+
+priv fn bw_change(mut s: AppState,v: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let p = s.doc.layers.layers[a].node.adjustment.bw
+    let i = s.tone_dialog.control
+    if i < 6 { p.weights[i.to_u64()] = std.num.min(300,std.num.max(-200,v)).to_f32() }
+    else {
+        p.tint = true
+        p.color[(i-6).to_u64()] = ramp_unit(v.to_f32()/255.0f32)
+    }
+    p.original = false
+    s.doc.layers.layers[a].node.adjustment.bw = p
+    s.needs_composite = true
+}
+
+priv fn bw_drag(mut s: AppState,mx: i32) {
+    let x = std.num.min(144,std.num.max(0,mx-tone_left(s)-90))
+    bw_change(mut s,if s.tone_dialog.control < 6 { (500*x+72)/144-200 } else { (255*x+72)/144 })
+}
+
+priv fn bw_click(mut s: AppState,x: i32,y: i32) {
+    if x >= 206 && x < 296 && y >= 5 && y < 35 && rgb_editable(s.doc) && !mask_target(s) {
+        let result = if s.tone_dialog.pixel is .Some(edit) { bw_auto_source(s.doc,BwAutoTarget {},edit.source) }
+            else { bw_auto(s.doc,BwAutoTarget {}) }
+        let .Some(w) = result else { s.status = "Cannot sample this stack"; return }
+        let a = s.doc.active_layer().to_u64()
+        s.doc.layers.layers[a].node.adjustment.bw.weights = w
+        s.doc.layers.layers[a].node.adjustment.bw.original = false
+        s.needs_composite = true
+    } else if x >= 16 && x < 296 && y >= 230 && y < 258 {
+        let a = s.doc.active_layer().to_u64()
+        let on = s.doc.layers.layers[a].node.adjustment.bw.tint
+        s.doc.layers.layers[a].node.adjustment.bw.tint = !on
+        s.doc.layers.layers[a].node.adjustment.bw.original = false
+        s.needs_composite = true
+    } else if x >= 82 && x <= 242 && y >= 36 && y < 356 {
+        let row = (y-36)/32
+        if row == 6 { return }
+        s.tone_dialog.control = if row < 6 { row } else { row-1 }
+        s.tone_dialog.dragging = true
+        bw_drag(mut s,x+tone_left(s))
+    }
+}
+
+priv fn bw_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_TAB {
+        s.tone_dialog.control = (s.tone_dialog.control+1)%9
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let a = s.doc.active_layer().to_u64()
+    let step: i32 = if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    let v = bw_slider(s.doc.layers.layers[a].node.adjustment.bw,s.tone_dialog.control)
+    bw_change(mut s,if key == SDLK_LEFT { v-step } else { v+step })
+}
+
+priv fn bw_draw(s: AppState,p: BwSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    let labels = ["Reds","Yellows","Greens","Cyans","Blues","Magentas","Red","Green","Blue"]
+    let bars = [0xffee5353u32,0xffefcf50u32,0xff65d681u32,0xff49cad6u32,0xff669defu32,0xffed75d1u32]
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Black & White",x+16,y+10,fg)
+    if rgb_editable(s.doc) && !mask_target(s) {
+        sdl_fill_rect(ren,x+206,y+5,90,30,0xff216398u32)
+        sdl_draw_text(ren,s.font,"Auto",x+235,y+10,fg)
+    }
+    for i in 0i32..9i32 {
+        let k = i.to_u64()
+        let value = bw_slider(p,i)
+        let pos = if i < 6 { (std.num.max(0,std.num.min(500,value+200))*144+250)/500 } else { (value*144+127)/255 }
+        let top = y+42+i*32+(if i < 6 { 0 } else { 32 })
+        let tint = if s.tone_dialog.control == i { accent } else { muted }
+        sdl_draw_text(ren,s.font,labels[k],x+16,top,tint)
+        sdl_draw_text(ren,s.font,"$value",x+243,top,fg)
+        let j = if i < 6 { k } else { (k-6u64)*2u64 }
+        sdl_fill_rect(ren,x+90,top+8,144,4,if i < 6 || p.tint { bars[j] } else { 0xff191a20u32 })
+        sdl_fill_rect(ren,x+86+pos,top+2,8,15,tint)
+    }
+    sdl_fill_rect(ren,x+16,y+230,280,28,if p.tint { 0xff216398u32 } else { 0xff454752u32 })
+    let chip = 0xff000000u32 | (ink_byte8(p.color[0]).to_u32()<<16) | (ink_byte8(p.color[1]).to_u32()<<8) | ink_byte8(p.color[2]).to_u32()
+    sdl_fill_rect(ren,x+25,y+236,23,16,chip)
+    sdl_draw_text(ren,s.font,if p.tint { "Tint: On" } else { "Tint: Off" },x+58,y+234,fg)
+}

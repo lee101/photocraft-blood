@@ -1,0 +1,49 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct ColorOptions {
+    mode: i32 = 0,
+    axis: i32 = 0,
+    mix: i32 = 25,
+    hue: i32 = 35,
+    saturation: i32 = 15,
+    brightness: i32 = 10,
+    purity: i32 = 0,
+}
+
+priv fn color_brush_tool(s: AppState) -> bool {
+    s.tool == .Brush && dual_tool(s)
+}
+
+priv fn color_settings(d: ColorOptions) -> DabColor {
+    DabColor { enabled: d.mode != 0,perTip: d.mode == 1,
+        fgBg: DabControl { jitter: d.mix.to_f64()/100.0,control: scatter_control(d.axis),fadeSteps: 64u32 },
+        hueJitter: d.hue.to_f64()/100.0,saturationJitter: d.saturation.to_f64()/100.0,
+        brightnessJitter: d.brightness.to_f64()/100.0,purity: d.purity.to_f64()/100.0 }
+}
+
+priv fn color_frequency(mode: i32) -> str {
+    match mode { 1 => "Per tip", 2 => "Per stroke", _ => "Off" }
+}
+
+priv fn color_option_label(d: ColorOptions,row: i32) -> str {
+    match row {
+        0 => "Color Dynamics: ${color_frequency(d.mode)}",
+        1 => "FG/BG control: ${scatter_axis_label(d.axis)}",
+        2 => "FG/BG jitter: ${d.mix}%",
+        3 => "Hue jitter: ${d.hue}%",
+        4 => "Saturation jitter: ${d.saturation}%",
+        5 => "Brightness jitter: ${d.brightness}%",
+        _ => "Purity: ${d.purity}%",
+    }
+}
+
+priv fn color_option_change(mut d: ColorOptions,row: i32,delta: i32,step: i32) {
+    if row == 0 { d.mode = (d.mode+3+delta)%3 }
+    if row == 1 { d.axis = (d.axis+3+delta)%3 }
+    if row == 2 { d.mix = std.num.min(100,std.num.max(0,d.mix+step)) }
+    if row == 3 { d.hue = std.num.min(100,std.num.max(0,d.hue+step)) }
+    if row == 4 { d.saturation = std.num.min(100,std.num.max(0,d.saturation+step)) }
+    if row == 5 { d.brightness = std.num.min(100,std.num.max(0,d.brightness+step)) }
+    if row == 6 { d.purity = std.num.min(100,std.num.max(-100,d.purity+step)) }
+}

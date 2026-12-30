@@ -1,0 +1,75 @@
+namespace openshopblood
+
+// An opaque composite has only 65,536 possible (base, source) pairs.
+// Use the same f32 operations as the direct path, including inversion
+// before blending rather than converting the inverted sample to u8.
+priv fn calc_table(mut pixels: Vec<u32>,src: CalcPlane,blend: CalcBlend,truncate: bool) {
+    let press = !src.plates.is_empty()
+    let table = Vec.filled(65536u64,0u8)
+    for i in 0u64..256u64 {
+        let b = if press { 1.0f32-(255u64-i).to_f32()/255.0f32 } else { i.to_f32()/255.0f32 }
+        for j in 0u64..256u64 {
+            let raw = if press { (255u64-j).to_f32()/255.0f32 } else { j.to_f32()/255.0f32 }
+            let s = if src.inverted { 1.0f32-raw } else { raw }
+            if press { s = openshopblood.calc_math.tone(s) }
+            let v = calc_apply(blend,b,s)
+            if truncate && blend.opacity == 1.0f32 { v = (v.to_f64()*255.0+0.001).to_i32().to_f32()/255.0f32 }
+            table[(i<<8)|j] = if press { 255u8-ink_byte8(openshopblood.calc_math.plate_mix(b,v,blend.opacity)) }
+                else { ink_byte8(openshopblood.calc_math.mix(b,v,blend.opacity)) }
+        }
+    }
+    for k in 0u64..pixels.len() {
+        let b = pixels[k]
+        let s = if press { src.plates[k] } else { src.rgb[k] }
+        let high = if press { table[(((b>>16)&65280u32)|(s>>24)).to_u64()].to_u32() } else { 255u32 }
+        let r = table[(((b>>8)&65280u32)|((s>>16)&255u32)).to_u64()].to_u32()
+        let g = table[((b&65280u32)|((s>>8)&255u32)).to_u64()].to_u32()
+        let blue = table[(((b&255u32)<<8)|(s&255u32)).to_u64()].to_u32()
+        pixels[k] = (high<<24) | (r<<16) | (g<<8) | blue
+    }
+}
+
+priv fn run_calc_benchmark() -> u8 needs { std.sys.Stdio } {
+    let direct = Vec.filled(1920u64*1080u64,0u32)
+    let src = CalcPlane { rgb: Vec.filled(direct.len(),0u32),inverted: true }
+    for k in 0u64..direct.len() {
+        direct[k] = 0xff000000u32 | ((k*137119u64)&0xffffffu64).to_u32()
+        src.rgb[k] = 0xff000000u32 | ((k*31947u64+(k>>8))&0xffffffu64).to_u32()
+    }
+    let fast = direct.clone()
+    let blend = CalcBlend { mode: .SoftLight,opacity: 0.67f32 }
+    let a = std.perf.now_ns()
+    for k in 0u64..direct.len() { direct[k] = calc_pixel(direct[k],7u32,calc_rgb(src,k),blend,blend.opacity,true,false) }
+    let b = std.perf.now_ns()
+    calc_table(mut fast,src,blend,false)
+    let end = std.perf.now_ns()
+    if direct != fast { return 1u8 }
+    let slow = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let cached = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1920x1080 Apply Image Soft Light, identical pixels: direct $slow ms, table $cached ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_plate_benchmark()
+}
+
+priv fn run_plate_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1920,1080,0u32) else { return 1u8 }
+    let direct = d.composite.pixels.clone()
+    let src = CalcPlane { press: true,plates: Vec.filled(direct.len(),0u32),inverted: true }
+    for k in 0u64..direct.len() {
+        direct[k] = ((k*137119u64)&0xffffffffu64).to_u32()
+        src.plates[k] = ((k*31947u64+(k>>8))&0xffffffffu64).to_u32()
+    }
+    let fast = direct.clone()
+    let blend = CalcBlend { mode: .SoftLight,opacity: 0.67f32 }
+    let a = std.perf.now_ns()
+    cmyk_direct(mut direct,d.selection,15u32,blend,src,[],true)
+    let b = std.perf.now_ns()
+    if !cmyk_reblend(mut fast,d.selection,15u32,blend,src,[],true) { return 1u8 }
+    let end = std.perf.now_ns()
+    if direct != fast { return 1u8 }
+    let slow = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let cached = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1920x1080 CMYK Apply Image Soft Light, identical plates: direct $slow ms, table $cached ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_calc_preview_benchmark()
+}

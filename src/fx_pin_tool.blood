@@ -1,0 +1,139 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxHandle {
+    pin: u64, knot: u64, x: i32, y: i32,
+}
+
+priv fn fx_pin_toggle(mut s: AppState,canvas: bool) {
+    s.fx.moving = false
+    if s.fx.pin_frame.is_some() { s.fx.pin_frame = .None; s.status = "Pin editing closed"; return }
+    let .Some(k) = s.doc.fx_target() else { return }
+    let .Some(obj) = s.doc.layers.layers[k].smart else { return }
+    let w = s.doc.width()
+    let h = s.doc.height()
+    let b = SelectionBounds { x0:0,y0:0,x1:w-1,y1:h-1 }
+    if !canvas {
+        let .Some(src) = smart_source(obj.data) else { return }
+        let .Some(base) = smart_draw(src,obj.quad,w,h,obj.warp,obj.interpolation,obj.basis) else { return }
+        b = warp_content_bounds(base,0u32,24u32) ?? b
+    }
+    s.fx.pin_frame = .Some(b)
+    s.status = "Drag a pin to move it. Esc closes pin editing."
+}
+
+priv fn fx_pin_handle(s: AppState,b: SelectionBounds,pin: u64,knot: u64,x: f64,y: f64) -> FxHandle {
+    let moving = s.fx.moving && pin == s.fx.pin && knot == s.fx.knot
+    let u = if moving { s.fx.point_x } else { x }
+    let v = if moving { s.fx.point_y } else { y }
+    let a = b.x0.to_f64()+u*(b.x1-b.x0+1).to_f64()
+    let d = b.y0.to_f64()+v*(b.y1-b.y0+1).to_f64()
+    let r = s.layout.canvas
+    let sx = std.num.max(-1000000.0,std.num.min(1000000.0,a*r.width.to_f64()/s.doc.width().to_f64()))
+    let sy = std.num.max(-1000000.0,std.num.min(1000000.0,d*r.height.to_f64()/s.doc.height().to_f64()))
+    FxHandle { pin,knot,x:r.x+type_round(sx),y:r.y+type_round(sy) }
+}
+
+priv fn fx_pin_handles(s: AppState,b: SelectionBounds) -> Vec<FxHandle> {
+    let out: Vec<FxHandle> = []
+    if !fx_current(s) || s.fx.mask || s.fx.layer_mask || s.fx.selected < 0 || s.fx.selected >= fx_count(s) { return out }
+    let .Some(obj) = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart else { return out }
+    let item = obj.fx.items[s.fx.selected.to_u64()]
+    if item.kind == .Shear {
+        let pts = fx_shear_points(item.distort)
+        for i in 0u64..pts.len() {
+            out.push(fx_pin_handle(s,b,0u64,i,0.5+0.5*pts[i][1].to_f64(),pts[i][0].to_f64()))
+        }
+        return out
+    }
+    let g = item.gallery
+    for i in 0u64..g.pins.len() {
+        out.push(fx_pin_handle(s,b,i,0u64,g.pins[i].x,g.pins[i].y))
+    }
+    for i in 0u64..g.paths.len() {
+        for j in 0u64..g.paths[i].points.len() {
+            let p = g.paths[i].points[j]
+            out.push(fx_pin_handle(s,b,i,j,p[0],p[1]))
+        }
+    }
+    out
+}
+
+priv fn fx_pin_overlay(s: AppState) needs { Sdl } {
+    let .Some(b) = s.fx.pin_frame else { return }
+    let handles = fx_pin_handles(s,b)
+    for i in 1u64..handles.len() {
+        let a = handles[i-1u64]
+        let z = handles[i]
+        if a.pin == z.pin {
+            let _ = Sdl.set_draw_color(s.renderer,41u8,191u8,255u8,255u8)
+            let _ = Sdl.render_draw_line(s.renderer,a.x,a.y,z.x,z.y)
+        }
+    }
+    for p in handles {
+        let selected = s.fx.pin == p.pin && s.fx.knot == p.knot
+        let color = if selected { 0xffffbd4bu32 } else { 0xff39c5ffu32 }
+        sdl_fill_rect(s.renderer,p.x-6,p.y-6,13,13,0xff151923u32)
+        sdl_draw_rect(s.renderer,p.x-5,p.y-5,11,11,0xffffffffu32)
+        sdl_fill_rect(s.renderer,p.x-3,p.y-3,7,7,color)
+    }
+}
+
+priv fn fx_pin_down(mut s: AppState,mx: i32,my: i32) -> bool {
+    let .Some(b) = s.fx.pin_frame else { return false }
+    if !s.layout.viewport.contains(mx,my) { return false }
+    let handles = fx_pin_handles(s,b)
+    if handles.is_empty() { s.fx.pin_frame = .None; return false }
+    let best = 101i64
+    for h in handles {
+        let dx = (h.x-mx).to_i64()
+        let dy = (h.y-my).to_i64()
+        let d = dx*dx+dy*dy
+        if d < best {
+            best = d
+            s.fx.pin = h.pin
+            s.fx.knot = h.knot
+        }
+    }
+    if best <= 100i64 {
+        s.fx.moving = true
+        s.fx.grab_x = mx
+        s.fx.grab_y = my
+        fx_pin_drag(mut s,mx,my,false)
+    }
+    true
+}
+
+priv fn fx_pin_drag(mut s: AppState,mx: i32,my: i32,release: bool) {
+    s.fx.moving = !release
+    let .Some(b) = s.fx.pin_frame else { return }
+    let r = s.layout.canvas
+    if r.width <= 0 || r.height <= 0 { return }
+    let x = (mx-r.x).to_f64()*s.doc.width().to_f64()/r.width.to_f64()
+    let y = (my-r.y).to_f64()*s.doc.height().to_f64()/r.height.to_f64()
+    s.fx.point_x = std.num.max(0.0,std.num.min(1.0,(x-b.x0.to_f64())/(b.x1-b.x0+1).to_f64()))
+    s.fx.point_y = std.num.max(0.0,std.num.min(1.0,(y-b.y0.to_f64())/(b.y1-b.y0+1).to_f64()))
+    if !release || (mx == s.fx.grab_x && my == s.fx.grab_y) || !fx_current(s) || s.fx.selected < 0 { return }
+    let .Some(fx) = s.doc.fx_stack() else { return }
+    let j = s.fx.selected.to_u64()
+    let k = s.fx.pin
+    if j >= fx.items.len() { return }
+    if fx.items[j].kind == .Shear {
+        let pts = fx_shear_points(fx.items[j].distort)
+        if s.fx.knot >= pts.len() { return }
+        fx.items[j].distort.points.clear()
+        for i in 0u64..pts.len() {
+            if i == s.fx.knot { fx.items[j].distort.points.push([s.fx.point_y,2.0*s.fx.point_x-1.0]) }
+            else { fx.items[j].distort.points.push([pts[i][0].to_f64(),pts[i][1].to_f64()]) }
+        }
+    } else if fx.items[j].kind == .PathBlur {
+        let n = s.fx.knot
+        if k >= fx.items[j].gallery.paths.len() || n >= fx.items[j].gallery.paths[k].points.len() { return }
+        fx.items[j].gallery.paths[k].points[n] = [s.fx.point_x,s.fx.point_y]
+    } else {
+        if k >= fx.items[j].gallery.pins.len() { return }
+        fx.items[j].gallery.pins[k].x = s.fx.point_x
+        fx.items[j].gallery.pins[k].y = s.fx.point_y
+    }
+    fx_commit(mut s,move fx)
+}

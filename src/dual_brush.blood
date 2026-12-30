@@ -1,0 +1,155 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct DualSettings {
+    tip: Option<std.json.Value> = .None,
+    enabled: bool = false,
+    size: Option<f64> = .None,
+    hardness: f64 = 1.0,
+    roundness: f64 = 1.0,
+    angle: f64 = 0.0,
+    spacing: f64 = 0.25,
+    scatter: f64 = 0.0,
+    bothAxes: bool = false,
+    flip: bool = false,
+    count: u32 = 1u32,
+    mode: str = "multiply",
+}
+
+priv fn wet_measured(c: InkPaint,run: StrokeRun,mode: BlendMode,behind: bool,clear: bool) -> bool {
+    let b = c.brush
+    !b.buildUp && c.flow.to_f32() == 1.0f32 && (c.opacity ?? 1.0).to_f32() == 1.0f32 && mode == .Normal && b.roundness == 1.0
+        && !c.erase && !behind && !clear && run.unsmoothed && !b.pressureSize && !b.pressureOpacity
+        && !b.shapeDynamics.enabled && !b.scattering.enabled && !b.texture.enabled && !b.dualBrush.enabled
+        && !b.colorDynamics.enabled && !b.transfer.enabled && !b.noise
+}
+
+priv fn dual_size(c: InkPaint) -> f32 {
+    let dual = c.brush.dualBrush
+    let base = (c.brush.size ?? 20.0).to_f32()
+    let d = if dual.size is .Some(v) { v.to_f32() } else { 20.0f32*(base/20.0f32) }
+    let scaled = if base > 0.0f32 && d > 0.0f32 { d*(c.size.to_f32()/base) } else { d }
+    std.num.max(0.5f32,std.num.min(5000.0f32,scaled))
+}
+
+priv fn dual_tip(c: InkPaint) -> StrokeTip {
+    round_profile(dual_size(c),c.brush.dualBrush.hardness.to_f32(),false,false)
+}
+
+@derive(Copy)
+priv struct DualStamp {
+    projection: TipPose = TipPose {},
+    vertical: f32 = 1.0f32,
+    minor: StrokeTip,
+    ratio: f32,
+    cosine: f32,
+    sine: f32,
+    pad: i32,
+}
+
+priv fn dual_stamp(c: InkPaint,tip: StrokeTip) -> DualStamp {
+    let d = c.brush.dualBrush
+    let ratio = std.num.max(0.5f32/tip.radius,std.num.max(0.01f32,ramp_unit(d.roundness.to_f32())))
+    let radius = std.num.max(0.5f32,tip.radius*ratio)
+    let angle = (d.angle.to_f32()*0.017453292f32).to_f64()
+    DualStamp { minor: round_profile(2.0f32*radius,d.hardness.to_f32(),false,false),ratio,
+        cosine: std.f64.cos(angle).to_f32(),sine: std.f64.sin(angle).to_f32(),pad: tip.damage }
+}
+
+priv fn dual_dist2(s: DualStamp,x: f32,y: f32) -> f32 {
+    let a = x
+    let b = y
+    if s.projection.skew > 0.0f32 {
+        let offset = pen_offset(s.projection,x,y)
+        a = offset[0]
+        b = offset[1]
+    }
+    let u = (a*s.cosine-b*s.sine)*s.ratio
+    let v = (-a*s.sine-b*s.cosine)*s.vertical
+    u*u+v*v
+}
+
+priv fn dual_stamp_at(mut coverage: Vec<f32>,ox: i32,oy: i32,ex: i32,ey: i32,p: PathPoint,s: DualStamp) {
+    let cx = std.f64.floor(p.x).to_i32()
+    let cy = std.f64.floor(p.y).to_i32()
+    let bounds = ellipse_bounds(s)
+    let left = std.num.max(ox,cx-bounds[0])
+    let right = std.num.min(ex,cx+bounds[0]+1)
+    let top = std.num.max(oy,cy-bounds[1])
+    let bottom = std.num.min(ey,cy+bounds[1]+1)
+    for y in top..bottom {
+        let dy = y.to_f32()+0.5f32-p.y.to_f32()
+        for x in left..right {
+            let i = ((y-oy)*64+x-ox).to_u64()
+            if coverage[i] >= 1.0f32 { continue }
+            let dx = x.to_f32()+0.5f32-p.x.to_f32()
+            let d2 = dual_dist2(s,dx,dy)
+            if d2 >= s.minor.reach2 { continue }
+            let value = ellipse_value(s,dx,dy,d2,false)
+            coverage[i] = openshopblood.ink_math.transfer(coverage[i],value,1.0f32)
+        }
+    }
+}
+
+// The secondary tip walks the same smoothed path independently of pressure,
+// primary spacing, size Fade and scatter count.
+priv fn dual_centers(c: InkPaint,path: [PathPoint]) -> Option<Vec<PathPoint>> {
+    let d = c.brush.dualBrush
+    let scatter = d.scatter.to_f32()
+    if scatter < 0.0f32 || scatter > 10.0f32 { return .None }
+    let size = std.num.max(1.0f32,dual_size(c))
+    let pitch = std.num.max(0.5,(size*std.num.max(0.01f32,d.spacing.to_f32())).to_f64())
+    let count = std.num.min(16u64,std.num.max(1u64,d.count.to_u64()))
+    let spread = (scatter*(size*0.5f32)).to_f64()
+    let seed = (c.seed ?? ink_seed(std.json.encode(c.points)))^0xD0A1u64
+    let out: Vec<PathPoint> = []
+    let next = 0.0f64
+    for i in 0u64..std.num.max(1u64,path.len-1u64) {
+        let a = path[i]
+        let b = path[std.num.min(path.len-1u64,i+1u64)]
+        let dx = b.x-a.x
+        let dy = b.y-a.y
+        let len = vm_norm(dx,dy)
+        let normal = if !d.bothAxes && spread > 0.0 { scatter_normal(dx,dy) } else { [0.0f64,1.0f64] }
+        while next <= len+1e-9 {
+            if out.len()+count > 500000u64 { return .None }
+            let f = if len > 0.0 { std.num.min(1.0,next/len) } else { 0.0f64 }
+            for _ in 0u64..count {
+                let p = PathPoint { x: a.x+dx*f,y: a.y+dy*f }
+                if spread > 0.0 {
+                    let j = out.len()
+                    let offset = openshopblood.dab_math.signed(dab_random(seed,j,16u64)).to_f64()*spread
+                    if d.bothAxes {
+                        p.x += offset
+                        p.y += openshopblood.dab_math.signed(dab_random(seed,j,17u64)).to_f64()*spread
+                    } else {
+                        p.x += normal[0]*offset
+                        p.y += normal[1]*offset
+                    }
+                }
+                out.push(p)
+            }
+            next += pitch
+        }
+        next -= len
+    }
+    .Some(move out)
+}
+
+priv fn dual_mask(mode: i32,v: f32,t: f32,measured: bool) -> f32 {
+    if v <= 0.0f32 { return 0.0f32 }
+    let result = match mode {
+        0 => v*t,
+        1 => v-(1.0f32-t),
+        2 => std.num.min(v,t),
+        3 => openshopblood.grain_math.overlay(v,t,1.0f32),
+        4 => v+(std.num.min(1.0f32,v/std.num.max(0.001f32,1.0f32-t))-v),
+        5 => v+(1.0f32-std.num.min(1.0f32,(1.0f32-v)/std.num.max(0.001f32,t))-v),
+        6 => v+(std.num.max(0.0f32,v+t-1.0f32)-v),
+        7 => if v+t > 1.0f32 || (measured && v+t == 1.0f32) { 1.0f32 } else { 0.0f32 },
+        8 => if measured { openshopblood.wet_math.height(v,t,std.f32.sqrt(std.num.max(0.0f32,1.0f32-v))) }
+            else { v*ramp_unit((t-(1.0f32-v))*4.0f32+0.5f32) },
+        _ => if t >= 1.0f32-v { v } else { 0.0f32 },
+    }
+    ramp_unit(result)
+}

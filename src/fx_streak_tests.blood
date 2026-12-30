@@ -1,0 +1,54 @@
+namespace openshopblood
+
+test "A full revolution preserves constant translucent pixels across long arc bands" {
+    let .Some(c) = Canvas.new(529,514) else { assert false }
+    c.clear(0x7f148affu32)
+    let src = c.pixels.clone()
+    let item = fx_default(.SpinBlur,os_filter_default_params(.SpinBlur))
+    item.gallery.pins[0] = FxPin { radiusX:0.9,radiusY:0.7,angle:17.0,blur:360.0 }
+    fx_gallery_render(src,mut c,item,.None)
+    assert c.pixels == src
+}
+
+test "First overlapping Spin Blur pin wins and the exterior stays unchanged" {
+    let .Some(c) = Canvas.new(60,48) else { assert false }
+    c.clear(0xff000000u32)
+    c.set_pixel_raw(34,23,0xffffffffu32)
+    c.set_pixel_raw(0,0,0xff445566u32)
+    let src = c.pixels.clone()
+    let item = fx_default(.SpinBlur,os_filter_default_params(.SpinBlur))
+    item.gallery.pins[0].blur = 0.0
+    item.gallery.pins.push(FxPin { blur:180.0 })
+    fx_gallery_render(src,mut c,item,.None)
+    assert c.pixels == src
+    item.gallery.pins.swap(0u64,1u64)
+    fx_gallery_render(src,mut c,item,.None)
+    assert c.get_pixel(34,23) != 0xffffffffu32 && c.get_pixel(0,0) == 0xff445566u32
+}
+
+test "Path Blur distinguishes no paths from a default path after descriptor reload" {
+    let fx = SmartFilters.new()
+    let item = fx_default(.PathBlur,os_filter_default_params(.PathBlur))
+    item.gallery.paths.clear()
+    item.gallery.explicit = true
+    fx.items.push(move item)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    assert fx_write_descriptor(mut out,fx) is .Some(_)
+    let data = std.bytes.Bytes.into_vec(move out)
+    let reader = TyReader { pos:0u64,little:false }
+    let .Some(key) = reader.id(data,false) else { assert false }
+    let .Some(kind) = reader.id(data,true) else { assert false }
+    assert key == "filterFX" && kind == "Objc"
+    let .Some(stack) = fx_read_descriptor(data,mut reader) else { assert false }
+    assert stack.items.len() == 1u64 && stack.items[0].kind == .PathBlur
+    assert stack.items[0].gallery.explicit && stack.items[0].gallery.paths.is_empty()
+}
+
+test "An invalid path cannot reach the sampling loop" {
+    let item = fx_default(.PathBlur,os_filter_default_params(.PathBlur))
+    item.gallery.paths[0].points[1] = [0.3]
+    assert !fx_valid(item)
+    item.gallery.paths[0].points[1] = [0.8,0.6]
+    item.gallery.paths[0].speed = 501.0
+    assert !fx_valid(item)
+}

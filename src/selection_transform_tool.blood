@@ -1,0 +1,252 @@
+namespace openshopblood
+
+priv struct OutlineEditor {
+    text_mode: bool = false,
+    text_bend: f64 = 50.0,
+    text_h: f64 = 0.0,
+    text_v: f64 = 0.0,
+    smart: bool = false,
+    stored: bool = false,
+    cols: u64 = 4u64,
+    us: Vec<f64> = [0.0,1.0],
+    vs: Vec<f64> = [0.0,1.0],
+    layer_frame: Option<SelectionBounds> = .None,
+    layer_preview: Option<WarpEdit> = .None,
+    corners: Vec<Vec<f64>> = [],
+    start: Vec<Vec<f64>> = [],
+    preview: Selection = Selection.empty(),
+    drag: i32 = -1,
+    x: i32 = 0,
+    y: i32 = 0,
+    distort: bool = false,
+    style: i32 = 0,
+    bend: i32 = 50,
+    vertical: bool = false,
+    filter: i32 = 1,
+    changed: bool = false,
+    valid: bool = true,
+}
+
+priv fn outline_begin(mut s: AppState) {
+    let .Some(b) = outline_bounds(s.doc.selection) else { s.status = "Make a selection first"; return }
+    outline_reset(mut s,b,false)
+}
+
+priv fn outline_reset(mut s: AppState,b: SelectionBounds,layer: bool) {
+    let x0 = b.x0.to_f64()
+    let y0 = b.y0.to_f64()
+    let x1 = b.x1.to_f64()+1.0
+    let y1 = b.y1.to_f64()+1.0
+    s.outline_editor = OutlineEditor { corners: [[x0,y0],[x1,y0],[x1,y1],[x0,y1]] }
+    if layer {
+        s.outline_editor.layer_frame = .Some(b)
+        s.outline_editor.smart = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart.is_some()
+        s.preview_active = false
+        s.needs_composite = true
+    }
+    s.file_mode = .SelectionTransform
+    s.status = "Transform the outline only. Drag corners to scale, Ctrl/Cmd-drag to distort."
+}
+
+priv fn outline_refresh(mut s: AppState) {
+    if s.outline_editor.layer_frame is .Some(box) {
+        s.outline_editor.valid = false
+        s.outline_editor.layer_preview = .None
+        s.outline_editor.preview = Selection.empty()
+        s.preview_active = false
+        s.needs_composite = true
+        s.status = "Cannot preview this warp. Adjust the grid or press R to reset."
+        if s.outline_editor.stored { smart_warp_adjust(mut s); return }
+        outline_warp_refresh(mut s,box)
+        return
+    }
+    let .Some(b) = outline_bounds(s.doc.selection) else { return }
+    let frame = [b.x0.to_f64(),b.y0.to_f64(),b.x1.to_f64()+1.0,b.y1.to_f64()+1.0]
+    s.outline_editor.valid = false
+    s.outline_editor.preview = Selection.empty()
+    s.status = "Invalid transform. Adjust the corners or press R to reset."
+    if s.outline_editor.style != 0 { outline_warp_refresh(mut s,b); return }
+    let .Some(m) = outline_quad(frame,s.outline_editor.corners) else { return }
+    if !outline_changed(m) {
+        s.outline_editor.valid = true
+        s.outline_editor.changed = false
+        s.status = "Original selection"
+        return
+    }
+    let .Some(preview) = outline_transform(s.doc.selection,m,s.outline_editor.filter) else { return }
+    s.outline_editor.preview = move preview
+    s.outline_editor.changed = true
+    s.outline_editor.valid = true
+    s.status = "Preview from original mask   |   X/Y: flip   R: reset   Shift: larger steps"
+}
+
+priv fn outline_key(mut s: AppState,key: i32,mods: u16) {
+    if key == SDLK_ESCAPE || key == SDLK_RETURN {
+        if key == SDLK_RETURN && (!s.outline_editor.valid || s.outline_editor.drag >= 0) { return }
+        if s.outline_editor.layer_frame.is_some() { layer_warp_finish(mut s,key == SDLK_RETURN); return }
+        let edit = std.mem.replace(mut s.outline_editor,OutlineEditor {})
+        s.file_mode = .None
+        if key == SDLK_RETURN && edit.changed {
+            marquee_record(mut s,move edit.preview,"Free Transform Selection")
+        } else { s.status = "Selection unchanged" }
+        return
+    }
+    if s.outline_editor.drag >= 0 { return }
+    if key == SDLK_r {
+        if s.outline_editor.layer_frame.is_some() { layer_warp_begin(mut s) }
+        else { outline_begin(mut s) }
+        return
+    }
+    if s.outline_editor.text_mode { type_warp_key(mut s,key,mods); return }
+    if s.outline_editor.smart && key == SDLK_BACKSPACE {
+        let .Some(b) = s.outline_editor.layer_frame else { return }
+        outline_reset(mut s,b,true)
+        outline_refresh(mut s)
+        return
+    }
+    if s.outline_editor.smart && key != SDLK_w && (key == SDLK_i || s.outline_editor.style == 0) { return }
+    if key == SDLK_i {
+        let count = if s.outline_editor.layer_frame.is_some() { 2i32 } else { 3i32 }
+        s.outline_editor.filter = (s.outline_editor.filter+1)%count
+        outline_refresh(mut s)
+        return
+    }
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    if key == SDLK_w || s.outline_editor.style != 0 { outline_warp_key(mut s,key,shift); return }
+    let step: f64 = if shift { 10.0 } else { 1.0 }
+    let dx: f64 = if key == SDLK_LEFT { -step } else if key == SDLK_RIGHT { step } else { 0.0 }
+    let dy: f64 = if key == SDLK_UP { -step } else if key == SDLK_DOWN { step } else { 0.0 }
+    let angle: f64 = if shift { 15.0 } else { 1.0 }
+    let turn: f64 = if key == SDLK_LEFTBRACKET { -angle } else if key == SDLK_RIGHTBRACKET { angle } else { 0.0 }
+    if dx == 0.0 && dy == 0.0 && turn == 0.0 && key != SDLK_x && key != SDLK_y { return }
+    let ca = std.f64.cos(turn*0.017453292519943295)
+    let sa = std.f64.sin(turn*0.017453292519943295)
+    let cx = 0.0f64
+    let cy = 0.0f64
+    for p in s.outline_editor.corners { cx += p[0]*0.25; cy += p[1]*0.25 }
+    for p in mut s.outline_editor.corners {
+        let x = if key == SDLK_x { cx-p[0] } else { p[0]-cx }
+        let y = if key == SDLK_y { cy-p[1] } else { p[1]-cy }
+        p[0] = cx+dx+ca*x-sa*y
+        p[1] = cy+dy+sa*x+ca*y
+    }
+    outline_refresh(mut s)
+}
+
+priv fn outline_screen(s: AppState,i: u64) -> (i32,i32) {
+    let q = s.outline_editor.corners[i]
+    let cv = s.layout.canvas
+    let x = q[0]*cv.width.to_f64()/s.doc.width().to_f64()
+    let y = q[1]*cv.height.to_f64()/s.doc.height().to_f64()
+    (cv.x+outline_round(std.num.max(-1000000.0,std.num.min(1000000.0,x))),cv.y+outline_round(std.num.max(-1000000.0,std.num.min(1000000.0,y))))
+}
+
+priv fn outline_down(mut s: AppState,x: i32,y: i32,mods: u16) {
+    if s.outline_editor.text_mode || !s.layout.viewport.contains(x,y) { return }
+    if s.outline_editor.style != 0 && s.outline_editor.style != 17 { return }
+    let drag = if s.outline_editor.style == 17 { -1i32 } else { 4i32 }
+    let best = 99i32
+    for i in 0u64..s.outline_editor.corners.len() {
+        let p = outline_screen(s,i)
+        if x >= p.0-7 && x <= p.0+7 && y >= p.1-7 && y <= p.1+7 {
+            let distance = (p.0-x)*(p.0-x)+(p.1-y)*(p.1-y)
+            if distance < best { drag = i.to_i32(); best = distance }
+        }
+    }
+    s.outline_editor.drag = drag
+    s.outline_editor.start = s.outline_editor.corners.clone()
+    s.outline_editor.x = x
+    s.outline_editor.y = y
+    s.outline_editor.distort = (mods & (KMOD_CTRL | KMOD_GUI)) != 0u16
+}
+
+priv fn outline_drag(mut s: AppState,x: i32,y: i32,finish: bool) {
+    if s.outline_editor.drag < 0 { return }
+    let drag = s.outline_editor.drag.to_u64()
+    let dx = (x-s.outline_editor.x).to_f64()*s.doc.width().to_f64()/s.layout.canvas.width.to_f64()
+    let dy = (y-s.outline_editor.y).to_f64()*s.doc.height().to_f64()/s.layout.canvas.height.to_f64()
+    let start = s.outline_editor.start
+    if s.outline_editor.style == 17 {
+        s.outline_editor.corners[drag][0] = start[drag][0]+dx
+        s.outline_editor.corners[drag][1] = start[drag][1]+dy
+        if finish { s.outline_editor.drag = -1; outline_refresh(mut s) }
+        return
+    }
+    let opposite = (drag+2u64)%4u64
+    let ox = start[opposite][0]
+    let oy = start[opposite][1]
+    for i in 0u64..4u64 {
+        if drag == 4u64 || drag == i {
+            s.outline_editor.corners[i][0] = start[i][0]+dx
+            s.outline_editor.corners[i][1] = start[i][1]+dy
+        } else if !s.outline_editor.distort {
+            let w = start[drag][0]-ox
+            let h = start[drag][1]-oy
+            if std.f64.abs(w) > 1e-6 { s.outline_editor.corners[i][0] = start[i][0]+(start[i][0]-ox)*dx/w }
+            if std.f64.abs(h) > 1e-6 { s.outline_editor.corners[i][1] = start[i][1]+(start[i][1]-oy)*dy/h }
+        }
+    }
+    if finish { s.outline_editor.drag = -1; outline_refresh(mut s) }
+}
+
+priv fn outline_overlay(s: AppState) needs { Sdl,std.Unsafe } {
+    if s.outline_editor.text_mode { selection_outline(s,0,0); return }
+    if !s.outline_editor.smart && s.outline_editor.drag < 0 && s.outline_editor.valid && s.outline_editor.changed {
+        selection_outline_mask(s,s.outline_editor.preview,0,0)
+    } else { selection_outline(s,0,0) }
+    let tint = if s.outline_editor.valid { 0xff52caffu32 } else { 0xffff6655u32 }
+    if s.outline_editor.style == 17 { outline_mesh_overlay(s,tint); return }
+    if s.outline_editor.smart || s.outline_editor.style != 0 { return }
+    for i in 0u64..4u64 {
+        let a = outline_screen(s,i)
+        let b = outline_screen(s,(i+1u64)%4u64)
+        sdl_fill_rect(s.renderer,a.0-5,a.1-5,11,11,0xff101520u32)
+        sdl_fill_rect(s.renderer,a.0-4,a.1-4,9,9,tint)
+        let _ = Sdl.render_draw_line(s.renderer,a.0,a.1,b.0,b.1)
+    }
+}
+
+priv fn test_ui_selection_transform(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let previous = s.tool
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff284866u32)
+    s.doc.layers.layers[0].canvas.draw_rect_filled(110,90,360,290,0xffdf8844u32)
+    s.needs_composite = true
+    marquee_apply(mut s.doc.selection,MarqueeCommand { x: 110,y: 90,width: 250,height: 200,ellipse: true })
+    render_frame(mut s)
+    handle_mouse_down(mut s,105,12,0u16)
+    handle_mouse_down(mut s,111,370,0u16)
+    if s.file_mode != .SelectionTransform { return false }
+    let a = outline_screen(s,0u64)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,a.0-35,a.1-25)
+    handle_mouse_up(mut s,a.0-35,a.1-25)
+    if !s.outline_editor.preview.active || s.outline_editor.preview.coverage(90,180) == 0u8 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.selection.coverage(90,180) != 0u8 || s.file_mode != .None { return false }
+    outline_begin(mut s)
+    handle_mouse_down(mut s,a.0+100,a.1+100,0u16)
+    handle_mouse_up(mut s,a.0+280,a.1+160)
+    handle_key(mut s,SDLK_i,0u16)
+    handle_key(mut s,SDLK_RIGHTBRACKET,KMOD_SHIFT)
+    let p = outline_screen(s,1u64)
+    handle_mouse_down(mut s,p.0,p.1,KMOD_GUI)
+    handle_mouse_up(mut s,p.0+40,p.1-50)
+    if !s.outline_editor.valid || !s.outline_editor.changed || s.outline_editor.filter != 2 { return false }
+    if s.doc.selection.coverage(170,180) != 255u8 || s.outline_editor.preview.coverage(170,180) != 0u8 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/transform-selection.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.selection.coverage(170,180) != 0u8 || s.doc.selection.coverage(415,250) != 255u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.coverage(170,180) != 255u8 || s.doc.selection.coverage(415,250) != 0u8 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.selection.coverage(415,250) != 255u8 { return false }
+    if s.doc.layers.layers[0].canvas.pixels[(180*s.doc.width()+170).to_u64()] != 0xffdf8844u32 { return false }
+    if !test_ui_warp(mut s) || !test_ui_layer_warp(mut s) || !test_ui_type_warp(mut s) { return false }
+    if !test_ui_type_path(mut s) { return false }
+    close_tab(mut s,true)
+    s.tool = previous
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

@@ -1,0 +1,81 @@
+namespace openshopblood
+
+priv fn bold_point(a: PathPoint,p: PathPoint,b: PathPoint,r: f64,sign: f64) -> PathPoint {
+    let left = std.f64.hypot(p.x-a.x,p.y-a.y)
+    let right = std.f64.hypot(b.x-p.x,b.y-p.y)
+    if left <= 1e-9 || right <= 1e-9 { return p }
+    let ix = (p.x-a.x)/left
+    let iy = (p.y-a.y)/left
+    let ox = (b.x-p.x)/right
+    let oy = (b.y-p.y)/right
+    let sx = sign*(iy+oy)
+    let sy = -sign*(ix+ox)
+    let length = std.f64.hypot(sx,sy)
+    if length <= 1e-9 { return p }
+    let d = 1.0+(ix*ox+iy*oy)
+    let turn = sign*(ox*iy-oy*ix)
+    if d <= 0.0 && turn <= 0.0 { return p }
+    let k = openshopblood.type_bold_math.miter(r,turn,std.num.min(left,right),d,length)
+    PathPoint { x: (p.x+sx*k).to_f32().to_f64(), y: (p.y+sy*k).to_f32().to_f64() }
+}
+
+// The signed area of the entire glyph selects the outward side. Holes
+// wind in reverse, so the same sign shrinks counters as stems grow.
+priv fn type_embolden(mut path: Path,size: f64) {
+    let points: Vec<PathPoint> = []
+    let ends: Vec<u64> = []
+    let area = 0.0f64
+    let start = 0u64
+    for s in path.segments {
+        if s.verb == .Close {
+            let end = points.len()
+            for j in start..end {
+                let p = points[j]
+                let q = points[if j+1u64 == end { start } else { j+1u64 }]
+                area += p.x*q.y-q.x*p.y
+            }
+            ends.push(end)
+            start = end
+        } else {
+            points.push(s.p0)
+            if s.verb == .Quadratic || s.verb == .Cubic { points.push(s.p1) }
+            if s.verb == .Cubic { points.push(s.p2) }
+        }
+    }
+    if area == 0.0 { return }
+    let r = openshopblood.type_bold_math.radius(size.to_f32()).to_f64()
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+    start = 0u64
+    for end in ends {
+        if start == end { continue }
+        // TrueType coordinates are exact multiples of 1/64 px. Collapse
+        // duplicate points, including repeated endpoints, in one pass.
+        let first = points[start]
+        let stop = end
+        while stop > start && points[stop-1u64] == first { stop -= 1u64 }
+        if stop > start {
+            let prev = points[stop-1u64]
+            let j = start
+            while j < stop {
+                let p = points[j]
+                let next = j+1u64
+                while next < stop && points[next] == p { next += 1u64 }
+                let q = if next == stop { first } else { points[next] }
+                let out = bold_point(prev,p,q,r,sign)
+                for i in j..next { points[i] = out }
+                prev = p
+                j = next
+            }
+            for i in stop..end { points[i] = points[start] }
+        }
+        start = end
+    }
+    let j = 0u64
+    for i in 0u64..path.segments.len() {
+        let n = seg_pt_count(path.segments[i].verb).to_u64()
+        if n > 0u64 { path.segments[i].p0 = points[j] }
+        if n > 1u64 { path.segments[i].p1 = points[j+1u64] }
+        if n > 2u64 { path.segments[i].p2 = points[j+2u64] }
+        j += n
+    }
+}

@@ -1,0 +1,55 @@
+namespace openshopblood
+
+priv fn bevel_texture(mut map: Vec<f32>,w: i32,h: i32,left: i32,top: i32,l: Layer,tiles: [PatternTile],pt: PatternPlacement,invert: bool,gain: f32) {
+    let .Some(k) = pat_find(tiles,pt.id) else { return }
+    let ox = pt.dx.to_f64()-left.to_f64()
+    let oy = pt.dy.to_f64()-top.to_f64()
+    if pt.link {
+        if l.style.reference is .Some(refpoint) {
+            ox += refpoint[0]
+            oy += refpoint[1]
+        } else {
+            let x = l.canvas.width
+            let y = l.canvas.height
+            for i in 0u64..l.canvas.pixels.len() {
+                if l.canvas.pixels[i] == 0u32 { continue }
+                x = std.num.min(x,i.to_i32()%l.canvas.width)
+                y = std.num.min(y,i.to_i32()/l.canvas.width)
+                if x == 0 { break }
+            }
+            ox += x.to_f64()
+            oy += y.to_f64()
+        }
+    }
+    let brush = texture_at(tiles,k,pt,ox,oy,w,h)
+    for y in 0..h {
+        for x in 0..w {
+            let p = texture_pixel(brush,tiles[k].image,x.to_u64(),y.to_u64())
+            let lum = (0.299f32*p[0]+0.587f32*p[1]+0.114f32*p[2])*p[3]
+            map[(y*w+x).to_u64()] += gain*(if invert { 1.0f32-lum } else { lum })
+        }
+    }
+}
+
+// The pinned renderer bounds a texture by the complete local effects map,
+// not the document. Samples beyond it are zero for both blur and lighting.
+priv fn bevel_margin(style: LayerStyle) -> i32 {
+    let extent = 0.0f32
+    for e in style.items {
+        if !e.enabled { continue }
+        if e.shadow == 2 && e.distance > 512.0f32 { continue }
+        let radius = if e.bevel != 0 { e.size+e.relief.soften }
+            else if e.satin || e.shadow != 0 { e.size+e.distance }
+            else if e.glow != 0 || e.stroke >= 0 { e.size } else { 0.0f32 }
+        extent = std.num.max(extent,radius)
+    }
+    std.f64.ceil(std.num.min(512.0,extent.to_f64())).to_i32()+2
+}
+
+priv fn bevel_clip(mut map: Vec<f32>,w: i32,h: i32,box: [i32; 4]) {
+    for y in 0..h {
+        let left = if y < box[1] || y >= box[3] { w } else { std.num.max(0,box[0]) }
+        for x in 0..left { map[(y*w+x).to_u64()] = 0.0f32 }
+        for x in std.num.max(left,box[2])..w { map[(y*w+x).to_u64()] = 0.0f32 }
+    }
+}

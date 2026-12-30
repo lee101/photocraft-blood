@@ -1,0 +1,123 @@
+namespace openshopblood
+
+priv fn bevel_equal(a: Relief,b: Relief) -> bool {
+    a.texture_depth == b.texture_depth && a.chisel == b.chisel && a.depth == b.depth && a.down == b.down && a.soften == b.soften && a.altitude == b.altitude &&
+        a.dark == b.dark && a.dark_mode == b.dark_mode && a.dark_opacity == b.dark_opacity &&
+        a.contour == b.contour && a.aa == b.aa && fx_curve_equal(a.profile,b.profile)
+}
+
+priv fn bevel_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    let e = s.doc.layers.layers[j].style.items[i].clone()
+    if y >= 5 && y < 36 && x < 128 { e.relief.chisel = (e.relief.chisel+1)%3 }
+    else if y >= 5 && y < 36 && x >= 128 {
+        if e.pattern.is_none() {
+            let key = if s.ranges.tile_count == 0u64 { pat_builtin_name(0u64) } else { s.doc.layers.patterns[0].id.clone() }
+            let style = s.doc.layers.layers[j].style.clone()
+            style.items[i].pattern = .Some(PatternPlacement { id: move key })
+            if !overlay_resolve(mut s.doc.layers,mut style) { s.status = "Cannot load pattern"; return }
+            s.doc.layers.layers[j].style = move style
+        }
+        s.ranges.pattern_page = true
+        s.needs_composite = true
+        return
+    }
+    else if y >= 45 && y < 76 { e.bevel = 1+(x-14)/71 }
+    else if y >= 82 && y < 113 {
+        if x < 121 { e.relief.down = !e.relief.down }
+        else if x < 246 { e.global = !e.global }
+        else { e.relief.contour = !e.relief.contour }
+    } else if y >= 119 && y < 335 && (y-119)%36 < 31 && x >= 248 && x < 329 {
+        let step = if (mods & KMOD_SHIFT) != 0u16 { 10.0f32 } else if (mods & KMOD_ALT) != 0u16 { 0.1f32 } else { 1.0f32 }
+        let d = if x < 290 { -step } else { step }
+        let row = (y-119)/36
+        if row == 0 { e.relief.depth = ol_ui_step(e.relief.depth*100.0f32,d,0.0f32,1000.0f32)/100.0f32 }
+        else if row == 1 { e.size = ol_ui_step(e.size,d,0.0f32,250.0f32) }
+        else if row == 2 { e.relief.soften = ol_ui_step(e.relief.soften,d,0.0f32,16.0f32) }
+        else if row == 5 && e.relief.contour { e.range = ol_ui_step(e.range*100.0f32,d,1.0f32,100.0f32)/100.0f32 }
+        else if row == 3 || row == 4 {
+            let l = if e.global { s.doc.layers.light } else { GlobalLight { angle: e.angle,altitude: e.relief.altitude } }
+            let next = light_edit(l,if row == 3 { LightParams { angle: .Some(l.angle+d) } }
+                else { LightParams { altitude: .Some(l.altitude+d) } })
+            if e.global { s.doc.layers.light = next } else { e.angle = next.angle; e.relief.altitude = next.altitude }
+        }
+    } else if y >= 337 && y < 405 {
+        let profile = y >= 373
+        if profile && !e.relief.contour { return }
+        if x >= 250 {
+            if profile { e.relief.aa = !e.relief.aa } else { e.aa = !e.aa }
+        } else {
+            s.ranges.profile = profile
+            s.ranges.curve_point = 0u64
+            s.ranges.curve_page = true
+        }
+    } else { return }
+    s.doc.layers.layers[j].style.items[i] = move e
+    s.needs_composite = true
+}
+
+priv fn bevel_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.doc.active_layer().to_u64()
+    let e = s.doc.layers.layers[j].style.items[s.ranges.selected]
+    let b = e.relief
+    let names = ["Inner","Outer","Emboss","Pillow","Stroke"]
+    let tech = ["Smooth >","Chisel Hard >","Chisel Soft >"]
+    shape_button(s,x+14,y+5,110,tech[b.chisel.to_u64()],true)
+    shape_button(s,x+128,y+5,78,"Texture >",!e.pattern.is_none())
+    shape_button(s,x+210,y+5,156,"< Layer Effects",false)
+    for k in 0i32..5i32 { shape_button(s,x+14+k*71,y+45,67,names[k.to_u64()],e.bevel == k+1) }
+    shape_button(s,x+14,y+82,103,if b.down { "Down" } else { "Up" },b.down)
+    shape_button(s,x+121,y+82,121,"Global light",e.global)
+    shape_button(s,x+246,y+82,120,"Contour",b.contour)
+    ol_stepper(s,x+39,y+119,"Depth (%)",b.depth*100.0f32)
+    ol_stepper(s,x+39,y+155,"Size (px)",e.size)
+    ol_stepper(s,x+39,y+191,"Soften (px)",b.soften)
+    ol_stepper(s,x+39,y+227,"Angle",if e.global { s.doc.layers.light.angle } else { e.angle })
+    ol_stepper(s,x+39,y+263,"Altitude",if e.global { s.doc.layers.light.altitude } else { b.altitude })
+    if b.contour {
+        ol_stepper(s,x+39,y+299,"Range (%)",e.range*100.0f32)
+        let profile = if b.profile.name.len() > 16u64 { "Custom" } else { b.profile.name.clone() }
+        shape_button(s,x+14,y+373,232,"Profile: $profile >",true)
+        shape_button(s,x+250,y+373,116,"Anti-alias",b.aa)
+    }
+    let gloss = if e.curve.name.len() > 16u64 { "Custom" } else { e.curve.name.clone() }
+    shape_button(s,x+14,y+337,232,"Gloss: $gloss >",true)
+    shape_button(s,x+250,y+337,116,"Anti-alias",e.aa)
+}
+
+priv fn test_ui_bevel(mut s: AppState,x: i32,y: i32) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    ranges_begin(mut s)
+    handle_mouse_down(mut s,x+250,y+15,0u16)
+    handle_mouse_down(mut s,x+190,y+64,0u16)
+    if !s.ranges.shadow_page || s.ranges.selected != 0u64 { return false }
+    handle_mouse_down(mut s,x+91,y+17,0u16)
+    handle_mouse_down(mut s,x+91,y+17,0u16)
+    handle_mouse_down(mut s,x+165,y+15,0u16)
+    if !s.ranges.pattern_page { return false }
+    handle_mouse_down(mut s,x+310,y+215,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+86,y+380,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/bevel-texture.bmp") { return false }
+    handle_mouse_down(mut s,x+277,y+16,0u16)
+    if s.ranges.pattern_page || !s.ranges.shadow_page { return false }
+    handle_mouse_down(mut s,x+264,y+56,0u16)
+    handle_mouse_down(mut s,x+310,y+98,0u16)
+    handle_mouse_down(mut s,x+301,y+128,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+86,y+387,0u16)
+    if !s.ranges.curve_page || !s.ranges.profile { return false }
+    handle_mouse_down(mut s,x+300,y+55,0u16)
+    handle_mouse_down(mut s,x+275,y+17,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/bevel.bmp") { return false }
+    handle_mouse_down(mut s,x+275,y+17,0u16)
+    handle_mouse_down(mut s,x+316,y+151,0u16)
+    handle_mouse_down(mut s,x+324,y+240,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.items.len() != 5u64 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let e = s.doc.layers.layers[1].style.items[0]
+    !e.pattern.is_none() && e.invert && e.relief.texture_depth == 1.1f32 && e.bevel == 4 && e.relief.chisel == 2 && e.relief.depth == 1.1f32 && e.relief.profile.name == "Cone" &&
+        e.curve.name == "Linear" && e.relief.dark_opacity == 0.6f32
+}

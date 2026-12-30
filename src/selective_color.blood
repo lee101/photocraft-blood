@@ -1,0 +1,155 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct SelectiveSettings {
+    values: [i16; 36] = [0i16; 36],
+    relative: bool = true,
+}
+
+@derive(std.Json)
+priv struct SelectiveEdit {
+    method: Option<str> = .None,
+    relative: Option<bool> = .None,
+    colors: Option<str> = .None,
+    reds: Option<Vec<f64>> = .None,
+    yellows: Option<Vec<f64>> = .None,
+    greens: Option<Vec<f64>> = .None,
+    cyans: Option<Vec<f64>> = .None,
+    blues: Option<Vec<f64>> = .None,
+    magentas: Option<Vec<f64>> = .None,
+    whites: Option<Vec<f64>> = .None,
+    neutrals: Option<Vec<f64>> = .None,
+    blacks: Option<Vec<f64>> = .None,
+    cyan: Option<f64> = .None,
+    magenta: Option<f64> = .None,
+    yellow: Option<f64> = .None,
+    black: Option<f64> = .None,
+}
+
+priv fn selective_range(key: str) -> i32 {
+    let keys = ["reds","yellows","greens","cyans","blues","magentas","whites","neutrals","blacks"]
+    for i in 0i32..9i32 { if keys[i.to_u64()] == key { return i } }
+    -1
+}
+
+priv fn selective_percent(value: f64) -> i16 {
+    let v = std.num.max(-100.0,std.num.min(100.0,value))
+    (if v < 0.0 { v-0.5 } else { v+0.5 }).to_i32().to_i16()
+}
+
+priv fn selective_update(mut s: SelectiveSettings,c: SelectiveEdit) -> bool {
+    if c.method is .Some(method) {
+        if method != "absolute" && method != "relative" { return false }
+        s.relative = method == "relative"
+    }
+    s.relative = c.relative ?? s.relative
+    for i in 0u64..9u64 {
+        let row = match i {
+            0u64 => c.reds.clone(), 1u64 => c.yellows.clone(), 2u64 => c.greens.clone(),
+            3u64 => c.cyans.clone(), 4u64 => c.blues.clone(), 5u64 => c.magentas.clone(),
+            6u64 => c.whites.clone(), 7u64 => c.neutrals.clone(), _ => c.blacks.clone(),
+        }
+        let .Some(v) = row else { continue }
+        if v.len() != 4u64 { return false }
+        for j in 0u64..4u64 { s.values[4u64*i+j] = selective_percent(v[j]) }
+    }
+    if c.colors is .Some(key) {
+        let range = selective_range(key)
+        if range < 0 { return false }
+        let start = 4u64*range.to_u64()
+        if c.cyan is .Some(v) { s.values[start] = selective_percent(v) }
+        if c.magenta is .Some(v) { s.values[start+1u64] = selective_percent(v) }
+        if c.yellow is .Some(v) { s.values[start+2u64] = selective_percent(v) }
+        if c.black is .Some(v) { s.values[start+3u64] = selective_percent(v) }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct SelectiveBand {
+    range: u64,
+    shifts: [f32; 3],
+}
+
+// Compile only nonzero ranges. Black compounds with each source ink before
+// the shift is limited to the amount of ink available at a given pixel.
+priv fn selective_compile(s: SelectiveSettings) -> Vec<SelectiveBand> {
+    let bands: Vec<SelectiveBand> = []
+    for i in 0u64..9u64 {
+        let at = 4u64*i
+        let k = s.values[at+3u64].to_i32().to_f32()/100.0f32
+        let shifts = [0.0f32; 3]
+        for j in 0u64..3u64 {
+            let v = s.values[at+j].to_i32().to_f32()/100.0f32
+            shifts[j] = openshopblood.press_math.selective_shift(v,k)
+        }
+        if shifts[0] != 0.0f32 || shifts[1] != 0.0f32 || shifts[2] != 0.0f32 {
+            bands.push(SelectiveBand { range: i,shifts })
+        }
+    }
+    bands
+}
+
+priv fn selective_value(c: [f32; 5],bands: [SelectiveBand],relative: bool) -> [f32; 5] {
+    if bands.len == 0u64 { return c }
+    let hi = std.num.max(c[0],std.num.max(c[1],c[2]))
+    let lo = std.num.min(c[0],std.num.min(c[1],c[2]))
+    let mid = c[0]+c[1]+c[2]-hi-lo
+    let top = hi-mid
+    let bottom = mid-lo
+    let delta = [0.0f32; 3]
+    for band in bands {
+        let w = match band.range {
+            0u64 => if c[0] >= hi { top } else { 0.0f32 },
+            1u64 => if c[2] <= lo { bottom } else { 0.0f32 },
+            2u64 => if c[1] >= hi { top } else { 0.0f32 },
+            3u64 => if c[0] <= lo { bottom } else { 0.0f32 },
+            4u64 => if c[2] >= hi { top } else { 0.0f32 },
+            5u64 => if c[1] <= lo { bottom } else { 0.0f32 },
+            6u64 => (lo-0.5f32)*2.0f32,
+            7u64 => ramp_unit(1.0f32-std.f64.abs((hi-0.5f32).to_f64()).to_f32()-std.f64.abs((lo-0.5f32).to_f64()).to_f32()),
+            _ => (0.5f32-hi)*2.0f32,
+        }
+        if w <= 0.0f32 { continue }
+        for i in 0u64..3u64 {
+            let ink = 1.0f32-c[i]
+            let d = if relative { band.shifts[i]*ink } else { band.shifts[i] }
+            d = std.num.min(1.0f32-ink,std.num.max(-ink,d))
+            delta[i] = openshopblood.press_math.selective_accumulate(delta[i],d,w)
+        }
+    }
+    let result = c
+    for i in 0u64..3u64 { result[i] = ramp_unit(c[i]-delta[i]) }
+    result
+}
+
+priv fn selective_pixels(mut pixels: Vec<u32>,s: SelectiveSettings) {
+    let bands = selective_compile(s)
+    if bands.is_empty() { return }
+    for p in mut pixels {
+        let v = ramp_rgba(p)
+        let r = selective_value([v[0],v[1],v[2],0.0f32,v[3]],bands,s.relative)
+        p = (p&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+    }
+}
+
+priv fn selective_read(data: [u8],mut r: PsdCursor) -> Option<SelectiveSettings> {
+    if psd_take(data,mut r,2u64) != 1u32 { return .None }
+    let s = SelectiveSettings { relative: psd_take(data,mut r,2u64) == 0u32 }
+    let _ = psd_sub(mut r,8u64)
+    for i in 0u64..36u64 {
+        let x = psd_take(data,mut r,2u64).to_i32()
+        s.values[i] = (if x >= 32768 { x-65536 } else { x }).to_i16()
+    }
+    if r.bad { return .None }
+    .Some(s)
+}
+
+priv fn selective_write(s: SelectiveSettings,mut out: std.bytes.Bytes) {
+    out.push_str("8BIMselc")
+    out.push_u32_be(84u32)
+    out.push_u16_be(1u16)
+    out.push_u16_be(if s.relative { 0u16 } else { 1u16 })
+    out.push_u64_be(0u64)
+    for v in s.values { out.push_u16_be((balance_limit(v.to_i32()) & 65535).to_u16()) }
+}

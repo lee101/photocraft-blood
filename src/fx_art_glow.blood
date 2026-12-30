@@ -1,0 +1,99 @@
+namespace openshopblood
+
+// The source alpha, not the output of earlier effects, determines the
+// holes. A ring may read only colours from strictly earlier rings.
+priv fn glow_bleed(mut rgb: Vec<[f32; 4]>,hidden: [bool],w: i32,h: i32,rings: i32) {
+    let any_hidden = false
+    for v in hidden { if v { any_hidden = true; break } }
+    if !any_hidden { return }
+    let depth = Vec.filled(rgb.len(),0i32)
+    let queue: Vec<i32> = []
+    for y in 0..h {
+        for x in 0..w {
+            let i = y*w+x
+            if !hidden[i.to_u64()] { continue }
+            rgb[i.to_u64()] = [0.0f32; 4]
+            let d = rings+1
+            for ny in std.num.max(0,y-1)..std.num.min(h,y+2) {
+                for nx in std.num.max(0,x-1)..std.num.min(w,x+2) {
+                    if !hidden[(ny*w+nx).to_u64()] { d = 1 }
+                }
+            }
+            depth[i.to_u64()] = d
+            if d == 1 { queue.push(i) }
+        }
+    }
+    let pos = 0u64
+    while pos < queue.len() {
+        let i = queue[pos]
+        pos += 1u64
+        let d = depth[i.to_u64()]
+        let x = i%w
+        let y = i/w
+        let total = [0.0f32; 4]
+        let count = 0.0f32
+        for ny in std.num.max(0,y-1)..std.num.min(h,y+2) {
+            for nx in std.num.max(0,x-1)..std.num.min(w,x+2) {
+                let j = (ny*w+nx).to_u64()
+                if depth[j] < d {
+                    for k in 0u64..3u64 { total[k] += rgb[j][k] }
+                    count += 1.0f32
+                } else if depth[j] > d+1 {
+                    depth[j] = d+1
+                    queue.push(j.to_i32())
+                }
+            }
+        }
+        for k in 0u64..3u64 { rgb[i.to_u64()][k] = total[k]/count }
+    }
+}
+
+priv fn art_glow_prepare(mut rgb: Vec<[f32; 4]>,mut lo: Vec<f32>,mut hi: Vec<f32>,hidden: [bool],w: i32,h: i32,e: ArtEffect,fast: bool) {
+    glow_bleed(mut rgb,hidden,w,h,brush_reach(e)/2)
+    if e.c > 1.0 { brush_blur(mut rgb,mut lo,mut hi,w,h,0.3f32+e.c.to_f32()*0.25f32,0.0f32) }
+    let width = std.f64.round(e.a.to_f32().to_f64()).to_i32()
+    let left = (width+1)/2
+    let right = width/2
+    let gain = 2.0f32+e.b.to_f32()*1.2f32
+    // Store the horizontal extrema transposed so both passes read contiguous rows.
+    for k in 0u64..3u64 {
+        if fast {
+            for y in 0..h {
+                for x in 0..w {
+                    let a = 1.0e30f32
+                    let b = -1.0e30f32
+                    for xx in std.num.max(0,x-left)..std.num.min(w,x+right+1) {
+                        let v = rgb[(y*w+xx).to_u64()][k]
+                        a = std.num.min(a,v)
+                        b = std.num.max(b,v)
+                    }
+                    lo[(x*h+y).to_u64()] = a
+                    hi[(x*h+y).to_u64()] = b
+                }
+            }
+        } else {
+            for i in 0u64..lo.len() { lo[i] = rgb[i][k] }
+        }
+        for x in 0..w {
+            for y in 0..h {
+                let i = (y*w+x).to_u64()
+                if hidden[i] { rgb[i][k] = 0.0f32; continue }
+                let a = 1.0e30f32
+                let b = -1.0e30f32
+                for yy in std.num.max(0,y-left)..std.num.min(h,y+right+1) {
+                    if fast {
+                        a = std.num.min(a,lo[(x*h+yy).to_u64()])
+                        b = std.num.max(b,hi[(x*h+yy).to_u64()])
+                    } else {
+                        for xx in std.num.max(0,x-left)..std.num.min(w,x+right+1) {
+                            let v = lo[(yy*w+xx).to_u64()]
+                            a = std.num.min(a,v)
+                            b = std.num.max(b,v)
+                        }
+                    }
+                }
+                rgb[i][k] = art_clamp((b-a)*0.5f32*gain)
+            }
+        }
+    }
+}

@@ -1,0 +1,38 @@
+namespace openshopblood
+
+test "CMYK signed bounds survive duplication and PSD without using black ink as alpha" {
+    let .Some(d) = Document.new(32,24,0xff253957u32) else { assert false }
+    assert cmyk_convert(mut d,true)
+    assert press_new(mut d,"Outside",-1) == 1
+    let b = MaskBox { x: -19i64,y: 8i64,right: -17i64,bottom: 9i64 }
+    assert press_extent_grow(mut d.layers,1u64,b)
+    d.layers.layers[1].extent.pixels = [0x11628344u32,0xcc932d14u32]
+    d.layers.layers[1].extent.alpha = [0u8,193u8]
+    assert press_new(mut d,"Copy",1) == 2
+    d.layers.layers[2].extent.alpha[0] = 87u8
+    let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    let .Some(copy) = native_psd(bytes,4u32) else { assert false }
+    assert copy.layer_count() == 3 && press_valid(copy)
+    assert press_edge(copy.layers.layers[1],-19i64,8i64) == [0x11628344u32,0u32]
+    assert press_edge(copy.layers.layers[2],-19i64,8i64) == [0x11628344u32,87u32]
+    assert press_edge(copy.layers.layers[2],-18i64,8i64) == [0xcc932d14u32,193u32]
+    assert press_edge(copy.layers.layers[1],-17i64,8i64) == [0xffffffffu32,0u32]
+}
+
+test "CMYK spill growth checks signed coordinates and storage limits before allocating" {
+    let .Some(d) = Document.new(16,16,0xff438abbu32) else { assert false }
+    assert cmyk_convert(mut d,true)
+    assert press_new(mut d,"Paint",-1) == 1
+    assert !press_extent_grow(mut d.layers,1u64,MaskBox { x: -30001i64,bottom: 10i64 })
+    assert !press_extent_grow(mut d.layers,1u64,MaskBox { x: -30000i64,bottom: 30000i64 })
+    assert !press_extent_grow(mut d.layers,1u64,MaskBox { x: 8i64,right: 7i64,bottom: 1i64 })
+    assert d.layers.layers[1].extent.pixels.is_empty()
+    let b = MaskBox { x: -5i64,y: -6i64,right: 1i64,bottom: 1i64 }
+    assert press_extent_grow(mut d.layers,1u64,b)
+    d.layers.layers[1].extent.pixels[0] = 0x11556677u32
+    d.layers.layers[1].extent.alpha[0] = 39u8
+    assert !press_extent_grow(mut d.layers,1u64,size_shift(b,1i64,1i64))
+    assert press_extent_grow(mut d.layers,1u64,MaskBox { x: -7i64,y: -8i64,right: 3i64,bottom: 5i64 })
+    assert press_edge(d.layers.layers[1],-5i64,-6i64) == [0x11556677u32,39u32]
+    assert press_edge(d.layers.layers[1],-6i64,-6i64) == [0xffffffffu32,0u32]
+}

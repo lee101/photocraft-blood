@@ -1,0 +1,111 @@
+namespace openshopblood
+
+priv fn warp_split_curve(p: [PathPoint; 4],t: f64) -> [PathPoint; 7] {
+    let a = warp_blend(p[0],p[1],t)
+    let b = warp_blend(p[1],p[2],t)
+    let c = warp_blend(p[2],p[3],t)
+    let d = warp_blend(a,b,t)
+    let e = warp_blend(b,c,t)
+    [p[0],a,d,warp_blend(d,e,t),e,c,p[3]]
+}
+
+priv fn warp_split_axis(mut g: WarpGrid,t: f64,vertical: bool) -> bool {
+    let knots = if vertical { g.vs.clone() } else { g.us.clone() }
+    if knots.len() >= 65u64 { return false }
+    let cell = warp_locate(knots,t,false)
+    if !(cell.1 >= 0.01 && cell.1 <= 0.99) { return false }
+    let n = 3u64*knots.len()-2u64
+    let lines = g.points.len()/n
+    let step = if vertical { lines } else { 1u64 }
+    let out = Vec.filled((n+3u64)*lines,PathPoint { x: 0.0,y: 0.0 })
+    for j in 0u64..lines {
+        let src = if vertical { j } else { j*n }
+        let dest = if vertical { j } else { j*(n+3u64) }
+        let k = src+cell.0*step
+        let seg = warp_split_curve([g.points[k],g.points[k+step],g.points[k+2u64*step],g.points[k+3u64*step]],cell.1)
+        for i in 0u64..(n+3u64) {
+            out[dest+i*step] = if i < cell.0 { g.points[src+i*step] }
+                else if i < cell.0+7u64 { seg[i-cell.0] }
+                else { g.points[src+(i-3u64)*step] }
+        }
+    }
+    let next: Vec<f64> = []
+    for i in 0u64..knots.len() {
+        next.push(knots[i])
+        if i == cell.0/3u64 { next.push(t) }
+    }
+    if vertical { g.vs = move next } else { g.us = move next }
+    g.points = move out
+    true
+}
+
+priv fn warp_absolute(mut g: WarpGrid) {
+    if !g.normalized { return }
+    for p in mut g.points {
+        p.x = g.x+p.x*g.w
+        p.y = g.y+p.y*g.h
+    }
+    g.normalized = false
+}
+
+priv fn warp_as_mesh(g: WarpGrid) -> WarpMesh {
+    let points: Vec<Vec<f64>> = []
+    for p in g.points { points.push([p.x,p.y]) }
+    WarpMesh { us: g.us.clone(),vs: g.vs.clone(),points: move points }
+}
+
+priv fn warp_middle(k: [f64]) -> f64 {
+    let i = warp_locate(k,0.5,false).0/3u64
+    (k[i]+k[i+1u64])*0.5
+}
+
+priv fn warp_split_editor(mut s: AppState,key: i32) -> bool {
+    let e = s.outline_editor
+    let grid = WarpGrid { x: 0.0,y: 0.0,w: 1.0,h: 1.0 }
+    let m = [1.0f64,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+    if e.stored {
+        let .Some(obj) = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart else { return false }
+        let .Some(place) = warp_placement(obj.quad,warp_rect(obj.width,obj.height)) else { return false }
+        m = place
+        let .Some(spec) = smart_adjusted(e,obj,m) else { return false }
+        let .Some(mesh) = spec.mesh else { return false }
+        if !warp_custom(mut grid,mesh) { return false }
+    } else {
+        let mesh = WarpMesh { us: e.us.clone(),vs: e.vs.clone(),points: e.corners.clone() }
+        if !warp_custom(mut grid,mesh) { return false }
+    }
+    let u = warp_middle(grid.us)
+    let v = warp_middle(grid.vs)
+    let across = key != SDLK_h && warp_split_axis(mut grid,u,false)
+    let down = key != SDLK_v && warp_split_axis(mut grid,v,true)
+    if !across && !down { return false }
+    let points: Vec<Vec<f64>> = []
+    for p in grid.points {
+        let .Some(q) = warp_project(m,p.x,p.y) else { return false }
+        points.push([q.x,q.y])
+    }
+    s.outline_editor.cols = 3u64*grid.us.len()-2u64
+    s.outline_editor.us = grid.us.clone()
+    s.outline_editor.vs = grid.vs.clone()
+    s.outline_editor.corners = move points
+    true
+}
+
+// An anisotropic replacement changes the aspect used by Arc and related
+// presets. Split the old surface before rescaling, preserving its shape.
+priv fn smart_replace_warp(w: WarpSpec,sx: f64,sy: f64) -> Option<WarpSpec> {
+    let transform = [sx,0.0,0.0,0.0,sy,0.0,0.0,0.0,1.0]
+    if std.f64.abs(sx-sy) > 1e-9 && warp_kind(w.style)? < 16 {
+        let grid = warp_spec_grid(w)?
+        if grid.points.len() != 16u64 { return .None }
+        warp_absolute(mut grid)
+        for vertical in [false,true] {
+            for t in [0.25f64,0.5,0.75] {
+                if !warp_split_axis(mut grid,t,vertical) { return .None }
+            }
+        }
+        let mesh = WarpSpec { style: "custom",bounds: w.bounds.clone(),mesh: .Some(warp_as_mesh(grid)) }
+        return warp_reframe(mesh,transform)
+    }
+    warp_reframe(w,transform)
+}

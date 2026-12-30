@@ -1,0 +1,17 @@
+namespace openshopblood.fx_relight_math
+
+pub fn luma(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.2126 * v_r) + (0.7152 * v_g)) + (0.0722 * v_b))
+}
+
+pub fn sigma(v_softness: f32, v_side: f32) -> f32 {
+    (((v_softness / 100.0) * 0.08) * v_side)
+}
+
+pub fn dot(v_x: f32, v_y: f32, v_z: f32, v_a: f32, v_b: f32, v_c: f32) -> f32 {
+    (((v_x * v_a) + (v_y * v_b)) + (v_z * v_c))
+}
+
+pub fn channel(v_v: f32, v_illumination: f32, v_shade: f32, v_color: f32) -> f32 {
+    (((v_v / v_illumination) * v_shade) * v_color)
+}

@@ -1,0 +1,31 @@
+namespace openshopblood
+
+priv fn air_interval(b: PenAxes) -> f64 {
+    openshopblood.airbrush_math.interval(std.num.max(0.1f32,std.num.min(1000.0f32,b.buildUpRate.to_f32())).to_f64())
+}
+
+// The two initial deposits share a Fade step, but not the random streams.
+priv fn air_step(enabled: bool,i: u64) -> u64 {
+    if enabled && i > 0u64 { i-1u64 } else { i }
+}
+
+@derive(Copy)
+priv struct AirHold {
+    after: u64,
+    point: MotionPoint,
+}
+
+priv fn air_held(mut path: MotionPath,prior: u64,pos: MotionPoint,time: f64) {
+    if prior != path.sent { return }
+    let held = pos
+    held.pen.time = time
+    path.holds.push(AirHold { after: prior,point: held })
+}
+
+priv fn air_eraser(mut tip: StrokeTip) {
+    if tip.hardness != 0.0f32 || tip.mode == 2 { return }
+    tip.air = true
+    tip.shoulder = openshopblood.airbrush_math.shoulder(tip.radius,tip.shoulder)
+    let reach = tip.shoulder*std.f32.pow(6.76f32,1.0f32/2.3f32)+(if tip.mode == 3 { 0.75f32 } else { 0.5f32 })
+    tip.reach2 = reach*reach
+}

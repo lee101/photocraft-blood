@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "Image Size scales type after layout; pointer and PSD recover the same warped coordinates" {
+    let .Some(d) = Document.new(256,180,0u32) else { assert false }
+    let t = TypeSpec.new("AVATAR",32.0,99.0,40.0,0xff285890u32)
+    t.warp = text_warp(1,45.0,8.0,-5.0,false)
+    assert d.set_type(-1,t)
+    let cmd = SizeCommand { op: "image.imageSize",width: .Some(384.0),height: .Some(90.0) }
+    assert size_command(mut d,cmd).is_some()
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(layers) = psd_decode_layers(bytes) else { assert false }
+    let .Some(next) = layers.layers[1].type_data else { assert false }
+    assert next.size == t.size && next.scale_x == 1.5 && next.scale_y == 0.5
+    assert next.x == 48.0 && next.y == 49.5
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(flow) = next.flow(f) else { assert false }
+    let .Some(grid) = tw_grid(next,f,flow) else { assert false }
+    let p = type_place(next,warp_map(grid,110.0,38.0))
+    let q = tw_pointer(next,f,flow,p.x,p.y)
+    assert std.f64.abs(q.x-110.0) < 0.1 && std.f64.abs(q.y-38.0) < 0.1
+    let .Some(c) = type_canvas(next,384,90) else { assert false }
+    assert c.pixels == d.layers.layers[1].canvas.pixels
+}
+
+test "Type resolution changes keep cached ink and reject oversized local metrics atomically" {
+    let .Some(d) = Document.new(180,150,0u32) else { assert false }
+    let t = TypeSpec.new("Box",9.0,12.0,24.0,0xff285890u32)
+    t.width = 126.0
+    t.height = 85.0
+    assert d.set_type(-1,t)
+    d.layers.layers[1].canvas.pixels[0] = 0xff123456u32
+    let cmd = SizeCommand { op: "image.imageSize",resolution: .Some(144.0) }
+    assert size_command(mut d,cmd).is_some()
+    let .Some(next) = d.layers.layers[1].type_data else { assert false }
+    assert next.scale_x == 0.5 && next.scale_y == 0.5 && next.size == 48.0
+    assert next.width == 252.0 && next.height == 170.0
+    assert d.layers.layers[1].canvas.pixels[0] == 0xff123456u32
+    assert d.set_type(-1,TypeSpec.new("A",1.0,100.0,300.0,t.color))
+    cmd.resolution = .Some(288.0)
+    assert size_command(mut d,cmd).is_none()
+    assert d.layers.dpi == 144.0f32
+    let .Some(original) = d.layers.layers[1].type_data else { assert false }
+    assert original.size == 48.0 && original.scale_x == 0.5
+}

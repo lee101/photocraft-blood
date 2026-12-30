@@ -1,0 +1,124 @@
+namespace openshopblood
+
+priv fn recolor_active(s: AppState) -> bool {
+    s.tool == .Brush && s.recolor
+}
+
+priv fn bg_active(s: AppState) -> bool {
+    s.tool == .Eraser && s.bg_eraser
+}
+
+priv fn bg_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let replace = recolor_active(s)
+    let b = if replace { s.recolor_settings } else { s.bg_settings }
+    let count = if replace { 7 } else { 6 }
+    for i in 0i32..count {
+        let label = match i {
+            0 => if replace { "Replace  ${pen_diameter(s)}px" } else { "BG Erase  ${pen_diameter(s)}px" },
+            1 => "-  Tol: ${b.tolerance.to_i32()}%  +",
+            2 => match b.sampling { "once" => "Once","continuous" => "Continuous",_ => "BG swatch" },
+            3 => match b.limits { "contiguous" => "Contiguous","findEdges" => "Find edges",_ => "Discontiguous" },
+            4 => if replace { "Anti-alias" } else { "Protect FG" },
+            6 => b.mode,
+            _ => "Pen tolerance",
+        }
+        let on = (i == 4 && (if replace { b.antiAlias } else { b.protectForegroundColor })) || (i == 5 && b.toleranceControl == "penPressure")
+        sdl_fill_rect(s.renderer,8+i*116,27,113,21,if on { 0xff28659bu32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,label,13+i*116,30,0xffeeeeeeu32)
+    }
+}
+
+priv fn bg_option_click(mut s: AppState,x: i32,mods: u16) {
+    if x < 8 { return }
+    let replace = recolor_active(s)
+    let b = if replace { s.recolor_settings.clone() } else { s.bg_settings.clone() }
+    match (x-8)/116 {
+        1 => {
+            let step = if (mods&KMOD_SHIFT) != 0u16 { 10.0f32 } else { 1.0f32 }
+            b.tolerance = std.num.min(100.0f32,std.num.max(1.0f32,b.tolerance+(if x < 182 { -step } else { step })))
+        },
+        2 => { b.sampling = match b.sampling { "continuous" => "once","once" => "backgroundSwatch",_ => "continuous" } },
+        3 => { b.limits = match b.limits { "contiguous" => "findEdges","findEdges" => "discontiguous",_ => "contiguous" } },
+        4 => { if replace { b.antiAlias = !b.antiAlias } else { b.protectForegroundColor = !b.protectForegroundColor } },
+        6 => {
+            if !replace { return }
+            b.mode = match b.mode { "color" => "luminosity","luminosity" => "hue","hue" => "saturation",_ => "color" }
+        },
+        5 => { b.toleranceControl = if b.toleranceControl == "penPressure" { "off" } else { "penPressure" } },
+        _ => return,
+    }
+    if replace {
+        s.recolor_settings = move b
+        s.status = "Color Replacement: [ ] size, Shift adjusts tolerance by 10"
+        return
+    }
+    s.bg_settings = move b
+    s.status = "Background Eraser: [ ] size, Shift adjusts tolerance by 10"
+}
+
+priv fn test_bg_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff425566u32) else { return false }
+    doc.layers.layers[0].canvas.draw_rect_filled(100,0,109,159,0xffff0000u32)
+    if !add_tab(mut s,move doc,"") { return false }
+    let old = std.mem.replace(mut s.pen,PenInput { diameter: 23 })
+    let shape = s.brush_shape
+    let config = std.mem.replace(mut s.bg_settings,BgSettings {})
+    handle_key(mut s,SDLK_e,KMOD_ALT|KMOD_SHIFT)
+    render_frame(mut s)
+    handle_mouse_down(mut s,205,34,KMOD_SHIFT)
+    handle_mouse_down(mut s,260,34,0u16)
+    if !bg_active(s) || s.bg_settings.tolerance != 60.0f32 || s.bg_settings.sampling != "once" { return false }
+    let a = app_layout_canvas_to_screen(s.layout,50,80)
+    let z = app_layout_canvas_to_screen(s.layout,160,80)
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let k = 80u64*240u64
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,z.0,z.1)
+        if s.ink_drag.is_none() || s.doc.layers.layers[0].canvas.pixels[k+50u64] != 0u32 { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,z.0,z.1)
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if before != s.doc.layers.layers[0].canvas.pixels { return false }
+    }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[k+105u64] != 0xffff0000u32 || s.doc.layers.layers[0].canvas.pixels[k+140u64] != 0u32 { return false }
+    handle_key(mut s,SDLK_e,0u16)
+    let fg = s.fg_rgb
+    s.fg_rgb = 0xffaa00u32
+    let settings = std.mem.replace(mut s.recolor_settings,BgSettings { tolerance: 30.0f32 })
+    handle_key(mut s,SDLK_b,KMOD_ALT|KMOD_SHIFT)
+    render_frame(mut s)
+    handle_mouse_down(mut s,260,34,0u16)
+    handle_mouse_down(mut s,727,34,0u16)
+    handle_mouse_down(mut s,500,34,0u16)
+    if !recolor_active(s) || s.recolor_settings.mode != "luminosity" || s.recolor_settings.antiAlias { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let preview: Vec<u32> = []
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,z.0,z.1)
+        preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if s.ink_drag.is_none() || preview[k+50u64] == before[k+50u64] || preview[k+105u64] != before[k+105u64] { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,z.0,z.1)
+            if preview != s.doc.layers.layers[0].canvas.pixels { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if before != s.doc.layers.layers[0].canvas.pixels { return false }
+    }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if preview != s.doc.layers.layers[0].canvas.pixels { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    if recolor_active(s) { return false }
+    s.fg_rgb = fg
+    s.recolor_settings = move settings
+    s.pen = move old
+    s.bg_settings = move config
+    s.brush_shape = shape
+    close_tab(mut s,true)
+    !bg_active(s)
+}

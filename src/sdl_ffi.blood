@@ -15,16 +15,22 @@ pub const SDL_QUIT: u32 = 0x100u32
 pub const SDL_WINDOWEVENT: u32 = 0x200u32
 pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6u8
 pub const SDL_KEYDOWN: u32 = 0x300u32
+pub const SDL_TEXTINPUT: u32 = 0x303u32
 pub const SDL_KEYUP: u32 = 0x301u32
 pub const SDL_MOUSEMOTION: u32 = 0x400u32
 pub const SDL_MOUSEBUTTONDOWN: u32 = 0x401u32
 pub const SDL_MOUSEBUTTONUP: u32 = 0x402u32
 pub const SDL_MOUSEWHEEL: u32 = 0x403u32
+pub const SDL_FINGERDOWN: u32 = 0x700u32
+pub const SDL_FINGERUP: u32 = 0x701u32
+pub const SDL_FINGERMOTION: u32 = 0x702u32
+pub const SDL_WINDOWEVENT_FOCUS_LOST: u8 = 13u8
 pub const SDL_BUTTON_LEFT: u8 = 1u8
 pub const SDL_BUTTON_RIGHT: u8 = 3u8
 
 pub const SDLK_RETURN: i32 = 13
 pub const SDLK_ESCAPE: i32 = 27
+pub const SDLK_F5: i32 = 1073741886
 pub const SDLK_BACKSPACE: i32 = 8
 pub const SDLK_TAB: i32 = 9
 pub const SDLK_SPACE: i32 = 32
@@ -33,6 +39,9 @@ pub const SDLK_RIGHTBRACKET: i32 = 93
 pub const SDLK_SLASH: i32 = 47
 pub const SDLK_0: i32 = 48
 pub const SDLK_1: i32 = 49
+pub const SDLK_c: i32 = 99
+pub const SDLK_u: i32 = 117
+pub const SDLK_v: i32 = 118
 pub const SDLK_n: i32 = 110
 pub const SDLK_s: i32 = 115
 pub const SDLK_o: i32 = 111
@@ -49,7 +58,9 @@ pub const SDLK_r: i32 = 114
 pub const SDLK_t: i32 = 116
 pub const SDLK_p: i32 = 112
 pub const SDLK_g: i32 = 103
+pub const SDLK_h: i32 = 104
 pub const SDLK_i: i32 = 105
+pub const SDLK_j: i32 = 106
 pub const SDLK_f: i32 = 102
 pub const SDLK_d: i32 = 100
 pub const SDLK_x: i32 = 120
@@ -58,6 +69,7 @@ pub const SDLK_MINUS: i32 = 45
 pub const SDLK_EQUALS: i32 = 61
 
 pub const KMOD_SHIFT: u16 = 0x0003u16
+pub const KMOD_GUI: u16 = 0x0C00u16
 pub const KMOD_CTRL: u16 = 0x00C0u16
 pub const KMOD_ALT: u16 = 0x0300u16
 
@@ -82,12 +94,12 @@ pub struct SdlColor {
 pub extern service Sdl {
     fn init(flags: u32) -> i32 = "SDL_Init"
     fn quit() = "SDL_Quit"
-    fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> std.ffi.MutPtr<u8> = "SDL_CreateWindow"
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateWindow"
     fn destroy_window(win: std.ffi.MutPtr<u8>) = "SDL_DestroyWindow"
     fn set_window_min_size(win: std.ffi.MutPtr<u8>, w: i32, h: i32) = "SDL_SetWindowMinimumSize"
     fn set_window_size(win: std.ffi.MutPtr<u8>, w: i32, h: i32) = "SDL_SetWindowSize"
     fn set_window_title(win: std.ffi.MutPtr<u8>, title: std.ffi.CStr) = "SDL_SetWindowTitle"
-    fn create_renderer(win: std.ffi.MutPtr<u8>, index: i32, flags: u32) -> std.ffi.MutPtr<u8> = "SDL_CreateRenderer"
+    fn create_renderer(win: std.ffi.MutPtr<u8>, index: i32, flags: u32) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateRenderer"
     fn destroy_renderer(ren: std.ffi.MutPtr<u8>) = "SDL_DestroyRenderer"
     fn set_draw_color(ren: std.ffi.MutPtr<u8>, r: u8, g: u8, b: u8, a: u8) -> i32 = "SDL_SetRenderDrawColor"
     fn set_draw_blend_mode(ren: std.ffi.MutPtr<u8>, mode: i32) -> i32 = "SDL_SetRenderDrawBlendMode"
@@ -100,21 +112,30 @@ pub extern service Sdl {
     fn render_copy(ren: std.ffi.MutPtr<u8>, tex: std.ffi.MutPtr<u8>, src: Option<SdlRect>, dst: Option<SdlRect>) -> i32 = "SDL_RenderCopy"
     fn render_present(ren: std.ffi.MutPtr<u8>) = "SDL_RenderPresent"
     fn render_read_pixels(ren: std.ffi.MutPtr<u8>, rect: Option<SdlRect>, fmt: u32, @ptr mut pixels: [u32], pitch: i32) -> i32 = "SDL_RenderReadPixels"
-    fn create_texture(ren: std.ffi.MutPtr<u8>, fmt: u32, access: i32, w: i32, h: i32) -> std.ffi.MutPtr<u8> = "SDL_CreateTexture"
+    fn create_texture(ren: std.ffi.MutPtr<u8>, fmt: u32, access: i32, w: i32, h: i32) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateTexture"
     fn destroy_texture(tex: std.ffi.MutPtr<u8>) = "SDL_DestroyTexture"
     fn set_texture_blend_mode(tex: std.ffi.MutPtr<u8>, mode: i32) -> i32 = "SDL_SetTextureBlendMode"
     fn update_texture(tex: std.ffi.MutPtr<u8>, rect: Option<SdlRect>, @ptr pixels: [u32], pitch: i32) -> i32 = "SDL_UpdateTexture"
-    fn create_texture_from_surface(ren: std.ffi.MutPtr<u8>, surf: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> = "SDL_CreateTextureFromSurface"
+    fn create_texture_from_surface(ren: std.ffi.MutPtr<u8>, surf: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SDL_CreateTextureFromSurface"
     fn free_surface(surf: std.ffi.MutPtr<u8>) = "SDL_FreeSurface"
     fn poll_event(@ptr mut ev: [u8]) -> i32 = "SDL_PollEvent"
     fn wait_event(@ptr mut ev: [u8]) -> i32 = "SDL_WaitEvent"
+    fn wait_timeout(@ptr mut ev: [u8],timeout: i32) -> i32 = "SDL_WaitEventTimeout"
+    fn ticks() -> u32 = "SDL_GetTicks"
+    fn video_driver() -> Option<std.ffi.Ptr<u8>> = "SDL_GetCurrentVideoDriver"
+    fn get_clipboard_text() -> Option<std.ffi.MutPtr<u8>> = "SDL_GetClipboardText"
+    fn set_clipboard_text(text: std.ffi.CStr) -> i32 = "SDL_SetClipboardText"
+    fn free_memory(mem: std.ffi.MutPtr<u8>) = "SDL_free"
+    fn start_text_input() = "SDL_StartTextInput"
+    fn stop_text_input() = "SDL_StopTextInput"
+    fn get_mouse_state(@ptr mut x: [i32], @ptr mut y: [i32]) -> u32 = "SDL_GetMouseState"
     fn get_mod_state() -> u16 = "SDL_GetModState"
     fn ttf_init() -> i32 = "TTF_Init"
     fn ttf_was_init() -> i32 = "TTF_WasInit"
     fn ttf_quit() = "TTF_Quit"
-    fn ttf_open_font(file: std.ffi.CStr, ptsize: i32) -> std.ffi.MutPtr<u8> = "TTF_OpenFont"
+    fn ttf_open_font(file: std.ffi.CStr, ptsize: i32) -> Option<std.ffi.MutPtr<u8>> = "TTF_OpenFont"
     fn ttf_close_font(font: std.ffi.MutPtr<u8>) = "TTF_CloseFont"
-    fn ttf_render_utf8_blended(font: std.ffi.MutPtr<u8>, text: std.ffi.CStr, move color: SdlColor) -> std.ffi.MutPtr<u8> = "TTF_RenderUTF8_Blended"
+    fn ttf_render_utf8_blended(font: std.ffi.MutPtr<u8>, text: std.ffi.CStr, move color: SdlColor) -> Option<std.ffi.MutPtr<u8>> = "TTF_RenderUTF8_Blended"
 }
 
 pub fn ev_u32(ev: [u8], off: u64) -> u32 {
@@ -145,14 +166,14 @@ pub fn sdl_surface_size(surf: std.ffi.MutPtr<u8>) -> (i32, i32) needs { std.Unsa
 pub fn sdl_open_font_path(path: str, ptsize: i32) -> std.ffi.MutPtr<u8> needs { Sdl } {
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(path) catch { _ => return std.ffi.MutPtr.null() }
-        Sdl.ttf_open_font(cs, ptsize)
+        Sdl.ttf_open_font(cs, ptsize) ?? std.ffi.MutPtr.null()
     }
 }
 
 pub fn sdl_create_window_title(title: str, w: i32, h: i32, flags: u32) -> std.ffi.MutPtr<u8> needs { Sdl } {
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(title) catch { _ => return std.ffi.MutPtr.null() }
-        Sdl.create_window(cs, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags)
+        Sdl.create_window(cs, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags) ?? std.ffi.MutPtr.null()
     }
 }
 
@@ -182,12 +203,12 @@ pub fn sdl_draw_text(
     }
     provide { std.mem.Arena } {
         let cs = std.ffi.CStr.from_str(text) catch { _ => return }
-        let surf = Sdl.ttf_render_utf8_blended(font, cs, move col)
+        let .Some(surf) = Sdl.ttf_render_utf8_blended(font, cs, move col) else { return }
         if surf.is_null() {
             return
         }
         let sz = sdl_surface_size(surf)
-        let tex = Sdl.create_texture_from_surface(ren, surf)
+        let tex = Sdl.create_texture_from_surface(ren, surf) ?? std.ffi.MutPtr.null()
         Sdl.free_surface(surf)
         if tex.is_null() {
             return
@@ -218,4 +239,42 @@ pub fn sdl_draw_rect(ren: std.ffi.MutPtr<u8>, x: i32, y: i32, w: i32, h: i32, ar
         ((argb >> 24) & 255u32).to_u8(),
     )
     let _ = Sdl.render_draw_rect(ren, SdlRect { x, y, w, h })
+}
+
+pub const SDLK_UP: i32 = 1073741906
+pub const SDLK_DOWN: i32 = 1073741905
+pub const SDLK_LEFT: i32 = 1073741904
+pub const SDLK_RIGHT: i32 = 1073741903
+pub const SDLK_HOME: i32 = 1073741898
+pub const SDLK_END: i32 = 1073741901
+
+pub fn sdl_clipboard_read() -> Option<str> needs { Sdl, std.Unsafe } {
+    let .Some(ptr) = Sdl.get_clipboard_text() else { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..(TYPE_MAX_BYTES + 1u64) {
+        let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(ptr.raw() + i)
+        let b = p.read()
+        if b == 0u8 { break }
+        bytes.push_byte(b)
+    }
+    Sdl.free_memory(ptr)
+    .Some(bytes.to_str() catch { std.Malformed { .. } => return .None })
+}
+
+pub fn sdl_clipboard_write(text: str) -> bool needs { Sdl } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => return false }
+        Sdl.set_clipboard_text(cs) == 0
+    }
+}
+
+// Never modify the user's system clipboard during UI self-tests.
+pub fn sdl_dummy_driver() -> bool needs { Sdl, std.Unsafe } {
+    let .Some(ptr) = Sdl.video_driver() else { return false }
+    let expected = "dummy"
+    for i in 0u64..6u64 {
+        let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(ptr.raw() + i)
+        if p.read() != (if i == 5u64 { 0u8 } else { expected.byte(i) }) { return false }
+    }
+    true
 }

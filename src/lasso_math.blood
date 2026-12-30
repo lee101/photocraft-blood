@@ -1,0 +1,9 @@
+namespace openshopblood.lasso_math
+
+pub fn starts(v_winding: i32, v_delta: i32) -> bool {
+    ((v_winding == 0) && ((v_winding + v_delta) != 0))
+}
+
+pub fn ends(v_winding: i32, v_delta: i32) -> bool {
+    ((v_winding != 0) && ((v_winding + v_delta) == 0))
+}

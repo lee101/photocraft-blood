@@ -1,0 +1,37 @@
+namespace openshopblood
+
+priv fn heal_patterned(c: InkPaint) -> bool {
+    c.op == "paint.healingBrush" && c.stamp.sourceMode is .Some(name) && name == "pattern"
+}
+
+priv fn heal_phase(first: f64,size: i32) -> f64 {
+    let t = (size/2+1).to_f64()-first
+    (t-std.f64.floor(t/size.to_f64())*size.to_f64()).to_f32().to_f64()
+}
+
+priv fn heal_pattern(d: Document,c: InkPaint,mut m: StampMap) -> bool {
+    let key = if c.stamp.pattern is .Some(v) && !v.is_empty() { v.clone() } else { pat_builtin_name(0u64) }
+    let tile = if pat_find(d.layers.patterns,key) is .Some(i) { d.layers.patterns[i].clone() }
+        else if pat_builtin(key) is .Some(p) { p }
+        else { return false }
+    if !tile.image.is_valid() { return false }
+    if c.stamp.phase is .Some(phase) {
+        if phase.len() != 2u64 || std.f64.abs(phase[0]) > 1e12 || std.f64.abs(phase[1]) > 1e12 { return false }
+        m.sx = phase[0].to_f32().to_f64()
+        m.sy = phase[1].to_f32().to_f64()
+    } else if !c.stamp.aligned {
+        m.sx = heal_phase(m.ax,tile.image.width)
+        m.sy = heal_phase(m.ay,tile.image.height)
+    }
+    m.pattern = .Some(move tile)
+    true
+}
+
+priv fn heal_tile(c: Canvas,x: f64,y: f64) -> [f32; 4] {
+    let blur: Vec<[f32; 4]> = []
+    let out = pat_sample(c,blur,x,y)
+    if out[3] > 1e-6f32 && out[3] != 1.0f32 {
+        for ch in 0u64..3u64 { out[ch] /= out[3] }
+    }
+    out
+}

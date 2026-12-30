@@ -1,0 +1,392 @@
+namespace openshopblood
+
+test "Rotate Roman keeps the run editable and exchanges its baseline direction" {
+    let t = TypeSpec.new("A8©W",110.0,16.0,36.0,0xff224488u32)
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(horizontal) = type_canvas(t,256,256) else { assert false }
+    assert type_set_glyph_style(mut t,1u64,4u64,TypeRun { rotateRoman: .Some(true) },0.0)
+    let .Some(unchanged) = type_canvas(t,256,256) else { assert false }
+    assert horizontal.pixels == unchanged.pixels
+    t.vertical = true
+    let .Some(flow) = t.flow(f) else { assert false }
+    assert !flow.glyphs[0].turned && flow.glyphs[1].turned
+    assert !flow.glyphs[2].turned && flow.glyphs[3].turned
+    let g = flow.glyphs[1]
+    assert g.step == type_advance(f,56u32,36.0).1 && g.y == 52.0
+    assert flow.range_at(t,g.x,g.y+g.step*0.8,1u8) == (2u64,2u64)
+    let .Some(bytes) = type_psd_encode(t) else { assert false }
+    let .Some(copy) = type_psd_decode(bytes,false) else { assert false }
+    assert copy.text == t.text && copy.vertical && copy.marks == t.marks
+    let .Some(d) = Document.new(256,256,0xffffffffu32) else { assert false }
+    assert d.set_type(-1,copy)
+    let .Some(tif) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: true,transparency: true }) else { assert false }
+    let .Some(again) = tiff_decode(tif,true) else { assert false }
+    let .Some(layer) = again.layers[1].type_data else { assert false }
+    assert layer.vertical && layer.marks == t.marks
+}
+
+test "Decomposed accents preserve source bytes through layout, splicing and layered exchange" {
+    let .Some(d) = Document.new(330,180,0xffffffffu32) else { assert false }
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let t = TypeSpec.new("Café\nǺB",22.0,60.0,42.0,0xff112244u32)
+    let .Some(flow) = t.flow(f) else { assert false }
+    assert flow.glyphs.len() == 10u64 && flow.ink_count() == 7u64
+    assert flow.ink_at(3u64).glyph == f.glyph(233u32) && flow.ink_at(5u64).glyph == f.glyph(506u32)
+    assert flow.lines[0].end == 5u64 && flow.lines[1].start == 6u64 && flow.lines[1].end == 10u64
+    assert flow.byte_at(4u64,t.text.len()) == 4u64 && flow.byte_at(5u64,t.text.len()) == 6u64
+    assert flow.after_cluster(6u64) == 9u64 && flow.before_cluster(9u64) == 6u64
+    let g = flow.glyphs[3]
+    assert flow.range_at(t,g.x+g.step*0.8,g.y-4.0,1u8) == (5u64,5u64)
+    // Compare both through the same per-run rasterizer.
+    t.antialias = 0
+    let plain = t.clone()
+    plain.text = "Café\nǺB"
+    let .Some(pre) = type_canvas(plain,330,180) else { assert false }
+    assert d.set_type(-1,t)
+    assert d.layers.layers[1].canvas.pixels == pre.pixels
+    let .Some(tif) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: false,transparency: true }) else { assert false }
+    let .Some(again) = tiff_decode(tif,true) else { assert false }
+    let .Some(copy) = again.layers[1].type_data else { assert false }
+    assert copy.text == t.text
+    assert type_splice(mut t,TypeReplacement { start: 4u64,end: 5u64,text: "" })
+    assert t.text == "Cafe\nǺB"
+}
+
+test "Uncomposed marks use the selected face and do not consume an extra advance" {
+    let t = TypeSpec.new("x́V",20.0,58.0,42.0,0xff123456u32)
+    type_set_font(mut t,0u64,2u64,2,.None)
+    let .Some(f) = TypeFont.load(t.face) else { assert false }
+    let .Some(flow) = t.flow(f) else { assert false }
+    let mark = flow.ink_at(1u64)
+    assert mark.attached && mark.dx > 0.0f32 && mark.dy == 0.0f32 && mark.step == 0.0
+    assert flow.before_cluster(2u64) == 0u64 && flow.after_cluster(0u64) == 2u64
+    assert flow.glyphs[1].byte == 1u64 && flow.glyphs[2].byte == 3u64
+    let .Some(bytes) = type_psd_encode(t) else { assert false }
+    let .Some(again) = type_psd_decode(bytes,false) else { assert false }
+    assert again.text == t.text && again.marks == t.marks
+}
+
+test "Case mapping preserves editable character ranges across multi-glyph letters" {
+    let t = TypeSpec.new("aßB\nﬃé",20.0,56.0,40.0,0xff123456u32)
+    assert type_set_glyph_style(mut t,6u64,0u64,TypeRun { caps: "small" },0.0)
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(flow) = t.flow(f) else { assert false }
+    assert flow.glyphs.len() == 6u64 && flow.ink_count() == 9u64
+    assert flow.ink_at(1u64).glyph == f.glyph(83u32) && flow.ink_at(2u64).source == 1u64
+    assert flow.glyphs[0].size == 28.0 && flow.glyphs[2].size == 40.0
+    assert flow.lines[0].end == 3u64 && flow.lines[1].start == 4u64 && flow.lines[1].end == 6u64
+    assert flow.byte_at(2u64,t.text.len()) == 3u64 && flow.byte_at(5u64,t.text.len()) == 8u64
+    let g = flow.glyphs[1]
+    assert flow.range_at(t,g.x+g.step*0.8,g.y-5.0,1u8) == (2u64,2u64)
+    let .Some(bytes) = type_psd_encode(t) else { assert false }
+    let .Some(v) = type_psd_decode(bytes,false) else { assert false }
+    assert v.text == t.text && v.marks == t.marks
+    assert type_splice(mut v,TypeReplacement { start: 1u64,end: 2u64,text: "Ö" })
+    assert v.text == "aÖB\nﬃé" && v.marks[1].caps == 1u8
+    assert type_set_glyph_style(mut v,0u64,6u64,TypeRun { caps: "normal" },0.0)
+    assert v.marks.is_empty()
+}
+
+test "Caps preserve character byte length and distinguish lowercase from changing case" {
+    assert cap_letters(305u32,2u8).first == 305u32
+    assert cap_letters(233u32,1u8).first == 201u32
+    assert cap_letters(1072u32,2u8).first == 1040u32
+    assert cap_letters(223u32,0u8).second == 0u32
+    assert !cap_letters(65u32,1u8).lower
+}
+
+test "Manual kerning starts at metrics, is bounded and stops at line breaks" {
+    let t = TypeSpec.new("AV\nVA",20.0,50.0,42.0,0xff113388u32)
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(flow) = t.flow(f) else { assert false }
+    assert !kern_at(mut t,flow,0u64,20.0) && !kern_at(mut t,flow,2u64,20.0)
+    assert !kern_at(mut t,flow,3u64,20.0) && !kern_at(mut t,flow,5u64,20.0)
+    assert kern_at(mut t,flow,1u64,-20.0) && t.marks[0].kern < -20.0f32
+    let .Some(next) = t.flow(f) else { assert false }
+    assert next.glyphs[1].x < flow.glyphs[1].x && next.glyphs[4].x == flow.glyphs[4].x
+    assert kern_at(mut t,next,1u64,-10000.0) && t.marks[0].kern == -1000.0f32
+    assert !kern_at(mut t,next,1u64,10001.0)
+}
+
+test "PSD and layered TIFF keep mixed optical modes and shifted manual runs on separate objects" {
+    let .Some(d) = Document.new(360,200,0xffffffffu32) else { assert false }
+    let a = TypeSpec.new("AV (To)",12.0,62.0,42.0,0xff224477u32)
+    let b = TypeSpec.new("Café\nVA",12.0,123.0,38.0,0xff224477u32)
+    set_kern(mut a,0u64,3u64,2u8,0.0f32)
+    set_kern(mut a,3u64,5u64,0u8,-120.0f32)
+    set_kern(mut b,0u64,1u64,0u8,85.0f32)
+    set_kern(mut b,4u64,7u64,2u8,0.0f32)
+    assert d.set_type(-1,a) && d.set_type(-1,b)
+    let .Some(psd) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(s) = psd_decode_layers(psd) else { assert false }
+    let .Some(x) = s.layers[1].type_data else { assert false }
+    let .Some(y) = s.layers[2].type_data else { assert false }
+    assert x.marks == a.marks && y.marks == b.marks
+    let .Some(tif) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: false,transparency: true }) else { assert false }
+    let .Some(again) = tiff_decode(tif,true) else { assert false }
+    let .Some(one) = again.layers[1].type_data else { assert false }
+    let .Some(two) = again.layers[2].type_data else { assert false }
+    assert one.marks == a.marks && two.marks == b.marks
+}
+
+test "Faux bold expands stems, shrinks counters and leaves repeated points joined" {
+    let p = Path.new()
+    assert p.move_to(0.0,0.0) && p.line_to(0.0,10.0) && p.line_to(10.0,10.0)
+    assert p.line_to(10.0,10.0) && p.line_to(10.0,0.0) && p.line_to(0.0,0.0) && p.close()
+    assert p.move_to(2.0,2.0) && p.line_to(8.0,2.0) && p.line_to(8.0,8.0) && p.line_to(2.0,8.0) && p.close()
+    type_embolden(mut p,72.0)
+    assert p.segments[0].p0 == p.segments[5].p0 && p.segments[2].p0 == p.segments[3].p0
+    assert p.segments[0].p0.x == -1.0 && p.segments[0].p0.y == -1.0
+    assert p.segments[2].p0.x == 11.0 && p.segments[2].p0.y == 11.0
+    assert p.segments[7].p0.x == 3.0 && p.segments[7].p0.y == 3.0
+    assert p.segments[9].p0.x == 7.0 && p.segments[9].p0.y == 7.0
+    let tip = bold_point(PathPoint { x: -1.0,y: 10.0 },PathPoint { x: 0.0,y: 0.0 },PathPoint { x: 1.0,y: 10.0 },1.0,1.0)
+    assert std.f64.abs(tip.y+2.0) < 0.00001
+}
+
+test "Positioned text remains editable outside the original line" {
+    let t = TypeSpec.new("H2O",20.0,60.0,36.0,0xff285890u32)
+    let run = TypeRun { baseline: "subscript",baselineShift: .Some(100.0),horizontalScale: .Some(125.0),verticalScale: .Some(80.0) }
+    assert type_set_glyph_style(mut t,2u64,1u64,run,0.0)
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(flow) = t.flow(f) else { assert false }
+    let g = flow.glyphs[1]
+    assert g.shift == 100.0f32-36.0f32*0.333f32 && g.size == (36.0f32*0.583f32).to_f64()
+    assert flow.contains(t,g.x+1.0,g.ink_y-2.0)
+    assert flow.range_at(t,g.x+1.0,g.ink_y-2.0,1u8) == (1u64,1u64)
+    assert type_splice(mut t,TypeReplacement { start: 2u64,end: 2u64,text: "é" })
+    assert t.marks[2] == t.marks[1] && t.marks[2].baseline == 2u8
+    assert !type_set_glyph_style(mut t,0u64,1u64,TypeRun { baseline: "invalid" },0.0)
+    assert !type_set_glyph_style(mut t,0u64,1u64,TypeRun { verticalScale: .Some(-1.0) },0.0)
+    assert type_set_glyph_style(mut t,1u64,2u64,TypeRun { horizontalScale: .Some(0.0),verticalScale: .Some(0.0) },5000.0)
+    assert t.marks[1].hs == 0.0f32 && t.marks[1].vs == 0.8f32 && t.marks[1].shift == 5000.0f32
+}
+
+test "Type color follows insertions and survives overlapping range edits" {
+    let t = TypeSpec.new("A😀BC",0.0,40.0,36.0,0xff285890u32)
+    type_set_color(mut t,3u64,1u64,0x80ee1122u32)
+    type_set_color(mut t,2u64,4u64,0xff35774bu32)
+    assert type_splice(mut t,TypeReplacement { start: 2u64,end: 2u64,text: "é" })
+    assert t.text == "A😀éBC" && t.marks[2].color == 0x80ee1122u32 && t.marks[3].color == 0xff35774bu32
+    let .Some(bytes) = type_psd_encode(t) else { assert false }
+    let .Some(v) = type_psd_decode(bytes,false) else { assert false }
+    assert v.marks == t.marks
+    type_set_color(mut t,0u64,5u64,0xff336699u32)
+    assert t.color == 0xff336699u32 && t.marks.is_empty()
+}
+
+test "Type coverage groups repeated colors, blends before rounding and clips partial tiles" {
+    let passes: Vec<TypePass> = []
+    let table = Vec.filled(7u64,0u32)
+    assert type_pass(mut passes,mut table,0xff000000u32) == 0u64
+    assert type_pass(mut passes,mut table,0xff000007u32) == 1u64
+    assert type_pass(mut passes,mut table,0xff000000u32) == 0u64
+    let .Some(c) = Canvas.new(33,35) else { assert false }
+    let ink = TypeInk { cols: 2u64,map: Vec.filled(4u64,0u32) }
+    ink_add(mut ink,32,34,ramp_rgba(0xffff0000u32),0.5f32)
+    ink_add(mut ink,32,34,ramp_rgba(0xff0000ffu32),0.5f32)
+    assert ink.tiles.len() == 1u64
+    ink_finish(ink,mut c)
+    assert c.pixels[1154] == 0xbf5500aau32 && c.pixels[1153] == 0u32
+}
+
+test "Point sizes and spacing follow character edits and clamp independently" {
+    let t = TypeSpec.new("AB\nCé",10.0,50.0,32.0,0xff123456u32)
+    type_set_metrics(mut t,5u64,3u64,.Some(51.0),.Some(120),.Some(75.0))
+    type_step_metrics(mut t,2u64,4u64,-20,2.0)
+    assert t.marks[2].tracking == -20 && t.marks[2].leading == 42.0
+    assert t.marks[3].tracking == 100 && t.marks[3].leading == 77.0
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(flow) = t.flow(f) else { assert false }
+    assert flow.lines[1].y == 127.0 && flow.lines[1].size == 51.0
+    assert type_splice(mut t,TypeReplacement { start: 4u64,end: 4u64,text: "X" })
+    assert t.marks[4] == t.marks[3] && t.marks[5].tracking == 120
+    type_step_metrics(mut t,0u64,2u64,-11000,-5000.0)
+    type_step_metrics(mut t,3u64,6u64,11000,5000.0)
+    assert t.tracking == -1000 && t.leading == 0.01
+    assert t.marks[3].tracking == 10000 && t.marks[5].leading == 5000.0
+    assert t.valid()
+    type_set_metrics(mut t,1u64,2u64,.Some(0.0),.None,.None)
+    assert !t.valid()
+}
+
+test "Mixed faces retain style through splice, PSD and cached layout" {
+    let t = TypeSpec.new("AéВ8",30.0,55.0,40.0,0xff334455u32)
+    type_set_font(mut t,1u64,3u64,1,.Some(true))
+    type_set_font(mut t,2u64,4u64,2,.None)
+    marks_set(mut t,1u64,4u64,.Some(true),.Some(true))
+    marks_set(mut t,1u64,3u64,.Some(false),.None)
+    assert t.marks.len() == 4u64 && t.marks[0].flags == 0u8 && t.marks[1].flags == 14u8 && t.marks[2].flags == 22u8 && t.marks[3].flags == 19u8
+    let .Some(bytes) = type_psd_encode(t) else { assert false }
+    let .Some(v) = type_psd_decode(bytes,false) else { assert false }
+    assert v.text == t.text && v.marks == t.marks && v.face == 0 && !v.italic
+    let .Some(f) = TypeFont.load(0) else { assert false }
+    let .Some(layout) = v.flow(f) else { assert false }
+    assert layout.fonts.len() == 2u64
+    assert type_splice(mut v,TypeReplacement { start: 1u64,end: 2u64,text: "ABC" })
+    assert v.marks[3].flags == 14u8 && v.marks[4].flags == 22u8
+    type_set_font(mut v,0u64,6u64,0,.Some(false))
+    marks_set(mut v,0u64,6u64,.Some(false),.Some(false))
+    assert v.marks.is_empty()
+    let .Some(reused) = type_flow(v,f,move layout.fonts) else { assert false }
+    for g in reused.glyphs { assert g.slot == 0u64 && !g.italic }
+}
+
+test "Character marks inherit, splice and survive UTF16 PSD runs" {
+    let t = TypeSpec.new("",20.0,50.0,30.0,0xff222222u32)
+    marks_set(mut t,0u64,0u64,.Some(true),.None)
+    marks_text(mut t,"A😀éB")
+    marks_set(mut t,2u64,1u64,.None,.Some(true))
+    marks_set(mut t,2u64,4u64,.Some(false),.Some(true))
+    let .Some(bytes) = type_psd_encode(t) else { assert false }
+    let .Some(v) = type_psd_decode(bytes,false) else { assert false }
+    assert v.text == t.text && v.marks.len() == 4u64
+    assert v.marks[0].flags == 1u8 && v.marks[1].flags == 3u8 && v.marks[2].flags == 2u8
+    assert type_splice(mut v,TypeReplacement { start: 2u64,end: 2u64,text: "xy" })
+    assert v.text == "A😀xyéB" && v.marks[3].flags == 3u8 && v.marks[4].flags == 2u8
+    assert type_splice(mut v,TypeReplacement { start: 1u64,end: 5u64,text: "" })
+    assert v.text == "AB" && v.marks[1].flags == 2u8
+    marks_set(mut v,0u64,9u64,.Some(false),.Some(false))
+    assert v.marks.is_empty()
+    v.marks = [mark_base(v)]
+    assert !v.valid()
+}
+
+test "Live type outlines, glyph cache, point and wrapped multi-click selection" {
+    for i in 0i32..3i32 {
+        let .Some(font) = TypeFont.load(i) else { assert false }
+        let a = font.glyph(65u32)
+        assert a != 0u64 && font.advance(a) > 0.3
+        let .Some(g) = font.render(a, 48.0, 1.0, false) else { assert false }
+        assert g.w > 15 && g.h > 24 && !g.alpha.is_empty()
+        let .Some(accent) = font.render(font.glyph(233u32), 48.0, 1.0, true) else { assert false }
+        assert accent.w > 10 && accent.h > 24
+    }
+    let t = TypeSpec.new("one two three four five six\nseven", 200.0, 150.0, 40.0, 0xFF102030u32)
+    t.width = 260.0
+    t.height = 600.0
+    let .Some(cache) = TypeCache.new(0) else { assert false }
+    let .Some(flow) = t.flow(cache.font) else { assert false }
+    let g = flow.glyphs[9]
+    let x = g.x + g.step * 0.5
+    let y = g.y - 15.0
+    let line = flow.line_for(9u64)
+    assert line.start > 0u64 || line.end < 27u64
+    assert flow.range_at(t, x, y, 2u8) == (8u64, 13u64)
+    assert flow.range_at(t, x, y, 3u8) == (line.start, line.end)
+    assert flow.range_at(t, x, y, 4u8) == (0u64, 27u64)
+    assert flow.range_at(t, x, y, 5u8) == (0u64, 33u64)
+    assert flow.range_at(t, x, y, 6u8) == flow.range_at(t, x, y, 1u8)
+    let .Some(c) = Canvas.new(520, 560) else { assert false }
+    let blank = c.checksum_fnv1a()
+    assert cache.paint(t, flow, mut c)
+    assert c.checksum_fnv1a() != blank
+    let before = c.checksum_fnv1a()
+    assert cache.paint(t, flow, mut c)
+    assert c.checksum_fnv1a() == before
+}
+
+test "Live type follows history, duplicate, move, resize and rasterize" {
+    let .Some(doc) = Document.new(210, 96, 0u32) else { assert false }
+    let t = TypeSpec.new("Café", 10.0, 48.0, 36.0, 0xFF1847ACu32)
+    type_set_metrics(mut t,1u64,3u64,.Some(21.0),.Some(70),.Some(45.0))
+    assert type_set_glyph_style(mut t,2u64,3u64,TypeRun { baselineShift: .Some(4.0),horizontalScale: .Some(125.0) },0.0)
+    assert doc.set_type(-1, t)
+    assert doc.active_layer() == 1
+    let .Some(snap) = Snapshot.from_layers(doc.layers) else { assert false }
+    assert !doc.invert_active_rgb()
+    assert doc.duplicate_layer(1, "Copy") == 2
+    assert doc.translate_active(20, 3)
+    assert doc.resize_image(420, 192)
+    let .Some(copy) = doc.layers.layers[2].type_data else { assert false }
+    assert copy.x == 60.0 && copy.y == 102.0 && copy.size == 72.0
+    assert copy.marks[2].shift == 8.0f32 && copy.marks[2].hs == 1.25f32
+    assert copy.marks[2].size == 42.0 && copy.marks[2].tracking == 70 && copy.marks[2].leading == 90.0
+    assert doc.rasterize_type()
+    assert doc.invert_active_rgb()
+    assert doc.resize_image(210, 96)
+    assert snap.apply(mut doc.layers)
+    assert doc.layer_count() == 2
+    let .Some(saved) = doc.layers.layers[1].type_data else { assert false }
+    assert saved.text == "Café" && saved.x == 10.0
+    assert saved.marks == t.marks
+}
+
+test "Editable type survives standard PSD TySh and layered TIFF with UTF-16 line breaks" {
+    let .Some(d) = Document.new(380, 200, 0xFFFFFFFFu32) else { assert false }
+    let t = TypeSpec.new("Café (déjà)\nПривет", 20.0, 16.0, 39.0, 0xFF4374A1u32)
+    t.width = 280.0
+    t.height = 150.0
+    t.face = 1
+    t.italic = true
+    t.tracking = 30
+    t.align = 1
+    marks_set(mut t,1u64,4u64,.Some(true),.Some(true))
+    type_set_metrics(mut t,2u64,5u64,.Some(23.5),.Some(-35),.Some(60.5))
+    assert type_set_glyph_style(mut t,1u64,4u64,TypeRun { caps: "small",fauxBold: .Some(true),baseline: "superscript",baselineShift: .Some(-3.5),horizontalScale: .Some(130.0),verticalScale: .Some(85.0) },0.0)
+    type_set_color(mut t,3u64,12u64,0xb03289efu32)
+    assert d.set_type(-1, t)
+    let .Some(psd) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(layers) = psd_decode_layers(psd) else { assert false }
+    let .Some(data) = layers.layers[1].type_data else { assert false }
+    assert data.text == t.text && data.face == t.face && data.size == t.size && data.italic
+    assert data.color == t.color && data.align == t.align && data.tracking == t.tracking
+    assert data.width == t.width && data.height == t.height
+    let .Some(tif) = tiff_encode_document(d.composite, d.layers, TiffOptions { layered: true, zip: false, transparency: true }) else { assert false }
+    let .Some(again) = tiff_decode(tif, true) else { assert false }
+    assert again.layers[1].node.kind == .Type
+    let .Some(copy) = again.layers[1].type_data else { assert false }
+    assert copy.text == t.text && copy.face == 1
+    assert data.marks == t.marks && copy.marks == t.marks
+}
+
+test "Vertical type selects a column separately from a paragraph" {
+    let t = TypeSpec.new("abcdef\nghi", 10.0, 15.0, 30.0, 0xFFAA0066u32)
+    t.vertical = true
+    t.width = 200.0
+    t.height = 90.0
+    let .Some(font) = TypeFont.load(0) else { assert false }
+    let .Some(flow) = t.flow(font) else { assert false }
+    let g = flow.glyphs[4]
+    assert flow.lines.len() == 3u64
+    assert flow.range_at(t, g.x, g.y, 3u8) == (3u64, 6u64)
+    assert flow.range_at(t, g.x, g.y, 4u8) == (0u64, 6u64)
+    assert flow.range_at(t, g.x, g.y, 5u8) == (0u64, 10u64)
+    let .Some(encoded) = type_psd_encode(t) else { assert false }
+    let .Some(decoded) = type_psd_decode(encoded, false) else { assert false }
+    assert decoded.vertical && decoded.text == t.text
+}
+
+test "Vector cache reuses unplaced outlines across mixed faces, weight and warp changes" {
+    let .Some(cache) = TypeCache.new(0) else { assert false }
+    let .Some(c) = Canvas.new(320,140) else { assert false }
+    let t = TypeSpec.new("A88OA",20.0,80.0,45.0,0xff113388u32)
+    marks_set(mut t,0u64,5u64,.Some(true),.None)
+    for i in 0i32..10i32 {
+        type_set_font(mut t,1u64,4u64,1+i%2,.Some(i%3 == 1))
+        let style = TypeRun { fauxBold: .Some(i%4 < 2),verticalScale: .Some(90.0+i.to_f64()) }
+        assert type_set_glyph_style(mut t,0u64,3u64,style,0.0)
+        t.x += 1.25
+        t.warp = if i%2 == 1 { text_warp(1,25.0,0.0,0.0,false) } else { .None }
+        let .Some(flow) = t.flow(cache.font) else { assert false }
+        assert cache.repaint(t,flow,mut c)
+        let .Some(fresh) = type_canvas(t,c.width,c.height) else { assert false }
+        assert c.pixels == fresh.pixels && cache.outlines.len() <= 128u64
+    }
+}
+
+test "Dirty type repaints match fresh planes after shrinking, clipping and clearing" {
+    let .Some(c) = Canvas.new(320, 128) else { assert false }
+    c.clear(0xFFFF0000u32)
+    let .Some(cache) = TypeCache.new(0) else { assert false }
+    let t = TypeSpec.new("Привет", 25.0, 62.0, 47.0, 0xAA4577CCu32)
+    for text in ["Привет", "é", " ", "Italic", ""] {
+        t.text = text.clone()
+        t.italic = text == "Italic"
+        t.x = if t.italic { -12.0 } else { 25.0 }
+        let .Some(flow) = t.flow(cache.font) else { assert false }
+        assert cache.repaint(t, flow, mut c)
+        let .Some(fresh) = type_canvas(t, c.width, c.height) else { assert false }
+        assert c.pixels == fresh.pixels
+    }
+}

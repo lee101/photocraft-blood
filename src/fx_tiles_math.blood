@@ -1,0 +1,13 @@
+namespace openshopblood.fx_tiles_math
+
+pub fn shift(v_random: f32, v_limit: f32) -> f32 {
+    (((v_random * 2.0) - 1.0) * v_limit)
+}
+
+pub fn local(v_pixel: f32, v_offset: f32, v_origin: f32) -> f32 {
+    (((v_pixel + 0.5) - v_offset) - v_origin)
+}
+
+pub fn sample(v_pixel: f32, v_offset: f32) -> f32 {
+    ((v_pixel + 0.5) - v_offset)
+}

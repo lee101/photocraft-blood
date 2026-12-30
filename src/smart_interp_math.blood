@@ -1,0 +1,9 @@
+namespace openshopblood.smart_interp_math
+
+pub fn coverage(v_distance: f64, v_footprint: f64) -> f64 {
+    ((v_distance / v_footprint) + 0.5)
+}
+
+pub fn add(v_sum: f64, v_value: f64, v_x: f64, v_y: f64) -> f64 {
+    (v_sum + ((v_value * v_x) * v_y))
+}

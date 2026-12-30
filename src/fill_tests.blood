@@ -1,0 +1,85 @@
+namespace openshopblood
+
+test "RGB Fill mode names round trip and alpha-only actions respect locks" {
+    for i in 0..BLEND_MODE_COUNT {
+        let mode = blend_mode_from_i32(i)
+        let .Some(parsed) = rgb_fill_mode(fill_label(i)) else { assert false }
+        assert parsed == mode
+    }
+    let .Some(d) = Document.new(8,4,0x80000000u32) else { assert false }
+    let c = InkPaint { op: "edit.fill",contents: "white",mode: "Behind",preserveTransparency: true }
+    assert ink_paint(mut d,c,0u32,0u32).is_none()
+    c.preserveTransparency = false
+    d.layers.layers[0].protection = 1u32
+    assert ink_paint(mut d,c,0u32,0u32).is_none()
+    c.mode = "Clear"
+    assert ink_paint(mut d,c,0u32,0u32).is_none()
+    assert d.layers.layers[0].canvas.pixels[0] == 0x80000000u32 && !d.dirty
+    d.layers.layers[0].protection = 0u32
+    c.mode = "behind"
+    assert ink_paint(mut d,c,0u32,0u32).is_some()
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff7f7f7fu32
+    c.mode = "clear"
+    assert ink_paint(mut d,c,0u32,0u32).is_some()
+    assert d.layers.layers[0].canvas.pixels[0] == 0u32
+}
+
+test "Fill survives copying, history, layered formats and merge without becoming opacity" {
+    let .Some(d) = Document.new(8, 4, 0xff404040u32) else { assert false }
+    assert d.layers.add("Top", 0x80c0c0c0u32) == 1
+    assert d.set_layer_blend_mode(1, .HardMix)
+    assert d.set_layer_fill(1, 50)
+    let shaped = d.composite.pixels[0]
+    assert d.set_transparency_shapes(false)
+    let unshaped = d.composite.pixels[0]
+    assert shaped != unshaped
+    assert !d.set_layer_fill(1, -1) && !d.set_layer_fill(1, 101)
+    assert d.layers.add_mask(1, 128u8)
+    assert d.refresh_composite()
+    let masked = d.composite.pixels[0]
+    assert masked == node_mix(0xff404040u32, unshaped, 128u32)
+    assert d.set_layer_opacity(1, 60)
+    let rendered = d.composite.pixels.clone()
+    let .Some(snapshot) = Snapshot.from_layers(d.layers) else { assert false }
+    assert d.layers.duplicate(1, "Copy") == 2
+    assert !d.layers.layers[2].transparency_shapes && d.layers.layers[2].fill_alpha == 128u8
+    assert d.set_layer_fill(1, 0)
+    assert snapshot.apply(mut d.layers)
+    assert d.layers.layers[1].fill_alpha == 128u8 && !d.layers.layers[1].transparency_shapes
+    assert d.refresh_composite()
+    let .Some(bytes) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    assert stack.layers[1].opacity_percent == 60 && stack.layers[1].fill_alpha == 128u8
+    assert !stack.layers[1].transparency_shapes
+    let .Some(tiff) = tiff_encode_document(d.composite, stack, TiffOptions { layered: true, zip: true, transparency: true }) else { assert false }
+    let .Some(copy) = tiff_decode(tiff, true) else { assert false }
+    assert copy.layers[1].fill_alpha == 128u8 && !copy.layers[1].transparency_shapes
+    assert copy.merge_down(1)
+    assert copy.layers[0].canvas.pixels == rendered && copy.layers[0].fill_alpha == 255u8
+    assert copy.layers[0].transparency_shapes && copy.layers[0].opacity_percent == 100
+}
+
+test "Tile occlusion agrees with group composition across holes, masks, fill, and partial last tile" {
+    let .Some(d) = Document.new(513, 3, 0xff325baau32) else { assert false }
+    assert d.layers.add("Middle", 0x80c0640cu32) == 1
+    assert d.set_layer_blend_mode(1, .VividLight)
+    assert d.set_transparency_shapes(false)
+    assert d.set_layer_fill(1, 53)
+    assert d.layers.add("Cover", 0xff234567u32) == 2
+    d.layers.layers[2].canvas.pixels[511] = 0x00123456u32
+    d.layers.layers[2].canvas.pixels[512] = 0x80f01010u32
+    assert d.layers.add("Tint", 0x60c08040u32) == 3
+    let .Some(out) = Canvas.new(513, 3) else { assert false }
+    for i in 0i32..6i32 {
+        if i == 1 { assert d.set_layer_fill(2, 84) }
+        if i == 2 { assert d.set_layer_fill(2, 100) && d.layers.add_mask(2, 80u8) }
+        if i == 3 { assert d.layers.set_mask_enabled(2, false) }
+        if i == 4 { assert d.set_layer_opacity(2, 20) }
+        if i == 5 { assert d.set_layer_fill(3, 0) && d.set_layer_opacity(2, 100) }
+        assert d.refresh_composite()
+        let general = d.layers.clone()
+        assert general.add_group("Empty") == 4
+        assert general.composite_checked(mut out, d.background_color)
+        assert d.composite.pixels == out.pixels
+    }
+}

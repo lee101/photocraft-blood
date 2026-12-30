@@ -1,0 +1,159 @@
+namespace openshopblood
+
+priv fn brush_gs(sigma: f32) -> i32 {
+    if sigma < 0.3f32 { return 0 }
+    let r = fx_box_radii(sigma)
+    std.num.max(1,(r[0]+r[1]+r[2]).to_i32())+1
+}
+
+priv fn brush_reach(e: ArtEffect) -> i32 {
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    let c = e.c.to_f32()
+    if e.style == ART_ACCENTED_EDGES { return brush_gs(0.4f32+c*0.3f32)+brush_gs(a*0.5f32)+2 }
+    if e.style == ART_ANGLED_STROKES { return brush_gs(0.8f32)+b.to_i32()/2+brush_gs(1.0f32)+3 }
+    if e.style == ART_CROSSHATCH { return a.to_i32()/3+brush_gs(1.0f32)+2 }
+    if e.style == ART_DARK_STROKES { return 9 }
+    if e.style == ART_INK_OUTLINES { return a.to_i32()/2+3 }
+    if e.style == ART_SPATTER { return std.f32.ceil(a*1.5f32).to_i32()+2 }
+    if e.style == ART_SPRAYED_STROKES { return std.f32.ceil(b).to_i32()+a.to_i32()/2+3 }
+    if e.style == ART_SUMI_E { return brush_gs(a*0.2f32)+a.to_i32()/2+2 }
+    2*(brush_gs(0.3f32+c*0.25f32)+std.f32.ceil(a/2.0f32).to_i32()+2)
+}
+
+priv fn brush_blur(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,sigma: f32,amount: f32) {
+    for k in 0u64..3u64 {
+        for i in 0u64..l.len() { l[i] = rgb[i][k] }
+        art_blur(mut l,mut tmp,w,h,sigma)
+        for i in 0u64..l.len() {
+            if amount == 0.0f32 { rgb[i][k] = l[i] }
+            else { rgb[i][k] += (rgb[i][k]-l[i])*amount }
+        }
+    }
+}
+
+priv fn brush_line(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,dir: i32,r: i32) {
+    if r == 0 { return }
+    for k in 0u64..3u64 {
+        for i in 0u64..l.len() { l[i] = rgb[i][k] }
+        sketch_line(l,mut tmp,w,h,dir,r)
+        for i in 0u64..l.len() { rgb[i][k] = tmp[i] }
+    }
+}
+
+priv fn brush_paint(src: [[f32; 4]],w: i32,h: i32,ox: i32,oy: i32,x: f32,y: f32,sign: f32,length: f32,seed: u32) -> [f32; 4] {
+    let ux = 0.7071067811865476f32
+    let uy = sign*ux
+    let u = x*ux+y*uy
+    let lane = std.f32.floor((-x*uy+y*ux)/2.0f32).to_i32()
+    let off = fx_hash01(lane,0,0u64,seed)*length
+    let du = (0.5f32-sketch_rem((u+off)/length,1.0f32))*length
+    distort_sample(src,w,h,ox,oy,x+du*ux,y+du*uy)
+}
+
+priv fn brush_spray(src: [[f32; 4]],w: i32,h: i32,ox: i32,oy: i32,x: f32,y: f32,idx: u64,e: ArtEffect) -> [f32; 4] {
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    if e.style == ART_ANGLED_STROKES {
+        let down = brush_paint(src,w,h,ox,oy,x+0.5f32,y+0.5f32,1.0f32,b,83u32)
+        let up = brush_paint(src,w,h,ox,oy,x+0.5f32,y+0.5f32,-1.0f32,b,84u32)
+        let threshold = 1.0f32-a/100.0f32
+        let tone = art_luma(src[idx])
+        let k = sketch_smooth(threshold-0.05f32,threshold+0.05f32,tone)
+        let n = openshopblood.fx_sketch_math.angled_noise(sketch_stroke(x,y,1.0f32,b*0.5f32,0.7f32,85u32),
+            sketch_stroke(x,y,-1.0f32,b*0.5f32,0.7f32,86u32),k)
+        let p = sketch_mix(down,up,k)
+        for j in 0u64..3u64 { p[j] += n*0.1f32 }
+        return p
+    }
+    if e.style == ART_SPATTER {
+        let f = 1.0f32+b*0.35f32
+        let r = std.num.min(a*1.2f32/f,a)
+        let dx = (sketch_fbm(x/f,y/f,91u32)-0.5f32)*3.0f32*r
+        let dy = (sketch_fbm(x/f,y/f,92u32)-0.5f32)*3.0f32*r
+        return distort_sample(src,w,h,ox,oy,x+0.5f32+dx,y+0.5f32+dy)
+    }
+    let dx = (sketch_noise(x/1.2f32,y/1.2f32,91u32)-0.5f32)*2.0f32*b
+    let dy = (sketch_noise(x/1.2f32,y/1.2f32,92u32)-0.5f32)*2.0f32*b
+    distort_sample(src,w,h,ox,oy,x+0.5f32+dx,y+0.5f32+dy)
+}
+
+priv fn brush_prepare(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,ox: i32,oy: i32,e: ArtEffect) {
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    let c = e.c.to_f32()
+    if e.style == ART_ACCENTED_EDGES || e.style == ART_INK_OUTLINES {
+        let accent = e.style == ART_ACCENTED_EDGES
+        if accent { art_blur(mut l,mut tmp,w,h,0.4f32+c*0.3f32) }
+        let edge = Vec.filled(l.len(),0.0f32)
+        for y in 0..h {
+            for x in 0..w {
+                let g = art_sobel(l,x,y,w,h)
+                edge[(y*w+x).to_u64()] = std.f32.sqrt(g[0]*g[0]+g[1]*g[1])
+            }
+        }
+        let tones: Vec<f32> = if accent { [] } else { l.clone() }
+        if accent { art_blur(mut edge,mut tmp,w,h,a*0.5f32) }
+        else { brush_line(mut rgb,mut l,mut tmp,w,h,2,a.to_i32()/2) }
+        for i in 0u64..rgb.len() {
+            if accent {
+                let gain = art_clamp(edge[i]*6.0f32)
+                for k in 0u64..3u64 { rgb[i][k] = openshopblood.fx_sketch_math.accent(rgb[i][k],gain,b/50.0f32) }
+            } else {
+                let tone = tones[i]
+                let ink = art_clamp(art_clamp(edge[i]*5.0f32)*(b/50.0f32)*1.5f32)
+                let light = sketch_smooth(0.5f32,1.0f32,tone)*(c/50.0f32)
+                let dark = sketch_smooth(0.5f32,0.0f32,tone)*(b/50.0f32)*0.8f32
+                for k in 0u64..3u64 { rgb[i][k] = openshopblood.fx_sketch_math.outline(rgb[i][k],light,dark,ink) }
+            }
+        }
+    } else if e.style == ART_CROSSHATCH || e.style == ART_DARK_STROKES {
+        let cross = e.style == ART_CROSSHATCH
+        if cross {
+            for y in 0..h {
+                for x in 0..w {
+                    let n = (fx_hash01(x+ox,y+oy,0u64,81u32)-0.5f32)*0.12f32*c
+                    for k in 0u64..3u64 { rgb[(y*w+x).to_u64()][k] += n }
+                }
+            }
+        }
+        let tones: Vec<f32> = if cross { [] } else { l.clone() }
+        let down = rgb.clone()
+        brush_line(mut down,mut l,mut tmp,w,h,2,if cross { a.to_i32()/3 } else { 3 })
+        brush_line(mut rgb,mut l,mut tmp,w,h,0,if cross { a.to_i32()/3 } else { 8 })
+        for i in 0u64..rgb.len() {
+            if cross { rgb[i] = sketch_mix(down[i],rgb[i],0.5f32) }
+            else {
+                let t = 0.25f32+a/10.0f32*0.5f32
+                for k in 0u64..3u64 {
+                    down[i][k] *= 1.0f32-b/10.0f32*0.85f32
+                    rgb[i][k] += (1.0f32-rgb[i][k])*(c/10.0f32)*0.5f32
+                }
+                rgb[i] = sketch_mix(down[i],rgb[i],sketch_smooth(t-0.1f32,t+0.1f32,tones[i]))
+            }
+        }
+        if cross && b > 0.0f32 { brush_blur(mut rgb,mut l,mut tmp,w,h,1.0f32,b/20.0f32*3.0f32) }
+    } else if e.style == ART_SUMI_E {
+        brush_blur(mut rgb,mut l,mut tmp,w,h,a*0.2f32,0.0f32)
+        brush_line(mut rgb,mut l,mut tmp,w,h,2,a.to_i32()/2)
+        for p in mut rgb {
+            let ink = std.f32.pow(sketch_smooth(0.65f32,0.15f32,art_luma(p)),1.0f32-b/15.0f32*0.5f32)
+            let contrast = c/40.0f32
+            for k in 0u64..3u64 {
+                let v = art_clamp((p[k]-0.5f32)*(1.0f32+contrast)+0.5f32)
+                p[k] = openshopblood.fx_sketch_math.sumi(v,ink,contrast)
+            }
+        }
+    } else {
+        if e.style == ART_ANGLED_STROKES { brush_blur(mut rgb,mut l,mut tmp,w,h,0.8f32,0.0f32) }
+        let out = Vec.filled(rgb.len(),[0.0f32; 4])
+        for y in 0..h {
+            for x in 0..w {
+                out[(y*w+x).to_u64()] = brush_spray(rgb,w,h,ox,oy,(x+ox).to_f32(),(y+oy).to_f32(),(y*w+x).to_u64(),e)
+            }
+        }
+        std.mem.swap(mut rgb,mut out)
+        if e.style == ART_SPRAYED_STROKES { brush_line(mut rgb,mut l,mut tmp,w,h,c.to_i32(),a.to_i32()/2) }
+        if e.style == ART_ANGLED_STROKES { brush_blur(mut rgb,mut l,mut tmp,w,h,1.0f32,0.2f32+c/10.0f32*2.3f32) }
+    }
+}

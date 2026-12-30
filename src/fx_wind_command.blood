@@ -1,0 +1,64 @@
+namespace openshopblood
+
+priv fn fx_wind_kind(f: OsFilter) -> bool { f == .Wind || f == .Diffuse }
+
+priv fn fx_wind_name(f: OsFilter,i: i32,psd: bool) -> str {
+    if f == .Diffuse {
+        if psd { return match i { 0 => "Nrml",1 => "DrkO",2 => "LghO",_ => "anisotropic" } }
+        return match i { 0 => "normal",1 => "darkenOnly",2 => "lightenOnly",_ => "anisotropic" }
+    }
+    if psd { return match i { 0 => "Wnd ",1 => "Blst",_ => "Stgr" } }
+    match i { 0 => "wind",1 => "blast",_ => "stagger" }
+}
+
+priv fn fx_wind_index(f: OsFilter,name: str,psd: bool) -> Option<i32> {
+    let n: i32 = if f == .Diffuse { 4 } else { 3 }
+    for i in 0..n { if name == fx_wind_name(f,i,psd) { return .Some(i) } }
+    .None
+}
+
+priv fn fx_wind_update(mut item: SmartFilter,p: FxDetailArgs) -> bool {
+    let name = if item.kind == .Wind { p.method } else { p.mode }
+    if name is .Some(key) {
+        let .Some(index) = fx_wind_index(item.kind,key,false) else { return false }
+        item.pattern_mode = index
+    }
+    if item.kind == .Wind && p.direction is .Some(side) {
+        if side != "fromLeft" && side != "fromRight" { return false }
+        item.from_left = side == "fromLeft"
+    }
+    fx_valid(item)
+}
+
+priv fn fx_wind_reply(item: SmartFilter) -> str {
+    let mode = fx_wind_name(item.kind,item.pattern_mode,false)
+    let seed = item.params.seed
+    if item.kind == .Diffuse { return "{\"filter\":\"diffuse\",\"mode\":\"$mode\",\"seed\":$seed}" }
+    let right = !item.from_left
+    "{\"filter\":\"wind\",\"method\":\"$mode\",\"fromRight\":$right,\"seed\":$seed}"
+}
+
+priv fn fx_read_wind(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != fx_params_count(item.kind).to_u64() { return .None }
+    item.params.seed = 0u32
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        if r.id(d,true)? != "enum" { return .None }
+        let class = r.id(d,false)?
+        let value = r.id(d,false)?
+        if item.kind == .Wind && key == "Drct" && class == "Drct" {
+            if value != "Left" && value != "Rght" { return .None }
+            item.from_left = value == "Rght"
+            seen |= 2u32
+        } else {
+            if item.kind == .Wind {
+                if key != "WndM" || class != "WndM" { return .None }
+            } else if key != "Md  " || class != "DfsM" { return .None }
+            item.pattern_mode = fx_wind_index(item.kind,value,true)?
+            seen |= 1u32
+        }
+    }
+    if seen != (1u32<<n.to_u32())-1u32 { return .None }
+    .Some(())
+}

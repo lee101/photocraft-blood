@@ -1,0 +1,166 @@
+namespace openshopblood
+
+priv fn needs_txt2(t: TypeSpec) -> bool {
+    // A zero manual value on the final character has no second
+    // following EngineData character on which to store the off flag.
+    if !t.marks.is_empty() {
+        let last = t.marks[t.marks.len()-1u64]
+        if last.kern_mode == 0u8 && kern_round(last.kern) == 0 { return true }
+    }
+    for m in t.marks { if m.kern_mode == 2u8 { return true } }
+    false
+}
+
+priv fn txt2_write(s: LayerStack,mut out: std.bytes.Bytes) {
+    let at = 0u64
+    for l in s.layers {
+        let .Some(t) = l.type_data else { continue }
+        if !needs_txt2(t) { continue }
+        if at == 0u64 {
+            out.push_str("8BIMTxt2")
+            at = out.len()
+            out.push_u32_be(0u32)
+            out.push_str("/98 << /0 14 >> /1 << /1 [")
+        }
+        let units = std.utf16.utf8_to_utf16(t.text)
+        for u in mut units { if u == 10u16 { u = 13u16 } }
+        units.push(13u16)
+        out.push_str(" << /0 << /0 ")
+        ty_string(mut out,units)
+        out.push_str(" /6 << /0 [")
+        let index = 0u64
+        let mode = t.marks[0].kern_mode
+        let length = 0u64
+        for ch in t.text.chars() {
+            if t.marks[index].kern_mode != mode {
+                out.push_str(" << /0 << /0 << /6 << /11 $mode >> >> >> /1 $length >>")
+                mode = t.marks[index].kern_mode
+                length = 0u64
+            }
+            length += openshopblood.type_mark_math.units(ch)
+            index += 1u64
+        }
+        length += 1u64
+        out.push_str(" << /0 << /0 << /6 << /11 $mode >> >> >> /1 $length >> ] >> >> >>")
+    }
+    if at != 0u64 {
+        out.push_str(" ] >>")
+        let len = out.len()-at-4u64
+        patch_u32_be(mut out,at,len.to_u32())
+        for _j in 0u64..((4u64-len%4u64)%4u64) { out.push_byte(0u8) }
+    }
+}
+
+priv fn tx_space(d: [u8],start: u64) -> u64 {
+    let i = start
+    while i < d.len() && d[i] <= 32u8 { i += 1u64 }
+    i
+}
+
+// Skip nested EngineData values, not just tokens: numbered keys repeat
+// in the font, paragraph and character dictionaries.
+priv fn tx_end(d: [u8],start: u64) -> Option<u64> {
+    let i = start
+    let depth = 0i32
+    while i < d.len() {
+        let c = d[i]
+        if c == 40u8 {
+            i += 1u64
+            while i < d.len() && d[i] != 41u8 {
+                if d[i] == 92u8 { i += 1u64 }
+                i += 1u64
+            }
+            if i >= d.len() { return .None }
+            i += 1u64
+        } else if c == 60u8 || c == 91u8 {
+            depth += 1
+            i += 1u64
+        } else if c == 62u8 || c == 93u8 {
+            if depth == 0 { return .None }
+            depth -= 1
+            i += 1u64
+        } else if depth == 0 {
+            while i < d.len() && d[i] > 32u8 && d[i] != 93u8 && d[i] != 62u8 { i += 1u64 }
+        } else { i += 1u64 }
+        if depth == 0 && i > start { return .Some(i) }
+        if i == start { return .None }
+    }
+    .None
+}
+
+priv fn tx_get(d: [u8],dict: u64,key: str) -> Option<u64> {
+    let i = tx_space(d,dict)
+    if i+1u64 < d.len() && d[i] == 60u8 && d[i+1u64] == 60u8 { i = tx_space(d,i+2u64) }
+    else if dict != 0u64 { return .None }
+    while i < d.len() && d[i] == 47u8 {
+        let end = tx_end(d,i)?
+        let val = tx_space(d,end)
+        let j = 0u64
+        while j < key.len() && i+j < end && d[i+j] == key.byte(j) { j += 1u64 }
+        if j == key.len() && i+j == end && val < d.len() { return .Some(val) }
+        i = tx_space(d,tx_end(d,val)?)
+    }
+    .None
+}
+
+priv fn tx_number(d: [u8],dict: u64,key: str) -> Option<f64> {
+    let r = TyReader { pos: tx_get(d,dict,key)?,little: false }
+    ty_number(d,mut r)
+}
+
+priv fn tx_apply(d: [u8],obj: u64,mut t: TypeSpec) -> Option<()> {
+    let model = tx_get(d,obj,"/0")?
+    let text = ty_font_name(d,tx_get(d,model,"/0")?)?
+    let expected = t.text.clone()
+    expected.push("\n")
+    if type_normalize(text) != expected { return .None }
+    let array = tx_get(d,tx_get(d,model,"/6")?,"/0")?
+    if d[array] != 91u8 { return .None }
+    let i = tx_space(d,array+1u64)
+    let modes: Vec<u8> = []
+    while i < d.len() && d[i] != 93u8 {
+        let n = tx_number(d,i,"/1")?
+        if n < 1.0 || n != std.f64.floor(n) || n > 16385.0 || modes.len()+n.to_u64() > 16385u64 { return .None }
+        let props = tx_get(d,tx_get(d,tx_get(d,i,"/0")?,"/0")?,"/6")?
+        let k = tx_number(d,props,"/11") ?? 3.0
+        if k < 0.0 || k > 3.0 || k != std.f64.floor(k) { return .None }
+        for _j in 0u64..n.to_u64() { modes.push(k.to_u8()) }
+        i = tx_space(d,tx_end(d,i)?)
+    }
+    let pos = 0u64
+    let styles: Vec<TypeStyle> = []
+    for ch in t.text.chars() {
+        let end = pos+openshopblood.type_mark_math.units(ch)
+        if end > modes.len() || modes[pos] != modes[end-1u64] { return .None }
+        let m = style_at(t,styles.len())
+        if modes[pos] <= 2u8 { m.kern_mode = modes[pos] }
+        styles.push(m)
+        pos = end
+    }
+    if pos+1u64 != modes.len() { return .None }
+    marks_store(mut t,move styles)
+    if !t.valid() { return .None }
+    .Some(())
+}
+
+priv fn txt2_read(d: [u8],mut stack: LayerStack) -> Option<()> {
+    let array = tx_get(d,tx_get(d,0u64,"/1")?,"/1")?
+    if d[array] != 91u8 { return .None }
+    let i = tx_space(d,array+1u64)
+    let index = 0i32
+    while i < d.len() && d[i] != 93u8 {
+        let end = tx_end(d,i)?
+        for j in 0u64..stack.layers.len() {
+            if stack.layers[j].type_data is .Some(original) && original.text_index == index {
+                let t = original.clone()
+                tx_apply(d[i..end],0u64,mut t)?
+                stack.layers[j].type_data = .Some(move t)
+            }
+        }
+        index += 1
+        if index > 4096 { return .None }
+        i = tx_space(d,end)
+    }
+    if i >= d.len() { return .None }
+    .Some(())
+}

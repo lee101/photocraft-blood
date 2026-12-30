@@ -1,0 +1,15 @@
+namespace openshopblood.preset_math
+
+pub fn scale(v_old: f32, v_size: f32, v_dual: f32) -> f32 {
+    if ((v_old <= 0.0) || (v_size <= 0.0)) {
+        return v_dual
+    }
+    let v_value = (v_dual * (v_size / v_old))
+    if (v_value > 5000.0) {
+        return 5000.0
+    }
+    if (v_value > 0.0) {
+        return v_value
+    }
+    v_dual
+}

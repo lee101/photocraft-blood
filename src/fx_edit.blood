@@ -1,0 +1,124 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct FxEdit {
+    op: str,
+    layer: Option<std.json.Value> = .None,
+    index: Option<i32> = .None,
+    to: Option<i32> = .None,
+    enabled: Option<bool> = .None,
+    visible: Option<bool> = .None,
+    blend: Option<str> = .None,
+    opacity: Option<f64> = .None,
+    ifPresent: bool = false,
+    params: Option<FxDetailArgs> = .None,
+    replace: bool = false,
+}
+
+priv fn fx_edit_op(op: str) -> bool {
+    match op {
+        "layer.smartFilter.setVisible" | "layer.smartFilter.blendingOptions"
+        | "layer.smartFilter.delete" | "layer.smartFilter.move"
+        | "layer.smartFilter.disableSmartFilters" | "layer.smartFilter.disableFilterMask"
+        | "layer.smartFilter.deleteFilterMask" | "layer.smartFilter.clearSmartFilters" => true,
+        _ => false,
+    }
+}
+
+priv fn fx_normalize(s: str) -> Vec<u8> {
+    let key: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let v = s.byte(i)
+        if v != 32u8 && v != 95u8 && v != 45u8 && v != 40u8 && v != 41u8 { key.push(ascii_lower(v)) }
+    }
+    key
+}
+
+priv fn fx_blend_name(s: str) -> Option<BlendMode> {
+    let key = fx_normalize(s)
+    if key == fx_normalize("linearDodgeAdd") { return .Some(.LinearDodge) }
+    for j in 0i32..26i32 {
+        let mode = blend_mode_from_i32(j)
+        if key == fx_normalize(blend_mode_name(mode)) { return .Some(mode) }
+    }
+    .None
+}
+
+priv fn fx_edit_command(mut d: Document,c: FxEdit) -> Option<str> {
+    fx_edit_with_map(mut d,c,FxMap {})
+}
+
+priv fn fx_edit_with_map(mut d: Document,c: FxEdit,move map: FxMap) -> Option<str> {
+    let i = smart_sampling_target(d,c.layer)
+    if i < 0 { return .None }
+    let k = i.to_u64()
+    let id = d.layers.layers[k].node.id
+    let .Some(obj) = d.layers.layers[k].smart else { return .None }
+    let has_mask = !obj.fx.mask.is_empty() || !obj.fx.mask_enabled
+    if c.op == "layer.smartFilter.deleteFilterMask" && !has_mask && c.ifPresent { return .Some("null") }
+    if obj.fx.items.is_empty() { return .None }
+    if mask_locked(d.layers,i) {
+        if c.op == "layer.smartFilter.clearSmartFilters" {
+            return .Some("{\"layer\":$id,\"changed\":false,\"reason\":\"the smart object is locked (Lock All)\"}")
+        }
+        return .None
+    }
+    let fx = obj.fx.clone()
+    let n = fx.items.len()
+    let index = c.index ?? (n.to_i32()-1)
+    if index < 0 { return .None }
+    let j = index.to_u64()
+    match c.op {
+        "layer.smartFilter.disableSmartFilters" => { fx.enabled = c.enabled ?? !fx.enabled },
+        "layer.smartFilter.disableFilterMask" => {
+            if !has_mask { return .None }
+            fx.mask_enabled = c.enabled ?? !fx.mask_enabled
+        },
+        "layer.smartFilter.deleteFilterMask" => {
+            if !has_mask { return .None }
+            fx.mask.clear()
+            fx.mask_enabled = true
+        },
+        "layer.smartFilter.clearSmartFilters" => {
+            fx.items.clear()
+            fx.mask.clear()
+            fx.mask_enabled = true
+        },
+        "layer.smartFilter.setParams" => {
+            let .Some(p) = c.params else { return .None }
+            if !map.planes.is_empty() {
+                if j >= n || fx.items[j].kind != .Displace { return .None }
+                fx.items[j].map_data = move map
+            } else if c.replace && j < n && fx.items[j].kind == .Displace {
+                fx.items[j].map_data = FxMap {}
+                fx.items[j].distort.missing_map = true
+            }
+            if j >= n || !fx_detail_update(d,k,mut fx.items[j],p,c.replace) { return .None }
+        },
+        "layer.smartFilter.setVisible" => {
+            if j >= n { return .None }
+            fx.items[j].visible = c.visible ?? !fx.items[j].visible
+        },
+        "layer.smartFilter.blendingOptions" => {
+            if j >= n { return .None }
+            if c.blend is .Some(name) { fx.items[j].mode = fx_blend_name(name)? }
+            if c.opacity is .Some(o) {
+                if !std.f64.is_finite(o) { return .None }
+                fx.items[j].opacity = std.num.max(0.0,std.num.min(100.0,if o > 1.0 { o } else { o*100.0 }))
+            }
+        },
+        "layer.smartFilter.delete" => {
+            if j >= n { return .None }
+            let _ = fx.items.remove(j) catch { std.NotFound { .. } => return .None }
+            if fx.items.is_empty() { fx.mask.clear(); fx.mask_enabled = true }
+        },
+        "layer.smartFilter.move" => {
+            let .Some(to) = c.to else { return .None }
+            if to < 0 || !fx.reorder(j,to.to_u64()) { return .None }
+        },
+        _ => return .None,
+    }
+    let change = fx_prepare(d,k,move fx)?
+    if !fx_publish(mut d,[move change]) { return .None }
+    .Some("{\"layer\":$id}")
+}

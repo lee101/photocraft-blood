@@ -1,0 +1,275 @@
+namespace openshopblood
+
+priv fn type_place(t: TypeSpec,p: PathPoint) -> PathPoint {
+    PathPoint { x: openshopblood.type_size_math.place(p.x,t.x,t.scale_x),
+        y: openshopblood.type_size_math.place(p.y,t.y,t.scale_y) }
+}
+
+priv fn tw_reach(f: TypeFont,size: f64,point: bool) -> Option<(f64,f64)> {
+    if point {
+        let unit = 1.0f32/f.units.to_f32()
+        let cap = signed16(f.data,font_table(f.data,"OS/2")?+88u64).to_f32()*unit
+        let depth = -signed16(f.data,font_table(f.data,"head")?+38u64).to_f32()*unit
+        return .Some((((0.5f32+cap*0.5f32)*size.to_f32()).to_f64(),(depth*size.to_f32()).to_f64()))
+    }
+    let scale = size/f.units
+    let hhea = font_table(f.data,"hhea")?
+    .Some((signed16(f.data,hhea+4u64).to_f64()*scale,-signed16(f.data,hhea+6u64).to_f64()*scale))
+}
+
+priv fn type_warp_grid(t: TypeSpec,f: TypeFont,flow: TypeFlow,w: TextWarp) -> Option<WarpGrid> {
+    let point = !t.vertical && t.width == 0.0 && flow.lines.len() == 1u64
+    let x = 1e12
+    let y = 1e12
+    let r = -1e12
+    let b = -1e12
+    for l in flow.lines {
+        if l.overflow { continue }
+        let up = -1e12
+        let down = -1e12
+        if !t.vertical {
+            if l.start == l.end {
+                let reach = tw_reach(f,l.size,point)?
+                up = reach.0
+                down = reach.1
+            }
+            for i in l.start..l.end {
+                let g = flow.glyphs[i]
+                if i > l.start && !g.run_start { continue }
+                // Single-line warp frames use the unshrunk script em. A
+                // shift changes the reach on each side independently.
+                let m = style_at(t,i)
+                let em = if m.baseline == 0u8 { m.size.to_f32() } else { text_draw_size(m)/0.583f32 }
+                let size = if point { (em*m.vs).to_f64() } else { g.size }
+                let shift = if point { g.shift } else { 0.0f32 }
+                let reach = if g.slot == 0u64 { tw_reach(f,size,point)? }
+                    else { tw_reach(flow.fonts[g.slot-1u64],size,point)? }
+                up = std.num.max(up,(reach.0.to_f32()+shift).to_f64())
+                down = std.num.max(down,(reach.1.to_f32()-shift).to_f64())
+            }
+        }
+        x = std.num.min(x,if t.vertical { l.x-l.size*0.5 } else { l.x })
+        y = std.num.min(y,if t.vertical { l.y } else { l.y-up })
+        r = std.num.max(r,if t.vertical { l.x+l.size*0.5 } else { l.x+l.length })
+        b = std.num.max(b,if t.vertical { l.y+l.length } else { l.y+down })
+    }
+    warp_spec_grid(WarpSpec { style: w.style.clone(),bend: w.value.to_f64(),vertical: !w.horizontal,
+        hDistort: w.horizontal_distortion.to_f64(),vDistort: w.vertical_distortion.to_f64(),
+        bounds: [x,y,std.num.max(x+0.001,r),std.num.max(y+0.001,b)] })
+}
+
+priv struct TwEdge { a: PathPoint,b: PathPoint }
+
+priv fn tw_steps(g: WarpGrid,p: PathPoint,q: PathPoint) -> i32 {
+    let step = std.num.max(0.5,std.num.min(g.w,g.h)/32.0)
+    let n = std.num.min(256.0,std.num.max(1.0,std.f64.ceil(vm_norm(p.x-q.x,p.y-q.y)/step))).to_i32()
+    n
+}
+
+priv fn tw_line(mut edges: Vec<TwEdge>,g: WarpGrid,p: PathPoint,q: PathPoint) -> bool {
+    if g.points.is_empty() {
+        if edges.len() >= 1048576u64 { return false }
+        if p.y != q.y { edges.push(TwEdge { a: p,b: q }) }
+        return true
+    }
+    let n = tw_steps(g,p,q)
+    if edges.len()+n.to_u64() > 1048576u64 { return false }
+    let a = warp_map(g,p.x,p.y)
+    for j in 1..=n {
+        let v = mix_pt(p,q,j.to_f64()/n.to_f64())
+        let b = warp_map(g,v.x,v.y)
+        if !(std.f64.abs(b.x) < 1e12 && std.f64.abs(b.y) < 1e12) { return false }
+        if a.y != b.y { edges.push(TwEdge { a,b }) }
+        a = b
+    }
+    true
+}
+
+priv fn tw_outline(mut edges: Vec<TwEdge>,g: WarpGrid,path: Path) -> bool {
+    let p = pt_zero()
+    let start = p
+    for s in path.segments {
+        match s.verb {
+            .Move => { p = s.p0; start = p },
+            .Line | .Close => {
+                let q = if s.verb == .Close { start } else { s.p0 }
+                if !tw_line(mut edges,g,p,q) { return false }
+                p = q
+            },
+            .Quadratic => {
+                let a = p
+                let b = s.p0
+                let c = s.p1
+                let dd = openshopblood.type_warp_math.tw_curve_squared(a.x-2.0*b.x+c.x,a.y-2.0*b.y+c.y)
+                let n = std.num.min(100.0,std.num.max(1.0,std.f64.ceil(std.f64.sqrt(25.0*std.f64.sqrt(dd))))).to_i32()
+                for j in 1..=n {
+                    let u = j.to_f64()/n.to_f64()
+                    let q = PathPoint { x: openshopblood.type_warp_math.tw_quad(a.x,b.x,c.x,u),
+                        y: openshopblood.type_warp_math.tw_quad(a.y,b.y,c.y,u) }
+                    if !tw_line(mut edges,g,p,q) { return false }
+                    p = q
+                }
+            },
+            .Cubic => return false,
+        }
+    }
+    true
+}
+
+// Signed area differences: each row prefix integrates nonzero-winding ink.
+// The rightmost spill slot cancels the winding before the next scanline.
+priv fn tw_area(mut acc: Vec<f32>,box: AppRect,e: TwEdge) {
+    let forward = e.a.y < e.b.y
+    let a = if forward { e.a } else { e.b }
+    let b = if forward { e.b } else { e.a }
+    let y0 = (a.y-box.y.to_f64()).to_f32()
+    let y1 = (b.y-box.y.to_f64()).to_f32()
+    if y1 <= y0 || y1 <= 0.0f32 || y0 >= box.height.to_f32() { return }
+    let x = (a.x-box.x.to_f64()).to_f32()
+    let slope = ((b.x-box.x.to_f64()).to_f32()-x)/(y1-y0)
+    let y = std.num.max(0.0f32,y0)
+    x += slope*(y-y0)
+    let end = std.num.min(y1,box.height.to_f32())
+    let row = y.to_u64()
+    while y < end {
+        let next = std.num.min(end,(row+1u64).to_f32())
+        let xx = x+slope*(next-y)
+        let d = if forward { next-y } else { y-next }
+        let w = box.width.to_f32()
+        let l = std.num.min(w,std.num.max(0.0f32,std.num.min(x,xx)))
+        let r = std.num.min(w,std.num.max(0.0f32,std.num.max(x,xx)))
+        let i = l.to_u64()
+        let j = std.f64.ceil(r.to_f64()).to_u64()
+        let base = row*box.width.to_u64()
+        if j <= i+1u64 {
+            let m = d*(0.5f32*(l+r)-i.to_f32())
+            acc[base+i] += d-m
+            acc[base+i+1u64] += m
+        } else {
+            let s = 1.0f32/(r-l)
+            let left = 1.0f32-(l-i.to_f32())
+            let right = r-j.to_f32()+1.0f32
+            let first = 0.5f32*s*left*left
+            let last = 0.5f32*s*right*right
+            acc[base+i] += d*first
+            if j == i+2u64 { acc[base+i+1u64] += d*(1.0f32-first-last) }
+            else {
+                let second = s*(1.5f32-(l-i.to_f32()))
+                acc[base+i+1u64] += d*(second-first)
+                for k in (i+2u64)..(j-1u64) { acc[base+k] += d*s }
+                let prior = second+(j-i-3u64).to_f32()*s
+                acc[base+j-1u64] += d*(1.0f32-prior-last)
+            }
+            acc[base+j] += d*last
+        }
+        x = xx
+        y = next
+        row += 1u64
+    }
+}
+
+priv fn type_passes(mut cache: TypeCache,t: TypeSpec,flow: TypeFlow,mut passes: Vec<TypePass>,grid: WarpGrid) -> bool {
+    // At most one color per character and at most 4096 style runs.
+    let table = Vec.filled(2u64*std.num.min(4096u64,flow.glyphs.len())+1u64,0u32)
+    let total = 0u64
+    for k in 0u64..flow.ink_count() {
+        let g = flow.ink_at(k)
+        if g.overflow || g.hs == 0.0f32 || g.code == 10u32 || g.code == 9u32 || g.code == 32u32 { continue }
+        let color = style_at(t,g.source).color
+        if (color >> 24) == 0u32 { continue }
+        let i = type_pass(mut passes,mut table,color)
+        let before = passes[i].edges.len()
+        let path = Path.new()
+        if !cached_outline(mut cache,flow,g,style_at(t,g.source),mut path) { return false }
+        // Unwarped curves flatten in device space. Warped curves flatten
+        // in layout space before the mesh and the final layer transform.
+        if grid.points.is_empty() && (t.scale_x != 1.0 || t.scale_y != 1.0) {
+            if !path.transform(t.scale_x,0.0,0.0,t.scale_y,t.x*(1.0-t.scale_x),t.y*(1.0-t.scale_y)) { return false }
+        }
+        if !tw_outline(mut passes[i].edges,grid,path) { return false }
+        total += passes[i].edges.len()-before
+        if total > 1048576u64 { return false }
+    }
+    for m in type_marks(t,cache.font,flow) {
+        if (m.color >> 24) == 0u32 { continue }
+        let i = type_pass(mut passes,mut table,m.color)
+        let before = passes[i].edges.len()
+        for j in 0..4 {
+            let a = mark_corner(m,j)
+            let b = mark_corner(m,(j+1)%4)
+            if grid.points.is_empty() { a = type_place(t,a); b = type_place(t,b) }
+            if !tw_line(mut passes[i].edges,grid,a,b) { return false }
+        }
+        total += passes[i].edges.len()-before
+        if total > 1048576u64 { return false }
+    }
+    true
+}
+
+priv fn type_vector_paint(mut cache: TypeCache,t: TypeSpec,flow: TypeFlow,mut c: Canvas,grid: WarpGrid) -> bool {
+    let passes: Vec<TypePass> = []
+    if !type_passes(mut cache,t,flow,mut passes,grid) { return false }
+    if !grid.points.is_empty() && (t.scale_x != 1.0 || t.scale_y != 1.0) {
+        for pass in mut passes {
+            for edge in mut pass.edges {
+                edge.a = type_place(t,edge.a)
+                edge.b = type_place(t,edge.b)
+            }
+        }
+    }
+    let ink = TypeInk { cols: (c.width.to_u64()+31u64)/32u64 }
+    if passes.len() > 1u64 {
+        ink.map = Vec.filled(ink.cols*((c.height.to_u64()+31u64)/32u64),0u32)
+    }
+    for pass in passes {
+        if !type_pass_paint(mut cache,t,pass.edges,pass.color,mut ink,mut c) { return false }
+    }
+    ink_finish(ink,mut c)
+    true
+}
+
+priv fn type_pass_paint(mut cache: TypeCache,t: TypeSpec,edges: [TwEdge],color: u32,mut ink: TypeInk,mut c: Canvas) -> bool {
+    let x = c.width.to_f64()
+    let y = c.height.to_f64()
+    let r = 0.0
+    let b = 0.0
+    for e in edges {
+        x = std.num.min(x,std.num.min(e.a.x,e.b.x))
+        y = std.num.min(y,std.num.min(e.a.y,e.b.y))
+        r = std.num.max(r,std.num.max(e.a.x,e.b.x))
+        b = std.num.max(b,std.num.max(e.a.y,e.b.y))
+    }
+    let left = std.num.max(0.0,x-1.0).to_i32()
+    let top = std.num.max(0.0,y-1.0).to_i32()
+    let width = std.num.min(c.width.to_f64(),std.f64.ceil(r)+1.0).to_i32()-left
+    let height = std.num.min(c.height.to_f64(),std.f64.ceil(b)+1.0).to_i32()-top
+    if width <= 0 || height <= 0 { return true }
+    let box = AppRect { x: left,y: top,width,height }
+    // Keep off-canvas edge intersections out of the last visible pixel.
+    let pad = if x < 0.0 { 16 } else { 0 }
+    let extra = if r > c.width.to_f64() { 16 } else { 0 }
+    let scan = AppRect { x: left-pad,y: top,width: width+pad+extra,height }
+    ink.work += scan.width.to_u64()*height.to_u64()
+    if ink.work > 1073741824u64 { return false }
+    let src = ramp_rgba(color)
+    let acc = Vec.filled(scan.width.to_u64()*height.to_u64()+2u64,0.0f32)
+    for e in edges { tw_area(mut acc,scan,e) }
+    let sum = 0.0f32
+    for row in 0..height {
+        let base = (row+top).to_u64()*c.width.to_u64()+left.to_u64()
+        for k in 0..scan.width {
+            sum += acc[row.to_u64()*scan.width.to_u64()+k.to_u64()]
+            let col = k-pad
+            if col < 0 || col >= width { continue }
+            let coverage = type_coverage(sum,t.antialias)
+            if ink.map.is_empty() {
+                let alpha = (coverage*(color >> 24).to_f32()+0.5f32).to_u32()
+                if alpha > 0u32 { c.pixels[base+col.to_u64()] = (alpha << 24) | (color & 0xffffffu32) }
+            } else if coverage > 0.0f32 {
+                ink_add(mut ink,left+col,top+row,src,coverage*src[3])
+            }
+        }
+    }
+    ink_bounds(mut cache,box)
+    true
+}

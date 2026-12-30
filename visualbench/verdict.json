@@ -1,0 +1,456 @@
+{
+  "status": "PASS",
+  "thresholds": {
+    "max_mae": 12.0,
+    "min_ssim": 0.9
+  },
+  "summary": {
+    "total": 23,
+    "scored": 23,
+    "passed": 23,
+    "failed": 0,
+    "missing": 0,
+    "mean_ssim": 1.0,
+    "mean_mae": 0.0,
+    "mean_score": 100.0
+  },
+  "screens": [
+    {
+      "screen": "bevel",
+      "ref_path": "visualbench/ref/bevel.png",
+      "blood_path": "visualbench/blood/bevel.png",
+      "diff_path": "visualbench/diff/bevel.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "blending",
+      "ref_path": "visualbench/ref/blending.png",
+      "blood_path": "visualbench/blood/blending.png",
+      "diff_path": "visualbench/diff/blending.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "brightness",
+      "ref_path": "visualbench/ref/brightness.png",
+      "blood_path": "visualbench/blood/brightness.png",
+      "diff_path": "visualbench/diff/brightness.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "canvas-size",
+      "ref_path": "visualbench/ref/canvas-size.png",
+      "blood_path": "visualbench/blood/canvas-size.png",
+      "diff_path": "visualbench/diff/canvas-size.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "channels",
+      "ref_path": "visualbench/ref/channels.png",
+      "blood_path": "visualbench/blood/channels.png",
+      "diff_path": "visualbench/diff/channels.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "drop-shadow",
+      "ref_path": "visualbench/ref/drop-shadow.png",
+      "blood_path": "visualbench/blood/drop-shadow.png",
+      "diff_path": "visualbench/diff/drop-shadow.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui",
+      "ref_path": "visualbench/ref/editor-ui.png",
+      "blood_path": "visualbench/blood/editor-ui.png",
+      "diff_path": "visualbench/diff/editor-ui.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-abr",
+      "ref_path": "visualbench/ref/editor-ui-abr.png",
+      "blood_path": "visualbench/blood/editor-ui-abr.png",
+      "diff_path": "visualbench/diff/editor-ui-abr.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-abr-modern",
+      "ref_path": "visualbench/ref/editor-ui-abr-modern.png",
+      "blood_path": "visualbench/blood/editor-ui-abr-modern.png",
+      "diff_path": "visualbench/diff/editor-ui-abr-modern.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-abr-texture",
+      "ref_path": "visualbench/ref/editor-ui-abr-texture.png",
+      "blood_path": "visualbench/blood/editor-ui-abr-texture.png",
+      "diff_path": "visualbench/diff/editor-ui-abr-texture.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-airbrush",
+      "ref_path": "visualbench/ref/editor-ui-airbrush.png",
+      "blood_path": "visualbench/blood/editor-ui-airbrush.png",
+      "diff_path": "visualbench/diff/editor-ui-airbrush.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-clone",
+      "ref_path": "visualbench/ref/editor-ui-clone.png",
+      "blood_path": "visualbench/blood/editor-ui-clone.png",
+      "diff_path": "visualbench/diff/editor-ui-clone.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-color-dynamics",
+      "ref_path": "visualbench/ref/editor-ui-color-dynamics.png",
+      "blood_path": "visualbench/blood/editor-ui-color-dynamics.png",
+      "diff_path": "visualbench/diff/editor-ui-color-dynamics.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-compact",
+      "ref_path": "visualbench/ref/editor-ui-compact.png",
+      "blood_path": "visualbench/blood/editor-ui-compact.png",
+      "diff_path": "visualbench/diff/editor-ui-compact.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-dual",
+      "ref_path": "visualbench/ref/editor-ui-dual.png",
+      "blood_path": "visualbench/blood/editor-ui-dual.png",
+      "diff_path": "visualbench/diff/editor-ui-dual.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-eight-layers",
+      "ref_path": "visualbench/ref/editor-ui-eight-layers.png",
+      "blood_path": "visualbench/blood/editor-ui-eight-layers.png",
+      "diff_path": "visualbench/diff/editor-ui-eight-layers.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-factory",
+      "ref_path": "visualbench/ref/editor-ui-factory.png",
+      "blood_path": "visualbench/blood/editor-ui-factory.png",
+      "diff_path": "visualbench/diff/editor-ui-factory.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-heal",
+      "ref_path": "visualbench/ref/editor-ui-heal.png",
+      "blood_path": "visualbench/blood/editor-ui-heal.png",
+      "diff_path": "visualbench/diff/editor-ui-heal.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-mixer-brush",
+      "ref_path": "visualbench/ref/editor-ui-mixer-brush.png",
+      "blood_path": "visualbench/blood/editor-ui-mixer-brush.png",
+      "diff_path": "visualbench/diff/editor-ui-mixer-brush.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-scatter",
+      "ref_path": "visualbench/ref/editor-ui-scatter.png",
+      "blood_path": "visualbench/blood/editor-ui-scatter.png",
+      "diff_path": "visualbench/diff/editor-ui-scatter.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-smoothing",
+      "ref_path": "visualbench/ref/editor-ui-smoothing.png",
+      "blood_path": "visualbench/blood/editor-ui-smoothing.png",
+      "diff_path": "visualbench/diff/editor-ui-smoothing.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-stylus",
+      "ref_path": "visualbench/ref/editor-ui-stylus.png",
+      "blood_path": "visualbench/blood/editor-ui-stylus.png",
+      "diff_path": "visualbench/diff/editor-ui-stylus.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    },
+    {
+      "screen": "editor-ui-tip",
+      "ref_path": "visualbench/ref/editor-ui-tip.png",
+      "blood_path": "visualbench/blood/editor-ui-tip.png",
+      "diff_path": "visualbench/diff/editor-ui-tip.png",
+      "ref_size": [
+        1280,
+        800
+      ],
+      "blood_size": [
+        1280,
+        800
+      ],
+      "mae": 0.0,
+      "ssim": 1.0,
+      "score": 100.0,
+      "passed": true,
+      "note": ""
+    }
+  ]
+}

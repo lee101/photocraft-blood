@@ -1,0 +1,5 @@
+namespace openshopblood.mask_alpha
+
+pub fn bake(v_alpha: u64, v_coverage: u64) -> u64 {
+    (((v_alpha * v_coverage) + 127) / 255)
+}

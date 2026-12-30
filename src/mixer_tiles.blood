@@ -1,0 +1,75 @@
+namespace openshopblood
+
+// Keep off-canvas deposits: a later dab can pick them up on the way back.
+// Index just the dab rectangle so both passes still visit pixels in row order.
+priv fn mix_tiles(d: Document,mut w: MixWork,r: [i32; 4]) -> bool {
+    let ox = std.f64.floor(r[0].to_f64()/64.0).to_i32()*64
+    let oy = std.f64.floor(r[1].to_f64()/64.0).to_i32()*64
+    let ty = oy
+    while ty < r[3] {
+        let tx = ox
+        while tx < r[2] {
+            let key = ((ty.to_i64()+2147483648i64).to_u64()<<32)|(tx.to_i64()+2147483648i64).to_u64()
+            let slot = w.tiles.lookup(key) ?? w.origins.len()
+            if slot == w.origins.len() {
+                if slot >= 4096u64 { return false }
+                w.tiles.insert(key,slot)
+                w.origins.push([tx,ty])
+                w.dirty.push(true)
+                for y in ty..(ty+64) {
+                    for x in tx..(tx+64) {
+                        let valid = x >= 0 && y >= 0 && x < d.width() && y < d.height()
+                        let pixel = if valid { mix_original(d,w.fmt,w.layer,(y*d.width()+x).to_u64()) } else { mix_outside(d,w.fmt,w.layer,x,y) }
+                        if w.focus_all { w.spatial.push(mix_native(w.fmt,mix_composite(d,w.fmt,w.layer,x,y,pixel))) }
+                        w.original.push(pixel)
+                        w.pixels.push(mix_unpack(w.fmt,pixel))
+                    }
+                }
+            }
+            w.dirty[slot] = true
+            for y in std.num.max(ty,r[1])..std.num.min(ty+64,r[3]) {
+                let row = (y-r[1])*(r[2]-r[0])
+                let base = slot*4096u64+(y-ty).to_u64()*64u64
+                for x in std.num.max(tx,r[0])..std.num.min(tx+64,r[2]) {
+                    w.keys[(row+x-r[0]).to_u64()] = base+(x-tx).to_u64()
+                }
+            }
+            tx += 64
+        }
+        ty += 64
+    }
+    true
+}
+
+priv fn mix_publish(mut d: Document,w: MixWork,restore: bool) -> bool {
+    let press = w.fmt.stacked && d.layers.layers[w.layer].process_alpha
+    if (w.fmt.plane == .Mask || press || mix_rgb(w.fmt) || w.native_edges) && !mix_spill(mut d,w,restore) { return false }
+    let reprint = d.channels.inks && w.fmt.plane == .Channel
+    let gain: Vec<f32> = if reprint { ink_gain() } else { [] }
+    let strip: Vec<[f32; 3]> = if reprint { Vec.filled(64u64,[1.0f32; 3]) } else { [] }
+    for tile in 0u64..w.origins.len() {
+        if !restore && !w.dirty[tile] { continue }
+        let origin = w.origins[tile]
+        if origin[0] < 0 || origin[1] < 0 { continue }
+        for y in origin[1]..std.num.min(d.height(),origin[1]+64) {
+            let row = tile*4096u64+(y-origin[1]).to_u64()*64u64
+            for x in origin[0]..std.num.min(d.width(),origin[0]+64) {
+                let k = (y*d.width()+x).to_u64()
+                let i = row+(x-origin[0]).to_u64()
+                let pixel = w.original[i]
+                if !restore {
+                    let f = if d.selection.active { d.selection.mask[k].to_f32()/255.0f32 } else { 1.0f32 }
+                    pixel = mix_output(w,i,f)
+                    if pixel == w.original[i] && w.previous.is_empty() { continue }
+                }
+                mix_store(mut d,w,k,pixel)
+            }
+            if reprint && origin[0] < d.width() {
+                let start = (y*d.width()+origin[0]).to_u64()
+                let count = std.num.min(64,d.width()-origin[0]).to_u64()
+                if !ink_span(d.channels,mut d.layers.layers[0].canvas,false,false,gain,mut strip,start,count) { return false }
+            }
+        }
+    }
+    true
+}

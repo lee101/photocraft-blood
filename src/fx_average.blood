@@ -1,0 +1,94 @@
+namespace openshopblood
+
+// Half-selected pixels choose the color. If there are none, use all
+// coverage as weights. Alpha never affects the mean, even at zero.
+priv fn fx_average(mut c: Canvas,mask: [u8]) {
+    let soft = [0.0f64; 4]
+    let hard = [0.0f64; 4]
+    for i in 0u64..c.pixels.len() {
+        let level = if mask.len == 0u64 { 255u8 } else { mask[i] }
+        if level == 0u8 { continue }
+        let p = fx_rgba(c.pixels[i])
+        if level >= 128u8 {
+            for k in 0u64..3u64 { hard[k] += p[k].to_f64() }
+            hard[3] += 1.0
+        } else if hard[3] == 0.0 {
+            let w = (level.to_f32()/255.0f32).to_f64()
+            for k in 0u64..3u64 { soft[k] += p[k].to_f64()*w }
+            soft[3] += w
+        }
+    }
+    let sum = if hard[3] > 0.0 { hard } else { soft }
+    if sum[3] == 0.0 { return }
+    let mean = [0.0f32; 3]
+    for k in 0u64..3u64 { mean[k] = (sum[k]/sum[3]).to_f32() }
+    for i in 0u64..c.pixels.len() {
+        let level = if mask.len == 0u64 { 255u8 } else { mask[i] }
+        if level == 0u8 { continue }
+        let p = fx_rgba(c.pixels[i])
+        let out = c.pixels[i]&0xff000000u32
+        for k in 0u64..3u64 {
+            let v = openshopblood.fx_blur_math.fade(p[k],mean[k],level.to_f32()/255.0f32)
+            out |= ink_byte8(v).to_u32()<<(16u32-8u32*k.to_u32())
+        }
+        c.pixels[i] = out
+    }
+}
+
+priv fn fx_fixed_blur(src: [u32],mut c: Canvas,more: bool) {
+    let w = c.width
+    let h = c.height
+    for y in 0..h {
+        let top = std.num.max(0,y-1)*w
+        let bottom = std.num.min(h-1,y+1)*w
+        for x in 0..w {
+            let at = (y*w+x).to_u64()
+            let left = std.num.max(0,x-1)
+            let right = std.num.min(w-1,x+1)
+            let center = src[at]
+            let cross = [center,src[(y*w+left).to_u64()],src[(y*w+right).to_u64()],src[(top+x).to_u64()],src[(bottom+x).to_u64()]]
+            if more {
+                // The preset uses half weights and the floating Custom
+                // convolution. A transparent neighbour repeats the center.
+                let sum = [0.0f32; 3]
+                let rows = [top,y*w,bottom]
+                let cols = [left,x,right]
+                for j in 0u64..3u64 {
+                    let row = rows[j]
+                    for i in 0u64..3u64 {
+                        let col = cols[i]
+                        let v = src[(row+col).to_u64()]
+                        let p = fx_rgba(if v>>24 == 0u32 { center } else { v })
+                        let weight = if i == 1u64 || j == 1u64 { 1.0f32 } else { 0.5f32 }
+                        for k in 0u64..3u64 { sum[k] += p[k]*weight }
+                    }
+                }
+                let out = center&0xff000000u32
+                for k in 0u64..3u64 { out |= ink_byte8(sum[k]/7.0f32).to_u32()<<(16u32-8u32*k.to_u32()) }
+                c.pixels[at] = out
+            } else {
+                let sum = [0u32; 4]
+                for j in 0u64..5u64 {
+                    let p = cross[j]
+                    let a = p>>24
+                    let weight = if j == 0u64 { 4u32 } else { 1u32 }
+                    sum[3] += a*weight
+                    for k in 0u64..3u64 {
+                        let channel = (p>>(k.to_u32()*8u32))&255u32
+                        sum[k] += openshopblood.fx_blur_math.weighted(channel,a)*weight
+                    }
+                }
+                let alpha = openshopblood.fx_blur_math.eighths(sum[3])
+                let out = alpha<<24
+                if alpha > 0u32 {
+                    for k in 0u64..3u64 {
+                        let v = openshopblood.fx_blur_math.eighths(sum[k])
+                        let byte = std.num.min(255u32,(v*255u32+alpha/2u32)/alpha)
+                        out |= byte<<(8u32*k.to_u32())
+                    }
+                }
+                c.pixels[at] = out
+            }
+        }
+    }
+}

@@ -1,0 +1,55 @@
+namespace openshopblood
+
+test "Clouds fits the lattice only on eligible axes" {
+    let fit = fx_cloud_axis(256,384)
+    assert fit.wraps[0] == 3 && fit.wraps[7] == 384
+    let partial = fx_cloud_axis(32,256)
+    assert partial.wraps[0] == 0 && partial.wraps[1] == 1
+    let odd = fx_cloud_axis(63,84)
+    assert odd.wraps[0] == 0 && odd.wraps[7] == 0
+    let exact = fx_cloud_axis(128,256)
+    assert exact.wraps[0] == 2 && exact.frequency == 0.015625f32
+}
+
+test "A selected render uses the same noise as the full canvas, with no writes outside" {
+    let .Some(src) = Canvas.new(129,37) else { assert false }
+    src.gradient_fill(0,0,128,36,0x00ff2288u32,0xff119902u32,.Linear)
+    let full = SelectionBounds { x0:0,y0:0,x1:128,y1:36 }
+    let crop = SelectionBounds { x0:11,y0:9,x1:88,y1:31 }
+    for f in [OsFilter.Clouds,OsFilter.DifferenceClouds,OsFilter.Fibers] {
+        let item = fx_default(f,os_filter_default_params(f))
+        item.params.seed = 0xffffffffu32
+        let a = src.clone()
+        let b = src.clone()
+        fx_render_texture(mut a,item,full,.None,false)
+        fx_render_texture(mut b,item,crop,.None,true)
+        for y in 0..src.height {
+            for x in 0..src.width {
+                let i = (y*src.width+x).to_u64()
+                if x >= 11 && x <= 88 && y >= 9 && y <= 31 { assert a.pixels[i] == b.pixels[i] }
+                else { assert b.pixels[i] == src.pixels[i] }
+                if f == .DifferenceClouds { assert a.pixels[i]>>24 == src.pixels[i]>>24 }
+                else { assert a.pixels[i]>>24 == 255u32 }
+            }
+        }
+    }
+}
+
+test "Render PSD preserves all 32 seed bits, color pair and rounded fiber settings" {
+    for f in [OsFilter.Clouds,OsFilter.DifferenceClouds,OsFilter.Fibers] {
+        let item = fx_default(f,os_filter_default_params(f))
+        item.params.seed = fx_seed_bits(-2i64)
+        item.ink = [0.1,0.8,0.0,1.0]
+        item.paper = [0.0,0.2,0.6,1.0]
+        item.radius_px = .Some(5.5)
+        item.strength = .Some(23.2)
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        fx_write_item(mut out,item)
+        let bytes = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+        assert back.kind == f && back.params.seed == 4294967294u32
+        assert back.ink[1] == 0.8 && back.paper[2] == 0.6
+        if f == .Fibers { assert fx_detail_radius(back) == 6.0 && fx_strength(back) == 23.0 }
+    }
+}

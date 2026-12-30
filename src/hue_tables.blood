@@ -1,0 +1,84 @@
+namespace openshopblood
+
+// The two 8-bit fade edges have different angular offsets. A narrow
+// interval uses the unshifted trapezoid instead.
+priv fn hs_weight(b: [f32; 4],deg: f32) -> f32 { hs_weight_at(b,deg,true) }
+
+priv fn hs_weight_at(b: [f32; 4],deg: f32,lag: bool) -> f32 {
+    let left = hs_circle(b[1]-b[0])
+    let right = std.num.max(left,hs_circle(b[2]-b[0]))
+    let end = std.num.max(right,hs_circle(b[3]-b[0]))
+    let narrow = !lag || end < 0.85f32-0.08f32
+    let up = hs_circle((if narrow { deg } else { deg-0.85f32 })-b[0])
+    let down = if narrow { up } else { hs_circle(deg-0.08f32-b[0]) }
+    if up > end || down > end { return 0.0f32 }
+    let rise = if up >= left { 1.0f32 } else { up/left }
+    let fall = if down <= right { 1.0f32 } else { (end-down)/(end-right) }
+    std.num.min(rise,fall)
+}
+
+priv fn hs_edge(b: [f32; 4],deg: f32,step: f32) -> f32 {
+    let outside = deg
+    let inside = deg+step
+    for _ in 0..24 {
+        let mid = (outside+inside)/2.0f32
+        if hs_weight(b,mid) > 0.0f32 { inside = mid } else { outside = mid }
+    }
+    hs_weight(b,inside)
+}
+
+priv fn hs_coverage(b: [f32; 4],deg: f32) -> f32 {
+    let step = 360.0f32/4095.0f32
+    let w = hs_weight(b,deg)
+    if w == 0.0f32 {
+        if b[0] == b[1] && hs_weight(b,deg+step) > 0.0f32 { return hs_edge(b,deg,step) }
+        if b[2] == b[3] && hs_weight(b,deg-step) > 0.0f32 { return hs_edge(b,deg,-step) }
+    }
+    if b[0] == b[1] && b[2] == b[3] {
+        let width = hs_circle(b[3]-b[0])
+        if width > 0.0f32 {
+            let lag = if width < 0.85f32-0.08f32 { 0.0f32 } else { (0.85f32+0.08f32)/2.0f32 }
+            let center = b[0]+width/2.0f32+lag
+            if std.f32.abs(hs_circle(center-deg+180.0f32)-180.0f32) < step { return 1.0f32 }
+        }
+    }
+    w
+}
+
+priv fn hs_table(p: HueSettings,rgb: bool) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    if p.colorize { return out }
+    let bands: Vec<u64> = []
+    for i in 0u64..6u64 { if p.shifts[i] != [0.0f32; 3] { bands.push(i) } }
+    if bands.is_empty() { return out }
+    for k in 0u64..4096u64 {
+        let deg = k.to_f32()/4095.0f32*360.0f32
+        let h = 0.0f32
+        let l = 0.0f32
+        let change = 0.0f64
+        let count = 0i32
+        let full = 0.0f32
+        for i in bands {
+            let w = if rgb { hs_coverage(p.bounds[i],deg) } else { hs_weight_at(p.bounds[i],deg,false) }
+            if w <= 0.0f32 { continue }
+            let v = p.shifts[i]
+            h += w*v[0]
+            l += w*v[2]/100.0f32
+            if v[1] == 0.0f32 { continue }
+            count += 1
+            let s = lt_limit(1u64,v[1])/100.0f32
+            if w >= 1.0f32 { full = s }
+            if s <= 0.0f32 { change += w.to_f64()*s.to_f64() }
+            else {
+                let fade = 1.0/std.num.max(1.0-s.to_f64(),1.0/128.0)
+                let gain = 1.0/std.num.max(1.0-s.to_f64(),1.0/512.0)
+                let ease = std.num.max(0.0,(w.to_f64()-0.9)/(1.0-0.9))
+                change += openshopblood.hue_math.boost(w.to_f64(),fade,ease,gain)
+            }
+        }
+        let f = 1.0+change
+        let s = if count == 1 && full != 0.0f32 { full } else if f > 1.0 { (1.0-1.0/f).to_f32() } else { (f-1.0).to_f32() }
+        out.push([h,s,l])
+    }
+    out
+}

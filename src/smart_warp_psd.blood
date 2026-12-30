@@ -1,0 +1,106 @@
+namespace openshopblood
+
+// PSD transform corners describe the control-point box for meshes and
+// cylinders, not the unwarped source rectangle used by the editor.
+priv fn smart_psd_quad(obj: SmartObject,reading: bool) -> Option<Vec<f64>> {
+    let .Some(w) = obj.warp else { return .Some(obj.quad.clone()) }
+    let k = warp_kind(w.style)?
+    if k < 16 { return .Some(obj.quad.clone()) }
+    let g = warp_spec_grid(w)?
+    let box = [1048576.0f64,1048576.0f64,-1048576.0f64,-1048576.0f64]
+    for p in g.points {
+        if !(std.f64.abs(p.x) <= 1048576.0 && std.f64.abs(p.y) <= 1048576.0) { return .None }
+        box[0] = std.num.min(box[0],p.x)
+        box[1] = std.num.min(box[1],p.y)
+        box[2] = std.num.max(box[2],p.x)
+        box[3] = std.num.max(box[3],p.y)
+    }
+    if box[2]-box[0] <= 1e-9 || box[3]-box[1] <= 1e-9 { return .Some(obj.quad.clone()) }
+    let frame = warp_rect(obj.width,obj.height)
+    let m = warp_placement(obj.quad,if reading { box } else { frame })?
+    warp_corners(m,if reading { frame } else { box })
+}
+
+priv fn smart_quilt(w: Option<WarpSpec>) -> bool {
+    if w is .Some(spec) && spec.mesh is .Some(m) { return m.us.len() > 2u64 || m.vs.len() > 2u64 }
+    false
+}
+
+priv fn smart_style(k: i32) -> str {
+    match k {
+        1 => "warpArc",2 => "warpArcLower",3 => "warpArcUpper",4 => "warpArch",5 => "warpBulge",
+        6 => "warpShellLower",7 => "warpShellUpper",8 => "warpFlag",9 => "warpWave",10 => "warpFish",
+        11 => "warpRise",12 => "warpFisheye",13 => "warpInflate",14 => "warpSqueeze",15 => "warpTwist",
+        16 => "warpCylinder",17 => "warpCustom",_ => "warpNone",
+    }
+}
+
+priv fn smart_slices(mut out: std.bytes.Bytes,key: str,knots: [f64],lo: f64,hi: f64) {
+    let n = knots.len.to_u32()
+    ty_id(mut out,key)
+    out.push_str("ObAr")
+    out.push_u32_be(n)
+    smart_desc(mut out,"UntF",1u32)
+    ty_id(mut out,key)
+    out.push_str("UnFl#Pxl")
+    out.push_u32_be(n)
+    for v in knots { out.push_u64_be((lo+v*(hi-lo)).to_bits()) }
+}
+
+priv fn smart_write_warp(mut out: std.bytes.Bytes,stored: Option<WarpSpec>,quilt: bool) -> Option<()> {
+    if stored.is_none() || (!quilt && smart_quilt(stored)) {
+        smart_warp(mut out)
+        return .Some(())
+    }
+    let .Some(w) = stored else { return .None }
+    let k = warp_kind(w.style)?
+    let b = w.bounds
+    if b.len() != 4u64 { return .None }
+    let count = if quilt { 11u32 } else if k >= 16 { 9u32 } else { 8u32 }
+    smart_desc(mut out,if quilt { "quiltWarp" } else { "warp" },count)
+    fx_enum(mut out,"warpStyle","warpStyle",smart_style(k))
+    shape_num(mut out,"warpValue",w.bend,false)
+    if k == 16 {
+        if w.values.len() != 7u64 { return .None }
+        ty_id(mut out,"warpValues")
+        out.push_str("VlLs")
+        out.push_u32_be(7u32)
+        for v in w.values { out.push_str("doub"); out.push_u64_be(v.to_bits()) }
+    }
+    shape_num(mut out,"warpPerspective",w.hDistort,false)
+    shape_num(mut out,"warpPerspectiveOther",w.vDistort,false)
+    fx_enum(mut out,"warpRotate","Ornt",if w.vertical { "Vrtc" } else { "Hrzn" })
+    fx_object(mut out,"bounds","classFloatRect",4u32)
+    shape_num(mut out,"Top ",b[1],false)
+    shape_num(mut out,"Left",b[0],false)
+    shape_num(mut out,"Btom",b[3],false)
+    shape_num(mut out,"Rght",b[2],false)
+    fx_long(mut out,"uOrder",4)
+    fx_long(mut out,"vOrder",4)
+    if k == 17 {
+        let .Some(m) = w.mesh else { return .None }
+        if quilt {
+            fx_long(mut out,"deformNumRows",3*m.vs.len().to_i32()-2)
+            fx_long(mut out,"deformNumCols",3*m.us.len().to_i32()-2)
+        }
+        fx_object(mut out,"customEnvelopeWarp","customEnvelopeWarp",if quilt { 3u32 } else { 1u32 })
+        if quilt {
+            smart_slices(mut out,"quiltSliceX",m.us,b[0],b[2])
+            smart_slices(mut out,"quiltSliceY",m.vs,b[1],b[3])
+        }
+        ty_id(mut out,"meshPoints")
+        out.push_str("ObAr")
+        out.push_u32_be(m.points.len().to_u32())
+        smart_desc(mut out,"rationalPoint",2u32)
+        for i in 0u64..2u64 {
+            ty_id(mut out,if i == 0u64 { "Hrzn" } else { "Vrtc" })
+            out.push_str("UnFl#Pxl")
+            out.push_u32_be(m.points.len().to_u32())
+            for p in m.points {
+                if p.len() != 2u64 { return .None }
+                out.push_u64_be(p[i].to_bits())
+            }
+        }
+    }
+    .Some(())
+}

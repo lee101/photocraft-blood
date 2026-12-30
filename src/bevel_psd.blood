@@ -1,0 +1,112 @@
+namespace openshopblood
+
+priv fn bevel_mode_key(mode: BlendMode) -> str {
+    match mode {
+        .Normal => "Nrml",.Darken => "Drkn",.Multiply => "Mltp",.ColorBurn => "CBrn",
+        .Lighten => "Lghn",.Screen => "Scrn",.ColorDodge => "CDdg",.Overlay => "Ovrl",
+        .SoftLight => "SftL",.HardLight => "HrdL",.Difference => "Dfrn",.Exclusion => "Xclu",
+        .Hue => "H   ",.Saturation => "Strt",.Color => "Clr ",.Luminosity => "Lmns",
+        _ => fx_mode_key(mode)
+    }
+}
+
+priv fn bevel_write(mut out: std.bytes.Bytes,e: OverlayEffect,tiles: [PatternTile]) -> Option<()> {
+    let b = e.relief
+    let styles = ["InrB","OtrB","Embs","PlEb","strokeEmboss"]
+    let count = if b.contour { 25u32 } else { 22u32 }
+    if !e.pattern.is_none() { count += 6u32 }
+    shape_obj(mut out,"ebbl","ebbl",count)
+    fx_bool(mut out,"enab",e.enabled)
+    fx_bool(mut out,"present",true)
+    fx_bool(mut out,"showInDialog",true)
+    fx_enum(mut out,"hglM","BlnM",bevel_mode_key(e.mode))
+    shape_rgb_key(mut out,e.color,"hglC")
+    ol_unit(mut out,"hglO","#Prc",(e.opacity*100.0f32).to_f64())
+    fx_enum(mut out,"sdwM","BlnM",bevel_mode_key(b.dark_mode))
+    shape_rgb_key(mut out,b.dark,"sdwC")
+    ol_unit(mut out,"sdwO","#Prc",(b.dark_opacity*100.0f32).to_f64())
+    let techniques = ["SfBL","PrBL","Slmt"]
+    fx_enum(mut out,"bvlT","bvlT",techniques[b.chisel.to_u64()])
+    fx_enum(mut out,"bvlS","BESl",styles[(e.bevel-1).to_u64()])
+    fx_bool(mut out,"uglg",e.global)
+    ol_unit(mut out,"lagl","#Ang",e.angle.to_f64())
+    ol_unit(mut out,"Lald","#Ang",b.altitude.to_f64())
+    ol_unit(mut out,"srgR","#Prc",(b.depth*100.0f32).to_f64())
+    ol_unit(mut out,"blur","#Pxl",e.size.to_f64())
+    fx_enum(mut out,"bvlD","BESs",if b.down { "Out " } else { "In  " })
+    fx_curve_write(mut out,"TrnS",e.curve)
+    fx_bool(mut out,"antialiasGloss",e.aa)
+    ol_unit(mut out,"Sftn","#Pxl",b.soften.to_f64())
+    fx_bool(mut out,"useShape",b.contour)
+    if b.contour {
+        fx_curve_write(mut out,"MpgS",b.profile)
+        fx_bool(mut out,"AntA",b.aa)
+        ol_unit(mut out,"Inpr","#Prc",(e.range*100.0f32).to_f64())
+    }
+    fx_bool(mut out,"useTexture",!e.pattern.is_none())
+    if e.pattern is .Some(pt) {
+        let k = pat_find(tiles,pt.id)?
+        fx_bool(mut out,"InvT",e.invert)
+        ol_unit(mut out,"textureDepth","#Prc",(b.texture_depth*100.0f32).to_f64())
+        pat_placement(mut out,pt,tiles[k],[0i32,0,0,0],false,true)
+    }
+    .Some(())
+}
+
+priv fn bevel_read(data: [u8],mut r: TyReader) -> Option<OverlayEffect> {
+    let n = ramp_header(data,mut r)?
+    let e = OverlayEffect { bevel: 1,size: 5.0f32,mode: .Screen,color: 0xffffffffu32,opacity: 0.75f32 }
+    let texture = false
+    let pt = PatternPlacement { id: "" }
+    let b = Relief { dark_opacity: 0.75f32 }
+    for _ in 0u64..n {
+        let key = r.id(data,false)?
+        let tag = r.id(data,true)?
+        if tag == "bool" {
+            let v = r.num(data,1u64)? != 0u64
+            if key == "enab" { e.enabled = v }
+            else if key == "uglg" { e.global = v }
+            else if key == "AntA" { b.aa = v }
+            else if key == "antialiasGloss" { e.aa = v }
+            else if key == "useShape" { b.contour = v }
+            else if key == "useTexture" { texture = v }
+            else if key == "InvT" { e.invert = v }
+            else if key == "Algn" { pt.link = v }
+        } else if key == "Ptrn" || key == "phase" || key == "Scl " {
+            pat_field(data,mut r,mut pt,"",key,tag)?
+        } else if tag == "enum" {
+            let _ = r.id(data,false)?
+            let value = r.id(data,false)?
+            if key == "bvlS" { e.bevel = match value { "InrB" => 1,"OtrB" => 2,"Embs" => 3,"PlEb" => 4,"strokeEmboss" => 5,_ => return .None } }
+            else if key == "bvlT" { b.chisel = match value { "SfBL" => 0,"PrBL" => 1,"Slmt" => 2,_ => return .None } }
+            else if key == "bvlD" { b.down = value == "Out " }
+            else if key == "hglM" { e.mode = fx_read_mode(value)? }
+            else if key == "sdwM" { b.dark_mode = fx_read_mode(value)? }
+        } else if tag == "Objc" && (key == "sdwC" || key == "hglC") {
+            let sh = shape_free(0xff000000u32)
+            let fields = 0u32
+            shape_desc(data,mut r,mut sh,"Clr ",0,mut fields)?
+            if key == "sdwC" { b.dark = sh.color | 0xff000000u32 } else { e.color = sh.color | 0xff000000u32 }
+        } else if tag == "Objc" && key == "TrnS" { e.curve = fx_curve_read(data,mut r)? }
+        else if tag == "Objc" && key == "MpgS" { b.profile = fx_curve_read(data,mut r)? }
+        else {
+            let v = ol_number(data,mut r,tag)?.to_f32()
+            if key == "hglO" { e.opacity = ramp_unit(v/100.0f32) }
+            else if key == "sdwO" { b.dark_opacity = ramp_unit(v/100.0f32) }
+            else if key == "textureDepth" { b.texture_depth = std.num.min(10.0f32,std.num.max(-10.0f32,v/100.0f32)) }
+            else if key == "lagl" { e.angle = v }
+            else if key == "Lald" { b.altitude = v }
+            else if key == "Inpr" { e.range = std.num.max(0.01f32,ramp_unit(v/100.0f32)) }
+            else if key == "srgR" && v >= 0.0f32 && v <= 1000.0f32 { b.depth = v/100.0f32 }
+            else if key == "blur" && v >= 0.0f32 && v <= 512.0f32 { e.size = v }
+            else if key == "Sftn" && v >= 0.0f32 && v <= 160.0f32 { b.soften = v }
+            else { return .None }
+        }
+    }
+    if texture {
+        if pt.id.is_empty() || pt.scale < 0.01f32 || pt.scale > 10.0f32 { return .None }
+        e.pattern = .Some(move pt)
+    }
+    e.relief = move b
+    .Some(move e)
+}

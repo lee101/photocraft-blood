@@ -1,0 +1,76 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct SpongePanel {
+    saturate: bool = false,
+    vibrance: bool = true,
+    flow: i32 = 50,
+    spacing: i32 = 10,
+}
+
+priv fn sponge_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let b = s.sponge
+    for i in 0i32..5i32 {
+        let label = match i {
+            0 => "Sponge  ${pen_diameter(s)}px",
+            1 => if b.saturate { "Saturate" } else { "Desaturate" },
+            2 => "-  Flow: ${b.flow}%  +",
+            3 => "Vibrance",
+            _ => "- Spacing: ${b.spacing}% +",
+        }
+        sdl_fill_rect(s.renderer,8+i*130,27,127,21,if i == 3 && b.vibrance { 0xff28659bu32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,label,13+i*130,30,0xffeeeeeeu32)
+    }
+}
+
+priv fn sponge_option_click(mut s: AppState,x: i32,mods: u16) {
+    if x < 8 { return }
+    let step: i32 = if (mods&KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if (x-8)%130 < 65 { step = -step }
+    match (x-8)/130 {
+        1 => { s.sponge.saturate = !s.sponge.saturate },
+        2 => { s.sponge.flow = std.num.max(1,std.num.min(100,s.sponge.flow+step)) },
+        3 => { s.sponge.vibrance = !s.sponge.vibrance },
+        4 => { s.sponge.spacing = std.num.max(1,std.num.min(1000,s.sponge.spacing+step)) },
+        _ => return,
+    }
+    s.status = "Sponge: [ ] size, Shift adjusts flow and spacing by 10"
+}
+
+priv fn test_sponge_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff925432u32) else { return false }
+    if !add_tab(mut s,move doc,"") { return false }
+    let old = s.sponge
+    s.sponge = SpongePanel {}
+    let tool = app_layout_toolbar_button(s.layout,19)
+    handle_mouse_down(mut s,tool.x+4,tool.y+4,0u16)
+    render_frame(mut s)
+    handle_mouse_down(mut s,160,34,0u16)
+    handle_mouse_down(mut s,360,34,KMOD_SHIFT)
+    handle_mouse_down(mut s,410,34,0u16)
+    handle_mouse_down(mut s,605,34,0u16)
+    if s.tool != .Sponge || !s.sponge.saturate || s.sponge.flow != 60 || s.sponge.vibrance || s.sponge.spacing != 11 { return false }
+    let a = app_layout_canvas_to_screen(s.layout,50,80)
+    let z = app_layout_canvas_to_screen(s.layout,160,80)
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let preview: Vec<u32> = []
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        if s.ink_drag.is_none() || s.doc.layers.layers[0].canvas.pixels == before { return false }
+        handle_mouse_move(mut s,z.0,z.1)
+        preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,z.0,z.1)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+    s.sponge = old
+    handle_key(mut s,SDLK_b,0u16)
+    close_tab(mut s,true)
+    true
+}

@@ -1,0 +1,106 @@
+namespace openshopblood
+
+priv fn art_private(item: SmartFilter) -> bool {
+    art_private_stack(item.art)
+}
+
+priv fn art_private_stack(effects: [ArtEffect]) -> bool {
+    for e in effects {
+        if e.style != 0 || e.a != std.f64.trunc(e.a) || e.b != std.f64.trunc(e.b) || e.glow.is_some() || e.ink.is_some() || e.paper.is_some() { return true }
+    }
+    false
+}
+
+priv fn art_count(item: SmartFilter) -> u32 {
+    if item.art.len() != 1u64 || !item.art[0].visible || art_private(item) { return 1u32 }
+    if item.art[0].pattern < 0 { 3u32 } else { 4u32 }
+}
+
+priv fn art_write(mut out: std.bytes.Bytes,item: SmartFilter) {
+    if art_private(item) {
+        ty_id(mut out,"galleryEffects")
+        out.push_str("TEXT")
+        smart_unicode(mut out,std.json.encode(item.art))
+        return
+    }
+    let list = art_count(item) == 1u32
+    if list {
+        ty_id(mut out,"GEfs")
+        out.push_str("VlLs")
+        out.push_u32_be(item.art.len().to_u32())
+    }
+    for e in item.art {
+        let chrome = e.pattern < 0
+        if list {
+            out.push_str("Objc")
+            smart_unicode(mut out,"Filter Gallery")
+            ty_id(mut out,"GEfc")
+            out.push_u32_be(if chrome { 4u32 } else { 5u32 })
+        }
+        fx_enum(mut out,"GEfk","GEft",if chrome { "Chrm" } else { "HlfS" })
+        fx_long(mut out,if chrome { "Dtl " } else { "HlSz" },e.a.to_i32())
+        fx_long(mut out,if chrome { "Smth" } else { "Cntr" },e.b.to_i32())
+        if !chrome { fx_enum(mut out,"ScrT","ScrT",if e.pattern == 0 { "ScrD" } else if e.pattern == 1 { "ScrC" } else { "ScrL" }) }
+        if list { fx_bool(mut out,"GELv",e.visible) }
+    }
+}
+
+priv fn art_read_effect(d: [u8],mut r: TyReader,n: u64) -> Option<ArtEffect> {
+    let e = ArtEffect {}
+    let seen = 0u32
+    let code = ""
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        let bit = match key {
+            "GEfk" => 1u32,"GELv" => 2u32,"Dtl " => 4u32,"Smth" => 8u32,
+            "HlSz" => 16u32,"Cntr" => 32u32,"ScrT" => 64u32,_ => return .None,
+        }
+        if seen&bit != 0u32 { return .None }
+        seen |= bit
+        if key == "GEfk" {
+            if tag != "enum" || r.id(d,false)? != "GEft" { return .None }
+            code = r.id(d,false)?
+        } else if key == "GELv" {
+            if tag != "bool" { return .None }
+            e.visible = r.num(d,1u64)? != 0u64
+        } else if key == "ScrT" {
+            if tag != "enum" || r.id(d,false)? != "ScrT" { return .None }
+            e.pattern = match r.id(d,false)? { "ScrD" => 0,"ScrC" => 1,"ScrL" => 2,_ => return .None }
+        } else {
+            if tag != "long" { return .None }
+            let v = fx_read_num(d,mut r,tag)?.to_f64()
+            if key == "Dtl " || key == "HlSz" { e.a = v } else { e.b = v }
+        }
+    }
+    if code == "Chrm" && seen&112u32 == 0u32 { return .Some(e) }
+    if code == "HlfS" && seen&125u32 == 113u32 { return .Some(e) }
+    .None
+}
+
+priv fn art_read(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    let pos = r.pos
+    if n == 1u64 {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "GEfs" && tag == "VlLs" {
+            let count = r.num(d,4u64)?
+            if count == 0u64 || count > 32u64 { return .None }
+            for _i in 0u64..count {
+                if r.id(d,true)? != "Objc" { return .None }
+                let fields = fx_header(d,mut r,"GEfc")?
+                item.art.push(art_read_effect(d,mut r,fields)?)
+            }
+            return .Some(())
+        }
+        if key == "galleryEffects" && tag == "TEXT" {
+            let raw = r.text(d)?
+            if raw.len() > 32768u64 { return .None }
+            item.art = std.json.decode<Vec<ArtEffect>>(raw) catch { _ => return .None }
+            return .Some(())
+        }
+        r.pos = pos
+    }
+    item.art.push(art_read_effect(d,mut r,n)?)
+    .Some(())
+}

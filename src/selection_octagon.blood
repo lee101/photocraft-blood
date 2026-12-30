@@ -1,0 +1,56 @@
+namespace openshopblood
+
+// A square plus a Manhattan ball gives the two different octagons for
+// Expand and Contract. Doubling the covered radius avoids r full passes.
+priv fn modify_octagon(mut a: Vec<u8>,w: i32,h: i32,r: i32,grow: bool,bounds: bool) {
+    let square = if grow { (r+1)/2 } else { r/2 }
+    let diamond = r-square
+    let tmp = Vec.filled(a.len(),0u8)
+    for axis in 0i32..2i32 {
+        let extent = if axis == 0 { w } else { h }
+        let step = if axis == 0 { 1i32 } else { w }
+        let built = 0i32
+        while built < square && built < extent-1 {
+            let jump = std.num.min(square-built,2*built+1)
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y*w+x
+                    let pos = if axis == 0 { x } else { y }
+                    let lo = a[(i-std.num.min(jump,pos)*step).to_u64()]
+                    let hi = a[(i+std.num.min(jump,extent-1-pos)*step).to_u64()]
+                    let v = a[i.to_u64()]
+                    tmp[i.to_u64()] = if grow { std.num.max(v,std.num.max(lo,hi)) } else { std.num.min(v,std.num.min(lo,hi)) }
+                }
+            }
+            std.mem.swap(mut a,mut tmp)
+            built += jump
+        }
+    }
+    let built = 0i32
+    while built < diamond && built < w+h-2 {
+        let jump = std.num.min(diamond-built,std.num.max(1,built))
+        for y in 0..h {
+            let top = std.num.max(0,y-jump)*w
+            let bottom = std.num.min(h-1,y+jump)*w
+            for x in 0..w {
+                let base = y*w
+                let i = (base+x).to_u64()
+                let l = a[(base+std.num.max(0,x-jump)).to_u64()]
+                let right = a[(base+std.num.min(w-1,x+jump)).to_u64()]
+                let t = a[(top+x).to_u64()]
+                let b = a[(bottom+x).to_u64()]
+                tmp[i] = if grow { std.num.max(a[i],std.num.max(std.num.max(l,right),std.num.max(t,b))) }
+                    else { std.num.min(a[i],std.num.min(std.num.min(l,right),std.num.min(t,b))) }
+            }
+        }
+        std.mem.swap(mut a,mut tmp)
+        built += jump
+    }
+    if bounds && !grow {
+        for y in 0..h {
+            for x in 0..w {
+                if x < r || y < r || x >= w-r || y >= h-r { a[(y*w+x).to_u64()] = 0u8 }
+            }
+        }
+    }
+}

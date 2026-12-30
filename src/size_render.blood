@@ -1,0 +1,184 @@
+namespace openshopblood
+
+pub struct SizePlane {
+    empty_record: bool = false,
+    // Present only on CMYK overhangs. pixels then contains inverted C/M/Y/K.
+    alpha: Vec<u8> = [],
+    cut_background: bool = false,
+    box: MaskBox = MaskBox {},
+    pixels: Vec<u32> = [],
+}
+
+priv fn size_blank(b: MaskBox,initial: u32) -> Option<SizePlane> {
+    if !spill_fits(b) { return .None }
+    let n = ((b.right-b.x)*(b.bottom-b.y)).to_u64()
+    .Some(SizePlane { box: b,pixels: Vec.filled(n,initial) })
+}
+
+priv fn size_index(b: MaskBox,x: i64,y: i64) -> u64 {
+    ((y-b.y)*(b.right-b.x)+x-b.x).to_u64()
+}
+
+priv fn size_contains(b: MaskBox,x: i64,y: i64) -> bool {
+    x >= b.x && y >= b.y && x < b.right && y < b.bottom
+}
+
+priv fn size_read(p: SizePlane,x: i64,y: i64,fill: u32) -> u32 {
+    if !size_contains(p.box,x,y) { return fill }
+    p.pixels[size_index(p.box,x,y)]
+}
+
+priv fn size_coverage(p: SizePlane,mask: bool,fill: u32) -> MaskBox {
+    let b = MaskBox {}
+    let w = p.box.right-p.box.x
+    for i in 0u64..p.pixels.len() {
+        let value = p.pixels[i]
+        if mask && value == fill { continue }
+        if !mask && (value>>24) == 0u32 { continue }
+        spill_include(mut b,p.box.x+i.to_i64()%w,p.box.y+i.to_i64()/w)
+    }
+    b
+}
+
+priv fn size_scale_box(b: MaskBox,sx: f64,sy: f64) -> MaskBox {
+    MaskBox { x: std.f64.floor(b.x.to_f64()*sx).to_i64(),y: std.f64.floor(b.y.to_f64()*sy).to_i64(),
+        right: std.f64.ceil(b.right.to_f64()*sx).to_i64(),bottom: std.f64.ceil(b.bottom.to_f64()*sy).to_i64() }
+}
+
+priv fn size_pack(c: [f32; 4],mask: bool) -> u32 {
+    if mask { return mask_color(ink_byte8(c[3])) }
+    let a = c[3]
+    if a <= 0.0000001f32 { return 0u32 }
+    (ink_byte8(a).to_u32()<<24)|(ink_byte8(c[0]/a).to_u32()<<16)|(ink_byte8(c[1]/a).to_u32()<<8)|ink_byte8(c[2]/a).to_u32()
+}
+
+priv fn size_row(src: SizePlane,fill: u32,mask: bool,taps: [SizeTaps],y: i64,mut rows: Vec<[f32; 4]>,pos: u64) {
+    for i in 0u64..taps.len {
+        let t = taps[i]
+        let acc = [0.0f32; 4]
+        for k in 0u64..t.weights.len() {
+            let c = ramp_rgba(size_read(src,t.start+k.to_i64(),y,fill))
+            let w = t.weights[k]
+            if !mask {
+                for j in 0u64..3u64 { acc[j] = openshopblood.size_math.accumulate(acc[j],c[j]*c[3],w) }
+            }
+            acc[3] = openshopblood.size_math.accumulate(acc[3],c[3],w)
+        }
+        rows[pos+i] = acc
+    }
+}
+
+priv fn size_pass(src: SizePlane,canvas: MaskBox,sx: f64,sy: f64,filter: SizeFilter,design: f64,mask: bool,fill: u32,centers: bool) -> Option<SizePlane> {
+    let b = size_coverage(src,mask,fill)
+    if b.x == b.right { return .Some(SizePlane {}) }
+    let dst = size_scale_box(b,sx,sy)
+    let out = size_blank(dst,fill)?
+    let left = std.num.min(b.x,canvas.x)
+    let right = std.num.max(b.right,canvas.right)-1i64
+    let top = std.num.min(b.y,canvas.y)
+    let bottom = std.num.max(b.bottom,canvas.bottom)-1i64
+    let cx = centers && b.x > left && b.right <= right
+    let cy = centers && b.y > top && b.bottom <= bottom
+    let hx: Vec<SizeTaps> = []
+    for x in dst.x..dst.right {
+        hx.push(size_tap(x,sx,filter,design,left,right,if cx { b.x } else { left },if cx { b.right-1i64 } else { right }))
+    }
+    let vy: Vec<SizeTaps> = []
+    let depth = 1u64
+    for y in dst.y..dst.bottom {
+        let tap = size_tap(y,sy,filter,design,top,bottom,if cy { b.y } else { top },if cy { b.bottom-1i64 } else { bottom })
+        depth = std.num.max(depth,tap.weights.len())
+        vy.push(move tap)
+    }
+    // Cache horizontally filtered rows, never a full four-float image.
+    let w = hx.len()
+    depth = std.num.min(depth,1048576u64/w)
+    let rows = Vec.filled(depth*w,[0.0f32; 4])
+    let tags = Vec.filled(depth,-9223372036854775807i64)
+    let accum = Vec.filled(w,[0.0f32; 4])
+    for y in 0u64..vy.len() {
+        let t = vy[y]
+        for i in 0u64..w { accum[i] = [0.0f32; 4] }
+        for k in 0u64..t.weights.len() {
+            let sy0 = t.start+k.to_i64()
+            let slot = (sy0-top).to_u64()%depth
+            let pos = slot*w
+            if tags[slot] != sy0 {
+                size_row(src,fill,mask,hx,sy0,mut rows,pos)
+                tags[slot] = sy0
+            }
+            let weight = t.weights[k]
+            for i in 0u64..w {
+                for j in 0u64..4u64 {
+                    accum[i][j] = openshopblood.size_math.accumulate(accum[i][j],rows[pos+i][j],weight)
+                }
+            }
+        }
+        for i in 0u64..w { out.pixels[y*w+i] = size_pack(accum[i],mask) }
+    }
+    .Some(move out)
+}
+
+// Nearest has exactly one tap in each direction. Copy packed color
+// without a float round-trip, clearing hidden RGB as premultiplication does.
+priv fn size_nearest(src: SizePlane,canvas: MaskBox,sx: f64,sy: f64) -> Option<SizePlane> {
+    let b = size_coverage(src,false,0u32)
+    if b.x == b.right { return .Some(SizePlane {}) }
+    let dst = size_scale_box(b,sx,sy)
+    let out = size_blank(dst,0u32)?
+    let left = std.num.min(b.x,canvas.x)
+    let right = std.num.max(b.right,canvas.right)-1i64
+    let top = std.num.min(b.y,canvas.y)
+    let bottom = std.num.max(b.bottom,canvas.bottom)-1i64
+    let offsets: Vec<i64> = []
+    for x in dst.x..dst.right {
+        let u = std.f64.floor((x.to_f64()+0.5)/sx+0.000000001).to_i64()
+        offsets.push(size_limit(u,left,right))
+    }
+    for y in dst.y..dst.bottom {
+        let v = std.f64.floor((y.to_f64()+0.5)/sy+0.000000001).to_i64()
+        let row = size_limit(v,top,bottom)
+        let start = (y-dst.y).to_u64()*offsets.len()
+        for i in 0u64..offsets.len() {
+            let c = size_read(src,offsets[i],row,0u32)
+            if c>>24 != 0u32 { out.pixels[start+i] = c }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn size_resample(src: SizePlane,canvas: MaskBox,sx: f64,sy: f64,filter: SizeFilter,mask: bool,fill: u32,noise: i32) -> Option<SizePlane> {
+    let method = filter
+    if mask { method = .Linear }
+    if method == .Details {
+        if sx > 1.0 || sy > 1.0 {
+            let p = size_pass(src,canvas,sx,sy,.Lanczos,sy,false,0u32,false)?
+            detail_finish(mut p,src,canvas,sx,sy,noise)
+            return .Some(move p)
+        }
+        method = .Sharper
+    }
+    if method == .Adaptive {
+        if sx <= 1.0 && sy <= 1.0 { method = .Sharper }
+        else if sx >= 1.0 && sy >= 1.0 { method = .Smoother }
+    }
+    let design = if sy != 1.0 { sy } else { sx }
+    if method == .Nearest { return size_nearest(src,canvas,sx,sy) }
+    if method == .Linear || method == .Lanczos || sx == 1.0 || sy == 1.0 {
+        return size_pass(src,canvas,sx,sy,method,design,mask,fill,false)
+    }
+    // Bicubic rounds through the document depth between passes. Both
+    // kernels use the vertical scale except for mixed-axis Automatic.
+    let centers = false
+    if method == .Cubic && sx == 0.5 && sy == 0.5 {
+        let b = size_coverage(src,false,0u32)
+        centers = b.x > 0i64 && b.y > 0i64 && b.right < canvas.right && b.bottom < canvas.bottom
+    }
+    let x = if sy < sx { 1.0 } else { sx }
+    let y = if sy < sx { sy } else { 1.0 }
+    let auto = method == .Adaptive
+    let mid = size_pass(src,canvas,x,y,if auto { SizeFilter.Sharper } else { method },
+        if auto { std.num.min(sx,sy) } else { design },false,0u32,centers)?
+    size_pass(mid,size_scale_box(canvas,x,y),sx/x,sy/y,if auto { SizeFilter.Smoother } else { method },
+        if auto { std.num.max(sx,sy) } else { design },false,0u32,centers)
+}

@@ -1,0 +1,38 @@
+namespace openshopblood
+
+priv fn test_smudge_timing(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let tick = s.pen.tick
+    let radius = s.brush_radius
+    let hardness = s.brush_hardness
+    let opacity = s.brush_opacity
+    s.brush_radius = 11
+    s.brush_hardness = 65
+    s.brush_opacity = 100
+    s.smudge_panel = FocusPanel { strength: 83 }
+    let a = app_layout_canvas_to_screen(s.layout,46,80)
+    let b = app_layout_canvas_to_screen(s.layout,112,65)
+    let c = app_layout_canvas_to_screen(s.layout,176,88)
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let .Ok(_) = s.doc.save("test-artifacts/smudge-base.psd") else { return false }
+    handle_mouse_down(mut s,850,34,0u16)
+    if !s.smudge_panel.pressure { return false }
+    for pass in 0..2 {
+        if pass == 1 { handle_mouse_down(mut s,711,34,0u16) }
+        if s.smudge_panel.speed != (pass == 1) { return false }
+        s.pen.tick = 200u32
+        if !pen_event(mut s,pen_sample(s.layout,a.0,a.1,0.5f32),SDL_FINGERDOWN) || !s.pen.active { return false }
+        s.pen.tick = 216u32
+        if !pen_event(mut s,pen_sample(s.layout,b.0,b.1,1.0f32),SDL_FINGERMOTION) { return false }
+        s.pen.tick = 240u32
+        if !pen_event(mut s,pen_sample(s.layout,c.0,c.1,0.75f32),SDL_FINGERUP) || s.pen.active { return false }
+        if s.doc.layers.layers[0].canvas.pixels == before { return false }
+        let .Ok(_) = s.doc.save("test-artifacts/smudge-$pass.psd") else { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    s.pen.tick = tick
+    s.brush_radius = radius
+    s.brush_hardness = hardness
+    s.brush_opacity = opacity
+    true
+}

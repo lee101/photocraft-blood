@@ -1,0 +1,123 @@
+namespace openshopblood
+
+priv fn fx_cell_kind(f: OsFilter) -> bool { f == .Crystallize || f == .Pointillize }
+priv fn fx_pattern_kind(f: OsFilter) -> bool { fx_cell_kind(f) || f == .Extrude || f == .Tiles || fx_wind_kind(f) || f == .Mezzotint }
+
+priv fn fx_mezzo_name(i: i32,psd: bool) -> str {
+    if psd {
+        let keys = ["FnDt","MdmD","GrnD","CrsD","ShrL","MdmL","LngL","ShSt","MdmS","LngS"]
+        return keys[i.to_u64()].clone()
+    }
+    let names = ["fineDots","mediumDots","grainyDots","coarseDots","shortLines","mediumLines","longLines",
+        "shortStrokes","mediumStrokes","longStrokes"]
+    names[i.to_u64()].clone()
+}
+
+priv fn fx_mezzo_index(key: str,psd: bool) -> Option<i32> {
+    for i in 0i32..10i32 { if key == fx_mezzo_name(i,psd) { return .Some(i) } }
+    .None
+}
+
+priv fn fx_hex_digit(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c.to_u32()-48u32) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c.to_u32()-55u32) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c.to_u32()-87u32) }
+    .None
+}
+
+priv fn fx_paper(raw: std.json.Value) -> Option<[f64; 4]> {
+    let color = [1.0f64; 4]
+    if raw is .Str { value: text } {
+        if text.len() != 7u64 || !text.starts_with("#") { return .None }
+        for i in 0u64..3u64 {
+            let a = fx_hex_digit(text.byte(1u64+2u64*i))?
+            let b = fx_hex_digit(text.byte(2u64+2u64*i))?
+            color[i] = (16u32*a+b).to_f64()/255.0
+        }
+    } else {
+        let values = std.json.decode<Vec<f64>>(std.json.encode(raw)) catch { _ => return .None }
+        if values.len() < 3u64 { return .None }
+        for i in 0u64..std.num.min(values.len(),4u64) {
+            if !std.f32.is_finite(values[i].to_f32()) { return .None }
+            color[i] = values[i]
+        }
+    }
+    .Some(color)
+}
+
+priv fn fx_pattern_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace {
+        item.params = os_filter_default_params(item.kind)
+        item.radius_px = .None
+        item.ink = [0.0,0.0,0.0,1.0]
+        item.strength = .None
+        item.pattern_mode = 0
+        item.from_left = false
+        item.mezzo = 0
+        item.paper = [1.0f64; 4]
+    }
+    if p.seed is .Some(seed) { item.params.seed = fx_seed_bits(seed) }
+    if item.kind == .Extrude { return fx_extrude_update(mut item,p,replace) }
+    if item.kind == .Tiles { return fx_tiles_update(mut item,p) }
+    if fx_wind_kind(item.kind) { return fx_wind_update(mut item,p) }
+    if item.kind == .Mezzotint {
+        if p.type is .Some(name) {
+            let .Some(i) = fx_mezzo_index(name,false) else { return false }
+            item.mezzo = i
+        }
+    } else {
+        if p.cellSize is .Some(size) {
+            if item.kind == .Pointillize && !(size >= 3.0 && size <= 300.0) { return false }
+            item.params.radius = type_round(std.num.max(3.0,std.num.min(300.0,size)))
+            item.radius_px = if item.kind == .Crystallize { .None } else { .Some(size) }
+        }
+        if item.kind == .Pointillize && p.background is .Some(raw) {
+            let .Some(color) = fx_paper(raw) else { return false }
+            item.paper = color
+        }
+    }
+    fx_valid(item)
+}
+
+priv fn fx_pattern_reply(item: SmartFilter,radius: str) -> str {
+    if item.kind == .Extrude { return fx_extrude_reply(item) }
+    if item.kind == .Tiles { return fx_tiles_reply(item) }
+    if fx_wind_kind(item.kind) { return fx_wind_reply(item) }
+    let seed = item.params.seed
+    if item.kind == .Mezzotint {
+        let name = fx_mezzo_name(item.mezzo,false)
+        return "{\"filter\":\"mezzotint\",\"kind\":\"$name\",\"seed\":$seed}"
+    }
+    if item.kind == .Crystallize { return "{\"filter\":\"crystallize\",\"cellSize\":$radius,\"seed\":$seed}" }
+    let color = fx_pattern_color(item.paper)
+    "{\"filter\":\"pointillize\",\"cellSize\":$radius,\"seed\":$seed,\"background\":$color}"
+}
+
+priv fn fx_read_pattern(d: [u8],mut r: TyReader,mut item: SmartFilter,class: str,n: u64) -> Option<()> {
+    if n != 1u64 { return .None }
+    item.params.seed = 0u32
+    if class == "Mztn" {
+        if r.id(d,false)? != "MztT" || r.id(d,true)? != "enum" || r.id(d,false)? != "MztT" { return .None }
+        item.mezzo = fx_mezzo_index(r.id(d,false)?,true)?
+    } else {
+        if r.id(d,false)? != "ClSz" || r.id(d,true)? != "long" { return .None }
+        item.params.radius = fx_read_num(d,mut r,"long")?
+        if item.params.radius < 3 || item.params.radius > 300 { return .None }
+    }
+    .Some(())
+}
+
+priv fn fx_read_paper(d: [u8],mut r: TyReader,mut color: [f64; 4]) -> Option<()> {
+    if fx_header(d,mut r,"RGBC")? != 3u64 { return .None }
+    let seen = 0u32
+    for _i in 0..3 {
+        let k = match r.id(d,false)? { "Rd  " => 0u64,"Grn " => 1u64,"Bl  " => 2u64,_ => return .None }
+        let tag = r.id(d,true)?
+        let value = if tag == "doub" { std.f64.from_bits(r.num(d,8u64)?) } else { fx_read_num(d,mut r,tag)?.to_f64() }
+        if !std.f64.is_finite(value) { return .None }
+        color[k] = std.num.max(0.0,std.num.min(1.0,value/255.0))
+        seen |= 1u32<<k.to_u32()
+    }
+    if seen != 7u32 { return .None }
+    .Some(())
+}

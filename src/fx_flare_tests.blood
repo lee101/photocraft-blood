@@ -1,0 +1,35 @@
+namespace openshopblood
+
+test "Lens flare rays, streaks and flood have no strip seams and keep coverage" {
+    let .Some(src) = Canvas.new(187,141) else { assert false }
+    src.gradient_fill(0,0,186,140,0x00114422u32,0xff222277u32,.Linear)
+    let frame = SelectionBounds { x0:5,y0:4,x1:169,y1:121 }
+    for lens in 0i32..4i32 {
+        for level in [112.5f64,230.0f64] {
+            let a = src.clone()
+            let b = src.clone()
+            let p = FxFlare { lens:lens,x:0.28,y:0.61,brightness:level }
+            fx_flare_render(mut a,p,frame,141)
+            fx_flare_render(mut b,p,frame,13)
+            assert a.checksum_fnv1a() != src.checksum_fnv1a()
+            for i in 0u64..a.pixels.len() {
+                assert a.pixels[i] == b.pixels[i]
+                assert a.pixels[i]>>24 == src.pixels[i]>>24
+            }
+        }
+    }
+}
+
+test "Lens flare PSD stores off-canvas coordinates and a rounded brightness" {
+    for lens in 0i32..4i32 {
+        let item = fx_default(.LensFlare,os_filter_default_params(.LensFlare))
+        item.flare = FxFlare { lens:lens,x:-5.0,y:1.75,brightness:135.7 }
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        fx_write_item(mut out,item)
+        let bytes = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+        assert back.kind == .LensFlare && back.flare.lens == lens
+        assert back.flare.x == -5.0 && back.flare.y == 1.75 && back.flare.brightness == 136.0
+    }
+}

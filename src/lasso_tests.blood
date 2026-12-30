@@ -1,0 +1,39 @@
+namespace openshopblood
+
+test "Lasso keeps doubled windings and cancels reverse edges" {
+    let .Some(s) = Selection.new(5,5) else { assert false }
+    assert s.select_lasso([1,1,4,1,4,4,1,4,1,1,4,1,4,4,1,4],.Replace)
+    assert s.active && s.mask[12] == 255u8 && s.mask[0] == 0u8
+    assert s.select_lasso([1,1,4,1,4,4,1,4,1,1,1,4,4,4,4,1],.Replace)
+    assert !s.active
+}
+
+test "Lasso weak selection has fractional coverage and no hard center" {
+    let .Some(s) = Selection.new(8,8) else { assert false }
+    let c = Lasso {}
+    for y in [0.0f32,8.0f32] {
+        c.points.push(LassoPoint { x: if y == 0.0f32 { 1.0f32 } else { 1.25f32 },y })
+        c.points.push(LassoPoint { x: if y == 0.0f32 { 1.25f32 } else { 1.0f32 },y })
+    }
+    assert lasso_apply(mut s,c)
+    assert selection_weak(s) && s.mask[1] == 64u8
+    c.aa = false
+    assert lasso_apply(mut s,c)
+    assert !s.active && !selection_weak(s)
+}
+
+test "Lasso rejects bad outlines before changing a selection; two polygon points clear it" {
+    let .Some(s) = Selection.new(5,5) else { assert false }
+    s.select_all()
+    let c = Lasso {}
+    c.points.push(LassoPoint { x: 1.0f32,y: 2.0f32 })
+    c.points.push(LassoPoint { x: 4.0f32,y: 3.0f32 })
+    assert !lasso_apply(mut s,c)
+    c.polygonal = true
+    c.feather = 1001.0f32
+    assert !lasso_apply(mut s,c)
+    assert s.active && s.mask[12] == 255u8
+    c.feather = 0.0f32
+    assert lasso_apply(mut s,c)
+    assert !s.active
+}

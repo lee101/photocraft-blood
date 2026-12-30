@@ -1,0 +1,64 @@
+namespace openshopblood
+
+test "CMYK ink picks bypass RGB separation and selection mixes densities" {
+    let .Some(d) = Document.new(17,19,0xffffffffu32) else { assert false }
+    assert cmyk_finish(mut d)
+    d.selection.active = true
+    for k in 0u64..d.selection.mask.len() { d.selection.mask[k] = 0u8 }
+    d.selection.mask[0] = 255u8
+    d.selection.mask[1] = 128u8
+    let c = InkPaint { op: "edit.fill",contents: "color",color: .Some(.Str { value: "#000000" }),colorCmyk: .Some([0.0,0.0,0.0,1.0]) }
+    assert ink_paint(mut d,c,0u32,0u32).is_some()
+    assert d.channels.cmyk[0] == 0x00ffffffu32 && d.channels.cmyk[1] == 0x7fffffffu32
+    assert d.channels.cmyk[2] == 0xffffffffu32 && cmyk_valid(d)
+    c.colorCmyk = .Some([0.0,0.0,0.0])
+    assert ink_paint(mut d,c,0u32,0u32).is_none()
+    assert d.channels.cmyk[0] == 0x00ffffffu32 && cmyk_valid(d)
+}
+
+test "Black is not alpha during brush painting, even at 100 percent K" {
+    let .Some(d) = Document.new(32,32,0x00ffffffu32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert component_pick(mut d.channels,8u32)
+    let c = InkPaint { op: "paint.stroke",points: [[12.5,13.5],[20.5,13.5]],size: 9.0,seed: .Some(7u64),erase: true }
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_some()
+    assert d.channels.cmyk[428] == 0xffffffffu32 && d.channels.cmyk[0] == 0x00ffffffu32
+    assert cmyk_valid(d)
+    d.layers.layers[0].canvas.pixels[0] = 0u32
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+}
+
+test "CMYK black is a plate, never opacity" {
+    let .Some(d) = Document.new(17,19,0x00ffffffu32) else { assert false }
+    d.layers.layers[0].canvas.pixels[1] = 0x80ffffffu32
+    assert cmyk_finish(mut d)
+    assert cmyk_valid(d)
+    assert d.composite.pixels[0]>>24 == 255u32
+    let .Some(bytes) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    assert bytes[25] == 4u8
+    assert native_psd(bytes[0u64..bytes.len()-1u64],4u32).is_none()
+    let .Some(copy) = native_psd(bytes,4u32) else { assert false }
+    assert copy.channels.cmyk == d.channels.cmyk
+    assert component_pick(mut copy.channels,8u32)
+    let shown: Vec<u32> = []
+    component_screen(copy,mut shown)
+    assert shown[0] == 0xff000000u32 && shown[1] == 0xff808080u32
+    copy.layers.layers[0].canvas.pixels[1] = 0u32
+    assert !cmyk_valid(copy)
+    assert !cmyk_convert(mut copy,false)
+}
+
+test "Coated conversions require the expected working profile and opaque pixels" {
+    let .Some(d) = Document.new(17,19,0xff001f3eu32) else { assert false }
+    d.channels.icc = [1u8]
+    assert !cmyk_convert(mut d,true)
+    d.channels.icc = []
+    d.layers.layers[0].canvas.pixels[1] = 0u32
+    assert !cmyk_convert(mut d,true)
+    d.layers.layers[0].canvas.pixels[1] = 0xffffffffu32
+    assert cmyk_convert(mut d,true)
+    assert d.channels.cmyk[0] == 0xa50448bdu32
+    assert d.composite.pixels[0] == 0xff1a2947u32
+    assert cmyk_convert(mut d,false)
+    assert d.channels.cmyk.is_empty() && d.channels.eyes == 7u32
+}

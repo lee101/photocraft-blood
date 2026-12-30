@@ -1,0 +1,284 @@
+namespace openshopblood
+
+priv fn mask_index(s: LayerStack, id: i32) -> i32 {
+    for i in 0..s.layer_count() {
+        if s.layers[i.to_u64()].node.id == id { return i }
+    }
+    -1
+}
+
+priv fn mask_locked(s: LayerStack, i: i32) -> bool {
+    if i < 0 || i >= s.layer_count() { return true }
+    let current = i
+    for _depth in 0..=MAX_GROUP_DEPTH {
+        let l = s.layers[current.to_u64()]
+        if l.locked { return true }
+        if l.node.parent_id == 0 { return false }
+        current = mask_index(s, l.node.parent_id)
+        if current < 0 { return true }
+    }
+    true
+}
+
+priv fn mask_transfer(mut s: LayerStack, i: i32, dest: i32, copy: bool, replace: bool) -> bool {
+    if i == dest || mask_locked(s, dest) || (!copy && mask_locked(s, i)) { return false }
+    let a = i.to_u64()
+    let b = dest.to_u64()
+    if !s.layers[a].has_mask || (s.layers[b].has_mask && !replace) { return false }
+    let src = pixel_mask_planes(s.layers[a])
+    let dst = pixel_mask_planes(s.layers[b])
+    if copy {
+        let words = spill_extra(s.layers[b],s.layers[a].spill)
+        if !stack_fits_extra(s,s.width,s.height,std.num.max(src,dst)-dst,words) { return false }
+    }
+    let soft = if copy { s.layers[a].soft_mask.clone() } else { std.mem.replace(mut s.layers[a].soft_mask, []) }
+    s.layers[b].soft_mask = soft
+    s.layers[b].properties = s.layers[a].properties
+    let plane = if copy { s.layers[a].mask.clone() } else { std.mem.replace(mut s.layers[a].mask, Canvas.empty()) }
+    s.layers[b].mask = plane
+    s.layers[b].has_mask = true
+    let edge = if copy { s.layers[a].spill.clone() } else { std.mem.replace(mut s.layers[a].spill,MaskSpill {}) }
+    s.layers[b].spill = move edge
+    s.layers[b].mask_default = s.layers[a].mask_default
+    s.layers[b].mask_linked = s.layers[a].mask_linked
+    s.layers[b].mask_enabled = s.layers[a].mask_enabled
+    if !copy { return s.remove_mask(i) }
+    true
+}
+
+pub fn Document.layer_mask_command(mut d: Document, cmd: ScriptCommand) -> bool {
+    let i = match cmd.layer { .Some(id) => mask_index(d.layers, id), .None => d.active_layer() }
+    if i < 0 || i >= d.layer_count() { return false }
+    let j = i.to_u64()
+    let has = d.layers.layers[j].has_mask
+    let op = cmd.op
+    if op == "layer.layerMask.edit" {
+        return mask_properties_set(mut d, i, cmd.density, cmd.feather) && d.refresh_composite()
+    } else if op == "layer.layerMask.reset" {
+        if !has || mask_locked(d.layers, i) { return false }
+        if !d.layers.fill_mask(i, 255u8) { return false }
+        d.layers.layers[j].spill = MaskSpill {}
+        d.layers.layers[j].mask_default = 255u8
+    } else if op == "layer.layerMask.enabled" {
+        if !has { return false }
+        d.layers.layers[j].mask_enabled = cmd.enabled ?? !d.layers.layers[j].mask_enabled
+    } else if op == "layer.layerMask.linked" {
+        if !has { return false }
+        d.layers.layers[j].mask_linked = cmd.linked ?? !d.layers.layers[j].mask_linked
+    } else if op == "layer.layerMask.moveTo" {
+        let dest = mask_index(d.layers, cmd.to)
+        if !mask_transfer(mut d.layers, i, dest, cmd.copy, cmd.replace) { return false }
+        if dest == 0 { d.background_color = 0u32 }
+    } else if op == "layer.layerMask.delete" || op == "layer.layerMask.apply" {
+        if !has || mask_locked(d.layers, i) { return false }
+        if op == "layer.layerMask.apply" {
+            if d.layers.layers[j].node.kind != .Raster { return false }
+            if press_node(d.layers.layers[j]) && !press_mask_recode(mut d.layers.layers[j]) { return false }
+            // Apply bakes the stored mask even when preview is disabled.
+            for p in 0u64..d.layers.layers[j].mask.pixels.len() {
+                let px = d.layers.layers[j].canvas.pixels[p]
+                let k = d.layers.layers[j].mask.pixels[p] >> 24
+                let a = if d.layers.layers[j].properties.density == 1.0f32 && d.layers.layers[j].soft_mask.is_empty() {
+                    openshopblood.mask_alpha.bake((px >> 24).to_u64(), k.to_u64()).to_u32()
+                } else { ((px >> 24).to_f32() * mask_value(d.layers.layers[j], p) + 0.5f32).to_u32() }
+                d.layers.layers[j].canvas.pixels[p] = (px & 0xffffffu32) | (a << 24)
+            }
+        }
+        if !d.layers.remove_mask(i) { return false }
+    } else {
+        let from_alpha = op == "layer.layerMask.fromTransparency"
+        let selected = op == "layer.layerMask.revealSelection" || op == "layer.layerMask.hideSelection"
+        if !from_alpha && !selected && op != "layer.layerMask.revealAll" && op != "layer.layerMask.hideAll" { return false }
+        if selected && (!d.selection.active || !d.selection.is_valid()) { return false }
+        if from_alpha && d.layers.layers[j].node.kind != .Raster { return false }
+        let bg = i == 0 && (d.layers.layers[j].protection == 5u32 || (!d.channels.cmyk.is_empty() && !d.layers.layers[j].process_alpha)) && d.layers.layers[j].node.kind == .Raster && d.layers.layers[j].node.parent_id == 0
+        if !bg && mask_locked(d.layers, i) { return false }
+        let base = if from_alpha || op == "layer.layerMask.hideAll" || op == "layer.layerMask.revealSelection" { 0u8 } else { 255u8 }
+        let press = !d.channels.cmyk.is_empty()
+        if !press && !has && !bg && !from_alpha && !selected { return d.add_layer_mask(i, base) }
+        if !has && !stack_fits(d.layers, d.width(), d.height(), 1u64) { return false }
+        let .Some(m) = Canvas.new(d.width(), d.height()) else { return false }
+        if press {
+            if !press_stack(d.layers) {
+                if !cmyk_valid(d) || !stack_fits(d.layers,d.width(),d.height(),2u64) { return false }
+                d.layers.layers[j].process = d.channels.cmyk.clone()
+            }
+            if from_alpha && !press_mask_recode(mut d.layers.layers[j]) { return false }
+            d.layers.layers[j].process_alpha = true
+        }
+        if selected {
+            for p in 0u64..m.pixels.len() { m.pixels[p] = mask_color(d.selection.mask[p] ^ base) }
+            d.selection.deselect()
+        } else if from_alpha {
+            for p in 0u64..m.pixels.len() {
+                let px = d.layers.layers[j].canvas.pixels[p]
+                m.pixels[p] = mask_color((px >> 24).to_u8())
+                d.layers.layers[j].canvas.pixels[p] = px | 0xff000000u32
+            }
+        } else { m.clear(mask_color(base)) }
+        if bg {
+            d.layers.layers[j].locked = false
+            d.layers.layers[j].protection = 0u32
+            d.layers.layers[j].name = "Layer 0"
+        }
+        d.layers.layers[j].mask = m
+        d.layers.layers[j].properties = MaskProperties.new()
+        d.layers.layers[j].soft_mask = []
+        d.layers.layers[j].has_mask = true
+        d.layers.layers[j].mask_enabled = true
+        d.layers.layers[j].mask_linked = true
+        d.layers.layers[j].spill = MaskSpill {}
+        d.layers.layers[j].mask_default = base
+        if i == 0 { d.background_color = 0u32 }
+    }
+    d.dirty = true
+    d.refresh_composite()
+}
+
+pub fn Document.translate_mask(mut d: Document, dx: i32, dy: i32) -> bool {
+    let i = d.active_layer()
+    if mask_locked(d.layers, i) { return false }
+    let j = i.to_u64()
+    if !d.layers.layers[j].has_mask { return false }
+    let fill = mask_color(d.layers.layers[j].mask_default)
+    if d.layers.layers[j].spill.bytes.is_empty() { d.layers.layers[j].mask.translate(dx,dy,fill) }
+    else {
+        let .Some((m,p)) = spill_reframe(d.layers.layers[j],d.width(),d.height(),dx,dy) else { return false }
+        d.layers.layers[j].mask = move m
+        d.layers.layers[j].spill = move p
+    }
+    mask_rebuild(mut d.layers.layers[j])
+    d.dirty = true
+    d.refresh_composite()
+}
+
+// A layer mask lives in document coordinates. Map through the new inverse
+// quad and the old forward quad, including mask pixels outside the object.
+priv fn smart_layer_mask(l: Layer, q: [f64]) -> Option<Canvas> {
+    if !l.has_mask || !l.mask_linked { return .Some(Canvas.empty()) }
+    let .Some(obj) = l.smart else { return .None }
+    if !smart_valid(obj.quad) || !smart_valid(q) { return .None }
+    let src = l.mask
+    let dst = Canvas.new(src.width, src.height)?
+    let outside = mask_color(l.mask_default)
+    let dx = q[0] - obj.quad[0]
+    let dy = q[1] - obj.quad[1]
+    let shift = dx == std.f64.floor(dx) && dy == std.f64.floor(dy)
+    for k in 1u64..4u64 {
+        if q[2*k] - obj.quad[2*k] != dx || q[2*k+1] - obj.quad[2*k+1] != dy { shift = false }
+    }
+    if shift {
+        for y in 0..src.height {
+            for x in 0..src.width {
+                let u = x - dx.to_i32()
+                let v = y - dy.to_i32()
+                let p = y.to_u64()*src.width.to_u64()+x.to_u64()
+                dst.pixels[p] = if u < 0 || v < 0 || u >= src.width || v >= src.height { outside } else { src.get_pixel(u, v) }
+            }
+        }
+        return .Some(move dst)
+    }
+    let cur = quad_terms(q)
+    let old = quad_terms(obj.quad)
+    let det = cur[0]*cur[3] - cur[1]*cur[2]
+    dst.clear(outside)
+    for row in 0..src.height {
+        let y = row.to_f64()+0.5-q[1]
+        for col in 0..src.width {
+            let x = col.to_f64()+0.5-q[0]
+            let u = cur[3]*x - cur[1]*y
+            let v = cur[0]*y - cur[2]*x
+            let w = det + (old[4]-cur[4])*u + (old[5]-cur[5])*v
+            if w == 0.0 { continue }
+            let sx = obj.quad[0] + (old[0]*u+old[1]*v)/w
+            let sy = obj.quad[1] + (old[2]*u+old[3]*v)/w
+            if sx >= 0.0 && sx < src.width.to_f64() && sy >= 0.0 && sy < src.height.to_f64() {
+                let sample = smart_sample(src, sx-0.5, sy-0.5)
+                dst.set_pixel_raw(col, row, mask_color((sample >> 24).to_u8()))
+            }
+        }
+    }
+    .Some(move dst)
+}
+
+pub fn Document.mask_paint(mut d: Document, cmd: ScriptCommand) -> bool {
+    let i = d.active_layer()
+    if mask_locked(d.layers, i) { return false }
+    let j = i.to_u64()
+    if !d.layers.layers[j].has_mask { return false }
+    if cmd.op == "translate" { return d.translate_mask(cmd.x0, cmd.y0) }
+    if cmd.op == "fill" || cmd.op == "invert_rgb" {
+        let color = fx_luma(cmd.color).to_u32()
+        let fill = cmd.op == "fill"
+        if !d.selection.active {
+            if fill {
+                if !d.layers.fill_mask(i, color.to_u8()) { return false }
+                d.dirty = true
+                return d.refresh_composite()
+            }
+            for px in mut d.layers.layers[j].mask.pixels { px = ~px }
+        } else {
+            for p in 0u64..d.layers.layers[j].mask.pixels.len() {
+                let a = d.selection.mask[p].to_u32()
+                if a == 0u32 { continue }
+                let old = d.layers.layers[j].mask.pixels[p] >> 24
+                let value = if fill { color } else { 255u32-old }
+                let next = (value*a + old*(255u32-a) + 127u32) / 255u32
+                d.layers.layers[j].mask.pixels[p] = mask_color(next.to_u8())
+            }
+        }
+        mask_rebuild(mut d.layers.layers[j])
+        d.dirty = true
+        return d.refresh_composite()
+    }
+    if cmd.op == "brush" {
+        if cmd.radius < 1 || cmd.radius > 64 { return false }
+        for x in [cmd.x0, cmd.x1] { if x < 0 || x >= d.width() { return false } }
+        for y in [cmd.y0, cmd.y1] { if y < 0 || y >= d.height() { return false } }
+        let left = std.num.max(0, std.num.min(cmd.x0,cmd.x1)-cmd.radius)
+        let top = std.num.max(0, std.num.min(cmd.y0,cmd.y1)-cmd.radius)
+        let right = std.num.min(d.width(), std.num.max(cmd.x0,cmd.x1)+cmd.radius+1)
+        let bottom = std.num.min(d.height(), std.num.max(cmd.y0,cmd.y1)+cmd.radius+1)
+        let .Some(tile) = Canvas.new(right-left, bottom-top) else { return false }
+        let stride = d.width().to_u64()
+        for y in top..bottom {
+            for x in left..right {
+                let p = y.to_u64()*stride+x.to_u64()
+                tile.set_pixel_raw(x-left, y-top, d.layers.layers[j].mask.pixels[p] | 0xff000000u32)
+            }
+        }
+        tile.draw_line(cmd.x0-left, cmd.y0-top, cmd.x1-left, cmd.y1-top, cmd.radius, cmd.color)
+        for y in top..bottom {
+            for x in left..right {
+                let p = y.to_u64()*stride+x.to_u64()
+                let a = d.selection.coverage(x,y).to_u32()
+                let old = d.layers.layers[j].mask.pixels[p] >> 24
+                let v = fx_luma(tile.get_pixel(x-left,y-top)).to_u32()
+                let next = (v*a + old*(255u32-a) + 127u32) / 255u32
+                d.layers.layers[j].mask.pixels[p] = mask_color(next.to_u8())
+            }
+        }
+        mask_redraw(mut d.layers.layers[j], left, top, right, bottom)
+        d.dirty = true
+        return d.refresh_composite()
+    }
+    let c = d.layers.layers[j].mask.clone()
+    for px in mut c.pixels { px = px | 0xff000000u32 }
+    if cmd.op == "bucket" {
+        if !c.flood_fill(cmd.x0, cmd.y0, cmd.color) { return false }
+    } else if cmd.op == "filter" {
+        let .Some(kind) = os_filter_from_i32(cmd.value) else { return false }
+        if fx_matrix_kind(kind) { return false }
+        let p = os_filter_default_params(kind)
+        if !c.apply_filter(kind, OsFilterParams { radius: cmd.radius, amount_percent: cmd.amount, ..p }) { return false }
+    } else { return false }
+    for p in 0u64..c.pixels.len() {
+        let a = if d.selection.active { d.selection.mask[p].to_u32() } else { 255u32 }
+        let old = d.layers.layers[j].mask.pixels[p] >> 24
+        let next = (fx_luma(c.pixels[p]).to_u32() * a + old * (255u32 - a) + 127u32) / 255u32
+        d.layers.layers[j].mask.pixels[p] = mask_color(next.to_u8())
+    }
+    mask_rebuild(mut d.layers.layers[j])
+    d.dirty = true
+    d.refresh_composite()
+}

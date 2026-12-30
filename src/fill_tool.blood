@@ -1,0 +1,335 @@
+namespace openshopblood
+
+priv fn fill_or_shape_preview(mut s: AppState,sh: ShapeSpec) -> bool {
+    if !s.shape_panel.standalone { return ol_preview(mut s,sh) }
+    let w = s.doc.width()
+    let h = s.doc.height()
+    if s.preview_canvas.width != w || s.preview_canvas.height != h {
+        let .Some(c) = Canvas.new(w,h) else { return false }
+        s.preview_canvas = move c
+    }
+    let old = s.doc.active_layer()
+    let i = s.shape_panel.index
+    let p = LiveFill { pattern: s.shape_panel.placement.clone(),color: sh.color,ramp: sh.ramp.clone() }
+    let saved = Canvas.empty()
+    let convert = i < 0 && old >= 0 && !p.pattern.is_none() && fill_blank(s.doc.layers,old)
+    let original: Option<Layer> = .None
+    if convert {
+        original = .Some(s.doc.layers.layers[old.to_u64()].clone())
+        if !fill_insert(mut s.doc,p,old,false,true,true) { return false }
+    } else if i < 0 {
+        if !fill_insert(mut s.doc,p,old,false,false,true) { return false }
+    } else {
+        let .Some(c) = Canvas.new(w,h) else { return false }
+        if p.pattern is .Some(pt) {
+            let .Some(k) = pat_find(s.doc.layers.patterns,pt.id) else { return false }
+            pat_render(mut c,s.doc.layers.patterns[k].image,pt,fill_frame(s.doc.layers.layers[i.to_u64()],pt.link))
+        } else if p.ramp is .Some(g) { fill_render(mut c,g,fill_frame(s.doc.layers.layers[i.to_u64()],g.align)) }
+        else { c.clear(p.color) }
+        saved = std.mem.replace(mut s.doc.layers.layers[i.to_u64()].canvas,move c)
+    }
+    let ok = s.doc.layers.composite_checked(mut s.preview_canvas,s.doc.background_color)
+    if original is .Some(layer) {
+        s.doc.layers.layers[old.to_u64()] = layer.clone()
+    } else if i < 0 {
+        let tmp = s.doc.active_layer()
+        remove_layer_at(mut s.doc.layers,tmp)
+        s.doc.layers.active_layer = old
+    } else { s.doc.layers.layers[i.to_u64()].canvas = move saved }
+    if ok && (s.doc.background_color == 0u32 || s.doc.layers.has_knockout()) {
+        for pixel in mut s.preview_canvas.pixels { pixel = node_straight_pixel(pixel) }
+    }
+    s.preview_active = ok
+    ok
+}
+
+priv fn fill_begin(mut s: AppState,fresh: bool) {
+    s.shape_panel = ShapePanel.new()
+    s.shape_panel.standalone = true
+    s.file_mode = .ShapePanel
+    let i = s.doc.active_layer()
+    let sh = shape_free(s.fg_rgb | 0xff000000u32)
+    if !fresh && i >= 0 && s.doc.layers.layers[i.to_u64()].paint is .Some(p) {
+        s.shape_panel.index = i
+        sh.color = p.color
+        sh.ramp = p.ramp.clone()
+        s.shape_panel.placement = p.pattern.clone()
+    }
+    s.shape_panel.fill_bounds = [0,0,s.doc.width(),s.doc.height()]
+    if s.shape_panel.index >= 0 { s.shape_panel.fill_bounds = fill_frame(s.doc.layers.layers[i.to_u64()],true) }
+    else if s.doc.selection.bounds() is .Some(b) { s.shape_panel.fill_bounds = [b.x0,b.y0,b.x1+1,b.y1+1] }
+    s.preview_active = false
+    if s.shape_panel.index < 0 && !fill_or_shape_preview(mut s,sh) { s.file_mode = .None; s.status = "Cannot preview fill"; return }
+    s.shape_panel.spec = move sh
+    s.status = "Fill Layer"
+}
+
+priv fn fill_apply(mut s: AppState,raster: bool) {
+    let i = s.shape_panel.index
+    if i >= 0 && !raster && !s.shape_panel.changed {
+        s.preview_active = false
+        s.shape_panel = ShapePanel.new()
+        s.file_mode = .None
+        s.status = "Fill unchanged"
+        return
+    }
+    if i >= 0 && mask_locked(s.doc.layers,i) { s.status = "Unlock the fill layer first"; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    let p = LiveFill { pattern: s.shape_panel.placement.clone(),color: s.shape_panel.spec.color,ramp: s.shape_panel.spec.ramp.clone() }
+    let prior = s.doc.layers.patterns.len()
+    if p.pattern is .Some(pt) && pat_find(s.doc.layers.patterns,pt.id).is_none() {
+        let .Some(tile) = s.shape_panel.pending else { return }
+        if tile.id != pt.id || !pat_add(mut s.doc.layers,[tile.clone()]) { s.status = "Cannot add pattern"; return }
+    }
+    if i < 0 {
+        if s.doc.selection.active { before.selection = .Some(s.doc.selection.clone()) }
+        let anchor = s.doc.active_layer()
+        let convert = !p.pattern.is_none() && fill_blank(s.doc.layers,anchor)
+        if !fill_insert(mut s.doc,p,anchor,false,convert,false) {
+            if s.doc.layers.patterns.len() > prior { let _ = s.doc.layers.patterns.pop() catch { std.NotFound { .. } => { s.status = "Cannot restore pattern library"; return } } }
+            s.status = "Layer limit reached"
+            return
+        }
+    } else {
+        if s.shape_panel.changed && !fill_change(mut s.doc,i,p,false) {
+            if s.doc.layers.patterns.len() > prior { let _ = s.doc.layers.patterns.pop() catch { std.NotFound { .. } => { s.status = "Cannot restore pattern library"; return } } }
+            s.status = "Unlock the fill layer first"
+            return
+        }
+        if raster && !fill_change(mut s.doc,i,p,true) { s.status = "Cannot rasterize fill"; return }
+    }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.preview_active = false
+    s.shape_panel = ShapePanel.new()
+    s.file_mode = .None
+    s.status = if raster { "Fill rasterized" } else { "Fill saved" }
+}
+
+priv fn fill_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    if x < 12 || x >= 290 { return }
+    if y >= 428 && y < 459 {
+        if x < 151 { shape_key(mut s,SDLK_ESCAPE,0u16) } else { fill_apply(mut s,false) }
+        return
+    }
+    if y >= 58 && y < 89 && x >= 186 { fill_begin(mut s,true); return }
+    if y >= 386 && y < 417 && x >= 154 && s.shape_panel.index >= 0 { fill_apply(mut s,true); return }
+    if (y >= 386 && y < 417 && x < 151) || (y >= 350 && y < 381 && x >= 154) {
+        let b = s.shape_panel.fill_bounds
+        let pt = PatternPlacement { id: "",dx: -b[0].to_f32(),dy: -b[1].to_f32() }
+        if y < 381 {
+            let .Some(tile) = s.doc.capture_pattern("Captured tile") else { s.status = "Select a sharp visible rectangle"; return }
+            pt.id = tile.id.clone()
+            s.shape_panel.pending = .Some(move tile)
+            pat_preview(mut s,pt)
+        } else {
+            if !s.doc.layers.patterns.is_empty() { pt.id = s.doc.layers.patterns[0].id.clone() }
+            pat_select(mut s,pt,0)
+        }
+        return
+    }
+    if y < 98 || y >= 350 || (y-98)%36 >= 31 { return }
+    let row = (y-98)/36
+    let sh = s.shape_panel.spec.clone()
+    if row == 0 { s.shape_panel.placement = .None }
+    else if s.shape_panel.placement is .Some(pt) {
+        let copy = pt.clone()
+        pat_click(mut s,copy,row,x,mods)
+        return
+    }
+    if row == 0 && x >= 154 { ramp_begin(mut s); return }
+    if row == 1 { return }
+    if row >= 2 && sh.ramp.clone() is .Some(g) {
+        if row <= 3 { g.method = (row-2)*2+(if x >= 154 { 1 } else { 0 }) }
+        else if row == 4 && x < 151 {
+            if g.stops.len() > 1024u64 { s.status = "Stripes supports up to 1024 colour stops"; return }
+            g.method = 4
+        }
+        else if row == 5 && x >= 209 && g.method != 3 {
+            let step = if (mods & KMOD_SHIFT) == 0u16 { 0.01f32 } else { 0.1f32 }
+            g.smooth = ramp_unit(g.smooth+(if x < 250 { -step } else { step }))
+        } else { return }
+        let _ = ramp_preview(mut s,move sh,move g)
+        return
+    }
+    if row == 2 {
+        sh.color = (sh.color & 0xff000000u32) | (if x < 151 { s.fg_rgb } else { s.bg_rgb })
+    } else if row >= 3 {
+        if x < 209 { return }
+        let shift = [16u32,8u32,0u32,24u32][(row-3).to_u64()]
+        let v = ((sh.color >> shift)&255u32).to_i32()
+        let step = (if x < 250 { -1 } else { 1 })*(if (mods & KMOD_SHIFT) == 0u16 { 1 } else { 10 })
+        let next = std.num.min(255,std.num.max(0,v+step)).to_u32()
+        sh.color = (sh.color & ~(255u32 << shift)) | (next << shift)
+    }
+    sh.ramp = .None
+    if fill_or_shape_preview(mut s,sh) { s.shape_panel.spec = move sh; s.shape_panel.changed = true }
+}
+
+priv fn fill_draw(s: AppState,x: i32) needs { Sdl, std.Unsafe } {
+    let edit = s.shape_panel.index >= 0
+    let sh = s.shape_panel.spec
+    sdl_draw_text(s.renderer,s.font,if edit { "Edit Fill Layer" } else { "New Fill Layer" },x+13,66,0xfff6f8ffu32)
+    shape_button(s,x+186,58,104,"+ New",false)
+    shape_button(s,x+12,98,136,"Solid Color",sh.ramp.is_none() && s.shape_panel.placement.is_none())
+    shape_button(s,x+154,98,136,"Gradient...",!sh.ramp.is_none())
+    if s.shape_panel.placement is .Some(pt) { pat_draw(s,x,pt) }
+    else if sh.ramp is .Some(g) {
+        let prepared = ramp_prepare(g)
+        for j in 0i32..278i32 {
+            let c = ramp_pack(ramp_at(prepared,j.to_f32()/277.0f32,0.0f32))
+            sdl_fill_rect(s.renderer,x+12+j,136,1,22,blend_mode_composite(0xff888888u32,c,.Normal))
+        }
+        let names = ["Classic","Linear light","Perceptual","Smooth"]
+        for k in 0i32..4i32 { shape_button(s,x+12+142*(k%2),170+36*(k/2),136,names[k.to_u64()],g.method == k) }
+        shape_button(s,x+12,242,136,"Stripes",g.method == 4)
+        if g.method != 3 { ol_stepper(s,x,278,"Smoothness (%)",g.smooth*100.0f32) }
+    } else {
+        sdl_fill_rect(s.renderer,x+12,136,278,22,sh.color | 0xff000000u32)
+        shape_button(s,x+12,170,136,"Foreground",false)
+        shape_button(s,x+154,170,136,"Background",false)
+        let labels = ["Red","Green","Blue","Alpha"]
+        let shifts = [16u32,8u32,0u32,24u32]
+        for i in 0u64..4u64 { ol_stepper(s,x,206+i.to_i32()*36,labels[i],((sh.color >> shifts[i])&255u32).to_f32()) }
+    }
+    sdl_draw_text(s.renderer,s.font,if edit { "Keep mask" } else if s.doc.selection.active { "Selection mask" } else { "White mask" },x+14,358,0xff9bd8ffu32)
+    shape_button(s,x+154,350,136,"Capture tile",false)
+    shape_button(s,x+12,386,136,"Pattern",!s.shape_panel.placement.is_none())
+    if edit { shape_button(s,x+154,386,136,"Rasterize",false) }
+    shape_button(s,x+12,428,136,"Cancel",false)
+    shape_button(s,x+154,428,136,if edit { "Apply" } else { "Create" },true)
+}
+
+priv fn test_ui_fill_layer(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.selection.select_rect(10,5,165,115,.Replace)
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,85,467,0u16)
+    if !s.shape_panel.standalone || !s.preview_active || !s.doc.selection.active { return false }
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,x+202,110,0u16)
+    if !s.shape_panel.gradient_page { return false }
+    let a = app_layout_canvas_to_screen(s.layout,25,30)
+    let b = app_layout_canvas_to_screen(s.layout,145,90)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,b.0,b.1)
+    handle_mouse_up(mut s,b.0,b.1)
+    handle_mouse_down(mut s,x+215,75,0u16)
+    handle_mouse_down(mut s,x+55,253,0u16)
+    let .Some(stripes) = s.shape_panel.spec.ramp else { return false }
+    if stripes.method != 4 || stripes.stops.len() != 2u64 { return false }
+    handle_mouse_down(mut s,x+55,219,0u16)
+    handle_mouse_down(mut s,x+261,289,KMOD_SHIFT)
+    render_frame(mut s)
+    let sum = s.preview_canvas.checksum_fnv1a()
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.selection.active || s.doc.layer_count() != 2 || s.doc.composite.checksum_fnv1a() != sum { return false }
+    let .Some(p) = s.doc.layers.layers[1].paint else { return false }
+    let .Some(g) = p.ramp else { return false }
+    if g.angle >= 0.0f32 || g.method != 2 || g.smooth != 0.1f32 { return false }
+    fill_begin(mut s,false)
+    handle_mouse_down(mut s,x+50,110,0u16)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.preview_active || s.doc.composite.checksum_fnv1a() != sum { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.selection.active || s.doc.layer_count() != 1 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.selection.active || s.doc.composite.checksum_fnv1a() != sum { return false }
+    s.doc.selection.select_rect(26,18,40,25,.Replace)
+    fill_begin(mut s,true)
+    handle_mouse_down(mut s,x+203,366,0u16)
+    if s.shape_panel.placement.is_none() || !s.doc.layers.patterns.is_empty() { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if !s.doc.layers.patterns.is_empty() || !s.doc.selection.active { return false }
+    fill_begin(mut s,true)
+    handle_mouse_down(mut s,x+67,400,0u16)
+    handle_mouse_down(mut s,x+263,150,0u16)
+    handle_mouse_down(mut s,x+263,185,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+263,220,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+70,325,0u16)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,b.0,b.1)
+    handle_mouse_up(mut s,b.0,b.1)
+    render_frame(mut s)
+    let tiled = s.preview_canvas.checksum_fnv1a()
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.layer_count() != 3 || s.doc.layers.patterns.len() != 1u64 || s.doc.composite.checksum_fnv1a() != tiled { return false }
+    let .Some(saved) = s.doc.layers.layers[2].paint else { return false }
+    let .Some(pt) = saved.pattern else { return false }
+    if pt.link || pt.angle != 10.0f32 || pt.scale != 1.1f32 || pt.dx == 0.0f32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.layers.patterns.is_empty() || !s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    fill_begin(mut s,false)
+    handle_mouse_down(mut s,x+193,325,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    let .Some(snapped) = s.doc.layers.layers[2].paint else { return false }
+    let .Some(origin) = snapped.pattern else { return false }
+    if origin.dx != 0.0f32 || origin.dy != 0.0f32 { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    !s.ui_failed
+}
+
+priv fn fill_bounds(s: AppState,g: Ramp) -> [i32; 4] {
+    if g.align { s.shape_panel.fill_bounds } else { [0,0,s.doc.width(),s.doc.height()] }
+}
+
+priv fn fill_handle_screen(s: AppState,v: [f64; 4],i: u64) -> (i32,i32) {
+    app_layout_canvas_to_screen(s.layout,round_to_i32(v[i]),round_to_i32(v[i+1u64]))
+}
+
+priv fn fill_overlay(s: AppState) needs { Sdl } {
+    let .Some(g) = s.shape_panel.spec.ramp else { return }
+    let v = fill_handles(g,fill_bounds(s,g))
+    let a = fill_handle_screen(s,v,0u64)
+    let b = fill_handle_screen(s,v,2u64)
+    sdl_fill_rect(s.renderer,a.0-5,a.1-5,11,11,0xff178cf5u32)
+    let _ = Sdl.render_draw_line(s.renderer,a.0,a.1,b.0,b.1)
+    sdl_fill_rect(s.renderer,b.0-5,b.1-5,11,11,0xff178cf5u32)
+    sdl_fill_rect(s.renderer,a.0-3,a.1-3,7,7,0xffffffffu32)
+    sdl_fill_rect(s.renderer,b.0-3,b.1-3,7,7,0xff111111u32)
+}
+
+priv fn fill_drag_start(mut s: AppState,mx: i32,my: i32) {
+    let .Some(p) = app_layout_screen_to_canvas(s.layout,mx,my) else { return }
+    if s.shape_panel.placement is .Some(pt) {
+        s.shape_panel.anchor = PathPoint { x: p.0.to_f64()-pt.dx.to_f64(),y: p.1.to_f64()-pt.dy.to_f64() }
+        s.shape_panel.dragging = true
+        return
+    }
+    let .Some(g) = s.shape_panel.spec.ramp else { return }
+    let v = fill_handles(g,fill_bounds(s,g))
+    s.shape_panel.anchor = PathPoint { x: p.0.to_f64(),y: p.1.to_f64() }
+    s.shape_panel.drag_start = false
+    for k in [0u64,2u64] {
+        let a = fill_handle_screen(s,v,k)
+        if std.f64.abs(a.0.to_f64()-mx.to_f64()) <= 8.0 && std.f64.abs(a.1.to_f64()-my.to_f64()) <= 8.0 {
+            s.shape_panel.drag_start = k == 0u64
+            s.shape_panel.anchor = PathPoint { x: v[2u64-k],y: v[3u64-k] }
+            break
+        }
+    }
+    s.shape_panel.dragging = true
+}
+
+priv fn fill_drag(mut s: AppState,x: i32,y: i32) {
+    if s.shape_panel.placement.clone() is .Some(pt) {
+        pt.dx = (x.to_f64()-s.shape_panel.anchor.x).to_f32()
+        pt.dy = (y.to_f64()-s.shape_panel.anchor.y).to_f32()
+        pat_preview(mut s,pt)
+        return
+    }
+    let sh = s.shape_panel.spec.clone()
+    let .Some(g) = sh.ramp.clone() else { return }
+    let a = s.shape_panel.anchor
+    let b = fill_bounds(s,g)
+    let v = if s.shape_panel.drag_start { [x.to_f64(),y.to_f64(),a.x,a.y] } else { [a.x,a.y,x.to_f64(),y.to_f64()] }
+    if v[0] == v[2] && v[1] == v[3] { return }
+    if g.style == 2 { for k in 0u64..4u64 { v[k] = std.f64.floor(v[k])+0.5 } }
+    fill_place(mut g,b,v)
+    let _ = ramp_preview(mut s,move sh,move g)
+}

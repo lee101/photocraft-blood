@@ -1,0 +1,5 @@
+namespace openshopblood.blend_gray
+
+pub fn gray(v_r: u64, v_g: u64, v_b: u64) -> u64 {
+    (((((30 * v_r) + (59 * v_g)) + (11 * v_b)) + 49) / 100)
+}

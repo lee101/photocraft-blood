@@ -1,0 +1,91 @@
+namespace openshopblood
+
+priv fn lab_render(samples: [f32; 3]) -> [f32; 4] {
+    let rgb = lab_linear_samples(samples)
+    [lab_gamma(ramp_unit(rgb[0])),lab_gamma(ramp_unit(rgb[1])),lab_gamma(ramp_unit(rgb[2])),1.0f32]
+}
+
+// A named layer supplies its stored planes. A merged source is rendered
+// in floating point and converted back to Lab, not read from the PSD preview.
+priv fn calc_lab_read(d: Document,mut plane: CalcPlane,part: i32,merged: bool,mono: bool) -> bool {
+    if !lab_valid(d) { return false }
+    let n = d.channels.lab.len()
+    let triple = !mono && part < 0
+    if part >= 0 && !merged {
+        plane.mono = Vec.filled(n,0.0f32)
+        calc_extract(d.channels.lab,part,mut plane.mono)
+        return true
+    }
+    if triple && !merged {
+        plane.rgb = d.channels.lab.clone()
+        return true
+    }
+    if triple { plane.samples = Vec.filled(n,[0.0f32; 3]) }
+    else { plane.mono = Vec.filled(n,0.0f32) }
+    let previous = 0u32
+    let values = [0.0f32; 3]
+    let level = 0.0f32
+    for k in 0u64..n {
+        let p = d.channels.lab[k]
+        if k == 0u64 || p != previous {
+            previous = p
+            let raw = ramp_rgba(p)
+            values = [raw[0],raw[1],raw[2]]
+            if merged { values = lab_swatch(lab_render(values)) }
+            if part >= 0 { level = values[part.to_u64()] }
+            else if mono {
+                let color = lab_render(values)
+                level = openshopblood.palette_math.gray(color[0],color[1],color[2])
+            }
+        }
+        if triple { plane.samples[k] = values }
+        else { plane.mono[k] = level }
+    }
+    true
+}
+
+priv fn lab_reblend(mut pixels: Vec<u32>,sel: Selection,bits: u32,blend: CalcBlend,src: CalcPlane,mask: [f32],keep: bool) -> bool {
+    if bits == 7u32 && (blend.mode == .DarkerColor || blend.mode == .LighterColor) { return false }
+    let n = pixels.len()
+    if mask.len != 0u64 && mask.len != n { return false }
+    if src.plates.len() != n && src.tones.len() != n && src.samples.len() != n && src.rgb.len() != n && src.mono.len() != n { return false }
+    // Only a native layer or packed RGB supplies exact bytes. Merged Lab
+    // floats and masks must not take the quantized table path.
+    if keep && n >= 131072u64 && bits == 7u32 && src.rgb.len() == n && mask.len == 0u64 && !sel.active {
+        calc_table(mut pixels,src,blend,false)
+        return true
+    }
+    for k in 0u64..n {
+        let w = calc_weight(sel,blend.opacity,mask,k)
+        if w > 0.0f32 { pixels[k] = calc_pixel(pixels[k],bits,calc_rgb(src,k),blend,w,keep,false) }
+    }
+    true
+}
+
+priv fn calc_lab_apply(mut d: Document,bits: u32,blend: CalcBlend,src: CalcPlane,mask: [f32],keep: bool) -> bool {
+    if !lab_valid(d) || !lab_reblend(mut d.channels.lab,d.selection,bits,blend,src,mask,keep) { return false }
+    lab_display_pixels(d.channels.lab,mut d.layers.layers[0].canvas.pixels)
+    true
+}
+
+// With no channel overlays the modal preview only needs one scratch
+// buffer. Leave both the live layer and the cached composite untouched.
+priv fn lab_apply_picture(d: Document,c: CalcCommand,blend: CalcBlend,src: CalcPlane,mask: [f32]) -> Option<Vec<u32>> {
+    let t = calc_target(d,c)?
+    let locked = stroke_lock(d.layers,d.active_layer())?
+    // calc_begin validates the entire preview before the modal takes
+    // input. Commit revalidates; a slider move only needs shape checks.
+    if !single_plane_layer(d) || d.channels.lab.len() != d.composite.pixels.len() { return .None }
+    let pixels = d.channels.lab.clone()
+    let keep = c.preserveTransparency || locked || joint_background(d)
+    if !lab_reblend(mut pixels,d.selection,t.bits,blend,src,mask,keep) { return .None }
+    let levels = lab_table(pixels.len())
+    let previous = 0u32
+    let display = 0u32
+    for k in 0u64..pixels.len() {
+        let p = pixels[k]
+        if k == 0u64 || p != previous { previous = p; display = lab_preview(p,levels) }
+        pixels[k] = display
+    }
+    .Some(move pixels)
+}

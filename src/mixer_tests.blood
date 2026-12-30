@@ -1,0 +1,26 @@
+namespace openshopblood
+
+test "Channel Mixer reads all sources before writing outputs and clamps signed constants" {
+    let m = MixerSettings {}
+    m.rows[0] = 0.0f32
+    m.rows[2] = 1.0f32
+    m.rows[4] = -0.25f32
+    m.rows[5] = 1.0f32
+    m.rows[6] = 0.0f32
+    m.rows[14] = 1.0f32
+    let rgb = mixer_output(m,[0.25f32,0.5f32,0.75f32,0.0f32],true)
+    assert rgb[0] == 0.5f32 && rgb[1] == 0.25f32 && rgb[2] == 1.0f32
+    m.rows[3] = 1.0f32
+    m.mono = true
+    let ink = mixer_output(m,[0.25f32,0.5f32,0.75f32,0.25f32],false)
+    assert ink[0] == 0.0f32 && ink[1] == 0.0f32 && ink[2] == 0.0f32 && ink[3] == 0.75f32
+    assert mixer_percent(-12.5f32) == -13 && mixer_percent(250.0f32) == 200
+}
+
+test "Channel Mixer rejects invalid row widths and unsupported CMYK monochrome edits" {
+    let m = MixerSettings {}
+    let bad = std.json.decode<PressAdjust>("{\"op\":\"layer.setAdjustment\",\"red\":[5,10]}") catch { _ => assert false }
+    assert !mixer_update(mut m,bad,true)
+    assert !mixer_update(mut m,PressAdjust { op: "layer.setAdjustment",monochrome: .Some(true) },false)
+    assert !m.mono && m.rows[0] == 1.0f32
+}

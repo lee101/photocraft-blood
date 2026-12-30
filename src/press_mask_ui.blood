@@ -1,0 +1,44 @@
+namespace openshopblood
+
+priv fn test_ui_press_mask(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let old = s.doc.composite.pixels.clone()
+    let raw = s.doc.layers.layers[1].process.clone()
+    let pixels = s.doc.layers.layers[1].canvas.pixels.clone()
+    let total = s.history.undo.len()
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,90,81,0u16)
+    if s.file_mode != .LayerMask { return false }
+    handle_mouse_down(mut s,100,102,0u16)
+    render_frame(mut s)
+    if !mask_target(s) || s.doc.composite.pixels != old { return false }
+    s.fg_rgb = 0u32
+    let a = app_layout_canvas_to_screen(s.layout,55,54)
+    let b = app_layout_canvas_to_screen(s.layout,131,83)
+    for cancel in [true,false] {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        if s.fx_stroke.is_none() || s.ink_drag.is_some() { return false }
+        if cancel { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else { handle_mouse_up(mut s,b.0,b.1) }
+        render_frame(mut s)
+        if (s.doc.composite.pixels == old) != cancel || raw != s.doc.layers.layers[1].process
+            || pixels != s.doc.layers.layers[1].canvas.pixels || !press_valid(s.doc) { return false }
+    }
+    let masked = s.doc.composite.pixels.clone()
+    let mask = s.doc.layers.layers[1].mask.pixels.clone()
+    if !capture_renderer_bmp(s,"test-artifacts/press-mask.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-mask.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/press-mask.psd") else { return false }
+    if copy.composite.pixels != masked || copy.layers.layers[1].mask.pixels != mask
+        || copy.layers.layers[1].process != raw || copy.layers.layers[1].canvas.pixels != pixels { return false }
+    handle_key(mut s,SDLK_BACKSPACE,KMOD_ALT)
+    render_frame(mut s)
+    if s.doc.layers.layers[1].process != raw || s.doc.composite.pixels == masked { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.pixels != masked || s.doc.layers.layers[1].mask.pixels != mask { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    !s.doc.layers.layers[1].has_mask && s.doc.composite.pixels == old && total == s.history.undo.len()
+}

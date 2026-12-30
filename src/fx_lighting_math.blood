@@ -1,0 +1,17 @@
+namespace openshopblood.fx_lighting_math
+
+pub fn luminance(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.299 * v_r) + (0.587 * v_g)) + (0.114 * v_b))
+}
+
+pub fn highlight(v_light: f32, v_base: f32, v_metal: f32) -> f32 {
+    ((v_light * (1.0 - v_metal)) + (v_base * v_metal))
+}
+
+pub fn output(v_base: f32, v_diffuse: f32, v_specular: f32, v_exposure: f32) -> f32 {
+    (((v_base * v_diffuse) + v_specular) * v_exposure)
+}
+
+pub fn gradient(v_lo: f32, v_hi: f32, v_scale: f32) -> f32 {
+    (((v_lo - v_hi) * 0.5) * v_scale)
+}

@@ -1,0 +1,9 @@
+namespace openshopblood.dpi_math
+
+pub fn points(v_value: f64, v_dpi: f64) -> f64 {
+    (v_value * (v_dpi / 72.0))
+}
+
+pub fn print_pixels(v_pixels: f64, v_target: f64, v_current: f64) -> f64 {
+    ((v_pixels * v_target) / v_current)
+}

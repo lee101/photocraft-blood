@@ -1,0 +1,9 @@
+namespace openshopblood.proof_math
+
+pub fn mix(v_a: u32, v_b: u32, v_t: u32) -> u32 {
+    ((v_a * (255 - v_t)) + (v_b * v_t))
+}
+
+pub fn level(v_weighted: u32) -> u32 {
+    ((v_weighted + 8290687) / 16581375)
+}

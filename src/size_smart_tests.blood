@@ -1,0 +1,54 @@
+namespace openshopblood
+
+test "Image Size ignores Smart Object preview pixels and moves the filter mask bilinearly" {
+    let .Some(d) = Document.new(2,1,0xff336699u32) else { assert false }
+    assert d.smart_convert()
+    assert d.apply_filter(.Invert,os_filter_default_params(.Invert))
+    let .Some(fx) = d.fx_stack() else { assert false }
+    fx.mask = [0u8,255u8]
+    assert d.fx_store(move fx)
+    d.layers.layers[0].canvas.clear(0xff00ff00u32)
+    let cmd = SizeCommand { op: "image.imageSize",width: .Some(3.0),height: .Some(1.0),resample: "nearest" }
+    assert size_command(mut d,cmd).is_some()
+    let .Some(obj) = d.layers.layers[0].smart else { assert false }
+    assert obj.fx.mask == [0u8,128u8,255u8] && obj.width == 2 && obj.quad[2] == 3.0
+    let pixels = d.layers.layers[0].canvas.pixels.clone()
+    assert pixels[0] == 0xff336699u32 && pixels[2] == 0xffcc9966u32
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(s) = psd_decode_layers(bytes) else { assert false }
+    assert s.layers[0].canvas.pixels == pixels
+}
+
+test "Canvas Size moves Smart Object caches past the canvas through PSD and invalidates them on replacement" {
+    let .Some(d) = Document.new(80,40,0u32) else { assert false }
+    let .Some(src) = Canvas.new(12,10) else { assert false }
+    src.clear(0xffff5511u32)
+    let .Ok(png) = encode_png(src,true,0,true) else { assert false }
+    assert d.smart_place(png,"Mark.png",[4.0,10.0,16.0,10.0,16.0,20.0,4.0,20.0])
+    d.layers.layers[1].canvas.pixels[805] = 0xff2255aau32
+    let original = d.layers.layers[1].canvas.pixels.clone()
+    let crop = SizeCommand { op: "image.canvasSize",anchor: "right",width: .Some(32.0) }
+    let grow = SizeCommand { op: "image.canvasSize",anchor: "right",width: .Some(80.0) }
+    assert size_command(mut d,crop).is_some()
+    assert d.layers.layers[1].extent.pixels.len() == 120u64
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(s) = psd_decode_layers(bytes) else { assert false }
+    d.layers = move s
+    assert size_command(mut d,grow).is_some()
+    assert d.layers.layers[1].canvas.pixels == original
+    assert size_command(mut d,crop).is_some()
+    src.clear(0xff00ff00u32)
+    let .Ok(updated) = encode_png(src,true,0,true) else { assert false }
+    assert d.smart_replace(updated,"New.png")
+    assert d.layers.layers[1].extent.pixels.is_empty()
+}
+
+test "Image Size rejects an invalid Smart Object placement without committing earlier raster changes" {
+    let .Some(d) = Document.new(16,12,0xff123456u32) else { assert false }
+    assert d.layers.add("Tile",0xffee1122u32) == 1
+    assert d.smart_convert()
+    assert d.translate_active(600000,0)
+    let cmd = SizeCommand { op: "image.imageSize",percent: .Some(200.0) }
+    assert size_command(mut d,cmd).is_none()
+    assert d.width() == 16 && d.layers.layers[0].canvas.width == 16
+}

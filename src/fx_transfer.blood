@@ -1,0 +1,102 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct FxTransfer {
+    from: i32,
+    to: i32,
+    filter: Option<i32> = .None,
+    copy: bool = false,
+}
+
+priv struct FxChange {
+    layer: u64,
+    fx: SmartFilters,
+    canvas: Canvas,
+    extent: SizePlane = SizePlane {},
+}
+
+priv fn fx_prepare(d: Document,i: u64,move fx: SmartFilters) -> Option<FxChange> {
+    let .Some(obj) = d.layers.layers[i].smart else { return .None }
+    if fx.items.len() > FX_LIMIT || (!fx.mask.is_empty() && fx.mask.len() != fx_mask_size(d)) { return .None }
+    for item in fx.items { if !fx_valid(item) { return .None } }
+    let src = smart_source(obj.data)?
+    let c = smart_draw(src,obj.quad,d.width(),d.height(),obj.warp,obj.interpolation,obj.basis)?
+    if !fx.render(mut c) { return .None }
+    .Some(FxChange { layer:i,fx:move fx,canvas:move c })
+}
+
+// Keep the old planes until both placements and the composite have succeeded.
+priv fn fx_exchange(mut d: Document,mut change: FxChange) {
+    let i = change.layer
+    let .Some(obj) = std.mem.replace(mut d.layers.layers[i].smart,.None) else { return }
+    std.mem.swap(mut obj.fx,mut change.fx)
+    d.layers.layers[i].smart = .Some(move obj)
+    std.mem.swap(mut d.layers.layers[i].canvas,mut change.canvas)
+    std.mem.swap(mut d.layers.layers[i].extent,mut change.extent)
+}
+
+priv fn fx_publish(mut d: Document,move changes: Vec<FxChange>) -> bool {
+    for change in mut changes { fx_exchange(mut d,mut change) }
+    if !d.refresh_composite() {
+        for change in mut changes { fx_exchange(mut d,mut change) }
+        let _ = d.refresh_composite()
+        return false
+    }
+    d.dirty = true
+    true
+}
+
+priv fn fx_transfer(mut d: Document,c: FxTransfer) -> bool {
+    let a = mask_index(d.layers,c.from)
+    let b = mask_index(d.layers,c.to)
+    if a < 0 || a == b || mask_locked(d.layers,b) || (!c.copy && mask_locked(d.layers,a)) { return false }
+    let .Some(source) = d.layers.layers[a.to_u64()].smart else { return false }
+    let .Some(target) = d.layers.layers[b.to_u64()].smart else { return false }
+    let n = source.fx.items.len()
+    if n == 0u64 || target.fx.items.len()+(if c.filter.is_some() { 1u64 } else { n }) > FX_LIMIT { return false }
+    let dest = target.fx.clone()
+    if c.filter is .Some(index) {
+        if index < 0 || index.to_u64() >= n { return false }
+        dest.items.push(source.fx.items[index.to_u64()].clone())
+    } else {
+        for item in source.fx.items { dest.items.push(item.clone()) }
+        if dest.mask.is_empty() && dest.mask_enabled {
+            dest.mask = source.fx.mask.clone()
+            dest.mask_enabled = source.fx.mask_enabled
+        }
+    }
+    let changes: Vec<FxChange> = []
+    if !c.copy {
+        let remaining = SmartFilters.new()
+        remaining.enabled = source.fx.enabled
+        if c.filter is .Some(index) && n > 1u64 {
+            remaining = source.fx.clone()
+            if !remaining.drop_at(index.to_u64()) { return false }
+        }
+        let .Some(first) = fx_prepare(d,a.to_u64(),move remaining) else { return false }
+        changes.push(move first)
+    }
+    let .Some(last) = fx_prepare(d,b.to_u64(),move dest) else { return false }
+    changes.push(move last)
+    fx_publish(mut d,move changes)
+}
+
+priv fn fx_drop(mut s: AppState,row: i32,filter: Option<i32>) {
+    let i = (s.doc.layer_count()-1-row).to_u64()
+    let target = s.doc.layers.layers[i].node.id
+    if target == s.fx.node { return }
+    let cmd = FxTransfer { from:s.fx.node,to:target,filter,copy:s.fx.copy_filters }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if !fx_transfer(mut s.doc,cmd) {
+        s.status = "Cannot transfer filters: check Smart Objects, sources and locks"
+        return
+    }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = if cmd.copy { "Smart filters copied" } else { "Smart filters moved" }
+    if !cmd.copy {
+        s.fx.selected = -1
+        s.fx.mask = false
+        clamp_layer_scroll(mut s)
+    }
+}

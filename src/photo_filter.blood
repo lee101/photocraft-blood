@@ -1,0 +1,115 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct PhotoSettings {
+    color: [f32; 3] = [0.9254901961f32,0.5411764706f32,0.0f32],
+    density: f32 = 0.25f32,
+    preserve: bool = true,
+    // Preserve imported non-RGB color structures until the user edits the filter.
+    version: u16 = 0u16,
+    space: u16 = 0u16,
+    components: [u32; 4] = [0u32; 4],
+}
+
+priv fn photo_update(mut p: PhotoSettings,c: PressAdjust) -> bool {
+    if c.filter is .Some(key) {
+        let i = photo_preset_id(key)
+        if i < 0 { return false }
+        p.color = range_color(photo_preset(i.to_u64()))
+    }
+    if c.color is .Some(value) {
+        if value is .Str {
+            let .Some(argb) = paths_color(PathCommand { op: "path.fill",color: .Some(value.clone()) },0u32,0u32) else { return false }
+            p.color = range_color(argb)
+        } else {
+            let .Some(rgb) = range_fixed(value) else { return false }
+            p.color = rgb
+        }
+    }
+    p.density = ramp_unit((c.density ?? (p.density*100.0f32))/100.0f32)
+    p.preserve = c.preserveLuminosity ?? p.preserve
+    p.version = 0u16
+    true
+}
+
+// Preserve Luminosity can put two colors exactly on the same blend
+// boundary. Match the reference transfer's rounding before comparing.
+// Reduce to the nearest 1/128 octave and approximate exp on the residual.
+priv fn photo_power(v: f32,power: f32) -> f32 {
+    let z = std.f64.ln(v.to_f64())*power.to_f64()
+    let ln2 = 0.6931471805599453
+    let octave = std.f64.round_ties_even(z*(128.0/ln2))/128.0
+    let factor = openshopblood.press_math.photo_residual(z-octave*ln2)
+    (std.f64.exp2(octave)*factor).to_f32()
+}
+
+priv fn photo_linear(v: f32) -> f32 {
+    if v <= 0.04045f32 { v/12.92f32 }
+    else { photo_power((v+0.055f32)/1.055f32,2.4f32) }
+}
+
+priv fn photo_gamma(v: f32) -> f32 {
+    if v <= 0.0031308f32 { v*12.92f32 }
+    else { 1.055f32*photo_power(v,1.0f32/2.4f32)-0.055f32 }
+}
+
+priv fn photo_dot(m: [f32; 9],i: u64,c: [f32; 3]) -> f32 {
+    openshopblood.press_math.photo_dot(m[i],m[i+1u64],m[i+2u64],c[0],c[1],c[2])
+}
+
+// Fold the D50 conversion, per-axis attenuation, and inverse into one
+// linear RGB matrix. Preserve Luminosity is applied after encoding.
+priv fn photo_matrix(p: PhotoSettings) -> [f32; 9] {
+    let xyz = [0.436074f32,0.385064f32,0.143080f32,0.222504f32,0.716878f32,0.060618f32,0.013932f32,0.097104f32,0.714173f32]
+    let inv = [3.133856f32,-1.616867f32,-0.490615f32,-0.978768f32,1.916142f32,0.033454f32,0.071945f32,-0.228991f32,1.405243f32]
+    let white = [0.96422f32,1.0f32,0.82521f32]
+    let lin = [0.0f32; 3]
+    let scale = [0.0f32; 3]
+    for i in 0u64..3u64 { lin[i] = photo_linear(p.color[i]) }
+    for i in 0u64..3u64 {
+        scale[i] = openshopblood.press_math.photo_scale(p.density,photo_dot(xyz,3u64*i,lin),white[i])
+    }
+    let m = [0.0f32; 9]
+    for j in 0u64..9u64 {
+        for k in 0u64..3u64 { m[j] += inv[j/3u64*3u64+k]*scale[k]*xyz[k*3u64+j%3u64] }
+    }
+    m
+}
+
+priv fn photo_content(c: [f32; 5],m: [f32; 9],preserve: bool,table: [f32]) -> [f32; 5] {
+    let lin = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let j = ink_byte8(c[i])
+        lin[i] = if table.len == 256u64 && c[i] == j.to_f32()/255.0f32 { table[j.to_u64()] }
+            else { photo_linear(c[i]) }
+    }
+    let out = [0.0f32; 3]
+    for i in 0u64..3u64 { out[i] = photo_gamma(std.num.max(0.0f32,photo_dot(m,3u64*i,lin))) }
+    photo_finish(c,out,preserve)
+}
+
+priv fn photo_finish(c: [f32; 5],rgb: [f32; 3],preserve: bool) -> [f32; 5] {
+    let out = rgb
+    if preserve {
+        let orig = BlendRgb { r: c[0],g: c[1],b: c[2] }
+        let filtered = BlendRgb { r: out[0],g: out[1],b: out[2] }
+        out = blend_whole_float(.Color,orig,filtered)
+    }
+    [ramp_unit(out[0]),ramp_unit(out[1]),ramp_unit(out[2]),c[3],c[4]]
+}
+
+priv fn photo_pixels(mut pixels: Vec<u32>,p: PhotoSettings) {
+    let matrix = photo_matrix(p)
+    let table = photo_table()
+    for px in mut pixels {
+        let v = ramp_rgba(px)
+        let r = photo_content([v[0],v[1],v[2],0.0f32,v[3]],matrix,p.preserve,table)
+        px = (px&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+    }
+}
+
+priv fn photo_table() -> Vec<f32> {
+    let table = Vec.filled(256u64,0.0f32)
+    for i in 0u64..256u64 { table[i] = photo_linear(i.to_f32()/255.0f32) }
+    table
+}

@@ -1,0 +1,158 @@
+namespace openshopblood
+
+priv struct PreparedLamp {
+    kind: i32,
+    x: f32, y: f32, z: f32,
+    axis: [f32; 3],
+    color: [f32; 3],
+    outer: f32, span: f32,
+    reach: f32, strength: f32,
+}
+
+priv fn lamp_norm(x: f32,y: f32,z: f32) -> [f32; 3] {
+    let m = std.num.max(0.000000001f32,std.f32.sqrt(x*x+y*y+z*z))
+    [x/m,y/m,z/m]
+}
+
+priv fn lamp_dot(a: [f32; 3],b: [f32; 3]) -> f32 {
+    openshopblood.fx_relight_math.dot(a[0],a[1],a[2],b[0],b[1],b[2])
+}
+
+priv fn lamp_prepare(p: FxLamp,b: SelectionBounds) -> PreparedLamp {
+    let w = (b.x1-b.x0+1).to_f32()
+    let h = (b.y1-b.y0+1).to_f32()
+    let side = std.num.min(w,h)
+    let x = b.x0.to_f32()+p.x.to_f32()*w
+    let y = b.y0.to_f32()+p.y.to_f32()*h
+    let z = p.z.to_f32()*side
+    let kind = lamp_kind(p.kind)
+    let axis = if kind == 2 {
+        relight_direction(FxRelight { angle:p.angle,elevation:std.num.min(90.0,std.num.max(0.0,p.elevation)) })
+    } else { lamp_norm(b.x0.to_f32()+p.targetX.to_f32()*w-x,b.y0.to_f32()+p.targetY.to_f32()*h-y,-z) }
+    let cone = std.num.max(1.0f32,std.num.min(89.0f32,p.cone.to_f32()))
+    let hot = std.num.max(0.0f32,std.num.min(100.0f32,p.hotspot.to_f32()))/100.0f32
+    let outer = std.f64.cos((cone*0.01745329252f32).to_f64()).to_f32()
+    let inner = std.f64.cos((cone*hot*0.01745329252f32).to_f64()).to_f32()
+    PreparedLamp { kind,x,y,z,axis,outer,span:std.num.max(inner,outer+0.0001f32)-outer,
+        reach:std.num.max(1.0f32,p.radius.to_f32()*side),
+        strength:std.num.max(-100.0f32,std.num.min(100.0f32,p.intensity.to_f32()))/50.0f32,
+        color:[p.color[0].to_f32(),p.color[1].to_f32(),p.color[2].to_f32()] }
+}
+
+priv fn lamp_height(row: [u32],base: u64,mut dst: Vec<f32>,channel: i32,high: bool) {
+    for i in 0u64..dst.len() {
+        let c = fx_rgba(row[base+i])
+        let v = if channel == 5 { openshopblood.fx_lighting_math.luminance(c[0],c[1],c[2]) }
+            else { c[(channel-1).to_u64()] }
+        dst[i] = if high { v } else { 1.0f32-v }
+    }
+}
+
+// With flat geometry and only infinite lamps, each output channel depends
+// solely on the same input channel. Shade one ramp with the regular kernel.
+priv fn lamp_flat(p: FxLighting) -> bool {
+    if p.texture != "none" && p.height > 0.0 { return false }
+    if p.lights.is_empty() { return p.single.kind == "infinite" }
+    for l in p.lights { if l.kind != "infinite" { return false } }
+    true
+}
+
+priv fn fx_lighting_render(src: [u32],mut c: Canvas,p: FxLighting,b: SelectionBounds) {
+    if (b.x1-b.x0+1)*(b.y1-b.y0+1) >= 1024 && lamp_flat(p) {
+        if Canvas.new(256,1) is .Some(ramp) {
+            let values = Vec.filled(256u64,0u32)
+            for i in 0u64..256u64 { values[i] = 0xff000000u32|(i.to_u32()*0x10101u32) }
+            lamp_pixels(values,mut ramp,p,SelectionBounds { x0:0,y0:0,x1:255,y1:0 })
+            for y in b.y0..b.y1+1 {
+                let base = (y*c.width).to_u64()
+                for x in b.x0..b.x1+1 {
+                    let i = base+x.to_u64()
+                    let v = src[i]
+                    c.pixels[i] = (v&0xff000000u32)|(ramp.pixels[((v>>16)&255u32).to_u64()]&0xff0000u32)|
+                        (ramp.pixels[((v>>8)&255u32).to_u64()]&0xff00u32)|(ramp.pixels[(v&255u32).to_u64()]&255u32)
+                }
+            }
+            return
+        }
+    }
+    lamp_pixels(src,mut c,p,b)
+}
+
+priv fn lamp_pixels(src: [u32],mut c: Canvas,p: FxLighting,b: SelectionBounds) {
+    let lamps: Vec<PreparedLamp> = []
+    if p.lights.is_empty() { lamps.push(lamp_prepare(p.single,b)) }
+    else { for light in p.lights { lamps.push(lamp_prepare(light,b)) } }
+    let gloss = (p.gloss.to_f32()+100.0f32)/200.0f32
+    let shine = std.f32.pow(2.0f32,1.0f32+gloss*7.0f32)
+    let metal = (p.metallic.to_f32()+100.0f32)/200.0f32
+    let expo = std.f32.pow(2.0f32,p.exposure.to_f32()/50.0f32)
+    let ambient = p.ambience.to_f32()/100.0f32*0.5f32
+    let width = (b.x1-b.x0+1).to_u64()
+    let scale = p.height.to_f32()/100.0f32*0.06f32*std.num.min(width.to_f32(),(b.y1-b.y0+1).to_f32())
+    let channel = lamp_texture(p.texture)
+    let bump = channel != 0 && scale > 0.0f32
+    let n = if bump { width } else { 0u64 }
+    let above = Vec.filled(n,0.0f32)
+    let row = Vec.filled(n,0.0f32)
+    let below = Vec.filled(n,0.0f32)
+    if bump {
+        lamp_height(src,(b.y0*c.width+b.x0).to_u64(),mut row,channel,p.whiteIsHigh)
+        above = row.clone()
+    }
+    for y in b.y0..b.y1+1 {
+        if bump {
+            let next = std.num.min(y+1,b.y1)
+            lamp_height(src,(next*c.width+b.x0).to_u64(),mut below,channel,p.whiteIsHigh)
+        }
+        let start = (y*c.width+b.x0).to_u64()
+        let fy = y.to_f32()+0.5f32
+        for i in 0u64..width {
+            let fx = (b.x0+i.to_i32()).to_f32()+0.5f32
+            let normal = if bump {
+                let left = if i > 0u64 { i-1u64 } else { i }
+                let dx = openshopblood.fx_lighting_math.gradient(row[left],row[std.num.min(i+1u64,width-1u64)],scale)
+                let dy = openshopblood.fx_lighting_math.gradient(above[i],below[i],scale)
+                lamp_norm(dx,dy,1.0f32)
+            } else { [0.0f32,0.0f32,1.0f32] }
+            let rgb = fx_rgba(src[start+i])
+            let lit = [ambient; 3]
+            let spec = [0.0f32; 3]
+            for l in lamps {
+                let dir = l.axis
+                let atten = 1.0f32
+                if l.kind != 2 {
+                    let dx = l.x-fx
+                    let dy = l.y-fy
+                    if l.kind == 1 {
+                        let d = std.f32.sqrt(dx*dx+dy*dy)
+                        if d >= l.reach { continue }
+                        let f = 1.0f32-d/l.reach
+                        atten = f*f
+                    }
+                    dir = lamp_norm(dx,dy,l.z)
+                    if l.kind == 0 {
+                        let t = (-lamp_dot(dir,l.axis)-l.outer)/l.span
+                        if t <= 0.0f32 { continue }
+                        atten = openshopblood.fx_render_math.ease(std.num.min(t,1.0f32))
+                    }
+                }
+                let power = l.strength*atten
+                let diffuse = std.num.max(0.0f32,lamp_dot(normal,dir))*power
+                let hv = lamp_norm(dir[0],dir[1],dir[2]+1.0f32)
+                let highlight = std.f32.pow(std.num.max(0.0f32,lamp_dot(normal,hv)),shine)*(gloss*0.7f32)*std.num.max(0.0f32,power)
+                for k in 0u64..3u64 {
+                    lit[k] += diffuse*l.color[k]
+                    spec[k] += highlight*openshopblood.fx_lighting_math.highlight(l.color[k],rgb[k],metal)
+                }
+            }
+            for k in 0u64..3u64 {
+                rgb[k] = std.num.max(0.0f32,openshopblood.fx_lighting_math.output(rgb[k],lit[k],spec[k],expo))
+            }
+            c.pixels[start+i] = fx_straight_pack(rgb)
+        }
+        if bump {
+            std.mem.swap(mut above,mut row)
+            std.mem.swap(mut row,mut below)
+        }
+    }
+}

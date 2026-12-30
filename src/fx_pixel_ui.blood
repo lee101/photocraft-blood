@@ -1,0 +1,384 @@
+namespace openshopblood
+
+priv fn fx_pixel_editor(f: OsFilter) -> bool { f == .Pixelate || f == .ColorHalftone }
+
+priv fn fx_grid_editor(f: OsFilter) -> bool { f == .ColorToAlpha || f == .ReduceNoise || f == .LightingEffects || f == .Relight || f == .LensFlare || fx_texture_kind(f) || f == .OilPaint || fx_pixel_editor(f) || fx_pattern_kind(f) || fx_style_editor(f) }
+
+priv fn fx_grid_pitch(kind: OsFilter) -> i32 { if kind == .LightingEffects || kind == .Relight || kind == .OilPaint || kind == .Extrude { 36 } else { 44 } }
+
+priv fn fx_grid_count(f: OsFilter,page: i32) -> i32 {
+    if f == .LightingEffects { return if page == 3 { 4 } else { 6 } }
+    if fx_cloud_kind(f) { return 1 }
+    if f == .Relight { return 6 }
+    if f == .Fibers { return 3 }
+    if f == .OilPaint || f == .Extrude { 7 } else if f == .Tiles || f == .LensFlare { 4 } else if f == .Pixelate { 1 } else if f == .Emboss || f == .Wind { 3 } else if f == .Diffuse || f == .Crystallize || f == .Mezzotint || f == .TraceContour { 2 } else { 5 }
+}
+
+priv fn fx_grid_defaults(s: AppState,kind: OsFilter) -> [f64; 7] {
+    let item = fx_default(kind,os_filter_default_params(kind))
+    if kind == .Pointillize {
+        let bg = fx_rgba(s.bg_rgb|0xff000000u32)
+        for k in 0u64..3u64 { item.paper[k] = ink_byte8(bg[k]).to_f64()/255.0 }
+    }
+    fx_pixel_settings(item)
+}
+
+priv fn fx_pixel_settings(item: SmartFilter) -> [f64; 7] {
+    if item.kind == .LensFlare {
+        let p = item.flare
+        return [p.brightness,p.x*100.0,p.y*100.0,p.lens.to_f64(),0.0,0.0,0.0]
+    }
+    if fx_texture_kind(item.kind) {
+        return [item.params.seed.to_f64(),fx_detail_radius(item),fx_strength(item),0.0,0.0,0.0,0.0]
+    }
+    if item.kind == .ColorToAlpha {
+        let v = item.key_color
+        return [v.red*255.0,v.green*255.0,v.blue*255.0,v.clear*100.0,v.opaque*100.0,0.0,0.0]
+    }
+    if item.kind == .ReduceNoise {
+        let v = item.denoise
+        return [v.strength,v.preserveDetails,v.reduceColorNoise,v.sharpenDetails,if v.removeJpegArtifact { 1.0 } else { 0.0 },0.0,0.0]
+    }
+    if item.kind == .Relight {
+        let v = item.relight
+        return [v.angle,v.elevation,v.intensity,v.ambient,v.warmth,v.softness,0.0]
+    }
+    if item.kind == .OilPaint {
+        let v = item.oil
+        return [v.stylization,v.cleanliness,v.scale,v.bristleDetail,if v.lighting { 1.0 } else { 0.0 },v.angle,v.shine]
+    }
+    if item.kind == .Emboss { return [fx_relief_angle(item),fx_detail_radius(item),fx_strength(item),0.0,0.0,0.0,0.0] }
+    if item.kind == .TraceContour { return [item.threshold,item.edge_mode.to_f64(),0.0,0.0,0.0,0.0,0.0] }
+    if item.kind == .Extrude {
+        let v = item.extrude
+        return [fx_detail_radius(item),fx_strength(item),if v.pyramids { 1.0 } else { 0.0 },
+            if v.level_based { 1.0 } else { 0.0 },if v.solid { 1.0 } else { 0.0 },
+            if v.mask { 1.0 } else { 0.0 },item.params.seed.to_f64()]
+    }
+    if item.kind == .Tiles { return [item.params.levels.to_f64(),fx_strength(item),item.pattern_mode.to_f64(),item.params.seed.to_f64(),0.0,0.0,0.0] }
+    if fx_wind_kind(item.kind) { return [item.pattern_mode.to_f64(),item.params.seed.to_f64(),if item.from_left { 1.0 } else { 0.0 },0.0,0.0,0.0,0.0] }
+    if fx_pattern_kind(item.kind) {
+        let first = if item.kind == .Mezzotint { item.mezzo.to_f64() } else { fx_detail_radius(item) }
+        return [first,item.params.seed.to_f64(),item.paper[0]*255.0,item.paper[1]*255.0,item.paper[2]*255.0,0.0,0.0]
+    }
+    [fx_detail_radius(item),item.screen[0],item.screen[1],item.screen[2],item.screen[3],0.0,0.0]
+}
+
+priv fn fx_pixel_store(mut item: SmartFilter,values: [f64; 7]) {
+    if item.kind == .LensFlare {
+        item.flare = FxFlare { brightness:std.num.max(10.0,values[0]),x:values[1]/100.0,y:values[2]/100.0,lens:values[3].to_i32() }
+        return
+    }
+    if fx_texture_kind(item.kind) {
+        item.params.seed = values[0].to_u32()
+        if item.kind == .Fibers {
+            item.radius_px = .Some(std.num.max(1.0,values[1]))
+            item.strength = .Some(std.num.max(1.0,values[2]))
+            item.params.radius = type_round(fx_detail_radius(item))
+            item.params.amount_percent = type_round(fx_strength(item))
+        }
+        return
+    }
+    if item.kind == .ColorToAlpha {
+        item.key_color = FxKeyColor { red:values[0]/255.0,green:values[1]/255.0,blue:values[2]/255.0,
+            clear:values[3]/100.0,opaque:values[4]/100.0 }
+        return
+    }
+    if item.kind == .ReduceNoise {
+        item.denoise = FxDenoise { strength:values[0],preserveDetails:values[1],reduceColorNoise:values[2],
+            sharpenDetails:values[3],removeJpegArtifact:values[4] != 0.0 }
+        return
+    }
+    if item.kind == .Relight {
+        item.relight = FxRelight { angle:values[0],elevation:values[1],intensity:values[2],
+            ambient:values[3],warmth:values[4],softness:std.num.max(1.0,values[5]) }
+        return
+    }
+    if item.kind == .OilPaint {
+        item.oil = FxOil { stylization:std.num.max(0.1,values[0]),cleanliness:values[1],scale:std.num.max(0.1,values[2]),
+            bristleDetail:values[3],lighting:values[4] != 0.0,angle:values[5],shine:values[6] }
+        return
+    }
+    if item.kind == .Emboss {
+        let p = FxDetailArgs { angle:.Some(values[0]),height:.Some(std.num.max(1.0,values[1])),amount:.Some(std.num.max(1.0,values[2])) }
+        let _ = fx_style_update(mut item,p,true)
+        return
+    }
+    if item.kind == .TraceContour {
+        item.threshold = values[0]
+        item.edge_mode = values[1].to_i32()
+        return
+    }
+    if item.kind == .Extrude {
+        item.radius_px = .Some(std.num.max(2.0,values[0]))
+        item.strength = .Some(std.num.max(1.0,values[1]))
+        item.params.radius = type_round(fx_detail_radius(item))
+        item.params.amount_percent = type_round(fx_strength(item))
+        item.params.seed = values[6].to_u32()
+        item.extrude = FxExtrude { pyramids:values[2] > 0.0,level_based:values[3] > 0.0,solid:values[4] > 0.0,mask:values[5] > 0.0 }
+        return
+    }
+    if item.kind == .Tiles {
+        item.params.levels = std.num.max(1,values[0].to_i32())
+        item.strength = .Some(std.num.max(1.0,values[1]))
+        item.params.amount_percent = type_round(fx_strength(item))
+        item.pattern_mode = values[2].to_i32()
+        item.params.seed = values[3].to_u32()
+        return
+    }
+    if fx_pattern_kind(item.kind) {
+        item.params.seed = values[1].to_u32()
+        if fx_wind_kind(item.kind) {
+            item.pattern_mode = values[0].to_i32()
+            item.from_left = values[2] != 0.0
+        } else if item.kind == .Mezzotint { item.mezzo = values[0].to_i32() }
+        else {
+            let side = std.num.max(3.0,std.num.min(300.0,values[0]))
+            item.params.radius = type_round(side)
+            item.radius_px = .Some(side)
+            if item.kind == .Pointillize {
+                for k in 0u64..3u64 { item.paper[k] = values[k+2u64]/255.0 }
+            }
+        }
+        return
+    }
+    let radius = if item.kind == .Pixelate { std.num.max(2.0,std.num.min(200.0,values[0])) }
+        else { std.num.max(4.0,std.num.min(127.0,values[0])) }
+    item.radius_px = .Some(radius)
+    item.params.radius = type_round(radius)
+    for i in 0u64..4u64 { item.screen[i] = values[i+1u64] }
+}
+
+priv fn fx_pixel_key(mut s: AppState,key: i32,mods: u16) {
+    let mosaic = s.other_dialog.kind == .Pixelate
+    let kind = s.other_dialog.kind
+    let page = s.matrix_editor.page
+    let count = fx_grid_count(kind,page)
+    let pattern = fx_pattern_kind(kind)
+    let field = s.other_dialog.field
+    let i = field.to_u64()
+    let q = s.other_dialog
+    let v = s.matrix_editor.pixel[i]
+    let oil = kind == .OilPaint
+    let flare = kind == .LensFlare
+    let relight = kind == .Relight
+    let lamps = kind == .LightingEffects
+    let denoise = kind == .ReduceNoise
+    let choice = (denoise && field == 4) || (lamps && lamp_choice(page,field))
+    let decimal = kind == .ColorToAlpha || ((lamps || denoise) && !choice) || relight || oil || (flare && field < 3) || (kind == .Fibers && field != 0)
+    let maximum: f64 = if lamps { lamp_max(page,field) }
+    else if kind == .ColorToAlpha { if field < 3 { 255.0 } else { 100.0 } }
+    else if denoise { if field == 0 { 10.0 } else if field == 4 { 1.0 } else { 100.0 } }
+    else if relight { if field == 0 { 180.0 } else if field == 1 { 90.0 } else { 100.0 } }
+    else if flare { if field == 0 { 300.0 } else if field == 3 { 3.0 } else { 10000.0 } }
+    else if fx_texture_kind(kind) { if field == 0 { 4294967295.0 } else { 64.0 } }
+    else if oil { if field == 4 { 1.0 } else if field == 5 { 180.0 } else { 10.0 } }
+    else if kind == .TraceContour { if field == 0 { 255.0 } else { 1.0 } }
+    else if kind == .Extrude { if field < 2 { 255.0 } else if field == 6 { 4294967295.0 } else { 1.0 } }
+    else if kind == .Tiles { if field < 2 { 99.0 } else if field == 2 { 3.0 } else { 4294967295.0 } }
+    else if kind == .Emboss { if field == 0 { 180.0 } else if field == 1 { 100.0 } else { 500.0 } }
+    else if pattern {
+        if i == 1u64 { 4294967295.0 } else if kind == .Diffuse { 3.0 } else if kind == .Wind { if field == 0 { 2.0 } else { 1.0 } } else if i > 1u64 { 255.0 } else if kind == .Mezzotint { 9.0 } else { 300.0 }
+    } else if i != 0u64 { 10000.0 } else if mosaic { 200.0 } else { 127.0 }
+    let minimum: f64 = if lamps { lamp_min(page,field) }
+    else if kind == .ColorToAlpha || denoise { 0.0 }
+    else if relight { if field == 0 || field == 4 { -maximum } else if field == 5 { 1.0 } else { 0.0 } }
+    else if flare { if field == 0 { 10.0 } else if field == 3 { 0.0 } else { -maximum } }
+    else if fx_texture_kind(kind) { if field == 0 { 0.0 } else { 1.0 } }
+    else if oil { if field == 0 || field == 2 { 0.1 } else if field == 5 { -180.0 } else { 0.0 } }
+    else if kind == .TraceContour { 0.0 }
+    else if kind == .Extrude { if field == 0 { 2.0 } else if field == 1 { 1.0 } else { 0.0 } }
+    else if kind == .Tiles { if field < 2 { 1.0 } else { 0.0 } }
+    else if kind == .Emboss { if field == 0 { -180.0 } else { 1.0 } }
+    else if pattern {
+        if i == 0u64 && fx_cell_kind(kind) { 3.0 } else { 0.0 }
+    } else if i != 0u64 { -maximum } else if mosaic { 2.0 } else { 4.0 }
+    if key == SDLK_TAB {
+        s.matrix_editor.pixel[i] = std.num.max(minimum,v)
+        fx_matrix_focus(mut s,(field+count+(if mods&KMOD_SHIFT != 0u16 { -1 } else { 1 }))%count)
+        return
+    }
+    if key == SDLK_LEFT || key == SDLK_DOWN || key == SDLK_RIGHT || key == SDLK_UP {
+        let step: f64 = if mods&KMOD_SHIFT != 0u16 { 10.0 } else { 1.0 }
+        let down = key == SDLK_LEFT || key == SDLK_DOWN
+        s.matrix_editor.fraction = -1
+        if oil && field != 4 && field != 5 {
+            v = std.num.max(minimum,(std.f64.round(v*10.0)+(if down { -step } else { step }))/10.0)
+        }
+        else if (oil && field == 4) || (kind == .TraceContour && field == 1) || (kind == .Extrude && field >= 2 && field <= 5) { v = 1.0-v }
+        else if choice || (flare && field == 3) || (fx_wind_kind(kind) && field != 1) || (kind == .Tiles && field == 2) {
+            let n = maximum.to_i32()+1
+            v = ((v.to_i32()+(if down { n-1 } else { 1 }))%n).to_f64()
+        }
+        else if kind == .Mezzotint && field == 0 { v = ((v.to_i32()+(if down { 9 } else { 1 }))%10).to_f64() }
+        else { v = std.num.max(minimum,std.f64.round(v)+(if down { -step } else { step })) }
+        q.replace = true
+        q.negative = false
+    } else if key == SDLK_MINUS && minimum < 0.0 {
+        if q.replace { v = 0.0 }
+        q.negative = if v == 0.0 { !q.negative } else { v > 0.0 }
+        v = -v
+        q.replace = false
+    } else if decimal && key == 46 && (!oil || field != 4) {
+        if q.replace { v = 0.0 }
+        s.matrix_editor.fraction = 0
+        q.replace = false
+    } else if key == SDLK_BACKSPACE {
+        if decimal && s.matrix_editor.fraction > 0 {
+            s.matrix_editor.fraction -= 1
+            let mul = std.f64.pow(10.0,s.matrix_editor.fraction.to_f64())
+            v = std.f64.trunc(v*mul)/mul
+        } else { v = std.f64.trunc(v/10.0); s.matrix_editor.fraction = -1 }
+        q.replace = false
+    } else if key >= SDLK_0 && key < SDLK_0+10 {
+        if q.replace { v = 0.0; q.negative = false }
+        let sign: f64 = if v < 0.0 || q.negative { -1.0 } else { 1.0 }
+        let digit = sign*(key-SDLK_0).to_f64()
+        if decimal && s.matrix_editor.fraction >= 0 {
+            if s.matrix_editor.fraction < 3 {
+                s.matrix_editor.fraction += 1
+                let mul = std.f64.pow(10.0,s.matrix_editor.fraction.to_f64())
+                v = (std.f64.round(v*mul)+digit)/mul
+            }
+        } else { v = std.f64.trunc(v)*10.0+digit }
+        q.replace = false
+    } else { return }
+    s.matrix_editor.pixel[i] = std.num.max(-maximum,std.num.min(maximum,v))
+    q.pending = true
+    s.other_dialog = q
+}
+
+priv fn fx_pixel_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let mosaic = s.other_dialog.kind == .Pixelate
+    let fg = 0xfff4f6f9u32
+    let blue = 0xff65c2ffu32
+    let names = ["Max radius","Red angle","Green angle","Blue angle","Channel 4"]
+    let kind = s.other_dialog.kind
+    let pattern = fx_pattern_kind(kind)
+    let page = s.matrix_editor.page
+    let count = fx_grid_count(kind,page)
+    if kind == .Emboss { names = ["Angle (deg)","Height (px)","Amount (%)","",""] }
+    if kind == .TraceContour { names = ["Level","Edge","","",""] }
+    if pattern { names = [if kind == .Mezzotint { "Pattern" } else { "Cell size" },"Seed","Paper red","Paper green","Paper blue"] }
+    if kind == .ColorToAlpha { names = ["Key red","Key green","Key blue","Clear (%)","Opaque (%)"] }
+    if kind == .ReduceNoise { names = ["Strength","Preserve (%)","Color (%)","Sharpen (%)","JPEG fix"] }
+    if kind == .LensFlare { names = ["Brightness (%)","Center X (%)","Center Y (%)","Lens",""] }
+    if kind == .Tiles { names = ["Tile count","Offset (%)","Gap fill","Seed",""] }
+    if fx_wind_kind(kind) { names = ["Mode","Seed","Direction","",""] }
+    for i in 0..count {
+        let top = y+52+i*fx_grid_pitch(kind)
+        let name = if kind == .LightingEffects { lamp_title(page,i) } else if fx_texture_kind(kind) {
+            match i { 0 => "Seed",1 => "Variance",_ => "Strength" }
+        } else if kind == .Relight {
+            match i { 0 => "Angle (deg)",1 => "Elevation",2 => "Intensity",3 => "Ambient",4 => "Warmth",_ => "Softness" }
+        } else if kind == .OilPaint {
+            match i { 0 => "Stylization",1 => "Cleanliness",2 => "Scale",3 => "Bristles",4 => "Lighting",5 => "Angle (deg)",_ => "Shine" }
+        } else if kind == .Extrude {
+            match i { 0 => "Size (px)",1 => "Depth",2 => "Type",3 => "Height",4 => "Solid front",5 => "Mask partial",_ => "Seed" }
+        } else if mosaic { "Cell size" } else { names[i.to_u64()].clone() }
+        let selected = i == s.other_dialog.field
+        let value = s.matrix_editor.pixel[i.to_u64()]
+        let text = if selected && s.other_dialog.negative && value == 0.0 { "-0" } else { std.json.encode(value) }
+        if kind == .LightingEffects && lamp_choice(page,i) { text = lamp_name(page,i,value.to_i32()) }
+        else if fx_texture_kind(kind) && value == std.f64.round(value) { text = std.json.encode(value.to_u64()) }
+        else if kind == .LensFlare && i == 3 {
+            text = match value.to_i32() { 0 => "Zoom",1 => "35 mm Prime",2 => "105 mm Prime",_ => "Movie Prime" }
+        }
+        else if (kind == .ReduceNoise || kind == .OilPaint) && i == 4 { text = if value == 0.0 { "Off" } else { "On" } }
+        else if kind == .Extrude {
+            if i == 2 { text = if value == 0.0 { "Blocks" } else { "Pyramids" } }
+            else if i == 3 { text = if value == 0.0 { "Random" } else { "Level based" } }
+            else if i == 4 || i == 5 { text = if value == 0.0 { "Off" } else { "On" } }
+            else if value == std.f64.round(value) { text = std.json.encode(value.to_u64()) }
+        }
+        else if kind == .Tiles && i == 2 { text = fx_tile_fill(value.to_i32(),false) }
+        else if kind == .Tiles && value == std.f64.round(value) { text = std.json.encode(value.to_u64()) }
+        else if pattern && kind != .Tiles {
+            text = if kind == .Mezzotint && i == 0 { fx_mezzo_name(value.to_i32(),false) }
+                else if i > 0 { std.json.encode(std.f64.round(value).to_u64()) } else { std.json.encode(value) }
+        }
+        if fx_wind_kind(kind) && i == 0 { text = fx_wind_name(kind,value.to_i32(),false) }
+        if kind == .Wind && i == 2 { text = if value == 0.0 { "From right" } else { "From left" } }
+        if kind == .TraceContour && i == 1 { text = if value == 0.0 { "Lower" } else { "Upper" } }
+        sdl_draw_text(ren,s.font,name,x+16,top+7,fg)
+        sdl_fill_rect(ren,x+142,top,108,32,if selected && s.other_dialog.replace { 0xff24577au32 } else { 0xff1d1f26u32 })
+        sdl_draw_rect(ren,x+142,top,108,32,if selected { blue } else { 0xff686b75u32 })
+        sdl_draw_text(ren,s.font,text,x+152,top+7,fg)
+        sdl_draw_text(ren,s.font,"-",x+118,top+7,blue)
+        sdl_draw_text(ren,s.font,"+",x+268,top+7,blue)
+    }
+    if kind == .LightingEffects { lamp_buttons(s,x,y); return }
+    if kind == .ColorToAlpha {
+        let v = s.matrix_editor.pixel
+        let rgb = (v[0].to_u32()<<16)|(v[1].to_u32()<<8)|v[2].to_u32()
+        sdl_fill_rect(ren,x+16,y+274,46,27,0xff000000u32|rgb)
+        for i in 0i32..2i32 {
+            sdl_fill_rect(ren,x+78+i*111,y+274,104,27,0xff414149u32)
+            sdl_draw_text(ren,s.font,if i == 0 { "Use FG" } else { "Use BG" },x+101+i*111,y+279,fg)
+        }
+        sdl_draw_text(ren,s.font,"Private PSD settings",x+16,y+308,blue)
+        return
+    }
+    if kind == .ReduceNoise {
+        sdl_draw_text(ren,s.font,"Strength: 0 to 10",x+16,y+274,fg)
+        sdl_draw_text(ren,s.font,"Private PSD settings",x+16,y+301,blue)
+        return
+    }
+    if kind == .Relight || kind == .OilPaint {
+        sdl_draw_text(ren,s.font,"Private PSD settings",x+16,y+307,blue)
+        return
+    }
+    if kind == .Extrude {
+        sdl_draw_text(ren,s.font,"PSD resets seed on re-render",x+16,y+307,blue)
+        return
+    }
+    if kind == .Emboss { return }
+    if kind == .TraceContour {
+        sdl_draw_text(ren,s.font,"Level: 0 to 255",x+16,y+148,fg)
+        sdl_draw_text(ren,s.font,"Arrows: switch edge",x+16,y+170,blue)
+        return
+    }
+    if kind == .LensFlare {
+        sdl_draw_text(ren,s.font,"Brightness: 10 to 300%",x+16,y+240,fg)
+        sdl_draw_text(ren,s.font,"Arrows: change lens or value",x+16,y+266,blue)
+        sdl_draw_text(ren,s.font,"Center can be outside frame",x+16,y+292,fg)
+        return
+    }
+    if kind == .Tiles || fx_texture_kind(kind) {
+        if fx_texture_kind(kind) {
+            sdl_fill_rect(ren,x+16,y+182,280,32,0xff414149u32)
+            sdl_draw_text(ren,s.font,"New seed",x+24,y+189,fg)
+            if fx_cloud_kind(kind) {
+                sdl_draw_text(ren,s.font,"Keep the seed to repeat this pattern.",x+16,y+106,fg)
+                if kind == .DifferenceClouds { sdl_draw_text(ren,s.font,"Preserves layer transparency.",x+16,y+134,fg) }
+            }
+        }
+        sdl_fill_rect(ren,x+16,y+226,280,32,0xff414149u32)
+        sdl_draw_text(ren,s.font,"Use current FG / BG",x+24,y+233,fg)
+        sdl_fill_rect(ren,x+202,y+232,36,20,fx_tile_color(s.matrix_editor.ink)|0xff000000u32)
+        sdl_fill_rect(ren,x+246,y+232,36,20,fx_tile_color(s.matrix_editor.paper)|0xff000000u32)
+        if fx_texture_kind(kind) {
+            if kind == .Fibers { sdl_draw_text(ren,s.font,"Variance and strength: 1 to 64",x+16,y+270,fg) }
+            sdl_draw_text(ren,s.font,"PSD retains seed and colors",x+16,y+297,blue)
+            return
+        }
+        sdl_draw_text(ren,s.font,"Count and offset: 1 to 99",x+16,y+270,fg)
+        sdl_draw_text(ren,s.font,"PSD resets seed on re-render",x+16,y+297,blue)
+        return
+    }
+    if pattern {
+        let note = if fx_wind_kind(kind) { "Arrows: choose mode or seed" } else if kind == .Mezzotint { "Arrows: choose pattern" } else { "Cell size: 3 to 300 px" }
+        sdl_draw_text(ren,s.font,note,x+16,y+55+count*44,fg)
+        sdl_draw_text(ren,s.font,"PSD resets seed on re-render",x+16,y+80+count*44,blue)
+        if kind == .Pointillize {
+            let v = s.matrix_editor.pixel
+            let rgb = (v[2].to_u32()<<16)|(v[3].to_u32()<<8)|v[4].to_u32()
+            sdl_fill_rect(ren,x+241,y+274,45,20,0xff000000u32|rgb)
+        }
+        return
+    }
+    let note = if mosaic { "Cell size: 2 to 200 px" } else { "Radius: 4 to 127 px" }
+    sdl_draw_text(ren,s.font,note,x+16,y+55+count*44,fg)
+    if !mosaic { sdl_draw_text(ren,s.font,"PSD angles round to +/-360 degrees",x+16,y+299,fg) }
+}

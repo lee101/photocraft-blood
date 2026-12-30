@@ -1,0 +1,87 @@
+namespace openshopblood
+
+@derive(Copy, Eq)
+priv enum MixPlane { Color, Mask, Quick, Channel }
+
+priv struct MixSurface {
+    plane: MixPlane = .Color,
+    index: u64 = 0u64,
+    bits: u32 = 0u32,
+}
+
+priv fn mix_surface(d: Document,c: InkPaint) -> Option<MixSurface> {
+    let n = d.selection.mask.len()
+    let channel = d.channels.target
+    let quick = quick_on(d.channels)
+    if c.target is .Some(t) {
+        channel = -1
+        quick = false
+        if t is .Str { value: name } {
+            if name == "mask" {
+                let i = d.active_layer()
+                if mask_locked(d.layers,i) { return .None }
+                let l = d.layers.layers[i.to_u64()]
+                if !l.has_mask || l.mask.pixels.len() != n { return .None }
+                return .Some(MixSurface { plane: .Mask,index: i.to_u64() })
+            }
+            quick = name == "quickMask"
+        } else if t is .Object { keys,values } && keys.len() == 1u64 && keys[0] == "channel" {
+            channel = std.json.decode<i32>(std.json.encode(values[0])) catch { _ => return .None }
+            if channel < 0 { return .None }
+        }
+    } else if d.channels.joint >= 0 { return .None }
+    if quick {
+        if !quick_on(d.channels) || d.channels.quick.mask.len() != n { return .None }
+        return .Some(MixSurface { plane: .Quick })
+    }
+    if channel >= 0 {
+        if channel >= d.channels.count() { return .None }
+        let item = d.channels.items[channel.to_u64()]
+        if item.coverage.mask.len() != n { return .None }
+        return .Some(MixSurface { plane: .Channel,index: channel.to_u64() })
+    }
+    .Some(MixSurface { index: component_layer(d)?,bits: mix_components(d.channels,c)? })
+}
+
+// Sampling the current layer is a read, not a stroke: Quick Mask and
+// pixel locks do not redirect a scripted load to another surface.
+priv fn mix_read_layer(d: Document) -> Option<u64> {
+    let i = d.active_layer()
+    if i < 0 || i >= d.layer_count() || d.channels.inks || d.palette.is_some() { return .None }
+    let l = d.layers.layers[i.to_u64()]
+    if l.node.kind != .Raster || !l.canvas.is_valid() || l.canvas.width != d.width() || l.canvas.height != d.height() { return .None }
+    .Some(i.to_u64())
+}
+
+priv fn mix_rgb(f: MixFormat) -> bool {
+    f.plane == .Color && !f.press && !f.lab && !f.gray
+}
+
+priv fn mix_outside(d: Document,f: MixFormat,layer: u64,x: i32,y: i32) -> [u32; 2] {
+    if f.press && !f.stacked { return [0xffffffffu32,0u32] }
+    if f.stacked { return press_edge(d.layers.layers[layer],x.to_i64(),y.to_i64()) }
+    if f.plane == .Color { return [size_sample(d.layers.layers[layer],x.to_i64(),y.to_i64()),0u32] }
+    let v = if f.plane == .Mask { spill_sample(d.layers.layers[layer],x.to_i64(),y.to_i64()) } else { 0u8 }
+    [0xff000000u32|v.to_u32()*0x10101u32,0u32]
+}
+
+priv fn mix_mono(d: Document,plane: MixPlane,index: u64,k: u64) -> u8 {
+    match plane {
+        .Mask => (d.layers.layers[index].mask.pixels[k]>>24).to_u8(),
+        .Quick => d.channels.quick.mask[k],
+        .Channel => d.channels.items[index].coverage.mask[k],
+        .Color => 0u8,
+    }
+}
+
+priv fn mix_mono_store(mut d: Document,plane: MixPlane,index: u64,k: u64,v: u8) {
+    if plane == .Mask { d.layers.layers[index].mask.pixels[k] = mask_color(v) }
+    else if plane == .Quick { d.channels.quick.mask[k] = v }
+    else { d.channels.items[index].coverage.mask[k] = v }
+}
+
+priv fn mix_surface_format(d: Document,t: MixSurface) -> Option<MixFormat> {
+    if t.plane == .Color { return mix_format(d,t.bits) }
+    if d.channels.inks && t.plane != .Quick && !ink_valid(d) { return .None }
+    .Some(MixFormat { plane: t.plane,gray: true,channels: 1u64 })
+}

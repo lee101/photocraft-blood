@@ -1,0 +1,25 @@
+namespace openshopblood.fx_detail_math
+
+pub fn offset(v_axis: f32, v_distance: f32, v_i: f32, v_steps: f32) -> f32 {
+    ((v_axis * v_distance) * ((v_i / v_steps) - 0.5))
+}
+
+pub fn tap(v_x: f32, v_y: f32, v_norm: f32) -> f32 {
+    ((v_x * v_y) * v_norm)
+}
+
+pub fn high(v_original: f32, v_blurred: f32) -> f32 {
+    (0.5 + (v_original - v_blurred))
+}
+
+pub fn thresholded(v_original: f32, v_diff: f32, v_magnitude: f32, v_gain: f32, v_threshold: f32) -> f32 {
+    if ((v_magnitude + 0.000001) >= v_threshold) {
+        (v_original + (v_gain * v_diff))
+    } else {
+        v_original
+    }
+}
+
+pub fn smart(v_original: f32, v_diff: f32, v_gain: f32, v_noise: f32, v_attenuation: f32) -> f32 {
+    (v_original + ((v_gain * v_diff) * (1.0 - (v_noise * v_attenuation))))
+}

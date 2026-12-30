@@ -1,0 +1,35 @@
+namespace openshopblood.pigment_math
+
+pub fn background(v_base: f32, v_jitter: f32, v_random: f32) -> f32 {
+    (v_base + (((1.0 - v_base) * v_jitter) * v_random))
+}
+
+pub fn purify(v_saturation: f32, v_purity: f32) -> f32 {
+    if (v_purity >= 0.0) {
+        (v_saturation + ((1.0 - v_saturation) * v_purity))
+    } else {
+        (v_saturation * (1.0 + v_purity))
+    }
+}
+
+pub fn weight(v_old: f32, v_ceiling: f32, v_value: f32) -> f32 {
+    if (v_old > 0.0) {
+        let v_under = if (v_ceiling > v_old) {
+            (v_old / v_ceiling)
+        } else {
+            1.0
+        }
+        let v_w = if (v_ceiling > v_old) {
+            v_value
+        } else {
+            ((v_value * v_ceiling) / v_old)
+        }
+        (v_w / (v_w + (v_under * (1.0 - v_w))))
+    } else {
+        1.0
+    }
+}
+
+pub fn deposit(v_under: f32, v_color: f32, v_weight: f32, v_coverage: f32) -> f32 {
+    ((v_under + ((v_color - v_under) * v_weight)) * v_coverage)
+}

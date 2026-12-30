@@ -1,0 +1,227 @@
+namespace openshopblood
+
+priv fn overlay_write(mut out: std.bytes.Bytes,style: LayerStyle,tiles: [PatternTile]) -> Option<()> {
+    let tex = overlay_start(style,7)
+    let drops = overlay_start(style,9)
+    let inner = overlay_start(style,3)
+    let outer = overlay_start(style,8)
+    let satin = overlay_start(style,4)
+    let colors = overlay_start(style,5)
+    if colors-satin > 1u64 || drops-outer > 1u64 || satin-inner > 1u64 { return .None }
+    // PSD only defines a single patternFill. Never silently lose extra instances.
+    if outer-tex > 1u64 { return .None }
+    out.push_str("8BIMlfx2")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(16u32)
+    let split = overlay_start(style,6)
+    let count = 2u32
+    let strokes = edge_end(style)
+    let start = overlay_start(style,1)
+    if start > 1u64 { return .None }
+    if start > 0u64 { count += 1u32 }
+    if strokes > start { count += 1u32 }
+    if colors > satin { count += 1u32 }
+    if inner > strokes { count += 1u32 }
+    if satin > inner { count += 1u32 }
+    if drops > outer { count += 1u32 }
+    if drops < style.items.len() { count += 1u32 }
+    if split > colors { count += 1u32 }
+    if tex > split { count += 1u32 }
+    if tex < outer { count += 1u32 }
+    smart_desc(mut out,"null",count)
+    ol_unit(mut out,"Scl ","#Prc",100.0)
+    fx_bool(mut out,"masterFXSwitch",style.visible)
+    if start > 0u64 { bevel_write(mut out,style.items[0],tiles)? }
+    overlay_write_kind(mut out,style,start,strokes,"FrFX","frameFXMulti",tiles)?
+    overlay_write_kind(mut out,style,strokes,inner,"IrSh","innerShadowMulti",tiles)?
+    overlay_write_kind(mut out,style,inner,satin,"IrGl","",tiles)?
+    overlay_write_kind(mut out,style,outer,drops,"OrGl","",tiles)?
+    overlay_write_kind(mut out,style,satin,colors,"ChFX","",tiles)?
+    overlay_write_kind(mut out,style,drops,style.items.len(),"DrSh","dropShadowMulti",tiles)?
+    overlay_write_kind(mut out,style,colors,split,"SoFi","solidFillMulti",tiles)?
+    overlay_write_kind(mut out,style,split,tex,"GrFl","gradientFillMulti",tiles)?
+    if tex < outer {
+        let c = style.items[tex]
+        let .Some(pt) = c.pattern else { return .None }
+        let k = pat_find(tiles,pt.id)?
+        shape_obj(mut out,"patternFill","patternFill",10u32)
+        overlay_common(mut out,c)
+        pat_fields(mut out,pt,tiles[k],[0i32,0,0,0])
+    }
+    smart_block_end(mut out,at)
+    .Some(())
+}
+
+priv fn overlay_write_kind(mut out: std.bytes.Bytes,style: LayerStyle,start: u64,end: u64,key: str,multi: str,tiles: [PatternTile]) -> Option<()> {
+    if start == end { return .Some(()) }
+    if end-start == 1u64 { ty_id(mut out,key) }
+    else {
+        ty_id(mut out,multi)
+        out.push_str("VlLs")
+        out.push_u32_be((end-start).to_u32())
+    }
+    for i in start..end {
+        let c = style.items[i]
+        out.push_str("Objc")
+        let count = match c.gradient { .Some(g) => if g.method == 0 || g.method == 4 { 14u32 } else { 15u32 },.None => 6u32 }
+        if c.stroke >= 0 { count += if c.pattern.is_none() { 4u32 } else { 7u32 } }
+        if c.glow != 0 { count += if c.glow == 1 { 9u32 } else { 8u32 } }
+        if c.satin { count += 6u32 }
+        if c.shadow != 0 { count += if c.shadow == 1 { 8u32 } else { 9u32 } }
+        smart_desc(mut out,key,count)
+        overlay_common(mut out,c)
+        if c.glow != 0 { glow_write(mut out,c) }
+        if c.satin || c.shadow != 0 { shadow_write(mut out,c) }
+        if c.stroke >= 0 {
+            let pos = ["InsF","CtrF","OutF"]
+            fx_enum(mut out,"Styl","FStl",pos[c.stroke.to_u64()])
+            ol_unit(mut out,"Sz  ","#Pxl",c.size.to_f64())
+            fx_bool(mut out,"overprint",c.overprint)
+            fx_enum(mut out,"PntT","FrFl",if !c.pattern.is_none() { "Ptrn" } else if !c.gradient.is_none() { "GrFl" } else { "SClr" })
+        }
+        if c.pattern is .Some(pt) {
+            let k = pat_find(tiles,pt.id)?
+            pat_fields_for(mut out,pt,tiles[k],[0i32,0,0,0],true)
+        } else if c.gradient is .Some(g) {
+            if g.method == 4 {
+                let stripes = ramp_prepare(g)
+                stripes.method = 0
+                stripes.smooth = 0.0f32
+                ramp_fields(mut out,stripes,true)
+            } else { ramp_fields(mut out,g,true) }
+        } else { shape_rgb(mut out,c.color) }
+    }
+    .Some(())
+}
+
+priv fn overlay_common(mut out: std.bytes.Bytes,c: OverlayEffect) {
+    fx_bool(mut out,"enab",c.enabled)
+    fx_bool(mut out,"present",true)
+    fx_bool(mut out,"showInDialog",true)
+    fx_enum(mut out,"Md  ","BlnM",fx_mode_key(c.mode))
+    ol_unit(mut out,"Opct","#Prc",(c.opacity*100.0f32).to_f64())
+}
+
+priv fn overlay_read_item(data: [u8],mut r: TyReader,rank: i32) -> Option<OverlayEffect> {
+    let n = ramp_header(data,mut r)?
+    let shadow = if rank == 2 { 1i32 } else if rank == 9 { 2i32 } else { 0i32 }
+    let glow = if rank == 3 { 1i32 } else if rank == 8 { 2i32 } else { 0i32 }
+    let satin = rank == 4
+    let stroke = rank == 1
+    let c = OverlayEffect { shadow,knock: shadow == 2,satin,glow }
+    if glow != 0 { c.mode = .Screen; c.opacity = 0.75f32; c.size = 5.0f32 }
+    if satin { c.global = false; c.mode = .Multiply; c.opacity = 0.5f32; c.angle = 19.0f32; c.distance = 11.0f32; c.size = 14.0f32 }
+    let pattern = rank == 7
+    let gradient = rank == 6
+    if stroke { c.stroke = 2; c.size = 3.0f32 }
+    let fields = 0u32
+    let g = Ramp {}
+    let pt = PatternPlacement { id: "" }
+    let sh = shape_free(0xff000000u32)
+    for _ in 0u64..n {
+        let key = r.id(data,false)?
+        let tag = r.id(data,true)?
+        if key == "Clr " && tag == "Objc" {
+            shape_desc(data,mut r,mut sh,key,0,mut fields)?
+            c.color = sh.color | 0xff000000u32
+        } else if key == "Md  " && tag == "enum" {
+            let _ = r.id(data,false)?
+            c.mode = fx_read_mode(r.id(data,false)?)?
+        } else if key == "enab" && tag == "bool" { c.enabled = r.num(data,1u64)? != 0u64 }
+        else if key == "Opct" { c.opacity = ramp_unit(ol_number(data,mut r,tag)?.to_f32()/100.0f32) }
+        else if glow != 0 {
+            if key == "Grad" { gradient = true }
+            glow_read(data,mut r,mut c,mut g,key,tag)?
+        }
+        else if satin || shadow != 0 { shadow_read(data,mut r,mut c,key,tag)? }
+        else if stroke && key == "Styl" && tag == "enum" {
+            let _ = r.id(data,false)?
+            c.stroke = match r.id(data,false)? { "InsF" => 0,"CtrF" => 1,"OutF" => 2,_ => return .None }
+        } else if stroke && key == "PntT" && tag == "enum" {
+            let _ = r.id(data,false)?
+            let kind = r.id(data,false)?
+            pattern = kind == "Ptrn"
+            gradient = kind == "GrFl"
+            if !pattern && !gradient && kind != "SClr" { return .None }
+        } else if stroke && key == "Sz  " {
+            c.size = ol_number(data,mut r,tag)?.to_f32()
+            if c.size < 0.0f32 || c.size > 4096.0f32 { return .None }
+        } else if stroke && key == "overprint" && tag == "bool" { c.overprint = r.num(data,1u64)? != 0u64 }
+        else if stroke && key == "Lnkd" && tag == "bool" { pt.link = r.num(data,1u64)? != 0u64 }
+        else if stroke && key == "Scl " {
+            let scale = ol_number(data,mut r,tag)?.to_f32()/100.0f32
+            g.scale = scale
+            pt.scale = scale
+        } else if stroke && (key == "Ptrn" || key == "phase") { pat_field(data,mut r,mut pt,"",key,tag)? }
+        else if stroke && key == "Type" && tag == "enum" {
+            let _ = r.id(data,false)?
+            g.style = match r.id(data,false)? {
+                "Lnr " => 0,"Rdl " => 1,"Angl" => 2,"Rflc" => 3,"Dmnd" => 4,"shapeburst" => 5,_ => return .None,
+            }
+        } else if stroke { ramp_field(data,mut r,mut g,"",key,tag)? }
+        else if pattern { pat_field(data,mut r,mut pt,"",key,tag)? }
+        else if gradient { ramp_field(data,mut r,mut g,"",key,tag)? }
+        else if tag == "bool" { let _ = r.num(data,1u64)? }
+        else { return .None }
+    }
+    if pattern {
+        if pt.id.is_empty() || pt.scale < 0.01f32 || pt.scale > 10.0f32 { return .None }
+        c.pattern = .Some(move pt)
+    } else if gradient {
+        if g.stops.len() < 2u64 { return .None }
+        ramp_sort(mut g)
+        c.gradient = .Some(move g)
+    } else if (fields & 7u32) != 7u32 { return .None }
+    .Some(c)
+}
+
+priv fn overlay_read(data: [u8],little: bool) -> Option<LayerStyle> {
+    let r = TyReader { pos: 0u64,little }
+    if r.num(data,4u64)? != 0u64 || r.num(data,4u64)? != 16u64 { return .None }
+    let n = ramp_header(data,mut r)?
+    let style = LayerStyle {}
+    let multi = [false,false,false,false,false]
+    for _ in 0u64..n {
+        let key = r.id(data,false)?
+        let tag = r.id(data,true)?
+        if key == "masterFXSwitch" && tag == "bool" { style.visible = r.num(data,1u64)? != 0u64 }
+        else if key == "Scl " { let _ = ol_number(data,mut r,tag)? }
+        else if key == "ebbl" && tag == "Objc" {
+            let c = bevel_read(data,mut r)?
+            if !overlay_put(mut style,move c,false) { return .None }
+        }
+        else if key == "patternFill" && tag == "Objc" {
+            let c = overlay_read_item(data,mut r,7)?
+            if !overlay_put(mut style,move c,false) { return .None }
+        } else if (key == "ChFX" || key == "IrGl" || key == "OrGl") && tag == "Objc" {
+            let c = overlay_read_item(data,mut r,if key == "ChFX" { 4 } else if key == "IrGl" { 3 } else { 8 })?
+            if !overlay_put(mut style,move c,false) { return .None }
+        } else {
+            let gradient = key == "GrFl" || key == "gradientFillMulti"
+            let stroke = key == "FrFX" || key == "frameFXMulti"
+            let shadow = if key == "IrSh" || key == "innerShadowMulti" { 1i32 }
+                else if key == "DrSh" || key == "dropShadowMulti" { 2i32 } else { 0i32 }
+            let slot = if shadow != 0 { 2u64+shadow.to_u64() } else if stroke { 2u64 } else if gradient { 1u64 } else { 0u64 }
+            let ranks = [5i32,6,1,2,9]
+            let rank = ranks[slot]
+            if (key == "SoFi" || key == "GrFl" || key == "FrFX" || key == "DrSh" || key == "IrSh") && tag == "Objc" {
+                let c = overlay_read_item(data,mut r,rank)?
+                if !multi[slot] && !overlay_put(mut style,move c,false) { return .None }
+            } else if (key == "solidFillMulti" || key == "gradientFillMulti" || key == "frameFXMulti" || key == "innerShadowMulti" || key == "dropShadowMulti") && tag == "VlLs" {
+                let count = r.num(data,4u64)?
+                if count > 10u64 || multi[slot] { return .None }
+                multi[slot] = true
+                let first = overlay_start(style,rank)
+                if first < overlay_start(style,rank+1) { let _ = overlay_remove(mut style,first) }
+                for _i in 0u64..count {
+                    if r.id(data,true)? != "Objc" { return .None }
+                    let c = overlay_read_item(data,mut r,rank)?
+                    if !overlay_put(mut style,move c,true) { return .None }
+                }
+            } else { return .None }
+        }
+    }
+    .Some(move style)
+}

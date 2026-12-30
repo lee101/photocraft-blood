@@ -1,5 +1,247 @@
 namespace openshopblood
 
+test "Lab TIFF keeps signed chroma, ICC, independent masks and native pyramid samples" {
+    let .Some(d) = Document.new(129,1,0xff008080u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[0] = 0xff01ff00u32
+    d.layers.layers[0].canvas.pixels[1] = 0xff0300ffu32
+    assert lab_finish(mut d)
+    d.channels.icc = lab_icc()
+    assert d.channels.add("Matte") == 0
+    d.channels.items[0].coverage.mask[1] = 121u8
+    d.channels.quick.mask = Vec.filled(129u64,42u8)
+    d.layers.dpi = 301.5f32
+    for big in [false,true] {
+        let opts = TiffOptions { layered:false,transparency:false,zip:false,pyramid:true,compression:8u64,big }
+        let .Some(data) = tiff_encode_channels(d.composite,d.layers,opts,d.channels) else { assert false }
+        let .Some(index) = tif_index(data) else { assert false }
+        assert index.little == big && index.pages.len() == 3u64
+        let ch = ChannelSet.empty()
+        let .Some(stack) = tif_decode_page(data,index,0u64,true,mut ch) else { assert false }
+        assert ch.lab == d.channels.lab && ch.icc == d.channels.icc
+        assert stack.dpi == 301.5f32 && stack.layers[0].canvas.pixels == d.composite.pixels
+        assert ch.items.len() == 1u64 && ch.items[0].coverage.mask == d.channels.items[0].coverage.mask
+        assert ch.quick.mask == d.channels.quick.mask
+        assert tif_decode_page(data,index,1u64,true,mut ch).is_some()
+        assert ch.lab[0] == 0xff028080u32 && ch.icc == d.channels.icc
+        assert ch.items.is_empty() && !quick_on(ch)
+    }
+}
+
+test "Separated TIFF preserves process black, transparency, Quick Mask, spot and profile" {
+    let .Some(d) = Document.new(5,7,0xff012345u32) else { assert false }
+    assert cmyk_finish(mut d)
+    let .Some(icc) = coated_profile() else { assert false }
+    d.channels.icc = move icc
+    assert d.channels.add("Varnish") == 0
+    d.channels.items[0].kind = 2u8
+    d.channels.items[0].coverage.mask[1] = 75u8
+    d.channels.quick.mask = Vec.filled(35u64,66u8)
+    for big in [false,true] {
+        let opts = TiffOptions { layered:false,transparency:true,zip:false,compression:5u64,big }
+        let .Some(data) = tiff_encode_channels(d.composite,d.layers,opts,d.channels) else { assert false }
+        let ch = ChannelSet.empty()
+        let .Some(s) = tiff_decode_channels(data,true,mut ch) else { assert false }
+        assert ch.items.len() == 1u64 && ch.items[0].name == "Varnish" && ch.items[0].kind == 2u8
+        assert ch.quick.mask == d.channels.quick.mask && ch.icc == d.channels.icc
+        assert ch.items[0].coverage.mask == d.channels.items[0].coverage.mask
+        assert s.layers[0].process == d.channels.cmyk && s.layers[0].process_alpha
+        assert s.layers[0].canvas.pixels == d.composite.pixels
+    }
+}
+
+test "Separated TIFF unassociates all four process samples after alpha arrives" {
+    let .Some(s) = LayerStack.new(2,1,0u32) else { assert false }
+    s.layers[0].process = Vec.filled(2u64,0xffffffffu32)
+    let b = TifBlock { first:0u64,down:2i64,stride:2u64,cols:2u64,rows:1u64,plane:0u64,planar:true,
+        samples:5u64,predictor:1u64,alpha:1u64,press:true }
+    let data: Vec<u8> = [64u8,0u8,128u8,0u8,32u8,0u8,0u8,0u8,128u8,0u8]
+    for i in 0u64..5u64 {
+        b.plane = i
+        tif_press_rows(mut s.layers[0],b,data[i*2u64..i*2u64+2u64])
+    }
+    assert s.layers[0].process == [0xff7f00bfu32,0xffffffffu32]
+    assert s.layers[0].canvas.pixels == [0x80000000u32,0u32]
+}
+
+test "Packed TIFF clips white-zero gray at tile edges and restarts each row" {
+    let .Some(c) = Canvas.new(3,2) else { assert false }
+    let tile = TifBlock { first:0u64,down:3i64,stride:5u64,cols:3u64,rows:2u64,plane:0u64,planar:false,
+        samples:1u64,predictor:1u64,alpha:0u64,gray:true,depth:2u64,white_zero:true }
+    let data: Vec<u8> = [0x1bu8,255u8,0xe4u8,255u8]
+    tif_gray_rows(mut c,tile,data)
+    assert c.pixels == [0xffffffffu32,0xffaaaaaau32,0xff555555u32,0xff000000u32,0xff555555u32,0xffaaaaaau32]
+}
+
+test "Gray TIFF keeps alpha, named mask, Quick Mask and profile separate" {
+    let .Some(d) = Document.new(5,7,0x80444444u32) else { assert false }
+    d.channels.gray = true
+    d.channels.icc = [12u8,31u8,3u8,42u8,99u8]
+    assert d.channels.add("Saved") == 0
+    d.channels.items[0].coverage.mask[7] = 240u8
+    d.channels.quick.mask = Vec.filled(35u64,99u8)
+    for big in [false,true] {
+        let opts = TiffOptions { layered:true,transparency:true,zip:false,compression:5u64,big }
+        let .Some(data) = tiff_encode_channels(d.composite,d.layers,opts,d.channels) else { assert false }
+        let ch = ChannelSet.empty()
+        let .Some(stack) = tiff_decode_channels(data,true,mut ch) else { assert false }
+        assert ch.gray && ch.items.len() == 1u64 && ch.items[0].name == "Saved"
+        assert ch.quick.mask == d.channels.quick.mask && ch.icc == d.channels.icc
+        assert ch.items[0].coverage.mask == d.channels.items[0].coverage.mask
+        assert stack.layers[0].canvas.pixels == d.layers.layers[0].canvas.pixels
+        d.layers.layers[0].canvas.pixels[7] = 0xff00ff00u32
+        assert tiff_encode_channels(d.composite,d.layers,opts,d.channels).is_none()
+        d.layers.layers[0].canvas.pixels[7] = 0x80444444u32
+    }
+}
+
+test "Gray PSD and TIFF keep painted transparency on a second raster layer" {
+    let .Some(d) = Document.new(9,6,0xff888888u32) else { assert false }
+    d.channels.gray = true
+    assert d.add_layer("Paint") == 1
+    let paint = InkPaint { op:"edit.fill",contents:"white",opacity:.Some(50.0) }
+    assert ink_paint(mut d,paint,0u32,0xffffffu32).is_some() && d.refresh_composite()
+    assert d.layers.layers[1].canvas.pixels[0] == 0x80ffffffu32
+    let .Some(file) = gray_encode(d) else { assert false }
+    let .Some(copy) = gray_open(file) else { assert false }
+    assert copy.channels.gray && copy.layer_count() == 2 && copy.composite.pixels == d.composite.pixels
+    assert copy.layers.layers[1].canvas.pixels == d.layers.layers[1].canvas.pixels
+    let opts = TiffOptions { layered:true,transparency:false,zip:true }
+    let .Some(tif) = tiff_encode_channels(d.composite,d.layers,opts,d.channels) else { assert false }
+    let .Some(stack) = tiff_decode(tif,true) else { assert false }
+    assert stack.layers[1].canvas.pixels == d.layers.layers[1].canvas.pixels
+}
+
+test "TIFF pyramid weights visible color and rounds odd edges" {
+    let .Some(c) = Canvas.new(3,2) else { assert false }
+    c.pixels = [0xffff0000u32,0x0000ff00u32,0xff010203u32,0x000000ffu32,0u32,0xff020304u32]
+    let .Some(level) = tif_half(c,true) else { assert false }
+    assert level.pixels == [0x40ff0000u32,0xff020304u32]
+    let .Some(flat) = tif_half(c,false) else { assert false }
+    assert flat.pixels == [0xffffbfbfu32,0xff020304u32]
+}
+
+test "BigTIFF pyramid keeps inline ICC but not saved channels on reduced pages" {
+    let .Some(d) = Document.new(129,7,0xff00cc33u32) else { assert false }
+    d.channels.icc = [1u8,2u8,3u8,4u8,5u8]
+    assert d.channels.add("Ink") == 0
+    for codec in [1u64,5u64,8u64,32773u64] {
+        let opts = TiffOptions { big:true,pyramid:true,layered:true,zip:false,transparency:true,compression:codec }
+        let .Some(file) = tiff_encode_channels(d.composite,d.layers,opts,d.channels) else { assert false }
+        let .Some(index) = tif_index(file) else { assert false }
+        assert index.little && index.slot == 8u64 && index.pages.len() == 3u64 && index.pages[2].width == 33u64
+        for i in 0u64..3u64 {
+            let ch = ChannelSet.empty()
+            let .Some(stack) = tif_decode_page(file,index,i,true,mut ch) else { assert false }
+            assert ch.icc == d.channels.icc && ch.count() == (if i == 0u64 { 1 } else { 0 })
+            assert stack.layers[0].canvas.get_pixel(0,0) == 0xff00cc33u32
+        }
+    }
+}
+
+test "TIFF LZW end code follows early width change" {
+    let table = Vec.filled(8192u64,0u32)
+    let starts = Vec.filled(4096u64,0u64)
+    let lengths = Vec.filled(4096u64,0u64)
+    for n in 251u64..257u64 {
+        let input: Vec<u8> = []
+        for i in 0u64..n { input.push(i.to_u8()) }
+        let stream = std.bytes.Bytes.with_capacity(512u64)
+        tif_lzw_write(mut stream,input,mut table)
+        let packed = std.bytes.Bytes.into_vec(move stream)
+        let pixels = Vec.filled(n,0u8)
+        assert tif_lzw(packed,n,mut starts,mut lengths,mut pixels).is_some()
+        assert pixels == input
+    }
+}
+
+test "TIFF index rejects cycles and unrepresentable BigTIFF offsets" {
+    let .Some(c) = Canvas.new(3,3) else { assert false }
+    let .Some(data) = tiff_encode(c) else { assert false }
+    let .Some(index) = tif_index(data) else { assert false }
+    assert index.pages.len() == 1u64 && index.selected == 0u64
+    data[13u64+12u64*index.pages[0].entries] = 8u8
+    assert tif_index(data).is_none()
+    let big: Vec<u8> = [73,73,43,0,8,0,0,0,255,255,255,255,255,255,255,255]
+    assert tif_index(big).is_none()
+    assert openshopblood.tiff_page_math.kind(5u64,2u64) == 2u64
+    assert openshopblood.tiff_page_math.kind(0u64,2u64) == 1u64
+    assert !openshopblood.tiff_page_math.primary(true,0u64,1u64,1u64)
+}
+
+test "TIFF orientations map non-square scanlines into the final pixels" {
+    let .Some(stack) = LayerStack.new(3,2,0u32) else { assert false }
+    let .Some(ch) = ChannelSet.new(3,2) else { assert false }
+    assert ch.add("Saved") == 0
+    let source: Vec<u8> = [1,2,3,4,5,6]
+    let expected: Vec<u8> = [
+        1,2,3,4,5,6, 3,2,1,6,5,4, 6,5,4,3,2,1, 4,5,6,1,2,3,
+        1,4,2,5,3,6, 4,1,5,2,6,3, 6,3,5,2,4,1, 3,6,2,5,1,4]
+    for turn in 1u64..9u64 {
+        let block = TifBlock { first:openshopblood.tiff_orientation_math.origin(turn,3u64,2u64,0u64,0u64),
+            across:openshopblood.tiff_orientation_math.across(turn,2i64),
+            down:openshopblood.tiff_orientation_math.down(turn,3i64),stride:3u64,cols:3u64,rows:2u64,
+            plane:3u64,planar:true,samples:4u64,predictor:1u64,alpha:0u64 }
+        tif_blit(mut stack,mut ch,false,block,source)
+        for k in 0u64..6u64 {
+            assert ch.items[0].coverage.mask[k] == expected[(turn-1u64)*6u64+k]
+        }
+    }
+}
+
+test "Planar TIFF edge tiles clip padding, undo prediction and unassociate alpha once" {
+    let .Some(stack) = LayerStack.new(3,2,0u32) else { assert false }
+    let .Some(ch) = ChannelSet.new(3,2) else { assert false }
+    assert ch.add("Spot") == 0
+    ch.items[0].kind = 2u8
+    let b = TifBlock { first:1u64,down:3i64,stride:3u64,cols:2u64,rows:2u64,plane:0u64,planar:true,
+        samples:5u64,predictor:2u64,alpha:1u64 }
+    let red: Vec<u8> = [64,192,111,0,10,111,111,111,111]
+    let green: Vec<u8> = [0,255,111,0,20,111,111,111,111]
+    let blue: Vec<u8> = [32,224,111,0,30,111,111,111,111]
+    let alpha: Vec<u8> = [128,127,111,0,255,111,111,111,111]
+    tif_blit(mut stack,mut ch,false,b,red)
+    b.plane = 1u64
+    tif_blit(mut stack,mut ch,false,b,green)
+    b.plane = 2u64
+    tif_blit(mut stack,mut ch,false,b,blue)
+    b.plane = 3u64
+    tif_blit(mut stack,mut ch,false,b,alpha)
+    b.plane = 4u64
+    tif_blit(mut stack,mut ch,true,b,red)
+    assert stack.layers[0].canvas.pixels == [0u32,0x80800040u32,0xff00ff00u32,0u32,0u32,0xff0a141eu32]
+    assert ch.items[0].coverage.mask == [0u8,191u8,255u8,0u8,255u8,245u8]
+}
+
+test "TIFF retains RGB profile, alpha planes and Quick Mask independently of layer data" {
+    let .Some(d) = Document.new(2,1,0xff332211u32) else { assert false }
+    d.channels.icc = [1u8,2u8,3u8,4u8,5u8]
+    d.channels.quick.mask = [17u8,201u8]
+    for k in 0i32..3i32 {
+        let opts = TiffOptions { layered:k != 0,zip:k == 2,transparency:k != 0 }
+        let .Some(file) = tiff_encode_channels(d.composite,d.layers,opts,d.channels) else { assert false }
+        let ch = ChannelSet.empty()
+        assert tiff_decode_channels(file,true,mut ch).is_some()
+        assert ch.icc == d.channels.icc && ch.count() == k && ch.quick.mask == d.channels.quick.mask
+        // Corrupt ExtraSamples (inline kind or out-of-line offset).
+        file[162] = 255u8
+        assert tiff_decode(file,true).is_none()
+        assert d.channels.add("Mask") == k
+    }
+    for k in 3i32..16i32 { assert d.channels.add("Mask") == k }
+    assert tiff_encode_channels(d.composite,d.layers,TiffOptions { layered:true,zip:false,transparency:true },d.channels).is_none()
+}
+
+test "TIFF channel predictor wraps at 256 and resets on each row" {
+    let .Some(ch) = ChannelSet.new(2,2) else { assert false }
+    assert ch.add("Matte") == 0
+    let bytes: Vec<u8> = [0,0,0,250,0,0,0,9,0,0,0,77,0,0,0,1]
+    let block = TifBlock { first:0u64,down:2i64,stride:2u64,cols:2u64,rows:2u64,plane:0u64,planar:false,
+        samples:4u64,predictor:2u64,alpha:0u64 }
+    tif_channel_rows(mut ch,block,bytes)
+    assert ch.items[0].coverage.mask == [250u8,3u8,77u8,78u8]
+    assert tif_channel_info(bytes,2,2,1u64,false,3u64,mut ch).is_none()
+}
+
 test "image codecs roundtrip PNG (stored + zlib), PPM, PGM, TGA (raw + RLE), BMP" {
     let .Some(c) = Canvas.new(20, 14) else { assert false }
     c.gradient_fill(0, 0, 19, 13, 0xFF103050u32, 0xCCF0A040u32, .Linear)
@@ -124,4 +366,161 @@ test "document facade, pattern fill, layout, shortcuts, and JSON batch script" {
         assert sdoc.layer_count() == 1
         assert sdoc.composite.get_pixel(8, 8) == 0xFFFF0000u32
     }
+}
+
+test "PhotoCraft blend IDs, PSD roundtrip, tiled and grouped raster agreement" {
+    let .Some(s) = LayerStack.new(19, 17, 0xFF804422u32) else { assert false }
+    let idx = s.add("colour", 0xFFEE1199u32)
+    assert s.set_opacity(idx, 50)
+    let .Some(a) = Canvas.new(19, 17) else { assert false }
+    let .Some(b) = Canvas.new(19, 17) else { assert false }
+    for id in 0i32..BLEND_MODE_COUNT {
+        let mode = blend_mode_from_i32(id)
+        assert blend_mode_to_i32(mode) == id
+        let _ = s.set_blend_mode(idx, mode)
+        s.composite(mut a, 0xFFFFFFFFu32)
+        assert s.composite_checked(mut b, 0xFFFFFFFFu32)
+        assert a.checksum_fnv1a() == b.checksum_fnv1a()
+        let .Some(bytes) = psd_encode_layers(s, 0xFFFFFFFFu32) else { assert false }
+        let .Some(restored) = psd_decode_layers(bytes) else { assert false }
+        assert restored.layers[idx.to_u64()].blend_mode == mode
+    }
+    let group = s.add_group("Pass")
+    assert s.move_into(idx, group)
+    assert s.set_pass_through(group, true)
+    let .Some(data) = psd_encode_layers(s, 0xFFFFFFFFu32) else { assert false }
+    let .Some(roundtrip) = psd_decode_layers(data) else { assert false }
+    assert roundtrip.layers[group.to_u64()].node.pass_through
+}
+
+test "PSD and history: dense stacks, long Unicode names, duplicate suffix and masked edits" {
+    let .Some(stack) = LayerStack.new(13, 7, 0xff112233u32) else { assert false }
+    let name = ""
+    for _i in 0..200 { name.push("Layer ") }
+    let a = stack.add(name, 0xffee11aau32)
+    let b = stack.add(name, 0xaa224466u32)
+    assert a == 1 && b == 2
+    assert stack.layers[1u64].name != stack.layers[2u64].name
+    assert stack.layers[1u64].name.len() == LAYER_NAME_MAX - 1u64
+    assert stack.add_mask(b, 0u8)
+    assert stack.set_mask_pixel(b, 12, 6, 179u8)
+    for i in 3i32..128i32 {
+        assert stack.add("Colour $i", 0u32) == i
+    }
+    let .Some(data) = psd_encode_layers(stack, 0u32) else { assert false }
+    let .Some(copy) = psd_decode_layers(data) else { assert false }
+    assert copy.layer_count() == 128
+    assert copy.layers[1u64].name == stack.layers[1u64].name
+    assert copy.layers[2u64].name == stack.layers[2u64].name
+    assert copy.layers[2u64].mask.get_pixel(12, 6) == 0xb3b3b3b3u32
+    let history = HistoryStack.new(20u64)
+    history.push(copy)
+    assert history.undo[0u64].layers[127u64].pixels.words.len() == 2u64
+    assert copy.delete(b)
+    assert history.undo(mut copy)
+    assert copy.layer_count() == 128
+    assert copy.layers[2u64].mask.get_pixel(12, 6) == 0xb3b3b3b3u32
+    assert history.redo(mut copy)
+    assert copy.layer_count() == 127
+}
+
+test "history raw fallback preserves noisy layers, malformed runs fail closed" {
+    let v: Vec<u32> = [1u32, 5u32, 12u32, 99u32, 11u32]
+    let plane = HistoryPlane.pack(v)
+    assert !plane.runs
+    let .Some(out) = plane.unpack(v.len()) else { assert false }
+    assert out[3u64] == 99u32
+    let bad = HistoryPlane { runs: true, words: [9u32, 123u32] }
+    assert bad.unpack(3u64).is_none()
+}
+
+test "merged transparency uses negative record count and white matte" {
+    let .Some(stack) = LayerStack.new(2, 1, 0u32) else { assert false }
+    stack.layers[0u64].canvas.set_pixel_raw(1, 0, 0x80ff0000u32)
+    let .Some(data) = psd_encode_layers(stack, 0u32) else { assert false }
+    let resources = tif_num(data,30u64,4u64,false)
+    assert data[13u64] == 4u8 && tif_num(data,42u64+resources,2u64,false) == 65535u64
+    let .Some(preview) = psd_decode_canvas(data) else { assert false }
+    assert preview.get_pixel(0, 0) == 0u32
+    assert preview.get_pixel(1, 0) == 0x80ff0000u32
+}
+
+test "Stamp Visible inserts above active or reuses a transparent layer; Stamp Down keeps source" {
+    let .Some(d) = Document.new(3, 2, 0xff223344u32) else { assert false }
+    assert d.add_layer("Paint") == 1
+    assert d.stamp(true)
+    assert d.layer_count() == 2
+    assert d.layers.layers[1u64].canvas.get_pixel(1, 0) == 0xff223344u32
+    d.layers.layers[1u64].canvas.clear(0xffff0000u32)
+    assert d.stamp(false)
+    assert d.active_layer() == 1 && d.layer_count() == 2
+    assert d.layers.layers[0u64].canvas.get_pixel(1, 0) == 0xffff0000u32
+    assert d.layers.layers[1u64].name == "Paint"
+    assert d.select_layer(0)
+    assert d.stamp(true)
+    assert d.active_layer() == 1 && d.layer_count() == 3
+    assert d.layers.layers[2u64].name == "Paint"
+}
+
+test "TIFF layer records, masks, isolated preview and strict truncated input" {
+    assert image_format_from_path("work.TiF") == .Tiff
+    assert image_format_from_path("a.tIfF") == .Tiff
+    let .Some(s) = LayerStack.new(17, 9, 0u32) else { assert false }
+    let top = s.add("Visible", 0x80402010u32)
+    assert s.add_mask(top, 144u8)
+    let g = s.add_group("Folder")
+    assert s.move_into(top, g)
+    let .Some(c) = Canvas.new(17, 9) else { assert false }
+    c.clear(0x8000FF00u32)
+    let opts = TiffOptions { layered: true, zip: true, transparency: true }
+    let .Some(bytes) = tiff_encode_document(c, s, opts) else { assert false }
+    let .Some(restored) = tiff_decode(bytes, true) else { assert false }
+    assert restored.layer_count() == 3
+    assert restored.layers[top.to_u64()].node.parent_id == restored.layers[g.to_u64()].node.id
+    assert restored.layers[top.to_u64()].has_mask
+    assert restored.layers[top.to_u64()].mask.pixels[0u64] >> 24 == 144u32
+    assert restored.layers[top.to_u64()].canvas.pixels[0u64] == 0x80402010u32
+    let .Some(flat) = tiff_decode(bytes, false) else { assert false }
+    assert flat.layer_count() == 1
+    assert flat.layers[0u64].canvas.checksum_fnv1a() == c.checksum_fnv1a()
+    for n in 0u64..bytes.len() { assert tiff_decode(bytes[0u64..n], true).is_none() }
+    let bad = bytes.clone()
+    for i in 4u64..8u64 { bad[i] = 255u8 }
+    assert tiff_decode(bad, true).is_none()
+    opts.transparency = false
+    opts.zip = false
+    let .Some(matte) = tiff_encode_document(c, s, opts) else { assert false }
+    let .Some(rgb) = tiff_decode(matte, false) else { assert false }
+    assert rgb.layers[0u64].canvas.pixels[0u64] == 0xFF7FFF7Fu32
+    let .Some(kept) = tiff_decode(matte, true) else { assert false }
+    assert kept.layers[top.to_u64()].canvas.pixels[0u64] == 0x80402010u32
+}
+
+test "JPEG quality, entropy modes, white matte and malformed streams" {
+    assert image_format_from_path("photo.JpG") == .Jpeg
+    assert image_format_from_path("photo.jpeg") == .Jpeg
+    let .Some(c) = Canvas.new(35, 19) else { assert false }
+    c.clear(0x00123456u32)
+    c.draw_rect_filled(0, 0, 15, 15, 0xFF1852CCu32)
+    let expected = [1i32, 9, 18, 26, 34, 42, 51, 59, 67, 75, 84, 92, 100]
+    for i in 0u64..13u64 {
+        assert jpeg_percent(i.to_i32()) == expected[i]
+        assert openshopblood.jpeg_scale.nearest_level(expected[i].to_u64()) == i
+    }
+    let checksum = 0u32
+    for fmt in ["baseline", "optimized", "progressive"] {
+        let .Some(bytes) = jpeg_encode(c, 92, fmt) else { assert false }
+        let .Some(decoded) = jpeg_decode(bytes) else { assert false }
+        assert decoded.canvas.width == 35 && decoded.canvas.height == 19
+        assert decoded.quality == 92 && decoded.progressive == (fmt == "progressive")
+        assert decoded.canvas.get_pixel(33, 18) == 0xFFFFFFFFu32
+        if fmt == "baseline" { checksum = decoded.canvas.checksum_fnv1a() }
+        assert decoded.canvas.checksum_fnv1a() == checksum
+        for cut in 0u64..bytes.len() { assert jpeg_decode(bytes[0u64..cut]).is_none() }
+        let broken = bytes.clone()
+        broken[4] = 255u8
+        assert jpeg_decode(broken).is_none()
+    }
+    assert jpeg_encode(c, 0, "baseline").is_none()
+    assert jpeg_encode(c, 70, "other").is_none()
 }

@@ -1,0 +1,239 @@
+namespace openshopblood
+
+priv struct AiMockHttpState {
+    last_url: str,
+    last_auth_hdr: str,
+    last_auth_val: str,
+    last_body: str,
+    post_status: u16,
+    post_resp: str,
+}
+
+priv fn ai_mock_state(post_status: u16, post_resp: str) -> std.sync.Mutex<AiMockHttpState> {
+    std.sync.Mutex.new(AiMockHttpState {
+        last_url: "",
+        last_auth_hdr: "",
+        last_auth_val: "",
+        last_body: "",
+        post_status,
+        post_resp: post_resp.clone(),
+    })
+}
+
+priv layer AiMockHttp(st: std.sync.Mutex<AiMockHttpState>): AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> AiHttpResponse fails { AiError } {
+        st.with { mut s =>
+            s.last_url = url.clone()
+            s.last_auth_hdr = auth_header.clone()
+            s.last_auth_val = auth_value.clone()
+            s.last_body = body.clone()
+            AiHttpResponse { status: s.post_status, body: s.post_resp.clone() }
+        }
+    }
+    fn get_json(url: str, auth_header: str, auth_value: str) -> AiHttpResponse fails { AiError } {
+        st.with { mut s =>
+            s.last_url = url.clone()
+            s.last_auth_hdr = auth_header.clone()
+            s.last_auth_val = auth_value.clone()
+            AiHttpResponse { status: 200u16, body: "{}" }
+        }
+    }
+}
+
+priv fn ai_run_mock(
+    st: std.sync.Mutex<AiMockHttpState>,
+    conn: AiConnection,
+    ledger: AiConsentLedger,
+    key: str,
+    req: AiImageRequest,
+) -> AiJobSnapshot fails { AiError } {
+    provide { AiMockHttp(st) } { ai_submit_with_consent(conn, ledger, key, req)? }
+}
+
+test "ai_generate consent gate blocks unapproved cloud connections" {
+    let st = ai_mock_state(200u16, "{}")
+    let conn = AiConnection.openpaths("op-main")
+    let ledger = AiConsentLedger.new()
+    let req = AiImageRequest.generate("a red fox in snow", 1024u32, 1024u32)
+    let got_consent_err = false
+    let _ = ai_run_mock(st, conn, ledger, "sk-test", req) catch { e => {
+        if e.kind == .ConsentRequired { got_consent_err = true }
+        AiJobSnapshot { job_id: "", provider: .OpenPaths, status_url: "", phase: .Failed, percent: 0u8, outputs: Vec.new<AiMediaOutput>(), error: .None }
+    } }
+    let s = std.sync.Mutex.into_inner(move st)
+    assert got_consent_err
+    assert s.last_url.is_empty()
+}
+
+test "ai_generate openpaths /v1/images/generations request and response" {
+    let st = ai_mock_state(200u16, "{\"created\":1,\"data\":[{\"url\":\"https://cdn.openpaths.io/fox.png\"}]}")
+    let conn = AiConnection.openpaths("op-main")
+    let ledger = AiConsentLedger.new()
+    ledger.approve("op-main")
+    let req = AiImageRequest.generate("red fox", 1024u32, 768u32)
+    req.seed = .Some(42u64)
+    let snap = ai_run_mock(st, conn, ledger, "sk-op-123", req) catch { _ => {
+        let _ = std.sync.Mutex.into_inner(move st)
+        assert false
+        return
+    } }
+    let s = std.sync.Mutex.into_inner(move st)
+    assert snap.phase == .Succeeded && snap.outputs.len() == 1u64
+    assert snap.outputs[0u64].url == "https://cdn.openpaths.io/fox.png"
+    assert s.last_url == "https://openpaths.io/v1/images/generations"
+    assert s.last_auth_hdr == "Authorization" && s.last_auth_val == "Bearer sk-op-123"
+    assert (s.last_body.find("\"size\":\"1024x768\"") catch { _ => 999999u64 }) < s.last_body.len()
+    assert (s.last_body.find("\"seed\":42") catch { _ => 999999u64 }) < s.last_body.len()
+}
+
+test "ai_generate manifoldgen /api/service sync image and smart-resize" {
+    let st = ai_mock_state(200u16, "{\"saved_image_url\":\"https://manifoldgen.com/out/img.png\"}")
+    let conn = AiConnection.manifoldgen("mg-main")
+    let ledger = AiConsentLedger.new()
+    ledger.approve("mg-main")
+    let req = AiImageRequest.generate("neon city", 512u32, 512u32)
+    req.capability = .ImageOutpaint
+    let snap = ai_run_mock(st, conn, ledger, "sk-mg-123", req) catch { _ => {
+        let _ = std.sync.Mutex.into_inner(move st)
+        assert false
+        return
+    } }
+    let s = std.sync.Mutex.into_inner(move st)
+    assert snap.phase == .Succeeded && snap.outputs.len() == 1u64
+    assert snap.outputs[0u64].url == "https://manifoldgen.com/out/img.png"
+    assert s.last_url == "https://manifoldgen.com/api/service"
+    assert (s.last_body.find("\"service\":\"smart-resize\"") catch { _ => 999999u64 }) < s.last_body.len()
+}
+
+test "ai_generate netwrck /api/ra1 standalone image generation" {
+    let st = ai_mock_state(200u16, "{\"image_url\":\"https://netwrck.com/media/sky.png\"}")
+    let conn = AiConnection.netwrck("nw-main", .None)
+    let ledger = AiConsentLedger.new()
+    ledger.approve("nw-main")
+    let snap = ai_run_mock(st, conn, ledger, "nw-key", AiImageRequest.generate("painted sky", 1024u32, 1024u32)) catch { _ => {
+        let _ = std.sync.Mutex.into_inner(move st)
+        assert false
+        return
+    } }
+    let s = std.sync.Mutex.into_inner(move st)
+    assert snap.phase == .Succeeded && snap.outputs.len() == 1u64
+    assert snap.outputs[0u64].url == "https://netwrck.com/media/sky.png"
+    assert s.last_url == "https://netwrck.com/api/ra1"
+}
+
+test "ai_generate batch json op enforces consent and builds provider reports" {
+    provide { std.sys.Host } {
+        let blocked = "{\"width\":512,\"height\":512,\"commands\":[{\"op\":\"ai_generate\",\"provider\":\"openpaths\",\"prompt\":\"sunset\",\"consent\":false}]}"
+        let reports_blocked: Vec<str> = []
+        assert batch_with_reports(blocked, mut reports_blocked) is .Err(_)
+
+        let ok_job = "{\"width\":640,\"height\":480,\"commands\":[{\"op\":\"ai_generate\",\"provider\":\"netwrck\",\"prompt\":\"alpine lake\",\"consent\":true,\"dry_run\":true}]}"
+        let reports_ok: Vec<str> = []
+        let res = batch_with_reports(ok_job, mut reports_ok)
+        assert res is .Ok(_)
+        assert reports_ok.len() == 1u64
+        let r = reports_ok[0u64]
+        assert (r.find("https://netwrck.com/api/ra1") catch { _ => 999999u64 }) < r.len()
+        assert (r.find("\"consent\":true") catch { _ => 999999u64 }) < r.len()
+    }
+}
+
+priv fn ai_err_kind(
+    status: u16,
+    resp: str,
+    conn: AiConnection,
+    ledger: AiConsentLedger,
+    key: str,
+    req: AiImageRequest,
+) -> Option<AiErrorKind> {
+    let st = ai_mock_state(status, resp)
+    let res = ai_run_mock(st, conn, ledger, key, req) catch { e => {
+        let _ = std.sync.Mutex.into_inner(move st)
+        return .Some(e.kind)
+    } }
+    let _ = res
+    let _ = std.sync.Mutex.into_inner(move st)
+    .None
+}
+
+test "ai_generate validates ledger revoke, disabled conn, empty prompt, missing key, and HTTP errors" {
+    let ledger = AiConsentLedger.new()
+    ledger.approve("op-main")
+    assert ledger.is_approved("op-main")
+    ledger.revoke("op-main")
+    assert !ledger.is_approved("op-main")
+    assert ai_err_kind(200u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.ConsentRequired)
+
+    let disabled = AiConnection.openpaths("op-dis")
+    disabled.enabled = false
+    ledger.approve("op-dis")
+    assert ai_err_kind(200u16, "{}", disabled, ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.InvalidRequest)
+
+    ledger.approve("op-main")
+    assert ai_err_kind(200u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("", 64u32, 64u32)) == .Some(.InvalidRequest)
+    assert ai_err_kind(200u16, "{}", AiConnection.openpaths("op-main"), ledger, "", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.Unauthorized)
+
+    assert ai_err_kind(401u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.Unauthorized)
+    assert ai_err_kind(402u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.PaymentRequired)
+    assert ai_err_kind(404u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.NotFound)
+    assert ai_err_kind(429u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.RateLimited)
+    assert ai_err_kind(500u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", AiImageRequest.generate("cat", 64u32, 64u32)) == .Some(.ProviderFailure)
+}
+
+test "ai_generate rejects unsupported capabilities and handles async, VN, escaping, and trailing slashes" {
+    let ledger = AiConsentLedger.new()
+    ledger.approve("op-main")
+    ledger.approve("mg-main")
+    ledger.approve("nw-main")
+
+    let matte = AiImageRequest.generate("mask", 64u32, 64u32)
+    matte.capability = .ImageMatte
+    assert ai_err_kind(200u16, "{}", AiConnection.openpaths("op-main"), ledger, "sk-ok", matte.clone()) == .Some(.UnsupportedCapability)
+    assert ai_err_kind(200u16, "{}", AiConnection.manifoldgen("mg-main"), ledger, "sk-ok", matte.clone()) == .Some(.UnsupportedCapability)
+
+    let inpaint = AiImageRequest.generate("fix", 64u32, 64u32)
+    inpaint.capability = .ImageInpaint
+    assert ai_err_kind(200u16, "{}", AiConnection.netwrck("nw-main", .None), ledger, "nw-ok", inpaint) == .Some(.UnsupportedCapability)
+
+    let st_async = ai_mock_state(202u16, "{\"job_id\":\r\n \"mg-42\",\"status_url\": \"/api/jobs/mg-42\"}")
+    let snap_async = ai_run_mock(st_async, AiConnection.manifoldgen("mg-main"), ledger, "sk-mg", AiImageRequest.generate("a \"quoted\"\nline\t!", 256u32, 256u32)) catch { _ => {
+        let _ = std.sync.Mutex.into_inner(move st_async)
+        assert false
+        return
+    } }
+    let s_async = std.sync.Mutex.into_inner(move st_async)
+    assert snap_async.phase == .Queued && snap_async.job_id == "mg-42"
+    assert snap_async.status_url == "https://manifoldgen.com/api/jobs/mg-42"
+    assert (s_async.last_body.find("\\\"quoted\\\"\\nline\\t!") catch { _ => 999999u64 }) < s_async.last_body.len()
+
+    let st_vn = ai_mock_state(200u16, "{\"job_id\":\"vn-7\",\"status\":\"completed\",\"output_path\":\"/out/fg.png\"}")
+    let snap_vn = ai_run_mock(st_vn, AiConnection.netwrck("nw-main", .Some("demo-vn")), ledger, "nw-ok", matte) catch { _ => {
+        let _ = std.sync.Mutex.into_inner(move st_vn)
+        assert false
+        return
+    } }
+    let s_vn = std.sync.Mutex.into_inner(move st_vn)
+    assert snap_vn.phase == .Succeeded && snap_vn.outputs.len() == 1u64
+    assert s_vn.last_url == "https://netwrck.com/api/visualnovel/tools/background-remove"
+
+    let cmd = AiGenerateCommand {
+        provider: "openpaths",
+        prompt: "forest",
+        endpoint: .Some("https://custom.example///"),
+        consent: true,
+        dry_run: true,
+    }
+    let built = ai_batch_run(cmd, 800, 600)
+    assert built is .Ok(_)
+    let report = match built { .Ok(v) => v, .Err(_) => "" }
+    assert (report.find("https://custom.example/v1/images/generations") catch { _ => 999999u64 }) < report.len()
+    assert (report.find("800x600") catch { _ => 999999u64 }) < report.len()
+
+    let live_cmd = AiGenerateCommand {
+        provider: "openpaths",
+        prompt: "forest",
+        consent: true,
+        dry_run: false,
+    }
+    assert ai_batch_run(live_cmd, 800, 600) is .Err(_)
+}

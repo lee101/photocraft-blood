@@ -1,0 +1,195 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct SmartReset {
+    layer: Option<std.json.Value> = .None,
+}
+
+priv struct SmartResetResult {
+    changed: bool,
+    x: f64,
+    y: f64,
+}
+
+// Lift the non-default rectangle as opaque grey, warp it and composite
+// over the mask's own outside value, not transparent black.
+priv fn reset_gray(l: Layer,filter: bool,values: [u8],relative: [f64; 9]) -> Option<MaskSpill> {
+    let w = l.canvas.width
+    let h = l.canvas.height
+    let base = if filter { 255u8 } else { l.mask_default }
+    let b = MaskBox {}
+    if filter {
+        if values.len != w.to_u64()*h.to_u64() { return .None }
+        for i in 0u64..values.len {
+            if values[i] != base { spill_include(mut b,i.to_i64()%w.to_i64(),i.to_i64()/w.to_i64()) }
+        }
+    } else {
+        b = spill_bounds(l.spill,l.mask.pixels,w.to_i64(),h.to_i64(),base)
+    }
+    if b.right <= b.x { return .Some(MaskSpill {}) }
+    if !spill_fits(b) { return .None }
+    let plane = size_blank(b,0u32)?
+    for y in b.y..b.bottom {
+        for x in b.x..b.right {
+            let v = if filter { values[(y*w.to_i64()+x).to_u64()] } else { spill_sample(l,x,y) }
+            plane.pixels[((y-b.y)*(b.right-b.x)+x-b.x).to_u64()] = 0xff000000u32 | mask_color(v)
+        }
+    }
+    let lo = [1000001.0f64,1000001.0]
+    let hi = [-1000001.0f64,-1000001.0]
+    for i in 0i32..4i32 {
+        let p = warp_project(relative,if i%2 == 0 { b.x.to_f64() } else { b.right.to_f64() },
+            if i < 2 { b.y.to_f64() } else { b.bottom.to_f64() })?
+        lo[0] = std.num.min(lo[0],p.x)
+        lo[1] = std.num.min(lo[1],p.y)
+        hi[0] = std.num.max(hi[0],p.x)
+        hi[1] = std.num.max(hi[1],p.y)
+    }
+    let affine = relative[6] == 0.0 && relative[7] == 0.0
+    let axis = affine && relative[1] == 0.0 && relative[3] == 0.0
+    let hard = axis && (std.f64.abs(relative[0]) != 1.0 || std.f64.abs(relative[4]) != 1.0)
+    let x0 = std.f64.floor(lo[0]+0.000001).to_i32()
+    let x1 = std.f64.ceil(hi[0]-0.000001).to_i32()
+    let y0 = std.f64.floor(lo[1]+0.000001).to_i32()
+    let y1 = std.f64.ceil(hi[1]-0.000001).to_i32()
+    if hard {
+        x0 = std.f64.floor(lo[0]+0.5).to_i32()
+        x1 = std.f64.floor(hi[0]+0.5).to_i32()
+        y0 = std.f64.floor(lo[1]+0.5).to_i32()
+        y1 = std.f64.floor(hi[1]+0.5).to_i32()
+    } else if !axis && std.f64.round(lo[0]) < std.f64.round(hi[0]) {
+        x0 = std.f64.round(lo[0]).to_i32()
+        x1 = std.f64.round(hi[0]).to_i32()
+    }
+    if filter {
+        x0 = std.num.max(x0,0)
+        y0 = std.num.max(y0,0)
+        x1 = std.num.min(x1,w)
+        y1 = std.num.min(y1,h)
+    }
+    if x0 >= x1 || y0 >= y1 { return .Some(MaskSpill {}) }
+    if !spill_fits(MaskBox { x:x0.to_i64(),y:y0.to_i64(),right:x1.to_i64(),bottom:y1.to_i64() }) { return .None }
+    let box = AppRect { x:0,y:0,width:x1-x0,height:y1-y0 }
+    let moved = Canvas.new(box.width,box.height)?
+    let sx = 1.0f64
+    let sy = 1.0f64
+    if affine {
+        // Pre-reduce in document coordinates: cropping before scaling loses
+        // the fractional phase of a mask whose origin isn't the canvas origin.
+        let factors = smart_factors([relative[0],relative[1],relative[3],relative[4]],true)
+        sx = factors.0
+        sy = factors.1
+        let bounds = b
+        if !hard {
+            bounds.x -= 256i64
+            bounds.y -= 256i64
+            bounds.right += 256i64
+            bounds.bottom += 256i64
+        }
+        if sx != 1.0 { plane = size_pass(plane,bounds,sx,1.0,.Cubic,sx,false,0u32,false)? }
+        if sy != 1.0 { plane = size_pass(plane,size_scale_box(bounds,sx,1.0),1.0,sy,.Cubic,sy,false,0u32,false)? }
+    }
+    let r = plane.box
+    if r.right <= r.x || r.bottom <= r.y { return .Some(MaskSpill {}) }
+    let src = Canvas { width:(r.right-r.x).to_i32(),height:(r.bottom-r.y).to_i32(),pixels:move plane.pixels }
+    let m = outline_mul(relative,[1.0/sx,0.0,r.x.to_f64()/sx,0.0,1.0/sy,r.y.to_f64()/sy,0.0,0.0,1.0])
+    m = outline_mul([1.0,0.0,-x0.to_f64(),0.0,1.0,-y0.to_f64(),0.0,0.0,1.0],m)
+    let inv = outline_inverse(m)?
+    if affine { smart_affine(src,mut moved,box,inv,1.0,1.0,true) }
+    else if !smart_perspective(src,mut moved,box,m,inv) { return .None }
+    let out = MaskSpill { x:x0.to_i64(),y:y0.to_i64(),w:box.width.to_i64(),h:box.height.to_i64(),
+        bytes:Vec.filled(moved.pixels.len(),base) }
+    for i in 0u64..out.bytes.len() {
+        let p = moved.pixels[i]
+        let a = if hard { 255u32 } else { p>>24 }
+        out.bytes[i] = (((p&255u32)*a+base.to_u32()*(255u32-a)+127u32)/255u32).to_u8()
+    }
+    .Some(move out)
+}
+
+priv fn smart_reset(mut d: Document,i: i32) -> Option<SmartResetResult> {
+    if mask_locked(d.layers,i) { return .None }
+    let k = i.to_u64()
+    let .Some(obj) = d.layers.layers[k].smart else { return .None }
+    if !smart_valid(obj.quad) { return .None }
+    let old = smart_basis(obj.quad,obj.width,obj.height,obj.basis)?
+    if obj.warp.is_none() && old[0] == 1.0 && old[1] == 0.0 && old[3] == 0.0 && old[4] == 1.0
+        && old[6] == 0.0 && old[7] == 0.0 && old[8] == 1.0 {
+        return .Some(SmartResetResult { changed:false,x:old[2],y:old[5] })
+    }
+    let src = smart_source(obj.data)?
+    let w = src.width.to_f64()
+    let h = src.height.to_f64()
+    let corners = warp_corners(old,warp_rect(obj.width,obj.height))?
+    let x = openshopblood.smart_reset_math.origin(corners[0],corners[2],corners[4],corners[6],w)
+    let y = openshopblood.smart_reset_math.origin(corners[1],corners[3],corners[5],corners[7],h)
+    let q: Vec<f64> = [x,y,x+w,y,x+w,y+h,x,y+h]
+    if !smart_valid(q) { return .None }
+    let basis = [1.0f64,0.0,x,0.0,1.0,y,0.0,0.0,1.0]
+    let relative = outline_mul(basis,outline_inverse(old)?)
+    let paths = vm_prepare(d.layers,i,d.width(),d.height(),1.0,1.0,0,0,q)?
+    // PhotoCraft renders the composed transform before storing the exact
+    // reset matrix. Tiny translation differences affect nearest pixel ties.
+    let draw = outline_mul(relative,old)
+    let scale = draw[8]
+    if std.f64.abs(scale) < 1e-12 { return .None }
+    for j in 0u64..9u64 {
+        draw[j] /= scale
+        let nearest = std.f64.round(draw[j])
+        if std.f64.abs(draw[j]-nearest) < 1e-9 { draw[j] = nearest }
+    }
+    let c = smart_draw(src,q,d.width(),d.height(),.None,obj.interpolation,.Some(draw))?
+    let next = d.layers.layers[k].clone()
+    let .Some(reset) = std.mem.replace(mut next.smart,.None) else { return .None }
+    if next.has_mask && next.mask_linked {
+        let moved = reset_gray(next,false,[],relative)?
+        next.mask.clear(mask_color(next.mask_default))
+        let outside = false
+        for j in 0u64..moved.bytes.len() {
+            let u = moved.x+j.to_i64()%moved.w
+            let v = moved.y+j.to_i64()/moved.w
+            if u >= 0i64 && v >= 0i64 && u < d.width().to_i64() && v < d.height().to_i64() {
+                next.mask.pixels[(v*d.width().to_i64()+u).to_u64()] = mask_color(moved.bytes[j])
+            } else if moved.bytes[j] != next.mask_default { outside = true }
+        }
+        if outside && !spill_allowed(d.layers,k,moved) { return .None }
+        next.spill = if outside { move moved } else { MaskSpill {} }
+        mask_rebuild(mut next)
+    }
+    if !reset.fx.mask.is_empty() {
+        let moved = reset_gray(next,true,reset.fx.mask,relative)?
+        reset.fx.mask = Vec.filled(reset.fx.mask.len(),255u8)
+        for j in 0u64..moved.bytes.len() {
+            let u = moved.x+j.to_i64()%moved.w
+            let v = moved.y+j.to_i64()/moved.w
+            reset.fx.mask[(v*d.width().to_i64()+u).to_u64()] = moved.bytes[j]
+        }
+    }
+    if !reset.fx.render(mut c) { return .None }
+    reset.warp = .None
+    reset.quad = move q
+    reset.basis = .Some(basis)
+    reset.width = src.width
+    reset.height = src.height
+    next.smart = .Some(move reset)
+    next.extent = SizePlane {}
+    next.canvas = move c
+    let prev = std.mem.replace(mut d.layers.layers[k],move next)
+    vm_commit(mut d.layers,move paths)
+    if !d.refresh_composite() {
+        d.layers.layers[k] = move prev
+        let _ = d.refresh_composite()
+        return .None
+    }
+    d.dirty = true
+    .Some(SmartResetResult { changed:true,x:x,y:y })
+}
+
+priv fn smart_reset_command(mut d: Document,c: SmartReset) -> Option<str> {
+    let i = smart_sampling_target(d,c.layer)
+    let result = smart_reset(mut d,i)?
+    let id = d.layers.layers[i.to_u64()].node.id
+    let m: Vec<f64> = [1.0,0.0,0.0,1.0,result.x,result.y]
+    let transform = std.json.encode(m)
+    .Some("{\"layer\":$id,\"transform\":$transform}")
+}

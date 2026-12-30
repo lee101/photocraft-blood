@@ -1,0 +1,130 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxSite {
+    x: f32 = 0.0f32,
+    y: f32 = 0.0f32,
+    radius: f32 = 0.0f32,
+    color: u32 = 0u32,
+    dot: [f32; 4] = [0.0f32; 4],
+}
+
+priv fn fx_site(src: [u32],w: i32,h: i32,b: SelectionBounds,gx: i32,gy: i32,cell: f32,seed: u32,dots: bool) -> FxSite {
+    let x = openshopblood.fx_cells_math.position(b.x0.to_f32(),gx.to_f32(),cell,fx_hash01(gx,gy,11u64,seed))
+    let y = openshopblood.fx_cells_math.position(b.y0.to_f32(),gy.to_f32(),cell,fx_hash01(gx,gy,12u64,seed))
+    // Crystallize clips to the selection. Pointillize can sample outside it.
+    let sx = fx_edge_index(std.f32.floor(x).to_i32(),if dots { 0 } else { b.x0 },if dots { w-1 } else { b.x1 },false)
+    let sy = fx_edge_index(std.f32.floor(y).to_i32(),if dots { 0 } else { b.y0 },if dots { h-1 } else { b.y1 },false)
+    let color = src[(sy*w+sx).to_u64()]
+    if !dots { return FxSite { x,y,color } }
+    let radius = openshopblood.fx_cells_math.radius(cell,fx_hash01(gx,gy,13u64,seed))
+    let jitter = openshopblood.fx_cells_math.brightness(fx_hash01(gx,gy,17u64,seed))
+    let dot = fx_rgba(color)
+    for k in 0u64..3u64 { dot[k] = std.num.max(0.0f32,std.num.min(1.0f32,dot[k]+jitter)) }
+    FxSite { x,y,color,radius,dot }
+}
+
+priv fn fx_cell_key(x: i32,origin: i32,cell: f32) -> i32 {
+    std.f32.floor((x.to_f32()+0.5f32-origin.to_f32())/cell).to_i32()
+}
+
+priv fn fx_site_pixel(sites: [FxSite],x: f32,y: f32,original: u32,dots: bool,background: [f32; 4]) -> u32 {
+    let best = if dots { -0.5f32 } else { -1.0e30f32 }
+    let hit = -1i32
+    for i in 0u64..9u64 {
+        let dx = sites[i].x-x
+        let dy = sites[i].y-y
+        let d2 = dx*dx+dy*dy
+        let score = if dots { sites[i].radius-std.f32.sqrt(d2) } else { -d2 }
+        if score > best { best = score; hit = i.to_i32() }
+    }
+    if !dots { return sites[hit.to_u64()].color }
+    let out = background
+    out[3] = std.num.max((original>>24).to_f32()/255.0f32,std.num.min(1.0f32,out[3]))
+    if hit >= 0 {
+        let coverage = std.num.min(1.0f32,best+0.5f32)
+        let dot = sites[hit.to_u64()].dot
+        for k in 0u64..4u64 { out[k] += (dot[k]-out[k])*coverage }
+    }
+    fx_straight_pack(out)
+}
+
+priv fn fx_cells_render(src: [u32],mut c: Canvas,item: SmartFilter,b: SelectionBounds,reuse: bool) {
+    let dots = item.kind == .Pointillize
+    let side = fx_detail_radius(item).to_f32()
+    let cell = if dots { side } else { std.num.max(2.0f32,side*0.7f32) }
+    let seed = item.params.seed
+    let background = [0.0f32; 4]
+    for i in 0u64..4u64 { background[i] = item.paper[i].to_f32() }
+    let sites = [FxSite {}; 9]
+    // Keep the grid anchored to the reference bounds, even when only
+    // an inflated content rectangle is writable.
+    let area = b
+    if dots {
+        let .Some(content) = warp_content_bounds(c,0u32,24u32) else { return }
+        let reach = std.f64.ceil((cell*2.0f32).to_f64()).to_i32()+1
+        area.x0 = std.num.max(b.x0,content.x0-reach)
+        area.y0 = std.num.max(b.y0,content.y0-reach)
+        area.x1 = std.num.min(b.x1,content.x1+reach)
+        area.y1 = std.num.min(b.y1,content.y1+reach)
+    }
+    let y = area.y0
+    while y <= area.y1 {
+        let cy = fx_cell_key(y,b.y0,cell)
+        let bottom = y+1
+        if reuse { while bottom <= area.y1 && fx_cell_key(bottom,b.y0,cell) == cy { bottom += 1 } }
+        let x = area.x0
+        while x <= area.x1 {
+            let cx = fx_cell_key(x,b.x0,cell)
+            let right = x+1
+            if reuse { while right <= area.x1 && fx_cell_key(right,b.x0,cell) == cx { right += 1 } }
+            // All pixels in this run share the same ordered 3x3 candidates.
+            for j in 0i32..3i32 {
+                for i in 0i32..3i32 {
+                    sites[(j*3+i).to_u64()] = fx_site(src,c.width,c.height,b,cx+i-1,cy+j-1,cell,seed,dots)
+                }
+            }
+            for py in y..bottom {
+                for px in x..right {
+                    let at = (py*c.width+px).to_u64()
+                    c.pixels[at] = fx_site_pixel(sites,px.to_f32()+0.5f32,py.to_f32()+0.5f32,src[at],dots,background)
+                }
+            }
+            x = right
+        }
+        y = bottom
+    }
+}
+
+priv fn fx_mezzo_threshold(kind: i32,x: i32,y: i32,k: u64,seed: u32) -> f32 {
+    if kind == 0 { return fx_hash01(x,y,k,seed) }
+    if kind == 1 { return fx_hash01(x/2,y/2,k,seed) }
+    if kind == 2 { return openshopblood.fx_cells_math.grain(fx_hash01(x,y,k,seed),fx_hash01(x/3,y/3,k+7u64,seed)) }
+    if kind == 3 { return fx_hash01(x/3,y/3,k,seed) }
+    if kind <= 6 {
+        let size = if kind == 4 { 6i32 } else if kind == 5 { 14i32 } else { 32i32 }
+        let phase = (fx_hash01(0,y,k+40u64,seed)*size.to_f32()).to_i32()
+        return fx_hash01((x+phase)/size,y,k,seed)
+    }
+    let size = if kind == 7 { 5i32 } else if kind == 8 { 10i32 } else { 20i32 }
+    let d = x-y
+    let phase = (fx_hash01(d,0,k+50u64,seed)*size.to_f32()).to_i32()
+    fx_hash01((x+y+phase)/size,d,k+60u64,seed)
+}
+
+priv fn fx_mezzo_render(mut c: Canvas,item: SmartFilter) {
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let at = (y*c.width+x).to_u64()
+            let p = c.pixels[at]
+            let out = p&0xff000000u32
+            let rgb = fx_rgba(p)
+            for k in 0u64..3u64 {
+                if rgb[k] > fx_mezzo_threshold(item.mezzo,x,y,k,item.params.seed) {
+                    out |= 255u32<<((2u64-k).to_u32()*8u32)
+                }
+            }
+            c.pixels[at] = out
+        }
+    }
+}

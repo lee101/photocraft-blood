@@ -1,0 +1,71 @@
+namespace openshopblood
+
+// Each fitted wave visits just 99 distinct angles per axis.
+priv fn fx_ripple_add(mut tile: Vec<[f32; 2]>,w: i32,h: i32,height: f32,n: i32,m: i32,phase: f32,u: i32,v: i32,offset: f32) {
+    let across = [0.0f32; 99]
+    let down = [0.0f32; 99]
+    for i in 0i32..99 {
+        let t = i.to_f32()/99.0f32*(2.0f32*std.f64.PI.to_f32())
+        across[i.to_u64()] = height*std.f64.sin((t+phase).to_f64()).to_f32()
+        down[i.to_u64()] = height*std.f64.sin((t+offset).to_f64()).to_f32()
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let k = (y*w+x).to_u64()
+            tile[k][0] += across[openshopblood.fx_distort_math.phase(x,y,n,m).to_u64()]
+            tile[k][1] += down[openshopblood.fx_distort_math.phase(x,y,u,v).to_u64()]
+        }
+    }
+}
+
+// Coefficients from PhotoCraft crates/algo/src/distort.rs.
+priv fn fx_ripple_tile(w: i32,h: i32,style: i32) -> Vec<[f32; 2]> {
+    let tile = Vec.filled((w*h).to_u64(),[0.0f32; 2])
+    if style == 1 {
+        fx_ripple_add(mut tile,w,h,0.496f32,4, -4, 4.209f32,4, -4, 5.152f32)
+        fx_ripple_add(mut tile,w,h,0.461f32,20, -4, 3.65f32,4, -20, 5.584f32)
+        fx_ripple_add(mut tile,w,h,0.311f32,0, -6, 1.859f32,6, 0, 2.805f32)
+        fx_ripple_add(mut tile,w,h,0.21f32,28, -4, 3.2f32,4, -28, 5.971f32)
+        fx_ripple_add(mut tile,w,h,0.205f32,4, -6, 3.334f32,6, -4, 4.441f32)
+        fx_ripple_add(mut tile,w,h,0.093f32,28, -2, 3.974f32,2, -28, 0.5f32)
+        fx_ripple_add(mut tile,w,h,0.086f32,24, -8, 0.903f32,8, -24, 1.984f32)
+        fx_ripple_add(mut tile,w,h,0.059f32,12, -4, 4.271f32,4, -12, 5.027f32)
+    } else if style == 0 {
+        fx_ripple_add(mut tile,w,h,0.517f32,7, -2, 5.053f32,2, -7, 0.374f32)
+        fx_ripple_add(mut tile,w,h,0.496f32,1, -4, 3.449f32,4, -1, 5.152f32)
+        fx_ripple_add(mut tile,w,h,0.468f32,4, -6, 4.099f32,6, -4, 3.676f32)
+        fx_ripple_add(mut tile,w,h,0.461f32,5, -4, 6.127f32,4, -5, 5.583f32)
+        fx_ripple_add(mut tile,w,h,0.347f32,2, -8, 4.966f32,8, -2, 2.809f32)
+        fx_ripple_add(mut tile,w,h,0.344f32,3, -2, 0.79f32,2, -3, 1.526f32)
+        fx_ripple_add(mut tile,w,h,0.311f32,0, 6, 1.282f32,6, 0, 2.806f32)
+        fx_ripple_add(mut tile,w,h,0.21f32,7, -4, 4.153f32,4, -7, 5.969f32)
+        fx_ripple_add(mut tile,w,h,0.205f32,1, -6, 2.573f32,6, -1, 4.44f32)
+        fx_ripple_add(mut tile,w,h,0.105f32,3, -6, 1.195f32,6, -3, 4.232f32)
+        fx_ripple_add(mut tile,w,h,0.086f32,6, -8, 2.62f32,8, -6, 1.981f32)
+        fx_ripple_add(mut tile,w,h,0.059f32,3, -4, 1.988f32,4, -3, 5.027f32)
+    } else {
+        fx_ripple_add(mut tile,w,h,2.046f32,1, -2, 2.703f32,2, -1, 1.201f32)
+        fx_ripple_add(mut tile,w,h,1.888f32,3, -6, 2.078f32,6, -3, 3.349f32)
+        fx_ripple_add(mut tile,w,h,1.806f32,2, -2, 5.977f32,2, -2, 0.275f32)
+        fx_ripple_add(mut tile,w,h,0.886f32,3, -2, 2.668f32,2, -3, 5.932f32)
+        fx_ripple_add(mut tile,w,h,0.735f32,0, 2, 1.567f32,2, 0, 6.263f32)
+    }
+    move tile
+}
+
+priv fn fx_render_ripple(src: [u32],mut c: Canvas,b: SelectionBounds,p: FxDistort) {
+    let w = std.num.min(99,b.x1-b.x0+1)
+    let h = std.num.min(99,b.y1-b.y0+1)
+    let amount = p.amount.to_f32()/100.0f32
+    if amount == 0.0f32 { return }
+    let tile = fx_ripple_tile(w,h,p.style)
+    for y in b.y0..=b.y1 {
+        let row = ((y-b.y0)%h)*w
+        for x in b.x0..=b.x1 {
+            let delta = tile[(row+(x-b.x0)%w).to_u64()]
+            let sx = x.to_f32()+0.5f32+amount*delta[0]
+            let sy = y.to_f32()+0.5f32+amount*delta[1]
+            c.pixels[(y*c.width+x).to_u64()] = fx_remap(src,c.width,b,sx,sy,false)
+        }
+    }
+}

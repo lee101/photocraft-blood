@@ -1,0 +1,69 @@
+namespace openshopblood
+
+test "Block edges are rounded independently and measured zoom depends on display scale" {
+    let c = InkPaint { op: "paint.pencil",block: true,zoom: 0.3333,erase: true }
+    assert block_prepare(mut c)
+    assert block_axis(33.0,c.size) == [11i32,58i32]
+    c.displayScale = 2.0
+    assert block_prepare(mut c)
+    assert block_axis(33.0,c.size) == [12i32,60i32]
+    c.zoom = 2.0/3.0
+    c.displayScale = 1.0
+    assert block_prepare(mut c)
+    assert block_axis(33.0,c.size) == [23i32,46i32]
+    assert block_axis(33.5,c.size) == [23i32,47i32]
+    c.zoom = 0.0
+    assert !block_prepare(mut c)
+    c.zoom = 1.0
+    c.displayScale = -1.0
+    assert !block_prepare(mut c)
+}
+
+test "A small Block click can miss; short segments include the endpoint" {
+    let c = InkPaint { op: "paint.pencil",block: true,zoom: 32.0,points: [[5.0,5.0]] }
+    assert block_prepare(mut c)
+    let .Some(a) = ink_centers(c) else { assert false }
+    assert a.blocks.is_empty()
+    c.points = [[5.5,5.5]]
+    let .Some(b) = ink_centers(c) else { assert false }
+    assert b.blocks.len() == 1u64 && b.blocks[0] == [5i32,5,6,6]
+    c.zoom = 1.0
+    c.points = [[5.4,5.4],[5.6,5.6]]
+    assert block_prepare(mut c)
+    let .Some(d) = ink_centers(c) else { assert false }
+    assert d.blocks.len() == 2u64 && d.blocks[1] == [-1i32,-1,15,15]
+}
+
+test "Block tile bitsets equal direct rectangle union at signed and partial tile edges" {
+    let blocks = [[-180i32,-130,180,-60],[-1,-107,1,-20],[-20,-78,32,0],[-89,-89,-34,-12]]
+    let ids = [0u32,1,2,3]
+    for ox in [-64i32,0i32] {
+        let pixels = Vec.filled(4096u64,0.0f32)
+        let right = if ox == 0 { 15 } else { 0 }
+        block_tile(mut pixels,blocks,ids,ox,-80,right,-26)
+        for y in -80i32..-16i32 {
+            for x in ox..(ox+64) {
+                let hit = false
+                for b in blocks {
+                    if x >= b[0] && y >= b[1] && x < b[2] && y < b[3] { hit = true }
+                }
+                assert (pixels[((y+80)*64+x-ox).to_u64()] == 1.0f32) == (hit && x < right && y < -26)
+            }
+        }
+    }
+}
+
+test "Block incremental replay retracts previous endpoints across tile boundaries" {
+    let .Some(d) = Document.new(257,131,0x80667788u32) else { assert false }
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    let c = InkPaint { op: "paint.pencil",block: true,erase: true,zoom: 0.125 }
+    assert block_prepare(mut c)
+    let g = InkDrag { before,command: c,dirty: false,tone: 1.0f32,swatch: 0xffffffffu32 }
+    for x in [2i32,51,150,193,161,234,250,116,3] {
+        g.command.points.push([x.to_f64()+0.25,(x*5%131).to_f64()+0.5])
+        assert ink_replay(mut d,mut g,true)
+        let .Some(full) = Document.new(257,131,0x80667788u32) else { assert false }
+        assert ink_paint(mut full,g.command,0u32,0xffffffu32).is_some()
+        assert d.layers.layers[0].canvas.pixels == full.layers.layers[0].canvas.pixels
+    }
+}

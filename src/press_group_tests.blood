@@ -1,0 +1,39 @@
+namespace openshopblood
+
+test "CMYK nested pass-through folders preserve child inks and remap copied descendants" {
+    let .Some(d) = Document.new(77,61,0xff354477u32) else { assert false }
+    assert cmyk_finish(mut d) && d.add_layer("Paint") == 1
+    assert cmyk_fill(mut d,15u32,[0.2f32,0.4f32,0.9f32,1.0f32],0.7f32,.Normal,.None).is_some()
+    assert d.refresh_composite()
+    let before = d.channels.cmyk.clone()
+    let raw = d.layers.layers[1].process.clone()
+    assert press_group(mut d,"Inner",true,"",100) == 2
+    assert press_group(mut d,"Outer",true,"",100) == 3
+    assert !d.move_into_group(3,2) && d.channels.cmyk == before
+    assert d.add_layer_mask(2,255u8)
+    d.layers.layers[2].mask.pixels[4096] = 0u32
+    assert d.refresh_composite() && d.channels.cmyk[4096] != before[4096]
+    assert d.channels.cmyk[4095] == before[4095] && d.channels.cmyk[4097] == before[4097]
+    assert d.duplicate_layer(3,"Other") == 6 && press_valid(d)
+    assert d.layers.layers[4].node.parent_id == d.layers.layers[5].node.id
+    assert d.layers.layers[5].node.parent_id == d.layers.layers[6].node.id
+    assert d.layers.layers[4].process == raw && d.layers.layers[5].has_mask
+    assert d.layers.toggle_visibility(6) && d.refresh_composite()
+    assert d.layers.layers[1].process == raw && d.channels.cmyk[4096] != before[4096]
+}
+
+test "CMYK folder routing ignores hidden mixing modes and rejects broken ancestry" {
+    let .Some(d) = Document.new(5,3,0xff102040u32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert d.add_group("Set") == 1 && d.add_layer("Child") == 1
+    assert d.set_layer_blend_mode(1,.Color)
+    let .Some(enabled) = press_tree(d.layers) else { assert false }
+    assert enabled.color && d.layers.toggle_visibility(2)
+    let .Some(hidden) = press_tree(d.layers) else { assert false }
+    assert !hidden.color && d.layers.toggle_visibility(2)
+    assert press_group(mut d,"Bad",true,"invalid",100) < 0 && d.layer_count() == 3
+    d.layers.layers[2].node.parent_id = d.layers.layers[2].node.id
+    assert press_tree(d.layers).is_none()
+    d.layers.layers[2].node.parent_id = 1234
+    assert press_tree(d.layers).is_none()
+}

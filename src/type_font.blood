@@ -1,0 +1,268 @@
+namespace openshopblood
+
+// Only bundled faces enter this reader. All have long loca offsets,
+// a format-12 cmap, and translated (not scaled or point-matched) components.
+pub struct TypeFont {
+    pub face: i32,
+    pub units: f64,
+    data: Vec<u8>,
+    kern: Vec<u64>,
+    mark: Vec<u64>,
+    mkmk: Vec<u64>,
+    contexts: Vec<u64>,
+    origin: f32,
+    asc: f32,
+    desc: f32,
+    cmap: u64,
+    hmtx: u64,
+    metrics: u64,
+    loca: u64,
+    glyf: u64,
+}
+
+pub fn type_face_name(face: i32) -> str {
+    if face == 1 { "Inter-SemiBold" } else if face == 2 { "JetBrainsMono-Regular" } else { "Inter-Regular" }
+}
+
+priv fn font16(d: [u8], p: u64) -> u64 {
+    d[p].to_u64() * 256u64 + d[p + 1u64].to_u64()
+}
+
+priv fn font32(d: [u8], p: u64) -> u64 {
+    font16(d, p) * 65536u64 + font16(d, p + 2u64)
+}
+
+priv fn signed16(d: [u8], p: u64) -> i32 {
+    let v = font16(d, p).to_i32()
+    if v < 32768 { v } else { v - 65536 }
+}
+
+priv fn signed8(b: u8) -> i32 {
+    if b < 128u8 { b.to_i32() } else { b.to_i32() - 256 }
+}
+
+priv fn font_table(d: [u8], tag: str) -> Option<u64> {
+    for i in 0u64..font16(d, 4u64) {
+        let p = 12u64 + 16u64 * i
+        if d[p] == tag.byte(0u64) && d[p + 1u64] == tag.byte(1u64)
+            && d[p + 2u64] == tag.byte(2u64) && d[p + 3u64] == tag.byte(3u64) {
+            return .Some(font32(d, p + 8u64))
+        }
+    }
+    .None
+}
+
+pub fn TypeFont.load(face: i32) -> Option<TypeFont> {
+    if face < 0 || face > 4 { return .None }
+    let data = if face < 3 { type_font_blob(face) } else { fallback_blob(face) }
+    let packed = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => return .None }
+    let opts = std.compress.deflate.Options { max_out: 800000u64, size_hint: if face < 3 { 420000u64 } else { 760000u64 }, max_blocks: 10000u64 }
+    let d = std.compress.deflate.inflate_zlib(packed, opts) catch {
+        std.compress.deflate.Error.Malformed => return .None,
+        std.compress.deflate.Error.Truncated => return .None,
+        std.compress.deflate.Error.OutputTooLarge => return .None,
+        std.compress.deflate.Error.ChecksumMismatch => return .None,
+        std.compress.deflate.Error.BlockLimit => return .None,
+        std.compress.deflate.Error.UnsupportedDictionary => return .None,
+    }
+    let cmap = font_table(d, "cmap")?
+    let hmtx = font_table(d, "hmtx")?
+    let hhea = font_table(d,"hhea")?
+    let metrics = font16(d,hhea+34u64)
+    let asc = signed16(d,hhea+4u64).to_f32()
+    let desc = signed16(d,hhea+6u64).to_f32()
+    let origin = asc/(asc-desc)
+    let units = font16(d, font_table(d, "head")? + 18u64).to_f64()
+    let glyf = font_table(d, "glyf")?
+    let loca = font_table(d, "loca")?
+    for i in 0u64..font16(d, cmap + 2u64) {
+        let sub = cmap + font32(d, cmap + 8u64 + 8u64 * i)
+        if font16(d, sub) == 12u64 {
+            return .Some(TypeFont { face, units, origin, asc, desc,
+                contexts: cluster_contexts(d),
+                kern: font_position_tables(d,0x6b65726eu64,2u64),
+                mark: font_position_tables(d,0x6d61726bu64,4u64),
+                mkmk: font_position_tables(d,0x6d6b6d6bu64,6u64), data: d, cmap: sub, hmtx, metrics, loca, glyf })
+        }
+    }
+    .None
+}
+
+pub fn TypeFont.glyph(f: TypeFont, ch: u32) -> u64 {
+    let cp = ch.to_u64()
+    let low = 0u64
+    let high = font32(f.data, f.cmap + 12u64)
+    while low < high {
+        let mid = (low + high) / 2u64
+        let p = f.cmap + 16u64 + mid * 12u64
+        let first = font32(f.data, p)
+        if cp < first { high = mid }
+        else if cp > font32(f.data, p + 4u64) { low = mid + 1u64 }
+        else { return font32(f.data, p + 8u64) + cp - first }
+    }
+    0u64
+}
+
+// A paragraph starts one ascender below the top, measured on a lowercase d.
+priv fn type_ascender(f: TypeFont,size: f64) -> f64 {
+    let ptr = f.glyf+font32(f.data,f.loca+f.glyph(100u32)*4u64)
+    let scaled = signed16(f.data,ptr+8u64).to_f64()*type_scale(size,f.units)
+    std.f64.floor(scaled*65536.0+0.5)/65536.0
+}
+
+priv fn type_skew(italic: bool) -> f64 {
+    if italic { 0.21255656167002213 } else { 0.0 }
+}
+
+pub fn TypeFont.advance(f: TypeFont, glyph: u64) -> f64 {
+    font16(f.data, f.hmtx + 4u64 * std.num.min(glyph, f.metrics - 1u64)).to_f64() / f.units
+}
+
+// Unhinted TrueType uses 26.6 positions. Implicit quadratic joins truncate
+// the midpoint toward zero, after the control points have been scaled.
+priv fn type_mid(a: f64,b: f64) -> f64 { ((a+b)*32.0).to_i64().to_f64()/64.0 }
+
+priv fn type_scale(size: f64,units: f64) -> f64 {
+    std.f64.floor(std.f64.floor(size.to_f32().to_f64()*64.0)*65536.0/units+0.5)/4194304.0
+}
+
+// The 16.16 scale multiplication rounds ties away from zero, including
+// control points below the baseline and composite glyph offsets.
+priv fn font_scaled(value: i32,scale: f64) -> f64 {
+    let n = std.f64.floor(std.f64.abs(value.to_f64())*scale*64.0+0.5)
+    if value < 0 { -n } else { n }
+}
+
+priv fn font_contour(points: [PathPoint], flags: [u8], mut path: Path) -> bool {
+    let last = points.len() - 1u64
+    let origin = if (flags[0] & 1u8) != 0u8 { points[0] }
+        else if (flags[last] & 1u8) != 0u8 { points[last] }
+        else { PathPoint { x: type_mid(points[0].x,points[last].x), y: type_mid(points[0].y,points[last].y) } }
+    if !path.move_to(origin.x, origin.y) { return false }
+    let curve = false
+    let ctrl = origin
+    for i in 0u64..points.len() {
+        let p = points[i]
+        if (flags[i] & 1u8) == 0u8 {
+            if curve && !path.quadratic_to(ctrl.x, ctrl.y, type_mid(ctrl.x,p.x), type_mid(ctrl.y,p.y)) { return false }
+            ctrl = p
+            curve = true
+        } else if curve {
+            if !path.quadratic_to(ctrl.x, ctrl.y, p.x, p.y) { return false }
+            curve = false
+        } else if i != 0u64 && !path.line_to(p.x, p.y) { return false }
+    }
+    if curve && !path.quadratic_to(ctrl.x, ctrl.y, origin.x, origin.y) { return false }
+    path.close()
+}
+
+priv fn font_outline(f: TypeFont, glyph: u64, ox: i32, oy: i32, depth: i32, scale: f64, mut path: Path) -> bool {
+    if depth > 12 { return false }
+    let loc = f.loca + 4u64 * glyph
+    let start = font32(f.data, loc)
+    if start == font32(f.data, loc + 4u64) { return true }
+    let at = f.glyf + start
+    let count = signed16(f.data, at)
+    let pos = at + 10u64
+    if count < 0 {
+        loop {
+            let flags = font16(f.data, pos)
+            let child = font16(f.data, pos + 2u64)
+            if (flags & 2u64) == 0u64 || (flags & 200u64) != 0u64 { return false }
+            pos += 4u64
+            let words = (flags & 1u64) != 0u64
+            let dx = if words { signed16(f.data, pos) } else { signed8(f.data[pos]) }
+            let dy = if words { signed16(f.data, pos + 2u64) } else { signed8(f.data[pos + 1u64]) }
+            pos += if words { 4u64 } else { 2u64 }
+            if !font_outline(f, child, ox + dx, oy + dy, depth + 1, scale, mut path) { return false }
+            if (flags & 32u64) == 0u64 { break }
+        }
+        return true
+    }
+    if count == 0 { return true }
+    let contours = pos
+    pos += 2u64 * count.to_u64()
+    let len = font16(f.data, pos - 2u64) + 1u64
+    pos += 2u64 + font16(f.data, pos)
+    let flags: Vec<u8> = Vec.with_capacity(len)
+    while flags.len() < len {
+        let flag = f.data[pos]
+        pos += 1u64
+        flags.push(flag)
+        if (flag & 8u8) != 0u8 {
+            let repeats = f.data[pos].to_u64()
+            pos += 1u64
+            for _j in 0u64..repeats { flags.push(flag) }
+        }
+    }
+    let pts = Vec.filled(len, PathPoint { x: 0.0, y: 0.0 })
+    for axis in 0i32..2i32 {
+        let short = if axis == 0 { 2u8 } else { 4u8 }
+        let same = if axis == 0 { 16u8 } else { 32u8 }
+        let origin = if axis == 0 { ox } else { oy }
+        let value = 0i32
+        for i in 0u64..len {
+            if flags[i] & short != 0u8 {
+                let diff = f.data[pos].to_i32()
+                value += if flags[i] & same != 0u8 { diff } else { -diff }
+                pos += 1u64
+            } else if flags[i] & same == 0u8 {
+                value += signed16(f.data, pos)
+                pos += 2u64
+            }
+            let coord = (font_scaled(value,scale)+font_scaled(origin,scale))/64.0
+            if axis == 0 { pts[i].x = coord } else { pts[i].y = coord }
+        }
+    }
+    let first = 0u64
+    for c in 0u64..count.to_u64() {
+        let end = font16(f.data, contours + 2u64 * c) + 1u64
+        if !font_contour(pts[first..end], flags[first..end], mut path) { return false }
+        first = end
+    }
+    true
+}
+
+pub struct GlyphMask {
+    px: f64,
+    py: f64,
+    next: u32 = 0u32,
+    pub glyph: u64,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub alpha: Vec<u8>,
+}
+
+pub fn TypeFont.render(f: TypeFont, glyph: u64, size: f64, stretch: f64, italic: bool) -> Option<GlyphMask> {
+    type_mask(f,glyph,size,stretch,italic,0.0,0.0,3)
+}
+
+priv fn type_mask(f: TypeFont,glyph: u64,size: f64,stretch: f64,italic: bool,px: f64,py: f64,mode: i32) -> Option<GlyphMask> {
+    let path = Path.new()
+    if !font_outline(f, glyph, 0, 0, 0, type_scale(size,f.units), mut path) { return .None }
+    if path.segments.is_empty() {
+        return .Some(GlyphMask { glyph, px, py, x: 0, y: 0, w: 0, h: 0, alpha: [] })
+    }
+    if !path.transform(stretch, 0.0, type_skew(italic), -1.0, px, py) { return .None }
+    let bounds = path.bounds()?
+    let x = std.f64.floor(bounds.0).to_i32()
+    let y = std.f64.floor(bounds.1).to_i32()
+    let w = std.f64.ceil(bounds.2).to_i32() - x
+    let h = std.f64.ceil(bounds.3).to_i32() - y
+    if !path.translate(-x.to_f64(), -y.to_f64()) { return .None }
+    let edges: Vec<TwEdge> = []
+    if !tw_outline(mut edges,WarpGrid { x: 0.0,y: 0.0,w: 1.0,h: 1.0 },path) { return .None }
+    let box = AppRect { x: 0,y: 0,width: w,height: h }
+    let n = w.to_u64()*h.to_u64()
+    let acc = Vec.filled(n+2u64,0.0f32)
+    for e in edges { tw_area(mut acc,box,e) }
+    let alpha = Vec.filled(n,0u8)
+    let sum = 0.0f32
+    for i in 0u64..n {
+        sum += acc[i]
+        alpha[i] = (type_coverage(sum,mode)*255.0f32+0.5f32).to_u8()
+    }
+    .Some(GlyphMask { glyph, px, py, x, y, w, h, alpha })
+}

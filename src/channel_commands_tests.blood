@@ -1,0 +1,31 @@
+namespace openshopblood
+
+test "Channel limits and invalid references preserve the targeted plane" {
+    let .Some(d) = Document.new(12,8,0xff124876u32) else { assert false }
+    let cmd = ChannelCommand { op: "channel.new",fill: "white" }
+    for i in 0i32..16i32 { assert channel_execute(mut d,cmd).is_some() }
+    assert channel_execute(mut d,cmd).is_none()
+    assert channel_execute(mut d,ChannelCommand { op: "channel.delete",channel: ch_index(16) }).is_none()
+    assert channel_execute(mut d,ChannelCommand { op: "channel.delete",document: ch_index(1) }).is_none()
+    assert d.channels.count() == 16 && d.channels.target == 15
+    assert d.channels.items[15].coverage.mask[0] == 255u8
+}
+
+test "Channel deletion cannot remove the last Multichannel plane" {
+    let .Some(d) = Document.new(12,8,0xff124876u32) else { assert false }
+    assert ink_convert(mut d)
+    let cmd = ChannelCommand { op: "channel.delete",channel: ch_index(0) }
+    assert channel_execute(mut d,cmd).is_some()
+    assert channel_execute(mut d,cmd).is_some()
+    assert channel_execute(mut d,cmd).is_none()
+    assert d.channels.count() == 1 && d.channels.target == 0 && ink_valid(d)
+}
+
+test "Isolated channel preview does not overwrite the RGB composite" {
+    let .Some(d) = Document.new(12,8,0xff124876u32) else { assert false }
+    let base = d.composite.pixels.clone()
+    assert channel_execute(mut d,ChannelCommand { op: "channel.new",fill: "white" }).is_some()
+    let shown = Vec.new<u32>()
+    channel_screen(d,mut shown)
+    assert shown[0] == 0xffffffffu32 && d.composite.pixels == base
+}

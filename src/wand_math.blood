@@ -1,0 +1,9 @@
+namespace openshopblood.wand_math
+
+pub fn pair(v_a: i32, v_b: i32, v_x: i32, v_y: i32) -> i32 {
+    let v_delta = ((((v_a - v_b) + 256) / 2) - (((v_x - v_y) + 256) / 2))
+    if (v_delta < 0) {
+        return (0 - (2 * v_delta))
+    }
+    (2 * v_delta)
+}

@@ -1,0 +1,54 @@
+namespace openshopblood
+
+test "CMYK Levels uses threshold at crossed white and keeps other channels unchanged" {
+    let rows = tone_rows()
+    tone_values(mut rows[1],ToneValues { inBlack: .Some(185.0f32),inWhite: .Some(126.0f32) })
+    assert tone_prepare(mut rows,false)
+    for k in 0u32..256u32 {
+        let x = k.to_f32()/255.0f32
+        assert tone_lookup(rows[1].table,x) == (if k <= 126u32 { 0.0f32 } else { 1.0f32 })
+        assert ink_byte8(tone_lookup(rows[4].table,x)).to_u32() == k
+    }
+    assert rows[1].levels[0] == rows[1].levels[1]
+    tone_values(mut rows[0],ToneValues { outWhite: .Some(14.0f32),outBlack: .Some(240.0f32) })
+    assert tone_refresh(mut rows,false,0u64)
+    assert ink_byte8(rows[1].table[4095]) == 14u8 && ink_byte8(rows[1].table[0]) == 240u8
+}
+
+test "CMYK tone edits refresh only the changed tables and history rebuilds every sample" {
+    for curves in [false,true] {
+        let rows = tone_rows()
+        assert tone_prepare(mut rows,curves)
+        for i in 0u64..5u64 {
+            if curves {
+                assert fx_curve_add(mut rows[i].curve,FxPoint { x: 0.35f32,y: 0.87f32 })
+            } else { rows[i].levels[4] = 1.83f32 }
+            assert tone_refresh(mut rows,curves,i)
+            let fresh = tone_settings(rows)
+            assert fresh[i].table.is_empty() && tone_prepare(mut fresh,curves)
+            for j in 0u64..5u64 { assert fresh[j].table == rows[j].table }
+        }
+    }
+}
+
+test "CMYK curve settings survive copies and reject truncated or oversized point lists" {
+    let .Some(d) = Document.new(7,4,0xff613488u32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.curves" }) == 1
+    assert fx_curve_add(mut d.layers.layers[1].tones[4].curve,FxPoint { x: 0.5f32,y: 0.35f32 })
+    assert tone_refresh(mut d.layers.layers[1].tones,true,4u64)
+    assert d.duplicate_layer(1,"Copy") == 2
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    assert before.layers[2].tones[4].table.is_empty()
+    let table = d.layers.layers[1].tones[4].table.clone()
+    d.layers.layers[2].tones[4].curve.points[1].y = 0.12f32
+    assert tone_refresh(mut d.layers.layers[2].tones,true,4u64)
+    assert table != d.layers.layers[2].tones[4].table
+    assert before.apply(mut d.layers) && d.layers.layers[2].tones[4].table == table
+    let data = [0u8,0,1,0,0,0,1,0,20]
+    let cursor = PsdCursor { pos: 0u64,end: 9u64,little: false,bad: false }
+    assert tone_read(data,mut cursor,true).is_none()
+    data[8] = 2u8
+    cursor.pos = 0u64
+    assert tone_read(data,mut cursor,true).is_none()
+}

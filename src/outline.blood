@@ -1,0 +1,210 @@
+namespace openshopblood
+
+pub struct Outline {
+    pub ramp: Option<Ramp> = .None,
+    pub texture: Option<PatternPlacement> = .None,
+    pub enabled: bool = false,
+    pub color: u32 = 0xff000000u32,
+    pub width: f32 = 3.0f32,
+    pub opacity: f32 = 1.0f32,
+    pub limit: f32 = 100.0f32,
+    pub offset: f32 = 0.0f32,
+    pub align: i32 = 0,
+    pub cap: i32 = 0,
+    pub join: i32 = 0,
+    pub count: u64 = 0u64,
+    pub pattern: [f32; 32] = [0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32],
+}
+
+priv fn outline_valid(st: Outline) -> bool {
+    if st.width < 0.0f32 || st.width > 1000000.0f32 || st.opacity < 0.0f32 || st.opacity > 1.0f32 ||
+        st.limit < 1.0f32 || st.limit > 500.0f32 || std.f64.abs(st.offset.to_f64()) > 1000000.0 || st.count > 32u64 { return false }
+    let sum = 0.0f32
+    for i in 0u64..st.count {
+        let d = st.pattern[i]
+        if d < 0.0f32 || d > 10000.0f32 { return false }
+        sum += d
+    }
+    st.count == 0u64 || sum >= 0.01f32
+}
+
+@derive(std.Json)
+priv struct OutlineEdit {
+    width: Option<f32> = .None,
+    opacity: Option<f32> = .None,
+    color: Option<std.json.Value> = .None,
+    fill: Option<std.json.Value> = .None,
+    miterLimit: Option<f32> = .None,
+    dashOffset: Option<f32> = .None,
+    dashes: std.FieldPatch<Vec<f32>> = .Unchanged,
+    align: str = "",
+    cap: str = "",
+    join: str = "",
+}
+
+priv fn outline_edit(old: Outline, raw: std.json.Value, fg: u32) -> Option<Outline> {
+    let json = std.json.encode(raw)
+    if json == "false" || json == "null" { return .Some(Outline {}) }
+    let edit = std.json.decode<OutlineEdit>(json) catch { std.json.Bad { .. } => return .None }
+    let st = old.clone()
+    if !st.enabled { st = Outline { enabled: true,color: fg | 0xff000000u32 } }
+    if !edit.color.is_none() || !edit.fill.is_none() {
+        let paint = if edit.color.is_none() { edit.fill.clone() } else { edit.color.clone() }
+        let .Some(value) = paint else { return .None }
+        st.texture = .None
+        if !value.get_view("pattern").is_none() {
+            st.ramp = .None
+            st.texture = .Some(shape_texture(value)?)
+        } else if value.get_view("gradient") is .Some(g) { st.ramp = .Some(ramp_parse(g)?) }
+        else {
+            st.ramp = .None
+            st.color = paths_color(PathCommand { op: "path.fill",color: move paint },fg,0xffffffu32)?
+        }
+    }
+    st.width = edit.width ?? st.width
+    st.limit = edit.miterLimit ?? st.limit
+    st.offset = edit.dashOffset ?? st.offset
+    if edit.opacity is .Some(p) { st.opacity = p/100.0f32 }
+    st.align = match edit.align { "" => st.align,"center" | "centre" => 0,"inside" => 1,"outside" => 2,_ => return .None }
+    st.cap = match edit.cap { "" => st.cap,"butt" => 0,"round" => 1,"square" => 2,_ => return .None }
+    st.join = match edit.join { "" => st.join,"miter" => 0,"round" => 1,"bevel" => 2,_ => return .None }
+    if edit.dashes.is_clear() { st.count = 0u64 }
+    if edit.dashes is .Set { value: d } {
+        if d.len() > 32u64 { return .None }
+        st.count = d.len()
+        for i in 0u64..st.count { st.pattern[i] = d[i] }
+    }
+    if !outline_valid(st) { return .None }
+    .Some(st)
+}
+
+priv fn outline_free(spec: ShapeSpec) -> ShapeSpec {
+    let sh = shape_free(spec.color)
+    sh.stroke = spec.stroke.clone()
+    sh.ramp = spec.ramp.clone()
+    sh.texture = spec.texture.clone()
+    sh.fill_on = spec.fill_on
+    sh.aligned = spec.aligned
+    sh
+}
+
+// A stroked shape caches the combined straight RGBA in its canvas, not an
+// extra permanent stroke plane. Its editable path remains the source of truth.
+priv fn ol_baked(sh: ShapeSpec) -> bool { sh.aligned || sh.stroke.enabled || !sh.fill_on || !sh.texture.is_none() || !sh.ramp.is_none() }
+
+priv fn ol_area(sh: ShapeSpec, vm: VectorMask, w: i32, h: i32) -> Option<Vec<f32>> {
+    if !sh.fill_on && sh.stroke.align == 0 { return .Some([]) }
+    vm_coverage(vm,w,h,false)
+}
+
+priv fn ol_render(sh: ShapeSpec, vm: VectorMask, w: i32, h: i32, tiles: [PatternTile]) -> Option<Vec<u32>> {
+    if sh.aligned && !vm.inverted {
+        let fitted = edge_fit(sh,vm)?
+        if !fitted.contours.is_empty() { return ol_paint(sh,fitted,w,h,tiles) }
+    }
+    ol_paint(sh,vm,w,h,tiles)
+}
+
+priv fn ol_paint(sh: ShapeSpec, vm: VectorMask, w: i32, h: i32, tiles: [PatternTile]) -> Option<Vec<u32>> {
+    let fill = ol_area(sh,vm,w,h)?
+    let st = sh.stroke
+    if !outline_valid(st) { return .None }
+    let count = w.to_u64()*h.to_u64()
+    if count > MAX_STACK_PIXELS { return .None }
+    let out = Vec.filled(count,0u32)
+    let align = st.align
+    for sub in vm.contours { if !sub.closed { align = 0; break } }
+    let coverage: Vec<f32> = []
+    if st.enabled && st.width > 0.0f32 && st.opacity > 0.0f32 {
+        let path = ol_path(vm,st,st.width.to_f64()*(if align == 0 { 1.0 } else { 2.0 }))?
+        coverage = vm_coverage(path,w,h,false)?
+    }
+    if !sh.ramp.is_none() || !st.ramp.is_none() || textured(sh) {
+        ramp_render(sh,vm,w,h,fill,coverage,align,tiles,mut out)?
+        return .Some(move out)
+    }
+    let fa = if sh.fill_on { (sh.color >> 24).to_f64()/255.0 } else { 0.0 }
+    let sa = (st.color >> 24).to_f64()/255.0*st.opacity.to_f64()
+    if coverage.is_empty() {
+        if fa > 0.0 {
+            let rgb = sh.color & 0xffffffu32
+            for i in 0u64..fill.len() {
+                if fill[i] == 1.0f32 { out[i] = sh.color }
+                else if fill[i] > 0.0f32 {
+                    let a = (fill[i].to_f64()*fa*255.0+0.5).to_u32()
+                    if a != 0u32 { out[i] = rgb | (a << 24) }
+                }
+            }
+        }
+        return .Some(move out)
+    }
+    if fa == 0.0 && align == 0 {
+        let rgb = st.color & 0xffffffu32
+        for i in 0u64..coverage.len() {
+            let v = coverage[i]
+            if v <= 0.0f32 { continue }
+            let a = (v.to_f64()*sa*255.0+0.5).to_u32()
+            if a != 0u32 { out[i] = rgb | (a << 24) }
+        }
+        return .Some(move out)
+    }
+    if fill.len() != count { return .None }
+    for i in 0u64..fill.len() {
+        let f = fill[i].to_f64()
+        let dst = fa*f
+        let src = coverage[i].to_f64()*sa
+        if align == 1 { src *= f } else if align == 2 { src *= 1.0-f }
+        let alpha = src+dst*(1.0-src)
+        if alpha*255.0 < 0.5 { continue }
+        let rgb = 0u32
+        if src == 0.0 { rgb = sh.color & 0xffffffu32 }
+        else if dst == 0.0 || src == 1.0 { rgb = st.color & 0xffffffu32 }
+        else {
+            for shift in [0u32,8u32,16u32] {
+                let v = openshopblood.outline_math.channel(((st.color >> shift)&255u32).to_f64(),
+                    ((sh.color >> shift)&255u32).to_f64(),src,dst,alpha)
+                rgb = rgb | ((v+0.5).to_u32() << shift)
+            }
+        }
+        out[i] = rgb | ((alpha*255.0+0.5).to_u32() << 24)
+    }
+    .Some(move out)
+}
+
+pub struct ShapeClipboard {
+    pub aligned: bool = false,
+    pub stroke: Option<Outline> = .None,
+    pub fill: Option<u32> = .None,
+    pub ramp: Option<Ramp> = .None,
+    pub texture: Option<PatternPlacement> = .None,
+}
+
+priv fn style_copy(mut clip: ShapeClipboard, sh: ShapeSpec, stroke: bool) -> bool {
+    if stroke { clip.stroke = .Some(sh.stroke.clone()); clip.aligned = sh.aligned }
+    else if sh.fill_on { clip.fill = .Some(sh.color); clip.ramp = sh.ramp.clone(); clip.texture = sh.texture.clone() }
+    else { return false }
+    true
+}
+
+priv fn style_paste(clip: ShapeClipboard, spec: ShapeSpec, stroke: bool) -> Option<ShapeSpec> {
+    let sh = spec.clone()
+    if stroke { sh.stroke = clip.stroke.clone()?; sh.aligned = clip.aligned }
+    else { sh.color = clip.fill?; sh.ramp = clip.ramp.clone(); sh.texture = clip.texture.clone(); sh.fill_on = true }
+    .Some(sh)
+}
+
+priv fn style_command(mut d: Document,mut clip: ShapeClipboard,cmd: ShapeCommand) -> bool {
+    let copying = cmd.op == "path.style.copyFill" || cmd.op == "path.style.copyStroke"
+    if !copying && cmd.op != "path.style.pasteFill" && cmd.op != "path.style.pasteStroke" { return false }
+    let stroke = cmd.op == "path.style.copyStroke" || cmd.op == "path.style.pasteStroke"
+    let i = d.active_layer()
+    if !copying && cmd.layer is .Some(id) { i = mask_index(d.layers,id) }
+    if i < 0 || i >= d.layer_count() { return false }
+    let .Some(sh) = d.layers.layers[i.to_u64()].shape else { return false }
+    if copying { return style_copy(mut clip,sh,stroke) }
+    if mask_locked(d.layers,i) { return false }
+    let .Some(next) = style_paste(clip,sh,stroke) else { return false }
+    let .Some(vm) = d.layers.layers[i.to_u64()].vector else { return false }
+    let path = vm.clone()
+    shape_commit(mut d,i,"",next,move path)
+}

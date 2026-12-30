@@ -1,0 +1,33 @@
+namespace openshopblood
+
+priv fn shadow_write(mut out: std.bytes.Bytes,c: OverlayEffect) {
+    if c.satin { fx_bool(mut out,"Invr",c.invert) } else { fx_bool(mut out,"uglg",c.global) }
+    ol_unit(mut out,"lagl","#Ang",c.angle.to_f64())
+    ol_unit(mut out,"Dstn","#Pxl",c.distance.to_f64())
+    if !c.satin { ol_unit(mut out,"Ckmt","#Pxl",c.spread.to_f64()*100.0) }
+    ol_unit(mut out,"blur","#Pxl",c.size.to_f64())
+    if !c.satin { ol_unit(mut out,"Nose","#Prc",c.noise.to_f64()*100.0) }
+    fx_bool(mut out,"AntA",c.aa)
+    if c.shadow == 2 { fx_bool(mut out,"layerConceals",c.knock) }
+    fx_curve_write(mut out,if c.satin { "MpgS" } else { "TrnS" },c.curve)
+}
+
+priv fn shadow_read(data: [u8],mut r: TyReader,mut c: OverlayEffect,key: str,tag: str) -> Option<()> {
+    if (key == "TrnS" || key == "MpgS") && tag == "Objc" { c.curve = fx_curve_read(data,mut r)?; return .Some(()) }
+    if tag == "bool" {
+        let on = r.num(data,1u64)? != 0u64
+        if key == "uglg" { c.global = on }
+        else if key == "layerConceals" { c.knock = on }
+        else if key == "Invr" { c.invert = on }
+        else if key == "AntA" { c.aa = on }
+        return .Some(())
+    }
+    let v = ol_number(data,mut r,tag)?.to_f32()
+    if key == "lagl" { c.angle = v }
+    else if key == "Dstn" && v >= 0.0f32 && v <= 1000000.0f32 { c.distance = v }
+    else if key == "blur" && v >= 0.0f32 && v <= 512.0f32 { c.size = v }
+    else if key == "Ckmt" { c.spread = ramp_unit(v/100.0f32) }
+    else if key == "Nose" { c.noise = ramp_unit(v/100.0f32) }
+    else { return .None }
+    .Some(())
+}

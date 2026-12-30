@@ -1,0 +1,143 @@
+namespace openshopblood
+
+priv fn cut_table(s: f32,values: [f32; 11]) -> f32 {
+    let i = std.num.min(9u64,s.to_u64())
+    openshopblood.fx_blur_math.fade(values[i],values[i+1u64],s-i.to_f32())
+}
+
+priv fn cut_root(mut parent: Vec<i32>,id: i32) -> i32 {
+    let i = id.to_u64()
+    while parent[i] != i.to_i32() {
+        let p = parent[i].to_u64()
+        parent[i] = parent[p]
+        i = p
+    }
+    i.to_i32()
+}
+
+// Pack (area, raster-order component id) for deterministic smallest-first merges.
+priv fn cut_enqueue(mut heap: Vec<u64>,area: i32,id: i32) {
+    let key = (area.to_u64()<<32)|id.to_u64()
+    let i = heap.len()
+    heap.push(key)
+    while i > 0u64 {
+        let p = (i-1u64)/2u64
+        if heap[p] <= key { break }
+        heap[i] = heap[p]
+        i = p
+    }
+    heap[i] = key
+}
+
+priv fn cut_dequeue(mut heap: Vec<u64>) -> u64 {
+    let first = heap[0]
+    let last = heap.pop() catch { _ => return first }
+    let i = 0u64
+    while i*2u64+1u64 < heap.len() {
+        let j = i*2u64+1u64
+        if j+1u64 < heap.len() && heap[j+1u64] < heap[j] { j += 1u64 }
+        if heap[j] >= last { break }
+        heap[i] = heap[j]
+        i = j
+    }
+    if !heap.is_empty() { heap[i] = last }
+    first
+}
+
+priv fn cut_regions(rgb: [[f32; 4]],w: i32,h: i32,e: ArtEffect,mut ids: Vec<i32>) -> Vec<[f32; 4]> {
+    let n = ids.len()
+    let levels = std.f64.round(e.a.to_f32().to_f64()).to_i32()
+    let min_area = std.f64.round(cut_table(e.b.to_f32(),[25.0f32,25.0,25.0,50.0,100.0,400.0,1500.0,5000.0,10000.0,16000.0,30000.0]).to_f64()).to_i32()
+    let band = Vec.filled(n,0u8)
+    for i in 0u64..n {
+        let tone = art_clamp(sketch_input(rgb[i],true))
+        band[i] = std.num.min(levels-1,(tone*levels.to_f32()).to_i32()).to_u8()
+    }
+    // Component pixels form linked queues. Concatenating on merge costs O(1);
+    // only the extracted small region needs its shared borders counted.
+    let next = Vec.filled(n,-1i32)
+    let head: Vec<i32> = []
+    let tail: Vec<i32> = []
+    let area: Vec<i32> = []
+    let parent: Vec<i32> = []
+    let heap: Vec<u64> = []
+    for start in 0u64..n {
+        if ids[start] >= 0 { continue }
+        let id = head.len().to_i32()
+        let end = start
+        let cur = start.to_i32()
+        let count = 0i32
+        ids[start] = id
+        while cur >= 0 {
+            let i = cur.to_u64()
+            let x = cur%w
+            for j in [cur-w,if x > 0 { cur-1 } else { -1 },if x+1 < w { cur+1 } else { -1 },cur+w] {
+                if j < 0 || j >= w*h { continue }
+                let q = j.to_u64()
+                if ids[q] >= 0 || band[q] != band[start] { continue }
+                ids[q] = id
+                next[end] = j
+                end = q
+            }
+            count += 1
+            cur = next[i]
+        }
+        head.push(start.to_i32())
+        tail.push(end.to_i32())
+        area.push(count)
+        parent.push(id)
+        if count < min_area { cut_enqueue(mut heap,count,id) }
+    }
+    let sum = Vec.filled(head.len(),[0.0f64; 3])
+    for i in 0u64..n {
+        let j = ids[i].to_u64()
+        for k in 0u64..3u64 { sum[j][k] += rgb[i][k].to_f64() }
+    }
+    let shared = Vec.filled(head.len(),0i32)
+    let touched: Vec<u64> = []
+    while !heap.is_empty() {
+        let key = cut_dequeue(mut heap)
+        let id = key&0xffffffffu64
+        if parent[id] != id.to_i32() || area[id] != (key>>32).to_i32() { continue }
+        let cur = head[id]
+        let best = id
+        let longest = 0i32
+        while cur >= 0 {
+            let x = cur%w
+            for j in [cur-w,if x > 0 { cur-1 } else { -1 },if x+1 < w { cur+1 } else { -1 },cur+w] {
+                if j < 0 || j >= w*h { continue }
+                let q = cut_root(mut parent,ids[j.to_u64()]).to_u64()
+                if q == id { continue }
+                if shared[q] == 0 { touched.push(q) }
+                shared[q] += 1
+                if shared[q] > longest || (shared[q] == longest && q < best) {
+                    longest = shared[q]
+                    best = q
+                }
+            }
+            cur = next[cur.to_u64()]
+        }
+        for q in touched { shared[q] = 0 }
+        touched.clear()
+        if best == id { continue }
+        parent[id] = best.to_i32()
+        area[best] += area[id]
+        next[tail[best].to_u64()] = head[id]
+        tail[best] = tail[id]
+        for k in 0u64..3u64 { sum[best][k] += sum[id][k] }
+        if area[best] < min_area { cut_enqueue(mut heap,area[best],best.to_i32()) }
+    }
+    let colors: Vec<[f32; 4]> = []
+    let index = Vec.filled(head.len(),-1i32)
+    for id in mut ids {
+        let root = cut_root(mut parent,id).to_u64()
+        if index[root] < 0 {
+            index[root] = colors.len().to_i32()
+            let p = [0.0f32; 4]
+            for k in 0u64..3u64 { p[k] = (sum[root][k]/area[root].to_f64()).to_f32() }
+            colors.push(p)
+        }
+        id = index[root]
+    }
+    colors
+}

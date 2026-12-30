@@ -1,0 +1,84 @@
+namespace openshopblood
+
+priv fn fx_path_label(g: FxGallery,panel: FxPanel,slot: i32) -> str {
+    let count = g.paths.len()
+    if count == 0u64 { return if slot == 2 { "Add path" } else { "" } }
+    let j = panel.pin%count
+    let p = g.paths[j]
+    if slot == 1 { return "${std.json.encode(p.speed)} px" }
+    if slot == 2 { return "Path ${j+1u64}/$count" }
+    let i = panel.gallery_control%3
+    if slot == 5 {
+        if i == 0 { return "< Taper >" }
+        if i == 1 { return "< Paths >" }
+        return "< Points >"
+    }
+    if i == 0 { return "${std.json.encode(p.taper)}%" }
+    "- Delete / Add +"
+}
+
+priv fn fx_path_step(mut panel: FxPanel,mut item: SmartFilter,slot: i32,step: i32,fine: bool) -> bool {
+    let count = item.gallery.paths.len()
+    if count == 0u64 {
+        if slot != 2 { return false }
+        item.gallery.paths.push(FxPath {})
+        panel.pin = 0u64
+        item.params.radius = 50
+        return true
+    }
+    let j = panel.pin%count
+    if slot == 2 {
+        panel.pin = (j.to_i32()+count.to_i32()+step).to_u64()%count
+        panel.knot = 0u64
+        return false
+    }
+    if slot == 5 {
+        panel.gallery_control = (panel.gallery_control+step+3)%3
+        return false
+    }
+    let p = item.gallery.paths[j].clone()
+    let control = panel.gallery_control%3
+    if slot == 1 {
+        let delta = if fine { 0.1 } else { 1.0 }
+        p.speed = std.num.min(500.0,std.num.max(0.0,std.f64.round((p.speed+delta*step.to_f64())*10.0)/10.0))
+    } else if control == 0 {
+        p.taper = std.num.min(100.0,std.num.max(0.0,p.taper+step.to_f64()))
+    } else if control == 1 {
+        item.gallery.explicit = true
+        if step > 0 && count < 512u64 {
+            item.gallery.paths.push(FxPath { points:[[0.2,0.25],[0.8,0.75]] })
+            panel.pin = count
+        } else if step < 0 {
+            let _ = item.gallery.paths.remove(j) catch { std.NotFound { .. } => return false }
+            panel.pin = 0u64
+        } else { return false }
+        panel.knot = 0u64
+        item.params.radius = if item.gallery.paths.is_empty() { 0 } else { type_round(item.gallery.paths[0].speed) }
+        return fx_paths_valid(item.gallery)
+    } else {
+        let n = p.points.len()
+        item.gallery.explicit = true
+        if step < 0 {
+            if n <= 2u64 { return false }
+            let _ = p.points.remove(panel.knot%n) catch { std.NotFound { .. } => return false }
+            panel.knot = 0u64
+        } else if n < 2u64 {
+            p.points.push([0.5,0.5])
+            panel.knot = n
+        } else {
+            let k = std.num.min(n-2u64,panel.knot%n)
+            let x = (p.points[k][0]+p.points[k+1u64][0])/2.0
+            let y = (p.points[k][1]+p.points[k+1u64][1])/2.0
+            p.points.push([x,y])
+            let at = n
+            while at > k+1u64 {
+                p.points.swap(at,at-1u64)
+                at -= 1u64
+            }
+            panel.knot = at
+        }
+    }
+    item.gallery.paths[j] = move p
+    item.params.radius = type_round(item.gallery.paths[0].speed)
+    fx_paths_valid(item.gallery)
+}

@@ -1,0 +1,171 @@
+namespace openshopblood
+
+priv fn ramp_noise(x: u64,y: u64) -> f32 {
+    (ramp_threshold(x,y)-0.5f32)/255.0f32
+}
+
+priv fn ramp_threshold(x: u64,y: u64) -> f32 {
+    let h = ((x*0x9e3779b1u64) ^ (y*0x85ebca77u64)) & 0xffffffffu64
+    h = ((h ^ (h >> 15))*0x2c1b3c6du64) & 0xffffffffu64
+    ((h ^ (h >> 12)) & 65535u64).to_f32()/65536.0f32
+}
+
+priv fn ramp_rgba(c: u32) -> [f32; 4] {
+    [((c >> 16)&255u32).to_f32()/255.0f32,((c >> 8)&255u32).to_f32()/255.0f32,
+        (c&255u32).to_f32()/255.0f32,(c >> 24).to_f32()/255.0f32]
+}
+
+priv fn ramp_alpha(stops: [RampOpacity], t: f32) -> f32 {
+    if stops.len == 0u64 { return 1.0f32 }
+    if t <= stops[0].t { return stops[0].alpha }
+    let lo = 1u64
+    let hi = stops.len
+    while lo < hi {
+        let i = (lo+hi)/2u64
+        if stops[i].t < t { lo = i+1u64 } else { hi = i }
+    }
+    let a = stops[lo-1u64]
+    if lo == stops.len { return a.alpha }
+    let b = stops[lo]
+    a.alpha+(b.alpha-a.alpha)*((t-a.t)/(b.t-a.t))
+}
+
+priv fn ramp_sample(g: Ramp, f: RampFrame, x: u64, y: u64) -> [f32; 4] {
+    let t = ramp_position(f,g,x.to_f64()+0.5,y.to_f64()+0.5)
+    ramp_at(g,t,if g.dither { ramp_noise(x,y) } else { 0.0f32 })
+}
+
+priv fn ramp_at(g: Ramp,t: f32,noise: f32) -> [f32; 4] {
+    if !g.samples.is_empty() {
+        let pos = t*96.0f32
+        let i = std.num.min(95u64,pos.to_u64())
+        let c = g.samples[i]
+        let b = g.samples[i+1u64]
+        for j in 0u64..4u64 { c[j] += (b[j]-c[j])*(pos-i.to_f32()) }
+        c[3] *= ramp_alpha(g.opacity,t)
+        if noise != 0.0f32 { for j in 0u64..3u64 { c[j] = ramp_unit(c[j]+noise) } }
+        return c
+    }
+    let lo = 0u64
+    let hi = g.stops.len()
+    while lo < hi {
+        let i = (lo+hi)/2u64
+        if g.stops[i].t < t { lo = i+1u64 } else { hi = i }
+    }
+    let c = ramp_rgba(g.stops[if lo == 0u64 { 0u64 } else { lo-1u64 }].color)
+    if lo > 0u64 && lo < g.stops.len() {
+        let a = g.stops[lo-1u64]
+        let b = g.stops[lo]
+        let u = (t-a.t)/(b.t-a.t)
+        let m = std.num.max(0.05f32,std.num.min(0.95f32,b.mid))
+        let k = if m == 0.5f32 { u } else { openshopblood.ramp_math.remap(u.to_f64(),m.to_f64()).to_f32() }
+        let dst = ramp_rgba(b.color)
+        for j in 0u64..4u64 { c[j] += (dst[j]-c[j])*k }
+    }
+    c[3] *= ramp_alpha(g.opacity,t)
+    if noise != 0.0f32 {
+        for j in 0u64..3u64 { c[j] = ramp_unit(c[j]+noise) }
+    }
+    c
+}
+
+priv fn ramp_pack(c: [f32; 4]) -> u32 {
+    let alpha = (c[3]*255.0f32+0.5f32).to_u32()
+    if alpha == 0u32 { return 0u32 }
+    (alpha << 24) | ((c[0]*255.0f32+0.5f32).to_u32() << 16) |
+        ((c[1]*255.0f32+0.5f32).to_u32() << 8) | (c[2]*255.0f32+0.5f32).to_u32()
+}
+
+priv fn ramp_render(sh: ShapeSpec,vm: VectorMask,w: i32,h: i32,fill: [f32],coverage: [f32],align: i32,tiles: [PatternTile],mut out: Vec<u32>) -> Option<()> {
+    let solid = ramp_rgba(sh.color)
+    let paint: Option<Ramp> = match sh.ramp { .Some(g) => .Some(ramp_prepare(g)),.None => .None }
+    let ink: Option<Ramp> = match sh.stroke.ramp { .Some(g) => .Some(ramp_prepare(g)),.None => .None }
+    let stroke = ramp_rgba(sh.stroke.color)
+    let frame: Option<RampFrame> = match sh.ramp { .Some(g) => .Some(ramp_frame(g,vm,w,h)), .None => .None }
+    let edge: Option<RampFrame> = match sh.stroke.ramp { .Some(g) => .Some(ramp_frame(g,vm,w,h)), .None => .None }
+    if sh.fill_on && coverage.len == 0u64 && paint is .Some(g) && frame is .Some(f) &&
+        ramp_axis(g,f,w.to_u64(),h.to_u64(),fill,mut out) { return .Some(()) }
+    let face = texture_brush(sh.texture,tiles,vm,w,h)?
+    let rim = texture_brush(sh.stroke.texture,tiles,vm,w,h)?
+    for y in 0u64..h.to_u64() {
+        let row = y*w.to_u64()
+        for x in 0u64..w.to_u64() {
+            let i = row+x
+            let area = if fill.len == 0u64 { 0.0f32 } else { fill[i] }
+            let v = if coverage.len == 0u64 { 0.0f32 } else { coverage[i] }
+            if align == 1 { v *= area } else if align == 2 { v *= 1.0f32-area }
+            if v <= 0.0f32 && (!sh.fill_on || area <= 0.0f32) { continue }
+            let dst = solid
+            if sh.fill_on && area > 0.0f32 {
+                if paint is .Some(g) && frame is .Some(f) { dst = ramp_sample(g,f,x,y) }
+                if face is .Some(t) { dst = texture_pixel(t,tiles[t.index].image,x,y) }
+                dst[3] *= area
+            } else { dst[3] = 0.0f32 }
+            if v > 0.0f32 {
+                let src = stroke
+                if ink is .Some(g) && edge is .Some(f) { src = ramp_sample(g,f,x,y) }
+                if rim is .Some(t) { src = texture_pixel(t,tiles[t.index].image,x,y) }
+                let sa = src[3]*v*sh.stroke.opacity
+                let alpha = sa+dst[3]*(1.0f32-sa)
+                if alpha <= 0.0f32 { continue }
+                for k in 0u64..3u64 { dst[k] = (src[k]*sa+dst[k]*dst[3]*(1.0f32-sa))/alpha }
+                dst[3] = alpha
+            }
+            out[i] = ramp_pack(dst)
+        }
+    }
+    .Some(())
+}
+
+// A linear ramp is monotone along either axis. If the two extreme pixels
+// map to the same f32 position, every intervening sample is identical.
+priv fn ramp_axis(g: Ramp,f: RampFrame,w: u64,h: u64,area: [f32],mut out: Vec<u32>) -> bool {
+    let colors = ramp_axis_samples(g,f,w,h)
+    if colors.is_empty() { return false }
+    let vertical = std.f64.abs(f.c) < 1e-12
+    let packed: Vec<u32> = []
+    for c in colors { packed.push(ramp_pack(c)) }
+    if area.len == 0u64 {
+        for y in 0u64..h {
+            if vertical {
+                let color = packed[y]
+                for x in 0u64..w { out[y*w+x] = color }
+            } else { for x in 0u64..w { out[y*w+x] = packed[x] } }
+        }
+        return true
+    }
+    for y in 0u64..h {
+        let row = y*w
+        for x in 0u64..w {
+            let i = row+x
+            if area[i] == 0.0f32 { continue }
+            let k = if vertical { y } else { x }
+            if area[i] == 1.0f32 { out[i] = packed[k] }
+            else {
+                let c = colors[k]
+                c[3] *= area[i]
+                out[i] = ramp_pack(c)
+            }
+        }
+    }
+    true
+}
+
+// A near-axis angle can straddle a hard stop. Reuse a sample only if the
+// projected position is identical at both ends of every row or column.
+priv fn ramp_axis_samples(g: Ramp,f: RampFrame,w: u64,h: u64) -> Vec<[f32; 4]> {
+    if g.style != 0 || g.dither || (std.f64.abs(f.c) > 1e-12 && std.f64.abs(f.s) > 1e-12) { return [] }
+    let vertical = std.f64.abs(f.c) < 1e-12
+    let n = if vertical { h } else { w }
+    let colors: Vec<[f32; 4]> = []
+    for i in 0u64..n {
+        let x = if vertical { 0u64 } else { i }
+        let y = if vertical { i } else { 0u64 }
+        let last_x = if vertical { w-1u64 } else { i }
+        let last_y = if vertical { i } else { h-1u64 }
+        if ramp_position(f,g,x.to_f64()+0.5,y.to_f64()+0.5) != ramp_position(f,g,last_x.to_f64()+0.5,last_y.to_f64()+0.5) { return [] }
+        let c = ramp_sample(g,f,x,y)
+        colors.push(c)
+    }
+    colors
+}

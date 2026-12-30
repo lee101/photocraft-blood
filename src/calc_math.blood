@@ -1,0 +1,42 @@
+namespace openshopblood.calc_math
+
+pub fn mix(v_base: f32, v_applied: f32, v_weight: f32) -> f32 {
+    (v_base + ((v_applied - v_base) * v_weight))
+}
+
+pub fn masked(v_base: f32, v_applied: f32, v_opacity: f32, v_mask: f32) -> f32 {
+    (v_base + (((v_applied - v_base) * v_opacity) * v_mask))
+}
+
+pub fn alpha(v_base: f32, v_weight: f32) -> f32 {
+    (v_weight + (v_base * (1.0 - v_weight)))
+}
+
+pub fn over(v_base: f32, v_top: f32, v_mixed: f32, v_a: f32, v_weight: f32, v_out: f32) -> f32 {
+    let v_blended = (v_top + ((v_mixed - v_top) * v_a))
+    (((v_weight * v_blended) + ((v_a * (1.0 - v_weight)) * v_base)) / v_out)
+}
+
+pub fn scaled(v_base: f32, v_delta: f32, v_scale: f32, v_offset: f32) -> f32 {
+    (((v_base + v_delta) / v_scale) + v_offset)
+}
+
+pub fn lum(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.3 * v_r) + (0.59 * v_g)) + (0.11 * v_b))
+}
+
+pub fn soft(v_base: f32, v_top: f32) -> f32 {
+    (((2.0 * v_base) * v_top) + ((v_base * v_base) * (1.0 - (2.0 * v_top))))
+}
+
+pub fn curve(v_b: f32) -> f32 {
+    (((((16.0 * v_b) - 12.0) * v_b) + 4.0) * v_b)
+}
+
+pub fn tone(v_ink: f32) -> f32 {
+    (1.0 - v_ink)
+}
+
+pub fn plate_mix(v_base: f32, v_applied: f32, v_weight: f32) -> f32 {
+    (1.0 - (v_base + ((v_applied - v_base) * v_weight)))
+}

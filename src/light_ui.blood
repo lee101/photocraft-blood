@@ -1,0 +1,112 @@
+namespace openshopblood
+
+priv fn lt_change(mut s: AppState,value: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let i = s.tone_dialog.control.to_u64()
+    let p = s.doc.layers.layers[a].node.adjustment.light
+    let v = if i == 0u64 { value.to_f32()/20.0f32 } else { value.to_f32() }
+    p.values[i] = lt_limit(i,v)
+    p.original = false
+    s.doc.layers.layers[a].node.adjustment.light = p
+    s.needs_composite = true
+}
+
+priv fn lt_drag(mut s: AppState,mx: i32) {
+    let x = std.num.min(256,std.num.max(0,mx-tone_left(s)-28))
+    lt_change(mut s,(200*x+128)/256-100)
+}
+
+priv fn lt_click(mut s: AppState,x: i32,y: i32) {
+    if x < 20 || x > 292 || y < 40 || y >= 340 { return }
+    s.tone_dialog.control = (y-40)/50
+    s.tone_dialog.dragging = true
+    lt_drag(mut s,x+tone_left(s))
+}
+
+priv fn lt_position(p: LightSettings,i: u64) -> i32 {
+    std.f32.round(if i == 0u64 { p.values[i]*20.0f32 } else { p.values[i] }).to_i32()
+}
+
+priv fn lt_key(mut s: AppState,key: i32,mods: u16) {
+    let shift = (mods&KMOD_SHIFT) != 0u16
+    if key == SDLK_TAB {
+        s.tone_dialog.control = (s.tone_dialog.control+(if shift { 5 } else { 1 }))%6
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let p = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.adjustment.light
+    let step: i32 = if shift { 10 } else { 1 }
+    lt_change(mut s,lt_position(p,s.tone_dialog.control.to_u64())+(if key == SDLK_RIGHT { step } else { -step }))
+}
+
+priv fn lt_draw(s: AppState,p: LightSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Light",x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,"Live preview",x+206,y+10,accent)
+    let labels = ["Exposure (EV)","Contrast","Highlights","Shadows","Whites","Blacks"]
+    for i in 0i32..6i32 {
+        let top = y+43+i*50
+        let k = i.to_u64()
+        let v = lt_position(p,k)
+        let pos = ((v+100)*256+100)/200
+        let tint = if i == s.tone_dialog.control { accent } else { muted }
+        let label = if i == 0 { fmt_f64_3(p.values[k].to_f64()) } else { "$v" }
+        sdl_draw_text(ren,s.font,labels[k],x+28,top,tint)
+        sdl_draw_text(ren,s.font,label,x+224,top,fg)
+        sdl_fill_rect(ren,x+28,top+27,256,6,0xff191a20u32)
+        sdl_fill_rect(ren,x+155,top+23,2,14,muted)
+        sdl_fill_rect(ren,x+24+pos,top+21,8,18,tint)
+    }
+    sdl_draw_text(ren,s.font,"Tab: next control    Arrows: fine tune",x+28,y+344,muted)
+    tone_buttons(s,x,y)
+}
+
+priv fn test_ui_light(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let old = s.doc.layers.layers[0].canvas.pixels[0]
+    s.doc.layers.layers[0].canvas.pixels[0] = 0xff735abau32
+    if !s.doc.refresh_composite() { return false }
+    let pixels = s.doc.composite.pixels.clone()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    for i in 0..3 {
+        handle_mouse_down(mut s,55,12,0u16)
+        handle_mouse_down(mut s,90,515,0u16)
+        handle_mouse_down(mut s,90,if i == 0 { 442 } else { 82 },0u16)
+        if s.file_mode != .PressTone || s.tone_dialog.kind != .Light { return false }
+        if i == 0 {
+            handle_mouse_down(mut s,x+210,y+74,0u16)
+            handle_mouse_move(mut s,x+220,y+74)
+            handle_mouse_up(mut s,x+220,y+74)
+            for j in 1..6 {
+                handle_key(mut s,SDLK_TAB,0u16)
+                handle_key(mut s,if j%2 == 1 { SDLK_LEFT } else { SDLK_RIGHT },KMOD_SHIFT)
+            }
+        } else if i == 1 {
+            handle_mouse_down(mut s,x+32,y+390,0u16)
+            handle_mouse_up(mut s,x+32,y+390)
+        } else { handle_key(mut s,SDLK_LEFT,0u16) }
+        render_frame(mut s)
+        if i == 0 && !capture_renderer_bmp(s,"test-artifacts/light-layer.bmp") { return false }
+        if (s.doc.composite.pixels == pixels) != (i == 1) { return false }
+        handle_key(mut s,if i == 1 { SDLK_ESCAPE } else { SDLK_RETURN },0u16)
+        render_frame(mut s)
+    }
+    let file = "test-artifacts/light-layer.psd"
+    let .Ok(_) = s.doc.save(file) else { return false }
+    let .Ok(copy) = Document.open(file) else { return false }
+    if copy.layer_count() != 2 || copy.composite.pixels != s.doc.composite.pixels { return false }
+    let p = copy.layers.layers[1].node.adjustment.light
+    if p.values != [2.45f32,-10.0f32,10.0f32,-10.0f32,10.0f32,-10.0f32] { return false }
+    for _ in 0..2 { handle_key(mut s,SDLK_z,KMOD_CTRL); render_frame(mut s) }
+    if s.doc.layer_count() != 1 || s.doc.composite.pixels != pixels { return false }
+    s.doc.layers.layers[0].canvas.pixels[0] = old
+    s.history = HistoryStack.new(APP_MAX_HISTORY)
+    s.doc.refresh_composite()
+}

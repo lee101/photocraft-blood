@@ -1,0 +1,321 @@
+namespace openshopblood
+
+priv struct ChannelPanel {
+    open: bool = false,
+    scroll: i32 = 0,
+    transfer: i32 = 0,
+    start: i32 = 0,
+    invert: bool = false,
+    naming: bool = false,
+    text: str = "",
+}
+
+priv fn channel_panel_toggle(mut s: AppState) {
+    if s.doc.palette.is_some() { s.status = "Convert to RGB before adding channels"; return }
+    if s.channel_panel.open && !s.doc.channels.inks && !quick_on(s.doc.channels) { channel_pick(mut s.doc.channels,-1) }
+    s.channel_panel = ChannelPanel { open: !s.channel_panel.open }
+    s.needs_composite = true
+    s.status = if s.channel_panel.open { "Shift+Copy/Save: send to tab; Ctrl/Cmd+Load: from tab" } else { "Layers" }
+}
+
+priv fn ch_scroll(mut s: AppState,delta: i32) {
+    let panel = s.layout.right_panel
+    if s.channel_panel.transfer != 0 {
+        let top = if s.channel_panel.transfer == 2 { 296 } else { 268 }
+        let rows = std.num.max(1,(panel.y+panel.height-top)/28)
+        let limit = std.num.max(0,s.tabs.len().to_i32()-rows)
+        s.channel_panel.start = std.num.min(limit,std.num.max(0,s.channel_panel.start+delta))
+        return
+    }
+    let rows = std.num.max(1,(panel.y+panel.height-392)/30)
+    let limit = std.num.max(0,s.doc.channels.count()-rows)
+    s.channel_panel.scroll = std.num.min(limit,std.num.max(0,s.channel_panel.scroll+delta))
+}
+
+priv fn channel_panel_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let rp = s.layout.right_panel
+    let ren = s.renderer
+    let x = rp.x
+    let width = rp.width
+    let count = s.doc.channels.count()
+    let i = s.doc.channels.target
+    let blue = 0xff366088u32
+    let light = 0xffeeeeeeu32
+    let _ = Sdl.render_set_clip_rect(ren,.Some(SdlRect { x,y: 243,w: width,h: std.num.max(1,rp.y+rp.height-243) }))
+    sdl_fill_rect(ren,x,243,width,rp.height,0xff23242au32)
+    if s.channel_panel.transfer != 0 {
+        transfer_draw(s)
+        let _ = Sdl.render_set_clip_rect(ren,.None)
+        return
+    }
+    sdl_draw_text(ren,s.font,"Channels ($count)",x+6,249,light)
+    sdl_draw_text(ren,s.font,"Layers",x+width-56,249,0xff80c8ffu32)
+    if !s.doc.channels.gray && !quick_on(s.doc.channels) && i >= 0 && i < count && s.doc.channels.items[i.to_u64()].kind == 2u8 {
+        sdl_draw_text(ren,s.font,"Merge",x+width-120,249,0xffffc68au32)
+    } else if !quick_on(s.doc.channels) && !s.doc.channels.inks {
+        let action = if s.doc.channels.gray { "Merge" } else { "Split" }
+        sdl_draw_text(ren,s.font,action,x+width-120,249,0xff80c8ffu32)
+    }
+    if quick_on(s.doc.channels) {
+        let q = s.doc.channels.quick
+        let kind = if q.kind == 1u8 { "Masked areas" } else { "Selected areas" }
+        let pct = (q.opacity*100.0f32+0.5f32).to_i32()
+        let eye = if q.visible { "Hide" } else { "Show" }
+        sdl_fill_rect(ren,x+1,268,width-2,28,0xff70343du32)
+        sdl_draw_text(ren,s.font,"Quick Mask   |   $pct%",x+6,273,light)
+        let labels = [kind,eye,"Set FG","Exit (Q)","-10%","+10%","Copy","Load"]
+        let bw = width/2
+        for k in 0i32..8i32 {
+            let left = x+(k%2)*bw
+            let top = 301+(k/2)*26
+            sdl_fill_rect(ren,left+1,top,bw-2,24,0xff393b46u32)
+            sdl_draw_text(ren,s.font,labels[k.to_u64()],left+4,top+4,light)
+        }
+        let _ = Sdl.render_set_clip_rect(ren,.None)
+        return
+    }
+    let names = ["+Alpha","+Spot","Copy","Del","Up","Down","Name","Kind","Load","Save","Set FG","Eye","-10%","+10%","Store","Inv"]
+    let bw = width/4
+    for k in 0i32..16i32 {
+        let left = x+(k%4)*bw
+        let top = 268+(k/4)*23
+        let live = i >= 0 || k == 0 || k == 1 || k == 9
+            || (!s.doc.channels.inks && (s.doc.channels.components == 0u32 || component_single(s.doc.channels.components)) && (k == 2 || k == 8 || k == 15))
+        sdl_fill_rect(ren,left+1,top,bw-2,21,0xff393b46u32)
+        sdl_draw_text(ren,s.font,names[k.to_u64()],left+4,top+3,if live { light } else { 0xff9696a4u32 })
+    }
+    sdl_fill_rect(ren,x+1,362,width-2,27,if i < 0 { blue } else { 0xff32333cu32 })
+    if s.channel_panel.naming {
+        sdl_draw_text(ren,s.font,"Name: ${s.channel_panel.text}_",x+6,368,light)
+    } else if s.doc.channels.gray {
+        sdl_draw_text(ren,s.font,"Shift: Lab   Alt: CMYK",x+10,367,light)
+    } else if !s.doc.channels.inks {
+        let press = !s.doc.channels.cmyk.is_empty()
+        let cells = if press { 5i32 } else { 4i32 }
+        let span = width/cells
+        let labels = if press { ["All","C","M","Y","K"] } else if s.doc.channels.lab.is_empty() { ["RGB","R","G","B",""] } else { ["Lab","L","a","b",""] }
+        for k in 0i32..cells {
+            let left = x+k*span
+            let bits = if k == 0 { color_bits(s.doc.channels) } else { component_bit(k-1) }
+            let selected = if k == 0 { i < 0 && (s.doc.channels.components == 0u32 || s.doc.channels.components == color_bits(s.doc.channels)) } else { s.doc.channels.components != color_bits(s.doc.channels) && (s.doc.channels.components&bits) != 0u32 }
+            sdl_fill_rect(ren,left+1,362,span-2,27,if selected { blue } else { 0xff32333cu32 })
+            sdl_draw_rect(ren,left+5,369,12,12,light)
+            if (s.doc.channels.eyes&bits) == bits { sdl_fill_rect(ren,left+8,372,6,6,light) }
+            sdl_draw_text(ren,s.font,labels[k.to_u64()],left+21,367,light)
+        }
+    } else {
+        let title = "All inks"
+        sdl_draw_text(ren,s.font,title,x+7,367,light)
+        if i >= 0 && i < count {
+            let value = ink_byte8(s.doc.channels.items[i.to_u64()].solidity).to_i32()
+            let pct = (value*100+127)/255
+            sdl_draw_text(ren,s.font,"$pct%",x+width-42,367,light)
+        }
+    }
+    for j in s.channel_panel.scroll..count {
+        let y = 392+(j-s.channel_panel.scroll)*30
+        if y >= rp.y+rp.height { break }
+        let ch = s.doc.channels.items[j.to_u64()]
+        sdl_fill_rect(ren,x+1,y,width-2,28,if i == j || s.doc.channels.joint == j { blue } else { 0xff31323cu32 })
+        sdl_draw_rect(ren,x+5,y+8,12,12,light)
+        if ch.shown { sdl_fill_rect(ren,x+8,y+11,6,6,light) }
+        if s.doc.channels.thumbnail(j,24,20) is .Some(tile) {
+            for k in 0i32..480i32 {
+                let v = tile[k.to_u64()].to_u32()
+                let level = if ch.kind == 2u8 { 255u32-v } else { v }
+                sdl_fill_rect(ren,x+23+k%24,y+4+k/24,1,1,0xff000000u32 | (level*0x010101u32))
+            }
+        }
+        let rgb = ch.display
+        let color = 0xff000000u32 | (ink_byte8(rgb[0]).to_u32()<<16) | (ink_byte8(rgb[1]).to_u32()<<8) | ink_byte8(rgb[2]).to_u32()
+        sdl_fill_rect(ren,x+51,y+6,6,16,color)
+        let tag = if ch.kind == 2u8 { "S" } else if ch.kind == 1u8 { "M" } else { "A" }
+        sdl_draw_text(ren,s.font,"$tag  ${paths_label(ch.name)}",x+63,y+6,light)
+    }
+    let _ = Sdl.render_set_clip_rect(ren,.None)
+}
+
+priv fn quick_ui(mut s: AppState) {
+    if s.ink_drag.is_some() || s.drawing || s.shaping { return }
+    channel_ui(mut s,ChannelCommand { op: "select.editInQuickMaskMode" })
+    if quick_on(s.doc.channels) && s.tool != .Eraser { s.tool = .Brush }
+}
+
+priv fn channel_ui(mut s: AppState,move cmd: ChannelCommand) {
+    let view = cmd.op == "channel.setVisible"
+    let load = cmd.op == "select.loadSelection"
+    let before: Option<Snapshot> = if view { .None } else { Snapshot.from_layers(s.doc.layers) }
+    if !view && before.is_none() { return }
+    let channels: Option<ChannelSet> = if view || load { .None } else { .Some(s.doc.channels.clone()) }
+    let toggle = cmd.op == "select.editInQuickMaskMode"
+    let selection: Option<Selection> = if load || toggle { .Some(s.doc.selection.clone()) } else { .None }
+    let .Some(reply) = channel_execute(mut s.doc,cmd) else {
+        s.status = "Channel operation unavailable: check selection, target or channel limit"
+        return
+    }
+    if std.mem.replace(mut before,.None) is .Some(snapshot) {
+        snapshot.channels_change = move channels
+        snapshot.selection = move selection
+        s.history.record(move snapshot)
+    }
+    ch_scroll(mut s,0)
+    s.needs_composite = true
+    s.status = if toggle && quick_on(s.doc.channels) { "Quick Mask: Q to apply as selection" }
+        else if toggle && reply.contains("noPixels") { "Quick Mask: no pixels selected" }
+        else if toggle { "Exited Quick Mask" }
+        else if load { "Selection loaded from channel" } else { "Channels: ${s.doc.channels.count()}" }
+}
+
+priv fn ch_index(i: i32) -> Option<std.json.Value> {
+    .Some(std.json.decode<std.json.Value>("$i") catch { _ => return .None })
+}
+
+priv fn channel_name_key(mut s: AppState,key: i32) {
+    if key == SDLK_ESCAPE { s.channel_panel.naming = false; return }
+    if key == SDLK_BACKSPACE && !s.channel_panel.text.is_empty() {
+        let text = s.channel_panel.text.clone()
+        let next = ""
+        next.push(text[0u64..text.floor_char_boundary(text.len()-1u64)])
+        s.channel_panel.text = next
+    }
+    if key == SDLK_RETURN {
+        s.channel_panel.naming = false
+        let name = s.channel_panel.text.clone()
+        let index = ch_index(s.doc.channels.target)
+        channel_ui(mut s,ChannelCommand { op: "channel.rename",channel: move index,name: .Some(move name) })
+    }
+}
+
+priv fn component_transfer(mut s: AppState,i: i32,action: i32,mods: u16) {
+    let cmd = ChannelCommand { op: "select.loadSelection",channel: .Some(.Str { value: plane_name(s.doc.channels,i) }) }
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    let alt = (mods & KMOD_ALT) != 0u16
+    if action == 2 { cmd.op = "channel.duplicate"; cmd.invert = alt }
+    else {
+        cmd.operation = if shift && alt { "intersect" } else if shift { "add" } else if alt { "subtract" } else { "replace" }
+        cmd.invert = action == 15
+    }
+    channel_ui(mut s,move cmd)
+}
+
+priv fn channel_panel_click(mut s: AppState,x: i32,y: i32,mods: u16) needs { Sdl } {
+    let w = s.layout.right_panel.width
+    if s.channel_panel.transfer != 0 { transfer_click(mut s,y); return }
+    if y < 268 {
+        if x >= w-65 { channel_panel_toggle(mut s) }
+        else if x >= w-125 && !quick_on(s.doc.channels) {
+            let i = s.doc.channels.target
+            if !s.doc.channels.gray && i >= 0 && i < s.doc.channels.count() && s.doc.channels.items[i.to_u64()].kind == 2u8 {
+                if (mods & KMOD_SHIFT) != 0u16 {
+                    channel_ui(mut s,ChannelCommand { op: "channel.mergeSpot",channel: ch_index(i) })
+                } else {
+                    s.status = if s.doc.channels.inks { "Shift-click Merge to remove this plate" }
+                        else { "Shift-click Merge to flatten layers and print this spot into RGB" }
+                }
+            } else if s.doc.channels.gray { merge_ui(mut s,(mods & KMOD_SHIFT) != 0u16,(mods & KMOD_ALT) != 0u16) }
+            else if !s.doc.channels.inks { split_ui(mut s) }
+        }
+        return
+    }
+    if quick_on(s.doc.channels) {
+        if y < 301 || y >= 405 { return }
+        let k = ((y-301)/26)*2+std.num.min(1,x/(w/2))
+        let cmd = ChannelCommand { op: "channel.options",channel: .Some(.Str { value: "quickMask" }) }
+        if k == 0 { cmd.indicates = if s.doc.channels.quick.kind == 1u8 { "selected" } else { "masked" } }
+        else if k == 1 { cmd.op = "channel.setVisible" }
+        else if k == 2 { cmd.color = ch_index_color(s.fg_rgb | 0xff000000u32) }
+        else if k == 3 { quick_ui(mut s); return }
+        else if k == 6 || k == 7 {
+            if k == 6 && (mods&KMOD_SHIFT) != 0u16 { transfer_open(mut s,2,mods); return }
+            cmd.op = if k == 6 { "channel.duplicate" } else { "select.loadSelection" }
+            cmd.invert = (mods & KMOD_ALT) != 0u16
+        }
+        else {
+            let pct = s.doc.channels.quick.opacity.to_f64()*100.0
+            cmd.opacity = .Some(if k == 4 { pct-10.0 } else { pct+10.0 })
+        }
+        channel_ui(mut s,move cmd)
+        return
+    }
+    let action = ((y-268)/23)*4+std.num.min(3,x/(w/4))
+    let index = s.doc.channels.target
+    if y >= 392 {
+        index = (y-392)/30+s.channel_panel.scroll
+        if index >= s.doc.channels.count() { return }
+        if x < 21 { action = 11 }
+        else if (mods & (KMOD_CTRL | KMOD_GUI)) != 0u16 { action = 8 }
+        else if (mods & KMOD_SHIFT) != 0u16 && !s.doc.channels.inks { joint_ui(mut s,0u32,index); return }
+        else {
+            channel_pick(mut s.doc.channels,index)
+            s.needs_composite = true
+            return
+        }
+    } else if y >= 360 {
+        if s.doc.channels.gray { channel_pick(mut s.doc.channels,-1); s.needs_composite = true; return }
+        if !s.doc.channels.inks {
+            let cells = if s.doc.channels.cmyk.is_empty() { 4i32 } else { 5i32 }
+            let k = std.num.min(cells-1,x/(w/cells))
+            let bits = if k == 0 { color_bits(s.doc.channels) } else { component_bit(k-1) }
+            if x-k*(w/cells) < 20 { component_visible(mut s.doc.channels,bits,.None,false) }
+            else if k != 0 && (mods & (KMOD_CTRL | KMOD_GUI)) != 0u16 { component_transfer(mut s,k-1,8,mods) }
+            else if (mods & KMOD_SHIFT) != 0u16 { joint_ui(mut s,bits,-1); return }
+            else { let _ = component_pick(mut s.doc.channels,bits) }
+            s.needs_composite = true
+            return
+        }
+        channel_pick(mut s.doc.channels,-1)
+        s.needs_composite = true
+        return
+    }
+    if y < 360 && (((action == 2 || action == 9) && (mods&KMOD_SHIFT) != 0u16)
+        || (action == 8 && (mods&(KMOD_CTRL | KMOD_GUI)) != 0u16)) {
+        transfer_open(mut s,action,mods)
+        return
+    }
+    if index < 0 && !s.doc.channels.inks && s.doc.channels.components == 0u32 && (action == 2 || action == 8 || action == 15) {
+        let op = if action == 2 { "channel.duplicate" } else { "select.loadSelection" }
+        channel_ui(mut s,ChannelCommand { op,channel: transfer_target(s.doc.channels),invert: action == 15 || (mods&KMOD_ALT) != 0u16 })
+        return
+    }
+    if action == 0 { channel_ui(mut s,ChannelCommand { op: "channel.new" }); return }
+    if action == 1 { channel_ui(mut s,ChannelCommand { op: "channel.newSpot" }); return }
+    if action == 9 { channel_ui(mut s,ChannelCommand { op: "select.saveSelection" }); return }
+    if component_single(s.doc.channels.components) && (action == 2 || action == 8 || action == 15) {
+        component_transfer(mut s,component_first(s.doc.channels.components),action,mods)
+        return
+    }
+    if index < 0 || index >= s.doc.channels.count() { s.status = "Choose a channel first"; return }
+    let cmd = ChannelCommand { op: "channel.options",channel: ch_index(index) }
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    let alt = (mods & KMOD_ALT) != 0u16
+    if action == 2 { cmd.op = "channel.duplicate"; cmd.invert = alt }
+    else if action == 3 { cmd.op = "channel.delete" }
+    else if action == 4 || action == 5 {
+        cmd.op = "channel.move"
+        cmd.to = .Some(if action == 4 { std.num.max(0,index-1) } else { index+1 })
+    } else if action == 6 {
+        s.channel_panel.naming = true
+        s.channel_panel.text = ""
+        s.status = "Enter channel name, Return to apply or Esc to cancel"
+        return
+    } else if action == 7 {
+        let k = s.doc.channels.items[index.to_u64()].kind
+        cmd.indicates = if k == 1u8 { "selected" } else if k == 0u8 { "spot" } else { "masked" }
+    } else if action == 8 || action == 14 || action == 15 {
+        cmd.op = if action == 14 { "select.saveSelection" } else { "select.loadSelection" }
+        cmd.operation = if shift && alt { "intersect" } else if shift { "add" } else if alt { "subtract" } else { "replace" }
+        cmd.invert = action == 15
+    } else if action == 10 {
+        let color = s.fg_rgb | 0xff000000u32
+        cmd.color = ch_index_color(color)
+    } else if action == 11 { cmd.op = "channel.setVisible" }
+    else if action == 12 || action == 13 {
+        let pct = s.doc.channels.items[index.to_u64()].solidity.to_f64()*100.0
+        cmd.opacity = .Some(if action == 12 { pct-10.0 } else { pct+10.0 })
+    }
+    channel_ui(mut s,move cmd)
+}
+
+priv fn ch_index_color(color: u32) -> Option<std.json.Value> {
+    .Some(std.json.decode<std.json.Value>("$color") catch { _ => return .None })
+}

@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "Shared jitter sites match direct search across fractional grids and narrow selections" {
+    let .Some(src) = Canvas.new(31,23) else { assert false }
+    src.gradient_fill(0,0,30,22,0x00ff8044u32,0xff2277f0u32,.Linear)
+    let b = SelectionBounds { x0:7,y0:5,x1:24,y1:20 }
+    for kind in [OsFilter.Crystallize,OsFilter.Pointillize] {
+        let item = fx_default(kind,os_filter_default_params(kind))
+        item.params.seed = 0xffffffffu32
+        if kind == .Pointillize { item.radius_px = .Some(4.8) }
+        let fast = src.clone()
+        let direct = src.clone()
+        fx_cells_render(src.pixels,mut fast,item,b,true)
+        fx_cells_render(src.pixels,mut direct,item,b,false)
+        assert fast.pixels == direct.pixels && fast.pixels[0] == src.pixels[0]
+    }
+}
+
+test "Mezzotint uses ten reversible descriptor enums and thresholds RGB independently" {
+    let .Some(c) = Canvas.new(5,4) else { assert false }
+    for i in 0i32..10i32 {
+        let item = fx_default(.Mezzotint,os_filter_default_params(.Mezzotint))
+        item.mezzo = i
+        item.params.seed = 37u32
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        fx_write_item(mut out,item)
+        let d = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let .Some(back) = fx_read_item(d,mut r) else { assert false }
+        assert back.kind == .Mezzotint && back.mezzo == i && back.params.seed == 0u32
+        for p in mut c.pixels { p = 0x72ff8000u32 }
+        fx_mezzo_render(mut c,item)
+        for p in c.pixels { assert p == 0x72ff0000u32 || p == 0x72ffff00u32 }
+    }
+}
+
+test "Crystallize remembers the last successful size and refuses clear raster layers" {
+    let .Some(d) = Document.new(8,8,0xff224466u32) else { assert false }
+    assert fx_detail_command(mut d,.Crystallize,FxDetailArgs { cellSize:.Some(8.7) }).is_some()
+    assert d.last_crystal == 9
+    for p in mut d.layers.layers[0].canvas.pixels { p = 0u32 }
+    assert fx_detail_command(mut d,.Crystallize,FxDetailArgs { cellSize:.Some(200.0) }).is_none()
+    assert d.last_crystal == 9
+}

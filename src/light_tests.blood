@@ -1,0 +1,18 @@
+namespace openshopblood
+
+test "Light measures visible pixels and leaves alpha and neutral layers alone" {
+    let .Some(d) = Document.new(8,1,0xff405860u32) else { assert false }
+    d.background_color = 0u32
+    d.layers.layers[0].canvas.pixels[0] = 0u32
+    let index = press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.light" })
+    assert index == 1
+    assert d.composite.pixels[1] == 0xff405860u32
+    let op = "layer.setAdjustment"
+    let edit = LightEdit { op: op.clone(),exposure: .Some(0.75f32),highlights: .Some(-109.0f32),whites: .Some(20.0f32) }
+    assert press_adjust_edit(mut d,PressAdjust { op: op.clone(),light: .Some(move edit) }) == 1
+    assert d.composite.pixels[1] != 0xff405860u32
+    assert d.composite.pixels[0]>>24 == 0u32
+    assert press_adjust_edit(mut d,PressAdjust { op,contrast: .Some(12.6f32) }) == 1
+    let p = d.layers.layers[1].node.adjustment.light
+    assert p.values == [0.75f32,13.0f32,-100.0f32,0.0f32,20.0f32,0.0f32]
+}

@@ -1,0 +1,29 @@
+namespace openshopblood.dab_math
+
+pub fn hermite(v_t: f32, v_span: f32, v_a: f32, v_b: f32, v_left: f32, v_right: f32) -> f32 {
+    let v_t2 = (v_t * v_t)
+    let v_t3 = ((v_t * v_t) * v_t)
+    (((((((2.0 * v_t3) - (3.0 * v_t2)) + 1.0) * v_a) + ((((v_t3 - (2.0 * v_t2)) + v_t) * v_span) * v_left)) + (((3.0 * v_t2) - (2.0 * v_t3)) * v_b)) + (((v_t3 - v_t2) * v_span) * v_right))
+}
+
+pub fn scalar(v_minimum: f32, v_control: f32, v_jitter: f32, v_random: f32) -> f32 {
+    let v_value = ((v_minimum + ((1.0 - v_minimum) * v_control)) * (1.0 - (v_jitter * v_random)))
+    if (v_value > v_minimum) {
+        v_value
+    } else {
+        v_minimum
+    }
+}
+
+pub fn spread(v_jitter: f32, v_control: f32, v_diameter: f32) -> f32 {
+    let v_radius = if (v_diameter > 1.0) {
+        (v_diameter / 2.0)
+    } else {
+        0.5
+    }
+    ((v_jitter * v_control) * v_radius)
+}
+
+pub fn signed(v_random: f32) -> f32 {
+    ((v_random * 2.0) - 1.0)
+}

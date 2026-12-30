@@ -1,0 +1,51 @@
+namespace openshopblood
+
+test "Color to Alpha unlocks only Background and restores it on undo" {
+    let .Some(d) = Document.new(12,10,0xffffffffu32) else { assert false }
+    let p = os_filter_default_params(.ColorToAlpha)
+    d.layers.layers[0].protection = 1u32
+    assert !d.apply_filter(.ColorToAlpha,p)
+    d.layers.layers[0].protection = 5u32
+    d.layers.layers[0].locked = true
+    let h = HistoryStack.new(4u64)
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    before.matte = .Some(d.background_color)
+    assert d.apply_filter(.ColorToAlpha,p)
+    h.record(move before)
+    assert !d.layers.layers[0].locked && d.layers.layers[0].name == "Layer 0"
+    assert d.composite.pixels[0]>>24 == 0u32
+    assert h.step(mut d,false) && d.refresh_composite()
+    assert d.layers.layers[0].locked && d.layers.layers[0].protection == 5u32
+    assert d.composite.pixels[0] == 0xffffffffu32
+    assert h.step(mut d,true) && d.refresh_composite()
+    assert !d.layers.layers[0].locked && d.composite.pixels[0]>>24 == 0u32
+}
+
+test "Gray PSD keeps key transparency separate from saved alpha" {
+    let .Some(d) = Document.new(19,7,0xffae0899u32) else { assert false }
+    let .Some(parts) = split_documents(mut d) else { assert false }
+    assert parts[0].channels.add("Saved") == 0
+    parts[0].channels.items[0].coverage.mask[27] = 197u8
+    assert parts[0].apply_filter(.ColorToAlpha,os_filter_default_params(.ColorToAlpha))
+    let .Some(data) = gray_encode(parts[0]) else { assert false }
+    let .Some(copy) = gray_open(data) else { assert false }
+    assert copy.channels.gray && copy.channels.items[0].name == "Saved"
+    assert copy.composite.pixels[0]>>24 == 81u32
+    assert copy.composite.pixels == parts[0].composite.pixels
+    assert copy.channels.items[0].coverage.mask == parts[0].channels.items[0].coverage.mask
+}
+
+test "Color to Alpha lookup preserves fractional keys and feathered edges" {
+    let .Some(a) = Canvas.new(256,16) else { assert false }
+    let mask = Vec.filled(4096u64,0u8)
+    for i in 0u64..4096u64 {
+        mask[i] = ((i*13u64)%256u64).to_u8()
+        a.pixels[i] = ((i*123456789u64)&0xffffffffu64).to_u32()
+    }
+    let c = a.clone()
+    let b = SelectionBounds { x0:0,y0:0,x1:255,y1:15 }
+    let p = FxKeyColor { red:0.325,green:0.55,blue:0.8,clear:0.1,opaque:0.85 }
+    fx_key_render(mut a,p,false,b,mask,true)
+    fx_key_render(mut c,p,false,b,mask,false)
+    assert a.pixels == c.pixels
+}

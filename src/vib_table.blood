@@ -1,0 +1,124 @@
+namespace openshopblood
+
+priv struct VibGrid {
+    n: u64 = 0u64,
+    values: Vec<f32> = [],
+}
+
+// Each anchor is delta-coded along red. Only inflate the two bracketing
+// responses for a slider; do not unpack all 90 grids on every preview.
+priv fn vib_load(run: i32,a: i32) -> VibGrid {
+    if a == 0 { return VibGrid {} }
+    let n = if run >= 4 || a == 25 || a == 50 || a == 100 { 33u64 } else { 17u64 }
+    let text = vib_blob(run*100+a)
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    let packed = std.enc.base64_decode_vec(std.bytes.Bytes.into_vec(move data),.Standard) catch { _ => return VibGrid {} }
+    let size = n*n*n*3u64
+    let opts = std.compress.deflate.Options { max_out: size,size_hint: size,max_blocks: 10000u64 }
+    let raw = std.compress.deflate.inflate_zlib(packed,opts) catch { _ => return VibGrid {} }
+    if raw.len() != size { return VibGrid {} }
+    let values = Vec.filled(size,0.0f32)
+    for row in 0u64..(n*n) {
+        let prev = [0u32; 3]
+        for x in 0u64..n {
+            for k in 0u64..3u64 {
+                let i = (row*n+x)*3u64+k
+                prev[k] = (prev[k]+raw[i].to_u32())&255u32
+                values[i] = prev[k].to_f32()/255.0f32
+            }
+        }
+    }
+    VibGrid { n,values: move values }
+}
+
+priv fn vib_sample(grid: VibGrid,c: [f32; 3]) -> [f32; 3] {
+    let n = grid.n
+    if n == 0u64 { return c }
+    let step = 256.0f32/(n-1u64).to_f32()
+    let last = (n-2u64).to_f32()*step
+    let stride = [3u64,n*3u64,n*n*3u64]
+    let f = [0.0f32; 3]
+    let start = 0u64
+    for k in 0u64..3u64 {
+        let x = ramp_unit(c[k])*255.0f32
+        let pos = if x <= last { x/step } else { (n-2u64).to_f32()+(x-last)/(255.0f32-last) }
+        let i = std.num.min(n-2u64,pos.to_u64())
+        f[k] = pos-i.to_f32()
+        start += i*stride[k]
+    }
+    // Descending fractional coordinates identify the containing tetrahedron.
+    let x = if f[0] > f[1] { 0u64 } else { 1u64 }
+    let y = 1u64-x
+    let z = 2u64
+    if f[z] > f[x] { z = y; y = x; x = 2u64 }
+    else if f[z] > f[y] { z = y; y = 2u64 }
+    let i = start+stride[x]
+    let j = i+stride[y]
+    let end = j+stride[z]
+    let out = [0.0f32; 3]
+    for k in 0u64..3u64 {
+        out[k] = openshopblood.vib_math.tetra(grid.values[start+k],grid.values[i+k],grid.values[j+k],grid.values[end+k],f[x],f[y],f[z])
+    }
+    out
+}
+
+priv struct VibStage {
+    lower: VibGrid,
+    upper: VibGrid,
+    w: f32,
+}
+
+priv fn vib_apply(stage: VibStage,c: [f32; 3]) -> [f32; 3] {
+    let a = vib_sample(stage.lower,c)
+    let b = vib_sample(stage.upper,c)
+    let out = a
+    for k in 0u64..3u64 { out[k] = a[k]+(b[k]-a[k])*stage.w }
+    out
+}
+
+priv fn vib_stage(axis: i32,value: f32) -> VibStage {
+    let run = axis*2+(if value < 0.0f32 { 1 } else { 0 })
+    let anchors: Vec<i32> = [1,5,10,25,40,50,60,75,90,100]
+    if axis >= 2 {
+        if value > 0.0f32 { anchors = [1,2,3,5,7,10,15,20,25,30,40,50,60,70,80,90,100] }
+        else { anchors = [1,3,10,25,50,75,90,100] }
+    }
+    let m = std.f32.abs(value)
+    let lo = 0i32
+    let hi = 100i32
+    for a in anchors {
+        if a.to_f32() >= m { hi = a; break }
+        lo = a
+    }
+    let w = (m-lo.to_f32())/(hi-lo).to_f32()
+    let lower = vib_load(run,lo)
+    let upper = vib_load(run,hi)
+    VibStage { lower: move lower,upper: move upper,w }
+}
+
+priv fn vib_axis(mut g: VibGrid,axis: i32,value: f32) {
+    if value == 0.0f32 { return }
+    let stage = vib_stage(axis,value)
+    for j in 0u64..35937u64 {
+        let i = j*3u64
+        let c = [g.values[i],g.values[i+1u64],g.values[i+2u64]]
+        let out = vib_apply(stage,c)
+        for k in 0u64..3u64 { g.values[i+k] = out[k] }
+    }
+}
+
+priv fn vib_build(p: VibSettings,rgb: bool) -> VibGrid {
+    let g = VibGrid {}
+    if !rgb || (p.values[0] == 0.0f32 && p.values[1] == 0.0f32 && !vib_modern(p)) { return g }
+    g.n = 33u64
+    for i in 0u64..35937u64 {
+        let v = i
+        for _ in 0u64..3u64 {
+            g.values.push(std.num.min(255u64,(v%33u64)*8u64).to_f32()/255.0f32)
+            v /= 33u64
+        }
+    }
+    for axis in 0i32..(if vib_modern(p) { 4i32 } else { 2i32 }) { vib_axis(mut g,axis,p.values[axis.to_u64()]) }
+    g
+}

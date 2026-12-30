@@ -1,0 +1,154 @@
+namespace openshopblood
+
+priv fn gm_swatches(s: AppState) -> GradientMap {
+    let a = ramp_rgba(s.fg_rgb)
+    let b = ramp_rgba(s.bg_rgb)
+    let g = GradientMap { smooth: 1.0f32,stops: [
+        GmStop { t: 0.0f32,rgb: [a[0],a[1],a[2]] },
+        GmStop { t: 1.0f32,rgb: [b[0],b[1],b[2]] }] }
+    gm_bake(mut g)
+    g
+}
+
+priv fn gm_value(g: GradientMap,j: u64,i: i32) -> f32 {
+    if i < 3 { return g.stops[j].rgb[i.to_u64()] }
+    if i == 3 { return g.stops[j].t }
+    if i == 4 { return g.stops[std.num.max(j,1u64)].mid }
+    g.smooth
+}
+
+priv fn gm_change(mut s: AppState,v: f32) {
+    let a = s.doc.active_layer().to_u64()
+    let g = s.doc.layers.layers[a].gradient_map.clone()
+    let j = s.tone_dialog.channel
+    let i = s.tone_dialog.control
+    let t = ramp_unit(v)
+    if i < 3 { g.stops[j].rgb[i.to_u64()] = t }
+    else if i == 3 {
+        if j > 0u64 { t = std.num.max(t,g.stops[j-1u64].t) }
+        if j+1u64 < g.stops.len() { t = std.num.min(t,g.stops[j+1u64].t) }
+        g.stops[j].t = t
+    } else if i == 4 { g.stops[std.num.max(j,1u64)].mid = std.num.max(0.05f32,std.num.min(0.95f32,t)) }
+    else { g.smooth = t }
+    gm_bake(mut g)
+    s.doc.layers.layers[a].gradient_map = move g
+    s.needs_composite = true
+}
+
+priv fn gm_drag(mut s: AppState,mx: i32) {
+    let x = mx-tone_left(s)
+    gm_change(mut s,if s.tone_dialog.control == 3 && s.tone_dialog.dragging && s.tone_dialog.ramp_drag {
+        (x-16).to_f32()/280.0f32
+    } else { (x-99).to_f32()/155.0f32 })
+}
+
+priv fn gm_click(mut s: AppState,x: i32,y: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let g = s.doc.layers.layers[a].gradient_map.clone()
+    let j = s.tone_dialog.channel
+    if y < 38 {
+        if x < 150 { return }
+        g.method = (g.method+1)%5
+    } else if y < 98 {
+        let t = ramp_unit((x-16).to_f32()/280.0f32)
+        let dist = 2.0f32
+        for k in 0u64..g.stops.len() {
+            let d = std.f32.abs(g.stops[k].t-t)
+            if d < dist { j = k; dist = d }
+        }
+        if dist > 0.025f32 && g.stops.len() < 64u64 {
+            let rgb = gm_sample(g,t)
+            g.stops.push(GmStop { t,rgb })
+            gm_sort(mut g.stops)
+            for k in 0u64..g.stops.len() { if g.stops[k].t == t { j = k } }
+        }
+        s.tone_dialog.channel = j
+        s.tone_dialog.control = 3
+        s.tone_dialog.dragging = true
+        s.tone_dialog.ramp_drag = true
+        if dist <= 0.025f32 { return }
+    } else if y < 130 {
+        if x < 208 || g.stops.len() <= 2u64 { return }
+        let _ = g.stops.remove(j) catch { std.NotFound { .. } => return }
+        s.tone_dialog.channel = std.num.min(j,g.stops.len()-1u64)
+    } else if y < 322 {
+        s.tone_dialog.control = (y-130)/32
+        s.tone_dialog.ramp_drag = false
+        if x >= 96 {
+            s.tone_dialog.dragging = true
+            gm_change(mut s,(x-99).to_f32()/155.0f32)
+        }
+        return
+    } else {
+        if x < 156 { g.reverse = !g.reverse } else { g.dither = !g.dither }
+        s.doc.layers.layers[a].gradient_map = move g
+        s.needs_composite = true
+        return
+    }
+    gm_bake(mut g)
+    s.doc.layers.layers[a].gradient_map = move g
+    s.needs_composite = true
+}
+
+priv fn gm_key(mut s: AppState,key: i32,mods: u16) {
+    let shift = (mods&KMOD_SHIFT) != 0u16
+    let i = s.tone_dialog.control
+    let a = s.doc.active_layer().to_u64()
+    let n = s.doc.layers.layers[a].gradient_map.stops.len()
+    if key == SDLK_TAB { s.tone_dialog.control = (i+(if shift { 5 } else { 1 }))%6 }
+    if key == SDLK_UP || key == SDLK_DOWN {
+        s.tone_dialog.channel = (s.tone_dialog.channel+(if key == SDLK_UP { n-1u64 } else { 1u64 }))%n
+    }
+    if key == SDLK_LEFT || key == SDLK_RIGHT {
+        let v = gm_value(s.doc.layers.layers[a].gradient_map,s.tone_dialog.channel,i)
+        let step = (if shift { 10.0f32 } else { 1.0f32 })/(if i < 3 { 255.0f32 } else { 100.0f32 })
+        gm_change(mut s,if key == SDLK_LEFT { v-step } else { v+step })
+    }
+}
+
+priv fn gm_draw(s: AppState,g: GradientMap,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let accent = 0xff65c2ffu32
+    let j = s.tone_dialog.channel
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Gradient Map",x+16,y+10,fg)
+    let names = ["Classic","Linear","Perceptual","Smooth","Stripes"]
+    let method = names[g.method.to_u64()]
+    sdl_draw_rect(ren,x+154,y+6,142,26,accent)
+    sdl_draw_text(ren,s.font,"$method  >",x+166,y+10,fg)
+    for i in 0i32..280 {
+        let c = gm_sample(g,i.to_f32()/279.0f32)
+        let rgb = (ink_byte8(c[0]).to_u32()<<16)|(ink_byte8(c[1]).to_u32()<<8)|ink_byte8(c[2]).to_u32()
+        sdl_fill_rect(ren,x+16+i,y+42,1,34,0xff000000u32|rgb)
+    }
+    for k in 0u64..g.stops.len() {
+        let left = x+11+std.f32.round(g.stops[k].t*280.0f32).to_i32()
+        sdl_fill_rect(ren,left,y+77,10,14,if k == j { accent } else { fg })
+    }
+    let n = g.stops.len()
+    let index = j+1u64
+    sdl_draw_text(ren,s.font,"Stop $index/$n   Click to add",x+16,y+103,fg)
+    sdl_draw_text(ren,s.font,"Remove",x+218,y+103,if n > 2u64 { accent } else { 0xff91919bu32 })
+    let labels = ["Red","Green","Blue","Location","Midpoint","Smooth"]
+    for i in 0i32..6 {
+        let top = y+137+i*32
+        let value = gm_value(g,j,i)
+        let v = std.f32.round(value*(if i < 3 { 255.0f32 } else { 100.0f32 })).to_i32()
+        let color = if i == s.tone_dialog.control { accent } else { fg }
+        sdl_draw_text(ren,s.font,labels[i.to_u64()],x+16,top,color)
+        sdl_fill_rect(ren,x+99,top+8,155,3,0xff757985u32)
+        sdl_fill_rect(ren,x+96+std.f32.round(value*155.0f32).to_i32(),top,7,18,color)
+        sdl_draw_text(ren,s.font,"$v",x+264,top,fg)
+    }
+    for i in 0i32..2 {
+        let left = x+18+i*148
+        sdl_draw_rect(ren,left,y+340,16,16,fg)
+        let on = if i == 0 { g.reverse } else { g.dither }
+        if on { sdl_fill_rect(ren,left+3,y+343,10,10,accent) }
+        sdl_draw_text(ren,s.font,if i == 0 { "Reverse" } else { "Dither" },left+23,y+338,fg)
+    }
+    tone_buttons(s,x,y)
+}

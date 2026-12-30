@@ -1,0 +1,144 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct MaskProperties {
+    pub density: f32,
+    pub feather: f32,
+}
+
+pub fn MaskProperties.new() -> MaskProperties {
+    MaskProperties { density: 1.0f32, feather: 0.0f32 }
+}
+
+priv fn mask_planes(l: Layer) -> u64 {
+    pixel_mask_planes(l) + (if l.vector.is_none() { 0u64 } else { 1u64 })
+}
+
+priv fn pixel_mask_planes(l: Layer) -> u64 {
+    if !l.has_mask { 0u64 } else if l.properties.feather > 0.0f32 { 2u64 } else { 1u64 }
+}
+
+// Each pass consumes its own halo. No edge checks or copies inside the
+// sliding window, and only two scratch lines even for a 1000 px feather.
+priv fn feather_pass(src: [f32], mut dst: Vec<f32>, start: u64, end: u64, reach: u64, weight: f64, scale: f64) {
+    let sum = 0.0f64
+    for i in (start-reach+1u64)..(start+reach) { sum += src[i].to_f64() }
+    for i in start..end {
+        let above = src[i+reach].to_f64()
+        dst[i] = ((sum + weight * (src[i-reach].to_f64()+above)) * scale).to_f32()
+        sum += above - src[i-reach+1u64].to_f64()
+    }
+}
+
+priv fn feather_axis(mut plane: Vec<f32>, lines: u64, len: u64, stride: u64, step: u64, reach: u64, weight: f64) {
+    let pad = 3u64 * reach
+    let n = len + pad*2u64
+    let a = Vec.filled(n, 0.0f32)
+    let b = Vec.filled(n, 0.0f32)
+    let scale = 1.0 / ((2u64*reach-1u64).to_f64() + 2.0*weight)
+    for line in 0u64..lines {
+        let base = line * step
+        let first = plane[base]
+        let uniform = true
+        for i in 0u64..len {
+            let value = plane[base+i*stride]
+            if value != first { uniform = false }
+            a[pad+i] = value
+        }
+        if uniform { continue }
+        let last = a[pad+len-1u64]
+        for i in 0u64..pad { a[i] = first; a[pad+len+i] = last }
+        feather_pass(a, mut b, reach, n-reach, reach, weight, scale)
+        feather_pass(b, mut a, 2u64*reach, n-2u64*reach, reach, weight, scale)
+        feather_pass(a, mut b, pad, n-pad, reach, weight, scale)
+        for i in 0u64..len { plane[base+i*stride] = b[pad+i] }
+    }
+}
+
+// Density is affine, so it can be applied after the blur. Keep the
+// unscaled result for slider previews, never in PSD or undo records.
+priv fn mask_kernel(px: f64) -> (u64, f64) {
+    let variance = std.num.min(1000000.0, openshopblood.feather_math.variance(px, std.num.min(px, 1.0)))
+    let radius = std.f64.floor((std.f64.sqrt(4.0*variance + 1.0)-1.0)*0.5)
+    let weight = std.num.max(0.0, std.num.min(1.0, openshopblood.feather_math.end_weight(radius, variance/3.0)))
+    (radius.to_u64()+1u64, weight)
+}
+
+priv fn mask_rebuild(mut l: Layer) {
+    let px = l.properties.feather.to_f64()
+    if !l.has_mask || px <= 0.0 || !l.mask.is_valid() { l.soft_mask = []; return }
+    if (press_node(l) || l.node.rgb_adjust) { press_feather(mut l); return }
+    let kernel = mask_kernel(px)
+    let w = l.mask.width.to_u64()
+    let h = l.mask.height.to_u64()
+    if l.soft_mask.len() != w*h { l.soft_mask = Vec.filled(w*h, 0.0f32) }
+    for p in 0u64..l.soft_mask.len() { l.soft_mask[p] = (l.mask.pixels[p] >> 24).to_f32() / 255.0f32 }
+    feather_axis(mut l.soft_mask, h, w, 1u64, w, kernel.0, kernel.1)
+    feather_axis(mut l.soft_mask, w, h, w, 1u64, kernel.0, kernel.1)
+}
+
+// The changed output extends three passes beyond the stroke. Read one
+// further halo of raw pixels so clipping the work area cannot create seams.
+priv fn mask_redraw(mut l: Layer, x: i32, y: i32, right: i32, bottom: i32) {
+    if l.properties.feather == 0.0f32 { return }
+    if (press_node(l) || l.node.rgb_adjust) { press_feather(mut l); return }
+    let kernel = mask_kernel(l.properties.feather.to_f64())
+    let halo = 3 * kernel.0.to_i32()
+    let left = std.num.max(0, x-halo)
+    let top = std.num.max(0, y-halo)
+    let end_x = std.num.min(l.mask.width, right+halo)
+    let end_y = std.num.min(l.mask.height, bottom+halo)
+    let ox = std.num.max(0, left-halo)
+    let oy = std.num.max(0, top-halo)
+    let w = (std.num.min(l.mask.width, end_x+halo)-ox).to_u64()
+    let h = (std.num.min(l.mask.height, end_y+halo)-oy).to_u64()
+    if w*h*2u64 >= l.mask.pixels.len() || l.soft_mask.len() != l.mask.pixels.len() {
+        mask_rebuild(mut l)
+        return
+    }
+    let plane = Vec.filled(w*h, 0.0f32)
+    let stride = l.mask.width.to_u64()
+    for v in 0u64..h {
+        let start = (oy.to_u64()+v)*stride + ox.to_u64()
+        for u in 0u64..w { plane[v*w+u] = (l.mask.pixels[start+u] >> 24).to_f32()/255.0f32 }
+    }
+    feather_axis(mut plane, h, w, 1u64, w, kernel.0, kernel.1)
+    feather_axis(mut plane, w, h, w, 1u64, kernel.0, kernel.1)
+    for row in top..end_y {
+        let src = (row-oy).to_u64()*w + (left-ox).to_u64()
+        let dst = row.to_u64()*stride + left.to_u64()
+        for u in 0u64..(end_x-left).to_u64() { l.soft_mask[dst+u] = plane[src+u] }
+    }
+}
+
+priv fn mask_value(l: Layer, p: u64) -> f32 {
+    if (press_node(l) || l.node.rgb_adjust) {
+        if p < l.soft_mask.len() { return l.soft_mask[p] }
+        return press_mask_level(l,p)
+    }
+    let raw = if p < l.soft_mask.len() { l.soft_mask[p] } else { (l.mask.pixels[p] >> 24).to_f32() / 255.0f32 }
+    if l.properties.density >= 1.0f32 { raw } else { 1.0f32 - l.properties.density * (1.0f32 - raw) }
+}
+
+priv fn mask_properties_set(mut d: Document, i: i32, density: Option<f64>, feather: Option<f64>) -> bool {
+    if density.is_none() && feather.is_none() { return false }
+    if i < 0 || i >= d.layer_count() || !d.layers.layers[i.to_u64()].has_mask { return false }
+    let j = i.to_u64()
+    let old = d.layers.layers[j].properties
+    let next = old
+    if density is .Some(value) {
+        if !std.f64.is_finite(value) || value < 0.0 || value > 100.0 { return false }
+        next.density = value.to_f32() / 100.0f32
+    }
+    if feather is .Some(value) {
+        if !std.f64.is_finite(value) || value < 0.0 || value > 1000.0 { return false }
+        next.feather = value.to_f32()
+    }
+    if next.feather == old.feather && next.density == old.density { return true }
+    if mask_locked(d.layers, i) { return false }
+    if old.feather == 0.0f32 && next.feather > 0.0f32 && !stack_fits(d.layers, d.width(), d.height(), 1u64) { return false }
+    d.layers.layers[j].properties = next
+    if old.feather != next.feather || ((press_node(d.layers.layers[j]) || d.layers.layers[j].node.rgb_adjust) && next.feather > 0.0f32) { mask_rebuild(mut d.layers.layers[j]) }
+    d.dirty = true
+    true
+}

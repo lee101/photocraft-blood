@@ -1,0 +1,88 @@
+namespace openshopblood.fx_blur_math
+
+pub fn zoom(v_span: f32, v_index: f32, v_intervals: f32) -> f32 {
+    (1.0 - ((v_span * v_index) / v_intervals))
+}
+
+pub fn spin(v_arc: f32, v_index: f32, v_intervals: f32) -> f32 {
+    (((v_index / v_intervals) - 0.5) * v_arc)
+}
+
+pub fn surface_weight(v_delta: f32, v_width: f32) -> f32 {
+    if (v_delta < v_width) {
+        (1.0 - (v_delta / v_width))
+    } else {
+        0.0
+    }
+}
+
+pub fn neighbour(v_mix: f32) -> f32 {
+    (v_mix / (9.0 - (8.0 * v_mix)))
+}
+
+pub fn fade(v_original: f32, v_mean: f32, v_coverage: f32) -> f32 {
+    (v_original + ((v_mean - v_original) * v_coverage))
+}
+
+pub fn weighted(v_color: u32, v_alpha: u32) -> u32 {
+    (((v_color * v_alpha) + 127) / 255)
+}
+
+pub fn eighths(v_sum: u32) -> u32 {
+    ((v_sum + 4) / 8)
+}
+
+pub fn ideal_squared(v_sigma: f32) -> f32 {
+    ((((12.0 * v_sigma) * v_sigma) / 3.0) + 1.0)
+}
+
+pub fn lower_count(v_sigma: f32, v_width: f32) -> f32 {
+    ((((((12.0 * v_sigma) * v_sigma) - (3.0 * (v_width * v_width))) - (12.0 * v_width)) - 9.0) / ((0.0 - (4.0 * v_width)) - 4.0))
+}
+
+pub fn heart(v_u: f32, v_v: f32) -> bool {
+    let v_x = (v_u * 1.2)
+    let v_y = (0.15 - (v_v * 1.2))
+    let v_d = (((v_x * v_x) + (v_y * v_y)) - 1.0)
+    ((((v_d * v_d) * v_d) - ((((v_x * v_x) * v_y) * v_y) * v_y)) <= 0.0)
+}
+
+pub fn crossing(v_u: f32, v_v: f32, v_xi: f32, v_yi: f32, v_xj: f32, v_yj: f32) -> bool {
+    (v_u < ((((v_xj - v_xi) * (v_v - v_yi)) / (v_yj - v_yi)) + v_xi))
+}
+
+pub fn iris(v_edge: f32, v_curvature: f32) -> f32 {
+    (v_edge + ((1.0 - v_edge) * v_curvature))
+}
+
+pub fn highlight(v_boost: f32, v_t: f32) -> f32 {
+    (1.0 + (v_boost * ((v_t * v_t) * (3.0 - (2.0 * v_t)))))
+}
+
+pub fn smooth(v_t: f32) -> f32 {
+    ((v_t * v_t) * (3.0 - (2.0 * v_t)))
+}
+
+pub fn along(v_x: f32, v_y: f32, v_dx: f32, v_dy: f32) -> f32 {
+    (((v_x * v_dx) + (v_y * v_dy)) / ((v_dx * v_dx) + (v_dy * v_dy)))
+}
+
+pub fn field_weight(v_x: f32, v_y: f32) -> f32 {
+    (1.0 / (((v_x * v_x) + (v_y * v_y)) + 1.0))
+}
+
+pub fn streak_half(v_len: f32) -> f32 {
+    ((v_len + 0.5) / 2.0)
+}
+
+pub fn streak_fade(v_taper: f32, v_len: f32) -> f32 {
+    ((12.0 * v_taper) / v_len)
+}
+
+pub fn projection(v_x: f32, v_y: f32, v_sx: f32, v_sy: f32, v_squared: f32) -> f32 {
+    (((v_x * v_sx) + (v_y * v_sy)) / v_squared)
+}
+
+pub fn spin_midpoint(v_theta: f32, v_index: f32, v_count: f32) -> f32 {
+    (v_theta * (((v_index + 0.5) / v_count) - 0.5))
+}

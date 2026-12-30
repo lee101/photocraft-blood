@@ -1,0 +1,89 @@
+namespace openshopblood
+
+@derive(Copy, Eq)
+priv struct TipPose {
+    height: f32 = 1.0f32,
+    px: f32 = 0.0f32,
+    py: f32 = 0.0f32,
+    skew: f32 = 0.0f32,
+    cs: f32 = 1.0f32,
+    sn: f32 = 0.0f32,
+    ratio: f32 = 1.0f32,
+    fx: f32 = 1.0f32,
+    fy: f32 = 1.0f32,
+}
+
+priv fn pose_varied(s: DabShape) -> bool {
+    s.enabled && (s.brushProjection || s.angle.control != "off" || s.angle.jitter != 0.0 || s.flipXJitter || s.flipYJitter
+        || s.roundness.control != "off" || s.roundness.jitter != 0.0)
+}
+
+priv fn tip_pose(angle: f32,ratio: f32,x: bool,y: bool) -> TipPose {
+    let a = (angle*0.017453292f32).to_f64()
+    TipPose { cs: std.f64.cos(a).to_f32(),sn: std.f64.sin(a).to_f32(),
+        ratio: std.num.max(0.01f32,ramp_unit(ratio)),fx: if x { -1.0f32 } else { 1.0f32 },
+        fy: if y { -1.0f32 } else { 1.0f32 } }
+}
+
+priv fn dab_pose(b: PenAxes,axis: DabAxis,run: StrokeRun,seed: u64,j: u64,p: Stylus) -> TipPose {
+    let s = b.shapeDynamics
+    let i = if run.steps.is_empty() { j } else { run.steps[j] }
+    let step = air_step(b.buildUp,i)
+    let control = stylus_turn(s.angle.control,p)
+    if s.angle.control == "fade" {
+        control = 360.0f32*ramp_unit(step.to_f32()/std.num.max(1.0f32,s.angle.fadeSteps.to_f32()))
+    }
+    if !run.directions.is_empty() { control = run.directions[i] }
+    let signed = openshopblood.dab_math.signed(dab_random(seed,j,2u64))
+    let angle = openshopblood.ellipse_math.rotate(b.angle.to_f32(),control,signed,ramp_unit(s.angle.jitter.to_f32()))
+    let x = s.flipXJitter && dab_random(seed,j,4u64) < 0.5f32
+    let y = s.flipYJitter && dab_random(seed,j,5u64) < 0.5f32
+    let random = dab_random(seed,j,3u64)*(if s.roundness.control == "off" { 0.75f32 } else { 1.0f32 })
+    let value = openshopblood.dab_math.scalar(axis.minimum,dab_input(axis,step,p,false),axis.jitter,random)
+    let ratio = std.num.max(0.01f32,ramp_unit(b.roundness.to_f32()))*value
+    if s.brushProjection { angle += p.rotation }
+    else if x != y { angle = -angle }
+    tip_pose(angle,ratio,b.flipX != x,b.flipY != y)
+}
+
+priv fn ellipse_stamp(tip: StrokeTip,hardness: f32) -> DualStamp {
+    let aspect = std.num.min(1.0f32,std.num.max(0.5f32/tip.radius,tip.pose.ratio))*tip.pose.height
+    let ratio = std.num.min(1.0f32,aspect)
+    let minor = round_profile(2.0f32*tip.radius*ratio,hardness,false,false)
+    if tip.air { air_eraser(mut minor) }
+    DualStamp { minor,ratio,vertical: std.num.min(1.0f32,1.0f32/aspect),projection: tip.pose,
+        cosine: tip.pose.cs,sine: tip.pose.sn,pad: tip.damage }
+}
+
+// The matrix maps a unit disc back to the rotated ellipse. Row norms
+// bound the two axes independently, leaving the reported damage unchanged.
+priv fn ellipse_bounds(s: DualStamp) -> [i32; 2] {
+    if s.projection.skew > 0.0f32 { return [s.pad,s.pad] }
+    let short = s.minor.reach2/(s.vertical*s.vertical)
+    let major = s.minor.reach2/(s.ratio*s.ratio)
+    let cs = s.cosine*s.cosine
+    let sn = s.sine*s.sine
+    let x = std.f32.sqrt(major*cs+short*sn)
+    let y = std.f32.sqrt(major*sn+short*cs)
+    [std.num.min(s.pad,x.to_i32()+1),std.num.min(s.pad,y.to_i32()+1)]
+}
+
+priv fn ellipse_value(s: DualStamp,dx: f32,dy: f32,d2: f32,hard: bool) -> f32 {
+    if d2 >= s.minor.reach2 { return 0.0f32 }
+    if s.minor.mode == 3 {
+        let sum = 0.0f32
+        for sy in [-0.375f32,-0.125f32,0.125f32,0.375f32] {
+            for sx in [-0.375f32,-0.125f32,0.125f32,0.375f32] {
+                sum += stroke_falloff(s.minor,dual_dist2(s,dx+sx,dy+sy))
+            }
+        }
+        return sum/16.0f32
+    }
+    if !hard || s.projection.skew > 0.0f32 || (s.ratio == 1.0f32 && s.vertical == 1.0f32) { return stroke_falloff(s.minor,d2) }
+    let r = s.minor.radius
+    let d = std.f32.sqrt(d2)
+    if d < r-1.0f32 { return 1.0f32 }
+    if d > r+1.0f32 { return 0.0f32 }
+    let gradient = std.f32.hypot((dx*s.cosine-dy*s.sine)*s.ratio*s.ratio,(-dx*s.sine-dy*s.cosine)*s.vertical*s.vertical)
+    ramp_unit(openshopblood.ellipse_math.rim(r,d,gradient))
+}

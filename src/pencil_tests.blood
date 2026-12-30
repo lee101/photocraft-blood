@@ -1,0 +1,38 @@
+namespace openshopblood
+
+test "Pencil rim exceptions mirror across octants and preserve the plain disc fallback" {
+    let tip = round_profile(35.0f32,0.25f32,true,false)
+    pencil_profile(mut tip,true)
+    assert tip.band[0] == 1220u32
+    assert pencil_pixel(tip,17.0f32,4.0f32,305.0f32) == 0.0f32
+    assert pencil_pixel(tip,-4.0f32,17.0f32,305.0f32) == 0.0f32
+    assert pencil_pixel(tip,17.0f32,3.0f32,298.0f32) == 1.0f32
+    tip = round_profile(35.0f32,0.25f32,true,false)
+    pencil_profile(mut tip,false)
+    assert pencil_pixel(tip,17.0f32,4.0f32,305.0f32) == 1.0f32
+}
+
+test "Auto Erase ignores transparent hidden colors and compares only selected RGB components" {
+    let .Some(d) = Document.new(2,1,0x00123456u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[1] = 0x8012ab56u32
+    assert !pencil_match(d.layers.layers[0],0i64,0i64,7u32,0xff123456u32)
+    assert !pencil_match(d.layers.layers[0],1i64,0i64,7u32,0xff123456u32)
+    assert pencil_match(d.layers.layers[0],1i64,0i64,5u32,0xff123456u32)
+}
+
+test "Pencil pressure and turns crossing tile boundaries match full replay after every update" {
+    let .Some(d) = Document.new(257,131,0x80667788u32) else { assert false }
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    let c = InkPaint { op: "paint.pencil",size: 6.0,opacity: .Some(0.71),seed: .Some(73u64),
+        brush: PenAxes { pressureOpacity: true,pressureSize: true } }
+    assert pencil_prepare(mut c)
+    let .Some(grain) = grain_prepare(c) else { assert false }
+    let g = InkDrag { before,grain: move grain,command: c,dirty: false,tone: 0.0f32,swatch: 0xff9c32b3u32 }
+    for x in [1i32,64i32,80i32,155i32,218i32,230i32,241i32,155i32,124i32,64i32,8i32] {
+        g.command.points.push([x.to_f64()+0.5,(x*5%131).to_f64()+0.5,(x%77).to_f64()/77.0])
+        assert ink_replay(mut d,mut g,true)
+        let .Some(full) = Document.new(257,131,0x80667788u32) else { assert false }
+        assert ink_paint(mut full,g.command,0x9c32b3u32,0xffffffu32).is_some()
+        assert d.layers.layers[0].canvas.pixels == full.layers.layers[0].canvas.pixels
+    }
+}

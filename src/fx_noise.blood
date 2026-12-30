@@ -1,0 +1,103 @@
+namespace openshopblood
+
+priv fn fx_hash01(x: i32,y: i32,c: u64,seed: u32) -> f32 {
+    let mask = 0xffffffffu64
+    // Jittered cells and diagonal strokes can have negative lattice coordinates.
+    let ux = (x.to_i64()+4294967296i64).to_u64()&mask
+    let uy = (y.to_i64()+4294967296i64).to_u64()&mask
+    let h = ((ux*0x8da6b343u64) ^ (uy*0xd8163841u64) ^
+        (c*0xcb1ab31fu64) ^ (seed.to_u64()*0x9e3779b9u64)) & mask
+    h = ((h ^ (h>>16))*0x7feb352du64) & mask
+    h = ((h ^ (h>>15))*0x846ca68bu64) & mask
+    ((h ^ (h>>16))>>8).to_f32()/16777216.0f32
+}
+
+priv fn fx_noise_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace {
+        item.gaussian_noise = false
+        item.monochromatic = false
+        item.params.seed = 0u32
+        item.strength = .Some(12.5)
+    }
+    if p.distribution is .Some(key) {
+        if key != "gaussian" && key != "uniform" { return false }
+        item.gaussian_noise = key == "gaussian"
+    }
+    item.monochromatic = p.monochromatic ?? item.monochromatic
+    if p.seed is .Some(seed) { item.params.seed = fx_seed_bits(seed) }
+    if p.amount is .Some(raw) {
+        if !std.f64.is_finite(raw) { return false }
+        item.strength = .Some(raw)
+    }
+    item.params.amount_percent = type_round(fx_strength(item))
+    fx_valid(item)
+}
+
+priv fn fx_noise_reply(item: SmartFilter,amount: str) -> str {
+    let dist = if item.gaussian_noise { "gaussian" } else { "uniform" }
+    let mono = if item.monochromatic { "true" } else { "false" }
+    let seed = item.params.seed
+    "{\"filter\":\"addNoise\",\"amount\":$amount,\"distribution\":\"$dist\",\"monochromatic\":$mono,\"seed\":$seed}"
+}
+
+priv fn fx_noise_render(mut c: Canvas,item: SmartFilter) {
+    let amount = fx_strength(item).to_f32()/100.0f32
+    let seed = item.params.seed
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let i = (y*c.width+x).to_u64()
+            let pixel = c.pixels[i]
+            if pixel>>24 == 0u32 { continue }
+            let src = fx_rgba(pixel)
+            let out = pixel&0xff000000u32
+            let delta = 0.0f32
+            for k in 0u64..3u64 {
+                if k == 0u64 || !item.monochromatic {
+                    if item.gaussian_noise {
+                        let u = std.num.max(0.0000001f32,fx_hash01(x,y,k*2u64+101u64,seed))
+                        let t = 2.0f32*std.f64.PI.to_f32()*fx_hash01(x,y,k*2u64+102u64,seed)
+                        let r = std.f64.sqrt((-2.0f32*std.f64.ln(u.to_f64()).to_f32()).to_f64()).to_f32()
+                        delta = r*std.f64.cos(t.to_f64()).to_f32()*amount
+                    } else {
+                        delta = (fx_hash01(x,y,k,seed)-0.5f32)*2.0f32*amount
+                    }
+                }
+                out |= ink_byte8(src[k]+delta).to_u32()<<(16u32-k.to_u32()*8u32)
+            }
+            c.pixels[i] = out
+        }
+    }
+}
+
+priv fn fx_read_noise(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 3u64 && n != 4u64 { return .None }
+    item.params.seed = 0u32
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "Dstr" && tag == "enum" && r.id(d,false)? == "Dstr" {
+            let code = r.id(d,false)?
+            if code != "Gsn " && code != "Unfr" { return .None }
+            item.gaussian_noise = code == "Gsn "
+            seen |= 1u32
+        } else if key == "Nose" && (tag == "UntF" || tag == "doub") {
+            if tag == "UntF" && r.id(d,true)? != "#Prc" { return .None }
+            let raw = std.f64.from_bits(r.num(d,8u64)?)
+            if !std.f64.is_finite(raw) { return .None }
+            item.strength = .Some(raw)
+            item.params.amount_percent = type_round(std.num.max(0.1,std.num.min(400.0,raw)))
+            seen |= 2u32
+        } else if key == "Mnch" && tag == "bool" {
+            let flag = r.num(d,1u64)?
+            if flag > 1u64 { return .None }
+            item.monochromatic = flag == 1u64
+            seen |= 4u32
+        } else if key == "FlRs" && tag == "long" {
+            item.params.seed = r.num(d,4u64)?.to_u32()
+            seen |= 8u32
+        } else { return .None }
+    }
+    if (n == 3u64 && seen != 7u32) || (n == 4u64 && seen != 15u32) { return .None }
+    .Some(())
+}

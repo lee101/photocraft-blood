@@ -1,0 +1,47 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct SwatchEdit {
+    op: str,
+    foreground: Option<std.json.Value> = .None,
+    background: Option<std.json.Value> = .None,
+    exactRgb: bool = false,
+}
+
+@derive(Copy)
+priv struct BatchSwatches {
+    fg: [f32; 4] = [0.0f32,0.0f32,0.0f32,1.0f32],
+    bg: [f32; 4] = [1.0f32; 4],
+}
+
+priv fn batch_swatch(v: std.json.Value) -> Option<[f32; 4]> {
+    if v is .Str { .. } {
+        return .Some(ramp_rgba(paths_color(PathCommand { op: "path.fill",color: .Some(v.clone()) },0u32,0xffffffu32)?))
+    }
+    let a = std.json.decode<Vec<f32>>(std.json.encode(v)) catch { _ => return .None }
+    if a.len() != 3u64 && a.len() != 4u64 { return .None }
+    .Some([ramp_unit(a[0]),ramp_unit(a[1]),ramp_unit(a[2]),if a.len() == 4u64 { ramp_unit(a[3]) } else { 1.0f32 }])
+}
+
+priv fn batch_swatch_edit(mut pair: BatchSwatches,c: SwatchEdit,mask: bool) -> bool {
+    if c.exactRgb { return false }
+    if c.op == "tools.defaultColors" {
+        pair = BatchSwatches {}
+        if !mask { return true }
+    }
+    if c.op != "tools.setColors" {
+        let old = pair.fg
+        pair.fg = pair.bg
+        pair.bg = old
+        return true
+    }
+    if c.foreground is .Some(raw) {
+        let .Some(value) = batch_swatch(raw) else { return false }
+        pair.fg = value
+    }
+    if c.background is .Some(raw) {
+        let .Some(value) = batch_swatch(raw) else { return false }
+        pair.bg = value
+    }
+    true
+}

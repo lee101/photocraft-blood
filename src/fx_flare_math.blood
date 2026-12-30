@@ -1,0 +1,17 @@
+namespace openshopblood.fx_flare_math
+
+pub fn point(v_c: f32, v_axis: f32, v_normal: f32, v_unit: f32, v_t: f32, v_perp: f32) -> f32 {
+    ((v_c + (v_t * v_axis)) + ((v_perp * v_unit) * v_normal))
+}
+
+pub fn flood_growth(v_t: f32, v_before: f32, v_second: f32) -> f32 {
+    (v_second + (((2.0 * v_t) + ((8.2 * v_t) * v_t)) * (v_second - v_before)))
+}
+
+pub fn screen(v_color: f32, v_amount: f32) -> f32 {
+    (v_color + (v_amount * (1.0 - v_color)))
+}
+
+pub fn across(v_x: f32, v_y: f32, v_sin: f32, v_cos: f32, v_unit: f32, v_width: f32) -> f32 {
+    ((((v_y * v_cos) - (v_x * v_sin)) / v_unit) / v_width)
+}

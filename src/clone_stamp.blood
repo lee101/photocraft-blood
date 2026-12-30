@@ -1,0 +1,170 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct StampParams {
+    explicit: bool = false,
+    pattern: Option<str> = .None,
+    phase: Option<Vec<f64>> = .None,
+    sourceMode: Option<str> = .None,
+    ignoreAdjustments: bool = false,
+    source: Option<Vec<f64>> = .None,
+    offset: Option<Vec<f64>> = .None,
+    anchor: Option<Vec<f64>> = .None,
+    scale: Vec<f64> = [100.0,100.0],
+    rotation: f64 = 0.0,
+    flipH: bool = false,
+    flipV: bool = false,
+    aligned: bool = true,
+    sourceLayer: Option<i32> = .None,
+    sampleLayer: str = "current",
+    wrap: bool = false,
+}
+
+priv struct StampMap {
+    pattern: Option<PatternTile> = .None,
+    sx: f64 = 0.0,
+    sy: f64 = 0.0,
+    ax: f64 = 0.0,
+    ay: f64 = 0.0,
+    dx: i32 = 0,
+    dy: i32 = 0,
+    matrix: [f64; 4] = [1.0,0.0,0.0,1.0],
+    simple: bool = true,
+    layer: i32 = -1,
+    layers: i32 = 0,
+}
+
+priv fn stamp_external(ext: Document,m: StampMap,b: StampParams) -> Option<i32> {
+    if !rgb_brush_target(ext) || !mix_layers_ok(ext) { return .None }
+    if m.layers != 2 && b.sourceLayer is .Some(id) {
+        for j in 0u64..ext.layers.layers.len() {
+            let l = ext.layers.layers[j]
+            if l.node.id == id && l.node.kind == .Raster && l.canvas.is_valid() { return .Some(j.to_i32()) }
+        }
+        return .None
+    }
+    if ext.active_layer() < 0 { return .None }
+    .Some(ext.active_layer())
+}
+
+priv fn stamp_map(c: InkPaint) -> Option<StampMap> {
+    let b = c.stamp
+    if c.points.is_empty() || c.points[0].len() < 2u64 || b.scale.len() != 2u64 || b.wrap { return .None }
+    let m = StampMap { ax: c.points[0][0],ay: c.points[0][1] }
+    if b.sampleLayer == "all" { m.layers = 2 }
+    else if b.sampleLayer == "currentAndBelow" { m.layers = 1 }
+    else if b.sampleLayer != "current" { return .None }
+    if heal_patterned(c) { return .Some(m) }
+    if b.anchor is .Some(a) {
+        if a.len() != 2u64 { return .None }
+        m.ax = a[0]
+        m.ay = a[1]
+    }
+    if b.source is .Some(s) {
+        if s.len() != 2u64 { return .None }
+        m.sx = s[0]
+        m.sy = s[1]
+    } else if b.offset.is_none() { return .None }
+    if b.offset is .Some(o) {
+        if o.len() != 2u64 { return .None }
+        m.sx = m.ax+o[0]
+        m.sy = m.ay+o[1]
+    }
+    if std.f64.abs(m.sx-m.ax) > 2145000000.0 || std.f64.abs(m.sy-m.ay) > 2145000000.0 { return .None }
+    m.dx = std.f64.round(m.sx-m.ax).to_i32()
+    m.dy = std.f64.round(m.sy-m.ay).to_i32()
+    let x = std.num.max(0.001,b.scale[0]/100.0)*(if b.flipH { -1.0 } else { 1.0 })
+    let y = std.num.max(0.001,b.scale[1]/100.0)*(if b.flipV { -1.0 } else { 1.0 })
+    let angle = -b.rotation*0.017453292519943295
+    let cs = std.f64.cos(angle)
+    let sn = std.f64.sin(angle)
+    let det = (cs*x)*(cs*y)-(-sn*y)*(sn*x)
+    if !(det > 0.0 || det < 0.0) { return .None }
+    m.matrix = [cs*y/det,sn*y/det,-sn*x/det,cs*x/det]
+    m.simple = std.f64.abs(m.matrix[0]-1.0) < 1e-12 && std.f64.abs(m.matrix[3]-1.0) < 1e-12
+        && std.f64.abs(m.matrix[1]) < 1e-12 && std.f64.abs(m.matrix[2]) < 1e-12
+    .Some(m)
+}
+
+// Freeze a tile immediately before its first write. Unvisited tiles are
+// still original, even across incremental previews of an overlapping drag.
+priv fn stamp_freeze(d: Document,j: u64,mut saved: Vec<Vec<u32>>,tile: u64,x: i32,y: i32,r: i32,b: i32) {
+    if !saved[tile].is_empty() { return }
+    let data = Vec.filled(4096u64,0u32)
+    for v in y..b {
+        for u in x..r { data[((v-y)*64+u-x).to_u64()] = d.layers.layers[j].canvas.pixels[(v*d.width()+u).to_u64()] }
+    }
+    saved[tile] = move data
+}
+
+priv fn stamp_read(d: Document,j: u64,saved: [Vec<u32>],m: StampMap,x: i32,y: i32) -> [f32; 4] {
+    if m.layer >= 0 && m.layer.to_u64() != j {
+        let l = d.layers.layers[m.layer.to_u64()]
+        if x < 0 || y < 0 || x >= d.width() || y >= d.height() { return ramp_rgba(size_read(l.extent,x.to_i64(),y.to_i64(),0u32)) }
+        return ramp_rgba(l.canvas.pixels[(y*d.width()+x).to_u64()])
+    }
+    if x < 0 || y < 0 || x >= d.width() || y >= d.height() {
+        return ramp_rgba(size_read(d.layers.layers[j].extent,x.to_i64(),y.to_i64(),0u32))
+    }
+    let tile = (y/64*((d.width()+63)/64)+x/64).to_u64()
+    let k = (y*d.width()+x).to_u64()
+    let p = if saved.len == 0u64 || saved[tile].is_empty() { d.layers.layers[j].canvas.pixels[k] } else { saved[tile][((y%64)*64+x%64).to_u64()] }
+    if m.layers == 0 { return ramp_rgba(p) }
+    let count = if m.layers == 1 { j+1u64 } else { d.layers.layers.len() }
+    mix_visible_to(d,j,k,p,count)
+}
+
+priv fn stamp_sample(d: Document,j: u64,saved: [Vec<u32>],m: StampMap,x: i32,y: i32) -> [f32; 4] {
+    if m.simple { return stamp_read(d,j,saved,m,x+m.dx,y+m.dy) }
+    let u = x.to_f64()+0.5-m.ax
+    let v = y.to_f64()+0.5-m.ay
+    let fx = m.sx+m.matrix[0]*u+m.matrix[1]*v-0.5
+    let fy = m.sy+m.matrix[2]*u+m.matrix[3]*v-0.5
+    if !(std.f64.abs(fx) < 2147483646.0 && std.f64.abs(fy) < 2147483646.0) { return [0.0f32; 4] }
+    let ix = std.f64.floor(fx).to_i32()
+    let iy = std.f64.floor(fy).to_i32()
+    let tx = (fx-ix.to_f64()).to_f32()
+    let ty = (fy-iy.to_f64()).to_f32()
+    let a = stamp_read(d,j,saved,m,ix,iy)
+    let b = stamp_read(d,j,saved,m,ix+1,iy)
+    let c = stamp_read(d,j,saved,m,ix,iy+1)
+    let e = stamp_read(d,j,saved,m,ix+1,iy+1)
+    let alpha = openshopblood.clone_math.bilinear(a[3],b[3],c[3],e[3],tx,ty)
+    let out = [0.0f32,0.0f32,0.0f32,alpha]
+    if alpha > 1e-6f32 {
+        for i in 0u64..3u64 {
+            out[i] = openshopblood.clone_math.bilinear(a[i]*a[3],b[i]*b[3],c[i]*c[3],e[i]*e[3],tx,ty)/alpha
+        }
+    }
+    out
+}
+
+priv fn stamp_blend(p: u32,src: [f32; 4],w: f32,mode: BlendMode,locked: bool,behind: bool) -> u32 {
+    if behind { return rgb_blend_dab(p,src,w,0.5f32,mode,locked,behind) }
+    let sa = src[3]*w
+    if sa <= 0.0f32 || (locked && p>>24 == 0u32) { return p }
+    let dst = ramp_rgba(p)
+    let oa = sa+dst[3]*(1.0f32-sa)
+    let mixed = if mode == .Normal { [src[0],src[1],src[2]] } else { working_blend([dst[0],dst[1],dst[2]],src,mode,1.0f32) }
+    let out = if locked { p&0xff000000u32 } else { ink_byte8(oa).to_u32()<<24 }
+    for i in 0u64..3u64 {
+        let z = if mode != .Normal {
+            if locked { (1.0f32-sa)*dst[i]+sa*mixed[i] }
+            else { openshopblood.press_math.display_mix(dst[i],src[i],mixed[i],dst[3],sa,oa) }
+        } else if locked { dst[i]+(src[i]-dst[i])*sa } else { openshopblood.clone_math.over(dst[i],src[i],dst[3],sa,oa) }
+        out |= ink_byte8(z).to_u32()<<((2u64-i)*8u64).to_u32()
+    }
+    out
+}
+
+priv fn stamp_reply(c: InkPaint,m: StampMap,damage: str) -> str {
+    let aligned = c.stamp.aligned
+    let next = "null"
+    if !aligned {
+        let origin: Vec<f64> = [c.points[0][0]+m.dx.to_f64(),c.points[0][1]+m.dy.to_f64()]
+        if c.stamp.source is .Some(s) { origin = [s[0],s[1]] }
+        next = std.json.encode(origin)
+    }
+    let head = damage[0u64..damage.len()-1u64]
+    "$head,\"offset\":[${m.dx},${m.dy}],\"aligned\":${std.json.encode(aligned)},\"nextSource\":$next}"
+}

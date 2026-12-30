@@ -1,0 +1,43 @@
+namespace openshopblood
+
+priv fn test_ui_lab_calc(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let x = paths_panel_x(s)
+    let pixels = s.doc.channels.lab.clone()
+    let count = s.history.undo.len()
+    handle_mouse_down(mut s,15,12,0u16)
+    handle_mouse_down(mut s,40,225,0u16)
+    render_frame(mut s)
+    if !s.calc_panel.apply || s.calc_picture.is_empty() || s.calc_planes[0].samples.len() != pixels.len()
+        || s.doc.channels.lab != pixels || !lab_valid(s.doc) { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if !s.calc_picture.is_empty() || s.history.undo.len() != count || s.doc.channels.lab != pixels { return false }
+
+    calc_begin(mut s,true)
+    handle_mouse_down(mut s,x+108,96,0u16)
+    handle_mouse_down(mut s,x+171,96,0u16)
+    handle_mouse_down(mut s,x+171,96,0u16)
+    render_frame(mut s)
+    if s.calc_picture.len() != pixels.len() || s.calc_panel.rows[0].layer != 0 || s.calc_panel.rows[0].plane != 2
+        || s.doc.channels.lab != pixels || !lab_valid(s.doc) { return false }
+    let preview = s.calc_picture.clone()
+    if !capture_renderer_bmp(s,"test-artifacts/lab-apply.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if !s.doc.refresh_composite() || preview != s.doc.composite.pixels || s.doc.channels.lab == pixels || !lab_valid(s.doc) { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.channels.lab != pixels || !lab_valid(s.doc) { return false }
+
+    calc_begin(mut s,false)
+    handle_mouse_down(mut s,x+171,96,0u16)
+    handle_mouse_down(mut s,x+171,150,0u16)
+    handle_mouse_down(mut s,x+171,150,0u16)
+    render_frame(mut s)
+    if s.calc_picture.len() != pixels.len() || s.doc.channels.count() != 0 { return false }
+    let result = s.calc_picture.clone()
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.channels.count() != 1 || s.doc.channels.lab != pixels { return false }
+    for k in 0u64..pixels.len() {
+        if result[k] != openshopblood.channel_math.gray_pixel(s.doc.channels.items[0].coverage.mask[k].to_u32()) { return false }
+    }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    s.doc.channels.lab == pixels && s.doc.channels.count() == 0 && lab_valid(s.doc)
+}

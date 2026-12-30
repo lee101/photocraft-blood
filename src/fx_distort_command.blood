@@ -1,0 +1,177 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct FxDistort {
+    pub missing_map: bool = false,
+    pub amount: f64 = 10.0,
+    pub ridges: f64 = 5.0,
+    pub style: i32 = 0,
+    pub wrap: bool = false,
+    pub points: Vec<Vec<f64>> = [],
+    pub horizontal: f64 = 10.0,
+    pub vertical: f64 = 10.0,
+    pub tile: bool = false,
+}
+
+pub struct FxMap {
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    pub planes: Vec<u8> = [],
+}
+
+priv fn fx_distort_kind(f: OsFilter) -> bool {
+    f == .Wave || fx_radial_distort(f) || f == .Shear || f == .Displace || f == .ZigZag
+}
+
+priv fn fx_radial_distort(f: OsFilter) -> bool {
+    f == .Twirl || f == .Pinch || f == .Spherize || f == .PolarCoordinates || f == .Ripple
+}
+
+priv fn fx_distort_limit(f: OsFilter) -> f64 {
+    if f == .Twirl || f == .Ripple { 999.0 } else { 100.0 }
+}
+
+priv fn fx_distort_valid(item: SmartFilter) -> bool {
+    if item.kind == .Wave { return fx_wave_valid(item.wave) }
+    let p = item.distort
+    if item.kind == .Displace {
+        let map = item.map_data
+        if !(std.f64.abs(p.horizontal) <= 999.0 && std.f64.abs(p.vertical) <= 999.0) { return false }
+        if p.missing_map { return map.planes.is_empty() && map.w == 0 && map.h == 0 }
+        if map.w <= 0 || map.h <= 0 { return false }
+        let n = map.w.to_u64()*map.h.to_u64()
+        return n <= 67108864u64 && map.planes.len() == 2u64*n
+    }
+    if fx_radial_distort(item.kind) {
+        let max_style = if item.kind == .PolarCoordinates { 1 } else if item.kind == .Ripple || item.kind == .Spherize { 2 } else { 0 }
+        return p.style >= 0 && p.style <= max_style && (item.kind == .PolarCoordinates || std.f64.abs(p.amount) <= fx_distort_limit(item.kind))
+    }
+    if !(std.f64.abs(p.amount) <= 100.0) { return false }
+    if item.kind == .ZigZag { return p.ridges >= 0.0 && p.ridges <= 20.0 && p.style >= 0 && p.style <= 2 }
+    if p.points.len() > 4096u64 || (!p.points.is_empty() && std.json.encode(p).len() > TYPE_MAX_BYTES) { return false }
+    for pt in p.points {
+        if pt.len() != 2u64 || !std.f64.is_finite(pt[0]) || !std.f64.is_finite(pt[1]) { return false }
+    }
+    true
+}
+
+priv fn fx_distort_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if item.kind == .Wave { return fx_wave_update(mut item,p,replace) }
+    let v = if replace { FxDistort {} } else { item.distort.clone() }
+    if fx_radial_distort(item.kind) {
+        if replace { v.amount = os_filter_default_params(item.kind).amount_percent.to_f64() }
+        if item.kind == .Twirl { v.amount = p.angle ?? v.amount }
+        else if item.kind != .PolarCoordinates { v.amount = p.amount ?? v.amount }
+        if item.kind == .Spherize && p.mode is .Some(key) {
+            v.style = match key { "normal" => 0, "horizontalOnly" => 1, "verticalOnly" => 2, _ => return false }
+        }
+        if item.kind == .PolarCoordinates && p.mode is .Some(key) {
+            v.style = match key { "rectangularToPolar" => 0, "polarToRectangular" => 1, _ => return false }
+        }
+        if item.kind == .Ripple && p.size is .Some(raw) {
+            let .Str { value:key } = raw else { return false }
+            v.style = match key { "medium" => 0, "small" => 1, "large" => 2, _ => return false }
+        }
+        item.distort = move v
+        return fx_valid(item)
+    }
+    if replace && item.kind == .Shear { v.amount = 0.0; v.wrap = true }
+    if p.undefinedAreas is .Some(key) {
+        if key != "wrap" && key != "repeat" { return false }
+        v.wrap = key == "wrap"
+    }
+    if item.kind == .Displace {
+        v.missing_map = item.map_data.planes.is_empty() && item.distort.missing_map
+        v.horizontal = p.horizontal ?? v.horizontal
+        v.vertical = p.vertical ?? v.vertical
+        if p.fit is .Some(key) {
+            if key != "stretch" && key != "tile" { return false }
+            v.tile = key == "tile"
+        }
+    } else {
+        v.amount = p.amount ?? v.amount
+        if item.kind == .Shear {
+            if p.points is .Some(points) { v.points = points.clone() }
+        } else {
+            v.ridges = p.ridges ?? v.ridges
+            if p.style is .Some(style) {
+                v.style = match style {
+                    "pondRipples" => 0, "outFromCenter" => 1, "aroundCenter" => 2, _ => return false,
+                }
+            }
+        }
+    }
+    item.distort = move v
+    fx_valid(item)
+}
+
+priv fn fx_distort_num(v: f64) -> str { std.json.encode(v.to_f32().to_f64()) }
+
+priv fn fx_distort_reply(item: SmartFilter) -> str {
+    if item.kind == .Wave { return fx_wave_reply(item.wave) }
+    let v = item.distort
+    if fx_radial_distort(item.kind) {
+        let a = fx_distort_num(v.amount)
+        if item.kind == .Twirl { return "{\"filter\":\"twirl\",\"angle\":$a}" }
+        if item.kind == .Pinch { return "{\"filter\":\"pinch\",\"amount\":$a}" }
+        if item.kind == .Ripple {
+            let size = if v.style == 1 { "small" } else if v.style == 2 { "large" } else { "medium" }
+            return "{\"filter\":\"ripple\",\"amount\":$a,\"size\":\"$size\"}"
+        }
+        if item.kind == .PolarCoordinates {
+            let mode = if v.style == 0 { "rectangularToPolar" } else { "polarToRectangular" }
+            return "{\"filter\":\"polarCoordinates\",\"mode\":\"$mode\"}"
+        }
+        let mode = if v.style == 1 { "horizontalOnly" } else if v.style == 2 { "verticalOnly" } else { "normal" }
+        return "{\"filter\":\"spherize\",\"amount\":$a,\"mode\":\"$mode\"}"
+    }
+    let edge = if v.wrap { "wrap" } else { "repeat" }
+    if item.kind == .Displace {
+        let h = fx_distort_num(v.horizontal)
+        let y = fx_distort_num(v.vertical)
+        let stretch = if v.tile { "false" } else { "true" }
+        return "{\"filter\":\"displace\",\"horizontal\":$h,\"vertical\":$y,\"stretch\":$stretch,\"undefined\":\"$edge\"}"
+    }
+    if item.kind == .Shear {
+        let points = v.points.clone()
+        if points.is_empty() { points = [[0.0,0.0],[0.5,(v.amount.to_f32()/100.0f32).to_f64()],[1.0,0.0]] }
+        for pt in mut points { for x in mut pt { x = x.to_f32().to_f64() } }
+        return "{\"filter\":\"shear\",\"undefined\":\"$edge\",\"points\":${std.json.encode(points)}}"
+    }
+    let style = if v.style == 1 { "outFromCenter" } else if v.style == 2 { "aroundCenter" } else { "pondRipples" }
+    let a = fx_distort_num(v.amount)
+    let r = fx_distort_num(v.ridges)
+    "{\"filter\":\"zigZag\",\"amount\":$a,\"ridges\":$r,\"style\":\"$style\"}"
+}
+
+priv fn fx_map_from_canvas(c: Canvas) -> Option<FxMap> {
+    if !c.is_valid() || c.pixels.len() > 16777216u64 { return .None }
+    let n = c.pixels.len()
+    let planes = Vec.filled(n*2u64,0u8)
+    for i in 0u64..n {
+        let p = fx_rgba(c.pixels[i])
+        planes[i] = ink_byte8(p[0]*p[3]+(1.0f32-p[3]))
+        planes[i+n] = ink_byte8(p[1]*p[3]+(1.0f32-p[3]))
+    }
+    .Some(FxMap { w:c.width,h:c.height,planes:move planes })
+}
+
+priv fn fx_doc_map(mut d: Document,layer: Option<i32>) -> Option<FxMap> {
+    if layer is .Some(id) {
+        for l in d.layers.layers {
+            if l.node.id == id { return fx_map_from_canvas(l.canvas) }
+        }
+        return .None
+    }
+    if !d.refresh_composite() { return .None }
+    fx_map_from_canvas(d.composite)
+}
+
+priv fn fx_load_map(mut d: Document,p: FxDetailArgs) -> Option<FxMap> needs { std.sys.Fs } {
+    if p.mapPath is .Some(path) && !path.is_empty() {
+        let .Ok(source) = Document.open(path) else { return .None }
+        return fx_doc_map(mut source,p.mapLayer)
+    }
+    if p.mapDocument == .Some(0) { return fx_doc_map(mut d,p.mapLayer) }
+    .None
+}

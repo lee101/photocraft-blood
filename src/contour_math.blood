@@ -1,0 +1,8 @@
+namespace openshopblood.contour_math
+
+pub fn segment(v_x: f64, v_x0: f64, v_x1: f64, v_y0: f64, v_y1: f64, v_left: f64, v_right: f64) -> f64 {
+    let v_h = (v_x1 - v_x0)
+    let v_a = ((v_x1 - v_x) / v_h)
+    let v_b = ((v_x - v_x0) / v_h)
+    (((v_a * v_y0) + (v_b * v_y1)) + ((((((((v_a * v_a) * v_a) - v_a) * v_left) + ((((v_b * v_b) * v_b) - v_b) * v_right)) * v_h) * v_h) / 6.0))
+}

@@ -1,0 +1,190 @@
+namespace openshopblood
+
+pub struct Relief {
+    pub depth: f32 = 1.0f32,
+    pub texture_depth: f32 = 1.0f32,
+    pub chisel: i32 = 0,
+    pub down: bool = false,
+    pub soften: f32 = 0.0f32,
+    pub altitude: f32 = 30.0f32,
+    pub dark: u32 = 0xff000000u32,
+    pub dark_mode: BlendMode = .Multiply,
+    pub dark_opacity: f32 = 0.5f32,
+    pub contour: bool = false,
+    pub profile: FxCurve = FxCurve {},
+    pub aa: bool = false,
+}
+
+priv fn bevel_parse(p: OverlayParams) -> Option<OverlayEffect> {
+    let bevel = match p.style { "" | "inner" => 1,"outer" => 2,"emboss" => 3,"pillow" => 4,"stroke" => 5,_ => return .None }
+    let chisel = match p.technique { "softer" | "smooth" => 0,"chiselHard" => 1,"chiselSoft" => 2,_ => return .None }
+    let pattern: Option<PatternPlacement> = .None
+    if p.texture != "" {
+        pattern = .Some(PatternPlacement { id: p.texture.clone(),link: p.textureLink,
+            scale: std.num.max(0.01f32,std.num.min(10.0f32,p.textureScale/100.0f32)) })
+    }
+    let size = p.size ?? 7.0f32
+    if size < 0.0f32 || size > 250.0f32 || p.soften < 0.0f32 || p.soften > 16.0f32 || p.depth < 0.0f32 || p.depth > 1000.0f32 { return .None }
+    let local = light_edit(GlobalLight {},LightParams { angle: p.angle,altitude: p.altitude })
+    let mode = paths_mode(p.highlightBlend)?
+    let dark_mode = paths_mode(p.shadowBlend)?
+    if blend_mode_to_i32(mode) >= 26 || blend_mode_to_i32(dark_mode) >= 26 { return .None }
+    let contour = false
+    if p.contour is .Some(v) { contour = std.json.encode(v) == "true" }
+    let profile = fx_curve_parse(p.contourName)?
+    let curve = fx_curve_parse(p.glossContour)?
+    let color = fill_color(p.highlightColor,0xffffffffu32)?
+    let dark = fill_color(p.shadowColor,0xff000000u32)?
+    let relief = Relief { chisel,texture_depth: std.num.min(10.0f32,std.num.max(-10.0f32,p.textureDepth/100.0f32)),depth: p.depth/100.0f32,down: p.direction == "down",soften: p.soften,altitude: local.altitude,
+        dark: dark | 0xff000000u32,dark_mode,dark_opacity: ramp_unit(p.shadowOpacity/100.0f32),
+        contour,profile: move profile,aa: p.contourAntiAlias }
+    .Some(OverlayEffect { bevel,pattern: move pattern,invert: p.textureInvert,relief: move relief,curve: move curve,size,mode,color: color | 0xff000000u32,
+        angle: local.angle,global: p.useGlobalLight,opacity: ramp_unit(p.highlightOpacity/100.0f32),
+        aa: p.glossAntiAlias,enabled: p.enabled,range: std.num.max(0.01f32,ramp_unit(p.contourRange/100.0f32)) })
+}
+
+priv fn bevel_profile(e: OverlayEffect) -> Vec<f32> {
+    let base = fx_curve_lut(e.relief.profile)
+    let lut = Vec.filled(4096u64,0.0f32)
+    let offset = 0.0f32
+    let half = e.relief.chisel != 0
+    let direct = e.bevel >= 3 || (e.range >= 0.999f32 && (!half || base.is_empty()))
+    let slope = if base.is_empty() { 1.0f32 } else { std.num.min(64.0f32,std.num.max(-64.0f32,(base[1]-base[0])*4095.0f32)) }
+    for k in 0u64..4096u64 {
+        let v = k.to_f32()/4095.0f32
+        let v = if !half || direct { v } else if e.bevel == 2 { v*0.5f32 } else { 0.5f32+v*0.5f32 }
+        let u = if direct { v }
+            else if e.bevel == 2 { v/e.range } else { 1.0f32-(1.0f32-v)/e.range }
+        let y = if u < 0.0f32 { fx_curve_at(base,0.0f32)+slope*u } else { fx_curve_at(base,ramp_unit(u)) }
+        if half && !direct { y *= 2.0f32 }
+        if k == 0u64 && e.bevel == 1 && !direct { offset = y }
+        lut[k] = y-offset
+    }
+    lut
+}
+
+priv fn bevel_strength(x: f32,y: f32,light: [f32; 3],lut: [f32]) -> f32 {
+    let length = std.f64.sqrt((x*x+y*y+1.0f32).to_f64())
+    let shade = openshopblood.bevel_math.slope_dot(x.to_f64(),y.to_f64(),light[0].to_f64(),light[1].to_f64(),light[2].to_f64(),length)
+    let delta = fx_curve_at(lut,shade.to_f32())-light[2]
+    if delta > 0.0f32 { openshopblood.bevel_math.clamp_ratio(delta.to_f64(),1.0-light[2].to_f64()).to_f32() }
+    else { -openshopblood.bevel_math.clamp_ratio(-delta.to_f64(),light[2].to_f64()).to_f32() }
+}
+
+priv fn bevel_prepare(mut plan: OverlayPlan,l: Layer,e: OverlayEffect,global: GlobalLight,box: [i32; 4],tiles: [PatternTile]) {
+    let band = if e.bevel == 5 { bevel_band(l.style) } else { BevelBand {} }
+    if e.bevel == 5 && band.inner == 0.0f32 && band.narrow == 0.0f32 && band.wide == 0.0f32 { return }
+    if e.bevel != 5 { bevel_render(mut plan,l,e,global,box,band,tiles); return }
+    let profile = e.clone()
+    profile.bevel = if band.inner == 0.0f32 { 2 } else { 1 }
+    bevel_render(mut plan,l,profile,global,box,band,tiles)
+}
+
+priv fn bevel_render(mut plan: OverlayPlan,l: Layer,e: OverlayEffect,global: GlobalLight,box: [i32; 4],band: BevelBand,tiles: [PatternTile]) {
+    let light = if e.global { global } else { GlobalLight { angle: e.angle,altitude: e.relief.altitude } }
+    let az = (light.angle*0.01745329252f32).to_f64()
+    let el = (light.altitude*0.01745329252f32).to_f64()
+    let ce = std.f64.cos(el).to_f32()
+    let ray = [std.f64.cos(az).to_f32()*ce,-std.f64.sin(az).to_f32()*ce,std.f64.sin(el).to_f32()]
+    let w = l.canvas.width
+    let h = l.canvas.height
+    let size = std.num.max(1.0f32,e.size)
+    let width = if e.bevel >= 3 { std.f64.ceil(size.to_f64()*0.5).to_f32() } else { size }
+    let depth = e.relief.depth*(if e.relief.chisel == 0 { width } else { size*0.5f32 })*(if e.relief.down { -1.0f32 } else { 1.0f32 })
+    let span = std.num.max(band.narrow,band.wide)
+    let stroke = span > 0.0f32 || band.inner > 0.0f32
+    let grow = std.f64.ceil(span.to_f64()).to_i32()
+    let pad = std.f64.ceil((width+e.relief.soften).to_f64()).to_i32()+3
+    if stroke && band.inner > 0.0f32 { pad += std.num.min(pad,grow+1) }
+    let margin = bevel_margin(l.style)
+    let full = e.bevel != 1 && (!e.pattern.is_none() || (e.relief.contour && fx_curve_at(fx_curve_lut(e.relief.profile),0.0f32) > 0.0f32))
+    let reach = if stroke { grow+1 } else if e.bevel == 1 { 0i32 } else { margin }
+    let left = std.num.max(0,box[0]-reach)
+    let top = std.num.max(0,box[1]-reach)
+    let right = std.num.min(w,box[2]+reach)
+    let bottom = std.num.min(h,box[3]+reach)
+    let cols = right-left+2*pad
+    let rows = bottom-top+2*pad
+    let map = Vec.filled(cols.to_u64()*rows.to_u64(),0.0f32)
+    for y in top..bottom {
+        for x in left..right {
+            let p = (y*w+x).to_u64()
+            let a = if l.transparency_shapes { l.canvas.pixels[p] >> 24 } else { 255u32 }
+            map[((y-top+pad)*cols+x-left+pad).to_u64()] = (a*layer_mask_alpha_at(l,p)).to_f32()/65025.0f32
+        }
+    }
+    let mask: Vec<f32> = if stroke { bevel_outline(mut map,cols,rows,band) } else { [] }
+    let stride = cols.to_u64()
+    if e.relief.chisel != 0 { bevel_chisel(mut map,cols,rows,e,size) }
+    else { shadow_blur(mut map,stride,rows.to_u64(),width.to_f64(),false) }
+    if e.relief.contour {
+        let profile = bevel_profile(e)
+        for k in 0u64..map.len() { map[k] = fx_curve_at(profile,map[k]) }
+    }
+    if e.pattern is .Some(pt) {
+        let unit = if e.relief.depth > 1e-6f32 { std.f64.abs((depth/e.relief.depth).to_f64()).to_f32() } else { width }
+        let gain = e.relief.texture_depth/unit
+        bevel_texture(mut map,cols,rows,left-pad,top-pad,l,tiles,pt,e.invert,gain)
+    }
+    let frame = [box[0]-left+pad-margin,box[1]-top+pad-margin,box[2]-left+pad+margin,box[3]-top+pad+margin]
+    if full && e.relief.soften >= 1.0f32 { bevel_clip(mut map,cols,rows,frame) }
+    shadow_blur(mut map,stride,rows.to_u64(),e.relief.soften.to_f64(),false)
+    if full { bevel_clip(mut map,cols,rows,frame) }
+    let gloss = fx_curve_lut(e.curve)
+    plan.bevel = if !stroke || span == 0.0f32 { e.bevel } else if band.inner == 0.0f32 { 5 } else { 3 }
+    plan.relief_left = left
+    plan.relief_top = top
+    plan.relief_width = right-left
+    plan.relief_height = bottom-top
+    let area = plan.relief_width.to_u64()*plan.relief_height.to_u64()
+    plan.high = Vec.filled(area,0.0f32)
+    plan.low = Vec.filled(area,0.0f32)
+    for y in top..bottom {
+        for x in left..right {
+            let i = ((y-top+pad)*cols+x-left+pad).to_u64()
+            let p = (y*w+x).to_u64()
+            let a = if l.transparency_shapes { l.canvas.pixels[p] >> 24 } else { 255u32 }
+            let shape = (a*layer_mask_alpha_at(l,p)).to_f32()/65025.0f32
+            let on = map[i] > 0.00001f32 || ((e.bevel >= 3 || (e.bevel == 2 && e.relief.chisel != 0)) && (map[i-1u64] > 0.00001f32 || map[i+1u64] > 0.00001f32 ||
+                map[i-stride] > 0.00001f32 || map[i+stride] > 0.00001f32))
+            let outside = on && shape < 1.0f32-0.5f32/255.0f32 && e.bevel != 1
+            let inside = if stroke { band.inner > 0.0f32 && mask[i] > 0.0f32 } else { shape > 0.5f32/255.0f32 && e.bevel != 2 }
+            if !inside && !outside { continue }
+            let gx = (map[i-1u64]-map[i+1u64])*0.5f32*depth
+            let gy = (map[i-stride]-map[i+stride])*0.5f32*depth
+            let shade = bevel_strength(gx,gy,ray,gloss)
+            let inner = if !inside { 0.0f32 } else if e.bevel == 1 { shade } else { shape*shade }
+            let outer = if !outside { 0.0f32 } else if e.bevel == 2 { shade } else {
+                (1.0f32-shape)*(if e.bevel == 4 { bevel_strength(-gx,-gy,ray,gloss) } else { shade })
+            }
+            if stroke { inner *= mask[i]; outer *= mask[i] }
+            let out = ((y-top)*(right-left)+x-left).to_u64()
+            plan.high[out] = ramp_unit(inner)+ramp_unit(outer)
+            plan.low[out] = ramp_unit(-inner)+ramp_unit(-outer)
+        }
+    }
+}
+
+priv fn bevel_paint(base: [f64; 4],e: OverlayEffect,high: f32,low: f32) -> [f64; 4] {
+    let out = base
+    for dark in [false,true] {
+        let opacity = (if dark { low*e.relief.dark_opacity } else { high*e.opacity }).to_f64()
+        if opacity <= 0.0 { continue }
+        let color = if dark { e.relief.dark } else { e.color }
+        let mode = if dark { e.relief.dark_mode } else { e.mode }
+        let alpha = out[3]/255.0
+        let dst = 0xff000000u32
+        if alpha > 0.0 {
+            for k in 0u64..3u64 { dst = dst | (std.num.min(255.0,out[k]/alpha+0.5).to_u32() << (k.to_u32()*8u32)) }
+        }
+        let blended = blend_mode_composite(dst,color,mode)
+        for k in 0u64..3u64 {
+            let shift = k.to_u32()*8u32
+            let src = ((color >> shift)&255u32).to_f64()
+            let mixed = ((blended >> shift)&255u32).to_f64()
+            out[k] = out[k]*(1.0-opacity)+opacity*(src*(1.0-alpha)+mixed*alpha)
+        }
+        out[3] += (255.0-out[3])*opacity
+    }
+    out
+}

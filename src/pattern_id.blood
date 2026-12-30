@@ -1,0 +1,44 @@
+namespace openshopblood
+
+// PhotoCraft doc/src/pattern.rs hashes the normalized f32 sample bytes,
+// not the stored RGB8 planes. Opaque tiles omit the fourth channel.
+@overflow(wrap)
+priv fn pat_text_hash(seed: u64,text: str) -> u64 {
+    let h = seed
+    for i in 0u64..text.len() { h = (h ^ text.byte(i).to_u64())*0x100000001b3u64 }
+    h
+}
+
+@overflow(wrap)
+priv fn pat_word_hash(seed: u64,v: u32) -> u64 {
+    let h = seed
+    for i in 0u32..4u32 { h = (h ^ ((v >> (8u32*i))&255u32).to_u64())*0x100000001b3u64 }
+    h
+}
+
+priv fn pat_id(name: str,c: Canvas) -> Option<str> {
+    let h = pat_text_hash(0xcbf29ce484222325u64,name)
+    h = pat_word_hash(h,c.width.to_u32())
+    h = pat_word_hash(h,c.height.to_u32())
+    let alpha = false
+    for px in c.pixels { if px >> 24 != 255u32 { alpha = true; break } }
+    let samples = Vec.filled(256u64,0u32)
+    for i in 0u64..256u64 { samples[i] = (i.to_f32()/255.0f32).to_bits() }
+    for px in c.pixels {
+        h = pat_word_hash(h,samples[((px >> 16)&255u32).to_u64()])
+        h = pat_word_hash(h,samples[((px >> 8)&255u32).to_u64()])
+        h = pat_word_hash(h,samples[(px&255u32).to_u64()])
+        if alpha { h = pat_word_hash(h,samples[(px >> 24).to_u64()]) }
+    }
+    let fmt = if alpha { "PixelFormat { mode: Rgb, sample: U8, alpha: true }" }
+        else { "PixelFormat { mode: Rgb, sample: U8, alpha: false }" }
+    let second = pat_text_hash(h ^ 0x9e3779b97f4a7c15u64,fmt)
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 { out.push_byte(45u8) }
+        let word = if i < 16u64 { h } else { second }
+        out.push_byte(digits.byte((word >> ((15u64-i%16u64)*4u64))&15u64))
+    }
+    .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+}

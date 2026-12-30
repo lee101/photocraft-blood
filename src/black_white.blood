@@ -1,0 +1,57 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct BwSettings {
+    weights: [f32; 6] = [40.0f32,60.0f32,40.0f32,60.0f32,20.0f32,80.0f32],
+    color: [f32; 3] = [0.882f32,0.827f32,0.702f32],
+    tint: bool = false,
+    original: bool = false,
+}
+
+@derive(std.Json)
+priv struct BwEdit {
+    reds: Option<f64> = .None,
+    yellows: Option<f64> = .None,
+    greens: Option<f64> = .None,
+    cyans: Option<f64> = .None,
+    blues: Option<f64> = .None,
+    magentas: Option<f64> = .None,
+    tint: Option<bool> = .None,
+    tintColor: Option<std.json.Value> = .None,
+}
+
+priv fn bw_weight(v: f64) -> f32 {
+    std.num.max(-1000000.0,std.num.min(1000000.0,v)).to_f32()
+}
+
+priv fn bw_update(mut p: BwSettings,c: BwEdit) -> bool {
+    let color = if p.tint { p.color } else { BwSettings {}.color }
+    if c.tintColor is .Some(value) {
+        let .Some(rgb) = range_fixed(value) else { return false }
+        color = rgb
+    }
+    let w = [c.reds,c.yellows,c.greens,c.cyans,c.blues,c.magentas]
+    for i in 0u64..6u64 {
+        if w[i] is .Some(v) { p.weights[i] = bw_weight(v) }
+    }
+    p.tint = c.tint ?? p.tint
+    if p.tint { p.color = color }
+    p.original = false
+    true
+}
+
+priv fn bw_content(c: [f32; 5],p: BwSettings) -> [f32; 5] {
+    let y = bw_gray_value(bw_point(c[0],c[1],c[2]),p.weights)
+    if !p.tint { return [y,y,y,c[3],c[4]] }
+    let t = BlendRgb { r: p.color[0],g: p.color[1],b: p.color[2] }
+    let v = blend_set_lum(t,y)
+    [v[0],v[1],v[2],c[3],c[4]]
+}
+
+priv fn bw_pixels(mut pixels: Vec<u32>,p: BwSettings) {
+    for px in mut pixels {
+        let v = ramp_rgba(px)
+        let r = bw_content([v[0],v[1],v[2],0.0f32,v[3]],p)
+        px = (px&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+    }
+}

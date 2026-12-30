@@ -1,0 +1,90 @@
+namespace openshopblood
+
+priv fn press_level(ink: [f32; 4],part: i32,display: [f32]) -> f32 {
+    if part >= 0 { return 1.0f32-ink[part.to_u64()] }
+    let rgb = coated_rgb(display,ink)
+    openshopblood.palette_math.gray(rgb[0],rgb[1],rgb[2])
+}
+
+priv fn press_source(d: Document,mut plane: CalcPlane,part: i32,layer: i32,mono: bool,invert: bool,alpha: bool) -> bool {
+    let .Some(display) = coated_table(true) else { return false }
+    if !press_matches(d,display) || part > 3 || layer >= d.layer_count() { return false }
+    let n = d.composite.pixels.len()
+    let color = !mono && part < 0
+    if layer >= 0 {
+        let l = d.layers.layers[layer.to_u64()]
+        if press_virtual(l) { return false }
+        if color {
+            plane.plates = l.process.clone()
+            plane.inverted = invert
+            return true
+        }
+        plane.mono = Vec.filled(n,0.0f32)
+        for k in 0u64..n { plane.mono[k] = press_level(ramp_rgba(~l.process[k]),part,display) }
+        return true
+    }
+    return press_merged(d.layers,mut plane,part,color,invert,alpha,display,true)
+}
+
+priv fn press_merged(s: LayerStack,mut plane: CalcPlane,part: i32,color: bool,invert: bool,alpha: bool,display: [f32],reuse: bool) -> bool {
+    let .Some(tree) = press_tree(s) else { return false }
+    let rgb_stack = tree.color || !tree.ink_steps.is_empty()
+    let n = s.width.to_u64()*s.height.to_u64()
+    let separate: Vec<f32> = []
+    if !alpha || rgb_stack {
+        let .Some(table) = coated_table(false) else { return false }
+        separate = move table
+    }
+    if color { plane.tones = Vec.filled(n,[0.0f32; 4]) }
+    else { plane.mono = Vec.filled(n,0.0f32) }
+    let span = std.num.min(n,4096u64)
+    let band = Vec.filled(span,[0.0f32; 5])
+    let previous = [0.0f32; 5]
+    let start = 0u64
+    while start < n {
+        let len = std.num.min(n-start,span)
+        if tree.first.is_empty() { press_strip(s,start,len,mut band,rgb_stack,display,reuse) }
+        else { press_group_strip(s,tree,start,len,mut band,display,separate,reuse) }
+        for i in 0u64..len {
+            let v = band[i]
+            let k = start+i
+            if alpha { plane.mono[k] = v[4]; continue }
+            if reuse && k > 0u64 && press_equal(v,previous) {
+                if color { plane.tones[k] = plane.tones[k-1u64] }
+                else { plane.mono[k] = plane.mono[k-1u64] }
+                continue
+            }
+            previous = v
+            // The merged source is re-separated before quantization, including
+            // transparent black where the stack has no coverage.
+            let rgb = if rgb_stack { [v[0],v[1],v[2]] } else if v[4] > 0.0f32 { coated_rgb(display,[v[0],v[1],v[2],v[3]]) } else { [0.0f32; 3] }
+            let ink = coated_inks(separate,rgb)
+            if color { plane.tones[k] = calc_ink_tones(ink,invert) }
+            else { plane.mono[k] = press_level(ink,part,display) }
+        }
+        start += len
+    }
+    true
+}
+
+priv fn press_apply(mut l: Layer,sel: Selection,t: ApplyTarget,blend: CalcBlend,src: CalcPlane,mask: [f32],keep: bool,table: [f32]) -> bool {
+    let bits = t.bits
+    if press_virtual(l) || (bits == 15u32 && blend.whole) { return false }
+    let n = l.process.len()
+    if mask.len != 0u64 && mask.len != n { return false }
+    if src.plates.len() != n && src.tones.len() != n && src.samples.len() != n && src.rgb.len() != n && src.mono.len() != n { return false }
+    for k in 0u64..n {
+        let w = calc_weight(sel,blend.opacity,mask,k)
+        if w <= 0.0f32 { continue }
+        let old = l.canvas.pixels[k]>>24
+        let a = old.to_f32()/255.0f32
+        if keep && old == 0u32 { continue }
+        let ao = if keep { a } else { openshopblood.calc_math.alpha(a,w) }
+        let out = calc_process_pixel(l.process[k],bits,blend,src,k,keep,w,a,ao)
+        let coverage = if !t.isolated { ink_byte8(ao).to_u32() } else { old }
+        if out == l.process[k] && coverage == old { continue }
+        l.process[k] = out
+        l.canvas.pixels[k] = press_display(out,coverage,table)
+    }
+    true
+}

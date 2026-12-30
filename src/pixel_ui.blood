@@ -1,0 +1,153 @@
+namespace openshopblood
+
+priv const IMAGE_TAB_START: i32 = 298
+priv const PIXEL_MENU_WIDTH: i32 = 190
+priv const PIXEL_MENU_COUNT: i32 = 15
+
+priv struct PixelEdit {
+    source: Vec<u32>,
+    mask: bool,
+    spill: MaskSpill = MaskSpill {},
+    outside: u8,
+    saved: LayerAdjustment,
+    template: Layer,
+}
+
+priv fn pixel_ui_index(s: AppState) -> Option<u64> {
+    if !mask_target(s) { return pixel_target(s.doc,.None) }
+    let a = pixel_mask_index(s.doc,.None)?
+    if !rgb_editable(s.doc) || s.doc.layers.layers[a].node.kind != .Raster { return .None }
+    .Some(a)
+}
+
+priv fn pixel_available(s: AppState,row: i32) -> bool {
+    if mask_target(s) { return row != 6 && row != 8 && row != 12 && row != 13 }
+    if !s.doc.channels.cmyk.is_empty() && (row == 5 || row == 10 || row == 12) { return false }
+    row != 8 || !component_single(s.doc.channels.components)
+}
+
+priv fn pixel_menu(s: AppState,x: i32) needs { Sdl,std.Unsafe } {
+    let labels = ["Invert","Posterize...","Threshold...","Levels...","Curves...","Exposure...","Channel Mixer...","Color Balance...","Selective Color...","Photo Filter...","Black & White...","Brightness/Contrast...","Vibrance...","Hue/Saturation...","Gradient Map..."]
+    let color = if size_supported(s.doc) { 0xffeeeeeeu32 } else { 0xff969aabu32 }
+    sdl_draw_text(s.renderer,s.font,"Image Size...",x+9,31+PIXEL_MENU_COUNT*24,color)
+    sdl_draw_text(s.renderer,s.font,"Canvas Size...",x+9,55+PIXEL_MENU_COUNT*24,color)
+    let enabled = pixel_ui_index(s).is_some()
+    for i in 0..PIXEL_MENU_COUNT {
+        sdl_draw_text(s.renderer,s.font,labels[i.to_u64()],x+9,31+i*24,if enabled && pixel_available(s,i) { 0xffeeeeeeu32 } else { 0xff969aabu32 })
+    }
+}
+
+priv fn pixel_begin(mut s: AppState,row: i32) {
+    if row < 0 || row >= PIXEL_MENU_COUNT { return }
+    let mask = mask_target(s)
+    let .Some(a) = pixel_ui_index(s) else { s.status = "Select a visible, editable RGB or CMYK pixel layer"; return }
+    if !pixel_available(s,row) || !s.doc.layers.layers[a].tones.is_empty() { s.status = "Select layer pixels first"; return }
+    let ops = ["image.adjustments.invert",
+        "image.adjustments.posterize",
+        "image.adjustments.threshold",
+        "image.adjustments.levels",
+        "image.adjustments.curves",
+        "image.adjustments.exposure",
+        "image.adjustments.channelMixer",
+        "image.adjustments.colorBalance",
+        "image.adjustments.selectiveColor",
+        "image.adjustments.photoFilter",
+        "image.adjustments.blackWhite",
+        "image.adjustments.brightnessContrast",
+        "image.adjustments.vibrance",
+        "image.adjustments.hueSaturation","image.adjustments.gradientMap"]
+    let .Some(op) = pixel_layer_op(ops[row.to_u64()]) else { return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    let press = !s.doc.channels.cmyk.is_empty()
+    if press { before.channels_change = .Some(s.doc.channels.clone()) }
+    let cmd = PressAdjust { op }
+    if row == 0 {
+        let ok = if mask { pixel_mask_command(mut s.doc,cmd) } else { pixel_command(mut s.doc,cmd) }
+        if ok {
+            s.history.record(move before)
+            s.needs_composite = true
+            s.status = if mask { "Mask inverted" } else { "Pixels inverted" }
+        }
+        return
+    }
+    let .Some(l) = pixel_mode_settings(cmd,press) else { return }
+    if row == 14 { l.gradient_map = gm_swatches(s) }
+    let kind = l.node.adjustment.kind
+    let saved = s.doc.layers.layers[a].node.adjustment
+    let source = if mask { s.doc.layers.layers[a].mask.pixels.clone() } else if press { ink_source(s.doc,a) } else { s.doc.layers.layers[a].canvas.pixels.clone() }
+    s.doc.layers.layers[a].node.adjustment = l.node.adjustment
+    s.doc.layers.layers[a].gradient_map = l.gradient_map.clone()
+    s.doc.layers.layers[a].tones = l.tones.clone()
+    let spill = if mask { s.doc.layers.layers[a].spill.clone() } else { MaskSpill {} }
+    let edit = PixelEdit { spill: move spill,source: move source,saved,mask,outside: s.doc.layers.layers[a].mask_default,template: move l }
+    s.tone_dialog = ToneDialog { before: .Some(move before),dirty: s.doc.dirty,kind,pixel: .Some(move edit),
+        channel: if kind == .ColorBalance { 1u64 } else { 0u64 },control: if kind == .Curves { -1 } else { 0 } }
+    s.status = if mask { "Previewing mask adjustment" } else { "Previewing pixel adjustment" }
+    s.file_mode = .PressTone
+    s.needs_composite = true
+}
+
+// Every preview starts at the original raster, never the previous preview.
+// Keep the layer's masks, opacity and blend mode outside the adjustment.
+priv fn pixel_preview(mut s: AppState) -> bool {
+    let .Some(edit) = s.tone_dialog.pixel else { return false }
+    let a = s.doc.active_layer().to_u64()
+    let draft = edit.template.clone()
+    draft.node.adjustment = s.doc.layers.layers[a].node.adjustment
+    draft.gradient_map = s.doc.layers.layers[a].gradient_map.clone()
+    draft.tones = tone_settings(s.doc.layers.layers[a].tones)
+    if edit.mask {
+        let .Some((out,fill,spill)) = pixel_mask_render(edit.source,edit.outside,edit.spill,s.doc.selection,draft) else { return false }
+        if !spill_allowed(s.doc.layers,a,spill) { return false }
+        s.doc.layers.layers[a].mask.pixels = move out
+        s.doc.layers.layers[a].spill = move spill
+        s.doc.layers.layers[a].mask_default = fill
+        mask_rebuild(mut s.doc.layers.layers[a])
+        return true
+    }
+    if !s.doc.channels.cmyk.is_empty() { return ink_apply(mut s.doc,a,edit.source,draft,s.doc.channels.components) }
+    let .Some(out) = pixel_render(edit.source,s.doc.selection,draft,s.doc.channels.components,true) else { return false }
+    s.doc.layers.layers[a].canvas.pixels = move out
+    true
+}
+
+priv fn pixel_single(kind: LayerAdjustmentKind) -> bool {
+    kind == .Posterize || kind == .Threshold
+}
+
+priv fn pixel_level(mut s: AppState,value: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let lo = if s.tone_dialog.kind == .Posterize { 2 } else { 1 }
+    s.doc.layers.layers[a].node.adjustment.values[0] = std.num.max(lo,std.num.min(255,value))
+    s.needs_composite = true
+}
+
+priv fn pixel_drag(mut s: AppState,mx: i32) {
+    pixel_level(mut s,mx-tone_left(s)-28)
+}
+
+priv fn pixel_single_draw(s: AppState,v: i32,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    let poster = s.tone_dialog.kind == .Posterize
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,if poster { "Posterize" } else { "Threshold" },x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,if mask_target(s) { "Mask / Live preview" } else if !s.doc.channels.cmyk.is_empty() { "CMYK / Live preview" } else { "RGB   /   Live preview" },x+151,y+10,accent)
+    sdl_draw_text(ren,s.font,"Input",x+28,y+59,muted)
+    sdl_draw_text(ren,s.font,"Output",x+28,y+147,muted)
+    for i in 0u32..256u32 {
+        let q = if poster { openshopblood.press_math.posterize(i,v.to_u32()) } else if i >= v.to_u32() { 255u32 } else { 0u32 }
+        sdl_fill_rect(ren,x+28+i.to_i32(),y+84,1,46,0xff000000u32 | (i*0x010101u32))
+        sdl_fill_rect(ren,x+28+i.to_i32(),y+172,1,46,0xff000000u32 | (q*0x010101u32))
+    }
+    sdl_draw_text(ren,s.font,if poster { "Levels" } else { "Cutoff" },x+28,y+251,accent)
+    sdl_draw_text(ren,s.font,"$v",x+251,y+251,fg)
+    sdl_fill_rect(ren,x+28,y+282,256,5,0xff191a20u32)
+    sdl_fill_rect(ren,x+24+v,y+277,8,15,accent)
+    sdl_draw_text(ren,s.font,"Arrows: fine tune    Shift: step by 10",x+28,y+321,muted)
+    tone_buttons(s,x,y)
+}

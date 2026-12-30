@@ -1,0 +1,246 @@
+namespace openshopblood
+
+pub struct RangePanel {
+    pub query: RangeQuery = RangeQuery {},
+    pub image: bool = true,
+    pub left: bool = false,
+}
+
+priv fn range_name(k: i32) -> str {
+    match k {
+        0 => "Sampled Colors",1 => "Reds",2 => "Yellows",3 => "Greens",4 => "Cyans",5 => "Blues",
+        6 => "Magentas",7 => "Highlights",8 => "Midtones",9 => "Shadows",10 => "Skin Tones",_ => "Out of Gamut",
+    }
+}
+
+priv fn range_panel_x(s: AppState) -> i32 {
+    if s.range_panel.left { 8 } else { paths_panel_x(s) }
+}
+
+priv fn range_show(mut s: AppState) {
+    if s.range_panel.image { s.preview_active = false }
+    else { modify_show(mut s) }
+}
+
+priv fn range_update(mut s: AppState) {
+    let preview = s.doc.selection.clone()
+    if !range_selection(s.doc,mut preview,s.range_panel.query,s.fg_rgb) {
+        s.status = "Cannot sample this color range"
+        return
+    }
+    s.modify.preview = move preview
+    s.status = if s.modify.preview.active { "Color Range    |    White selects, black protects" } else { "Empty result: Apply to deselect" }
+    range_show(mut s)
+}
+
+priv fn range_begin(mut s: AppState) {
+    if s.doc.gamut_warning || s.doc.proof.enabled { s.proof_dirty = true }
+    s.file_mode = .ColorRange
+    s.modify = ModifyPanel {}
+    s.range_panel = RangePanel {}
+    range_update(mut s)
+}
+
+priv fn range_adjust(mut q: RangeQuery,row: i32,delta: f32) {
+    let k = q.preset
+    if row == 0 {
+        let max = if k >= 7 && k <= 9 { 100.0f32 } else { 200.0f32 }
+        q.fuzz = std.num.min(max,std.num.max(0.0f32,q.fuzz+delta))
+    } else if k == 0 {
+        q.radius = std.num.min(100.0f32,std.num.max(0.0f32,q.radius+delta))
+    } else if row == 1 && k != 9 {
+        q.lo = std.num.min(q.hi,std.num.max(0.0f32,q.lo+delta))
+    } else {
+        q.hi = std.num.min(255.0f32,std.num.max(q.lo,q.hi+delta))
+    }
+}
+
+priv fn range_key(mut s: AppState,key: i32,mods: u16) {
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    if key == SDLK_ESCAPE || key == SDLK_RETURN {
+        selection_preview_finish(mut s,key == SDLK_RETURN)
+        if s.doc.gamut_warning || s.doc.proof.enabled { s.proof_dirty = true }
+        if s.file_mode == .None { s.range_panel = RangePanel {} }
+        return
+    }
+    if key == SDLK_SPACE {
+        s.range_panel.image = !s.range_panel.image
+        range_show(mut s)
+        return
+    }
+    if key == SDLK_v { s.range_panel.left = !s.range_panel.left; return }
+    let q = s.range_panel.query.clone()
+    if key == SDLK_TAB {
+        let k = (q.preset+(if shift { 11i32 } else { 1i32 }))%12
+        range_preset(mut q,k)
+    } else if key == SDLK_LEFT || key == SDLK_RIGHT {
+        let delta = if shift { 10.0f32 } else { 1.0f32 }
+        range_adjust(mut q,0,if key == SDLK_LEFT { -delta } else { delta })
+    } else if key == SDLK_i { q.invert = !q.invert }
+    else if key == SDLK_a && q.preset != 11 { q.all = !q.all }
+    else if key == SDLK_l && q.preset == 0 {
+        let plus = false
+        for pt in q.points { if !pt.remove { plus = true; break } }
+        if !plus { s.status = "Click an image color before localizing"; return }
+        q.localized = !q.localized
+    } else if key == SDLK_BACKSPACE && q.preset == 0 {
+        let _ = q.points.pop() catch { _ => return }
+        let plus = false
+        for pt in q.points { if !pt.remove { plus = true; break } }
+        if !plus { q.localized = false }
+    } else { return }
+    s.range_panel.query = move q
+    s.range_panel.image = false
+    range_update(mut s)
+}
+
+priv fn range_click(mut s: AppState,mx: i32,my: i32,mods: u16) {
+    let x = mx-range_panel_x(s)
+    let k = s.range_panel.query.preset
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    if x < 0 || x >= 302 || my < 51 || my >= 466 {
+        let .Some(pt) = app_layout_screen_to_canvas(s.layout,mx,my) else { return }
+        let remove = (mods & KMOD_ALT) != 0u16
+        if k != 0 { range_preset(mut s.range_panel.query,0) }
+        if !shift && !remove { s.range_panel.query.points = [] }
+        s.range_panel.query.points.push(RangePoint { x: pt.0,y: pt.1,remove })
+    } else if x < 12 || x >= 290 { return }
+    else if my >= 86 && my < 117 {
+        range_key(mut s,SDLK_TAB,if x < 59 { KMOD_SHIFT } else { 0u16 })
+        return
+    } else if my >= 124 && my < 238 && (my-124)%38 < 31 {
+        let row = (my-124)/38
+        if (k >= 1 && k <= 6) || k == 11 { return }
+        if row == 2 && k == 0 { range_key(mut s,SDLK_l,mods); return }
+        if row == 2 && k != 8 { return }
+        if row == 1 && (k == 10 || (k == 0 && !s.range_panel.query.localized)) { return }
+        if x < 204 { return }
+        let step = if shift { 10.0f32 } else { 1.0f32 }
+        range_adjust(mut s.range_panel.query,row,if x < 247 { -step } else { step })
+    } else if my >= 238 && my < 269 {
+        range_key(mut s,if x < 151 { SDLK_i } else { SDLK_a },mods)
+        return
+    } else if my >= 276 && my < 307 {
+        s.range_panel.query.mode = (x-12)/70
+    } else if my >= 314 && my < 345 {
+        s.range_panel.image = x < 151
+        range_show(mut s)
+        return
+    } else if my >= 352 && my < 383 {
+        range_key(mut s,if x < 151 { SDLK_BACKSPACE } else { SDLK_v },mods)
+        return
+    } else if my >= 423 && my < 454 {
+        range_key(mut s,if x < 151 { SDLK_ESCAPE } else { SDLK_RETURN },mods)
+        return
+    } else { return }
+    s.range_panel.image = false
+    range_update(mut s)
+}
+
+priv fn range_row(s: AppState,y: i32,label: str,value: f32) needs { Sdl,std.Unsafe } {
+    let x = range_panel_x(s)
+    sdl_draw_text(s.renderer,s.font,label,x+16,y+7,0xffeeeeeeu32)
+    sdl_draw_text(s.renderer,s.font,"${value.to_i32()}",x+156,y+7,0xff9bd8ffu32)
+    shape_button(s,x+204,y,39,"-",false)
+    shape_button(s,x+247,y,42,"+",false)
+}
+
+priv fn range_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = range_panel_x(s)
+    let q = s.range_panel.query
+    let k = q.preset
+    let fg = 0xfff6f8ffu32
+    sdl_fill_rect(s.renderer,x+4,55,302,415,0xff17181cu32)
+    sdl_fill_rect(s.renderer,x,51,302,415,0xff30313au32)
+    sdl_draw_rect(s.renderer,x,51,302,415,0xff666973u32)
+    sdl_draw_text(s.renderer,s.font,"Color Range",x+14,61,fg)
+    shape_button(s,x+12,86,42,"<",false)
+    shape_button(s,x+59,86,184,range_name(k),true)
+    shape_button(s,x+247,86,42,">",false)
+    if k == 11 {
+        sdl_draw_text(s.renderer,s.font,"sRGB to Coated CMYK",x+16,143,fg)
+        sdl_draw_text(s.renderer,s.font,"Composite  /  Delta E76 > 4",x+16,177,0xffbbc4d2u32)
+    } else if k == 0 || k >= 7 {
+        range_row(s,124,if k >= 7 && k <= 9 { "Fuzziness %" } else { "Fuzziness" },q.fuzz)
+    } else {
+        sdl_draw_text(s.renderer,s.font,"Hue and chroma preset",x+16,143,fg)
+        sdl_draw_text(s.renderer,s.font,"Click image to sample instead",x+16,177,0xffbbc4d2u32)
+    }
+    if k == 0 {
+        if q.localized { range_row(s,162,"Range %",q.radius) }
+        else { sdl_draw_text(s.renderer,s.font,"Click image to pick a color",x+16,169,0xffbbc4d2u32) }
+        shape_button(s,x+12,200,277,"Localized color clusters",q.localized)
+    } else if k >= 7 && k <= 9 {
+        if k == 9 { range_row(s,162,"Upper level",q.hi) } else { range_row(s,162,"Lower level",q.lo) }
+        if k == 8 { range_row(s,200,"Upper level",q.hi) }
+    }
+    shape_button(s,x+12,238,136,"Invert",q.invert)
+    shape_button(s,x+151,238,138,if k == 11 { "Composite" } else { "All layers" },k == 11 || q.all)
+    let names = ["Replace","Add","Sub","Keep"]
+    for i in 0i32..4i32 { shape_button(s,x+12+i*70,276,67,names[i.to_u64()],q.mode == i) }
+    shape_button(s,x+12,314,136,"Image",s.range_panel.image)
+    shape_button(s,x+151,314,138,"Selection",!s.range_panel.image)
+    shape_button(s,x+12,352,136,"Undo sample",false)
+    shape_button(s,x+151,352,138,"Move panel",false)
+    let note = if !s.modify.preview.active { "Empty: Apply deselects" } else if q.mode == 3 { "Keep intersection only" }
+        else if k == 0 { "Eyedropper: ${q.points.len()} samples" } else { "White selects, black protects" }
+    sdl_draw_text(s.renderer,s.font,note,x+16,393,0xffbbc4d2u32)
+    shape_button(s,x+12,423,136,"Cancel",false)
+    shape_button(s,x+151,423,138,"Apply",true)
+}
+
+priv fn test_ui_range(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff173752u32)
+    s.doc.layers.layers[0].canvas.draw_rect_filled(55,70,458,380,0xffec9553u32)
+    if !s.doc.refresh_composite() { return false }
+    let checksum = s.doc.composite.checksum_fnv1a()
+    handle_mouse_down(mut s,210,12,0u16)
+    handle_mouse_down(mut s,235,38,0u16)
+    if !s.doc.gamut_warning { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/gamut-warning.bmp") { return false }
+    if s.doc.composite.checksum_fnv1a() != checksum { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL | KMOD_SHIFT)
+    if s.doc.gamut_warning { return false }
+    let a = app_layout_canvas_to_screen(s.layout,128,158)
+    let b = app_layout_canvas_to_screen(s.layout,310,293)
+    let n = s.history.undo.len()
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,123,349,0u16)
+    if s.file_mode != .ColorRange { return false }
+    handle_key(mut s,SDLK_TAB,0u16)
+    if s.range_panel.query.preset != 1 { return false }
+    handle_key(mut s,SDLK_TAB,KMOD_SHIFT)
+    handle_key(mut s,SDLK_TAB,KMOD_SHIFT)
+    if s.range_panel.query.preset != 11 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.preview_active || s.history.undo.len() != n { return false }
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,123,349,0u16)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_down(mut s,b.0,b.1,KMOD_SHIFT)
+    handle_mouse_down(mut s,b.0,b.1,KMOD_ALT)
+    if s.range_panel.query.points.len() != 3u64 || !s.range_panel.query.points[2].remove { return false }
+    handle_key(mut s,SDLK_BACKSPACE,0u16)
+    handle_mouse_down(mut s,x+30,217,0u16)
+    handle_mouse_down(mut s,x+219,174,KMOD_SHIFT)
+    if !s.range_panel.query.localized || s.range_panel.query.radius != 90.0f32 { return false }
+    handle_key(mut s,SDLK_SPACE,0u16)
+    if s.preview_active { return false }
+    handle_key(mut s,SDLK_SPACE,0u16)
+    if !s.preview_active || s.doc.selection.active { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/selection-color-range.bmp") { return false }
+    handle_mouse_down(mut s,x+220,435,0u16)
+    if s.file_mode != .None || !s.doc.selection.active || s.history.undo.len() != n+1u64 { return false }
+    if s.doc.selection.coverage(128,158) < 250u8 || s.doc.selection.coverage(10,10) != 0u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.selection.coverage(128,158) < 250u8 { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

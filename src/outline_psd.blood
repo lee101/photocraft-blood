@@ -1,0 +1,139 @@
+namespace openshopblood
+
+priv fn ol_unit(mut out: std.bytes.Bytes, key: str, unit: str, v: f64) {
+    if !key.is_empty() { ty_id(mut out,key) }
+    out.push_str("UntF")
+    out.push_str(unit)
+    out.push_u64_be(v.to_bits())
+}
+
+priv fn ol_write(mut out: std.bytes.Bytes, sh: ShapeSpec,tiles: [PatternTile]) -> Option<()> {
+    let st = sh.stroke
+    out.push_str("8BIMvstk")
+    let pos = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(16u32)
+    smart_desc(mut out,"strokeStyle",16u32)
+    shape_int(mut out,"strokeStyleVersion",2u32)
+    fx_bool(mut out,"strokeEnabled",st.enabled)
+    fx_bool(mut out,"fillEnabled",sh.fill_on)
+    ol_unit(mut out,"strokeStyleLineWidth","#Pxl",st.width.to_f64())
+    ol_unit(mut out,"strokeStyleLineDashOffset","#Pnt",st.offset.to_f64())
+    shape_num(mut out,"strokeStyleMiterLimit",st.limit.to_f64(),false)
+    let caps = ["strokeStyleButtCap","strokeStyleRoundCap","strokeStyleSquareCap"]
+    let joins = ["strokeStyleMiterJoin","strokeStyleRoundJoin","strokeStyleBevelJoin"]
+    let sides = ["strokeStyleAlignCenter","strokeStyleAlignInside","strokeStyleAlignOutside"]
+    fx_enum(mut out,"strokeStyleLineCapType","strokeStyleLineCapType",caps[st.cap.to_u64()])
+    fx_enum(mut out,"strokeStyleLineJoinType","strokeStyleLineJoinType",joins[st.join.to_u64()])
+    fx_enum(mut out,"strokeStyleLineAlignment","strokeStyleLineAlignment",sides[st.align.to_u64()])
+    fx_bool(mut out,"strokeStyleScaleLock",false)
+    fx_bool(mut out,"strokeStyleStrokeAdjust",false)
+    ty_id(mut out,"strokeStyleLineDashSet")
+    out.push_str("VlLs")
+    out.push_u32_be(st.count.to_u32())
+    for i in 0u64..st.count { ol_unit(mut out,"","#Nne",st.pattern[i].to_f64()) }
+    fx_enum(mut out,"strokeStyleBlendMode","BlnM","Nrml")
+    let opacity = if st.ramp.is_none() && st.texture.is_none() { st.opacity*(st.color >> 24).to_f32()/255.0f32 } else { st.opacity }
+    ol_unit(mut out,"strokeStyleOpacity","#Prc",(opacity*100.0f32).to_f64())
+    if st.texture is .Some(pt) {
+        ty_id(mut out,"strokeStyleContent")
+        out.push_str("Objc")
+        let k = pat_find(tiles,pt.id)?
+        pat_content(mut out,pt,tiles[k],[0,0,0,0],"patternLayer")
+    } else if st.ramp is .Some(g) {
+        ty_id(mut out,"strokeStyleContent")
+        out.push_str("Objc")
+        ramp_write(mut out,g,"gradientLayer")
+    } else {
+        shape_obj(mut out,"strokeStyleContent","solidColorLayer",1u32)
+        shape_rgb(mut out,st.color)
+    }
+    shape_num(mut out,"strokeStyleResolution",72.0,false)
+    smart_block_end(mut out,pos)
+    .Some(())
+}
+
+priv fn ol_number(d: [u8],mut r: TyReader,tag: str) -> Option<f64> {
+    let v = match tag {
+        "long" => r.num(d,4u64)?.to_f64(),
+        "bool" => r.num(d,1u64)?.to_f64(),
+        "doub" => std.f64.from_bits(r.num(d,8u64)?),
+        "UntF" => {
+            let unit = r.id(d,true)?
+            if unit != "#Ang" && unit != "#Nne" && unit != "#Pxl" && unit != "#Pnt" && unit != "#Prc" { return .None }
+            std.f64.from_bits(r.num(d,8u64)?)
+        },
+        _ => return .None,
+    }
+    if !std.f64.is_finite(v) || std.f64.abs(v) > 1e12 { return .None }
+    .Some(v)
+}
+
+priv fn ol_read(d: [u8],little: bool) -> Option<(Outline,bool)> {
+    let r = TyReader { pos: 0u64,little }
+    if r.num(d,4u64)? != 16u64 { return .None }
+    let _ = r.text(d)?
+    let _ = r.id(d,false)?
+    let n = r.num(d,4u64)?
+    if n > 64u64 { return .None }
+    let st = Outline { width: 1.0f32 }
+    let fill = true
+    for _ in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if tag == "enum" {
+            let _ = r.id(d,false)?
+            let value = r.id(d,false)?
+            if key == "strokeStyleLineCapType" {
+                st.cap = match value { "strokeStyleRoundCap" => 1,"strokeStyleSquareCap" => 2,_ => 0 }
+            } else if key == "strokeStyleLineJoinType" {
+                st.join = match value { "strokeStyleRoundJoin" => 1,"strokeStyleBevelJoin" => 2,_ => 0 }
+            } else if key == "strokeStyleLineAlignment" {
+                st.align = match value { "strokeStyleAlignInside" => 1,"strokeStyleAlignOutside" => 2,_ => 0 }
+            } else if key == "strokeStyleBlendMode" && value != "Nrml" { return .None }
+        } else if key == "strokeStyleLineDashSet" && tag == "VlLs" {
+            st.count = r.num(d,4u64)?
+            if st.count > 32u64 { return .None }
+            for i in 0u64..st.count {
+                let format = r.id(d,true)?
+                st.pattern[i] = ol_number(d,mut r,format)?.to_f32()
+            }
+        } else if key == "strokeStyleContent" && tag == "Objc" {
+            let start = r.pos
+            let _ = r.text(d)?
+            let class = r.id(d,false)?
+            r.pos = start
+            if class == "patternLayer" {
+                let pt = PatternPlacement { id: "" }
+                pat_desc_read(d,mut r,mut pt,"")?
+                if pt.id.is_empty() || pt.scale < 0.000001f32 { return .None }
+                st.texture = .Some(move pt)
+                continue
+            }
+            if class == "gradientLayer" {
+                st.ramp = .Some(ramp_read(d,mut r)?)
+                continue
+            }
+            let sh = shape_free(0xff000000u32)
+            let fields = 0u32
+            shape_desc(d,mut r,mut sh,key,0,mut fields)?
+            if (fields & 7u32) != 7u32 { return .None }
+            st.color = sh.color
+        } else {
+            let v = ol_number(d,mut r,tag)?.to_f32()
+            match key {
+                "strokeEnabled" => st.enabled = v != 0.0f32,
+                "fillEnabled" => fill = v != 0.0f32,
+                "strokeStyleLineWidth" => st.width = v,
+                "strokeStyleLineDashOffset" => st.offset = v,
+                "strokeStyleMiterLimit" => st.limit = v,
+                "strokeStyleOpacity" => st.opacity = v/100.0f32,
+                _ => {},
+            }
+        }
+    }
+    let a = (st.color >> 24).to_f32()/255.0f32
+    if a > 0.0f32 && a < 1.0f32 { st.opacity = std.num.min(1.0f32,st.opacity/a) }
+    if !outline_valid(st) { return .None }
+    .Some((st,fill))
+}

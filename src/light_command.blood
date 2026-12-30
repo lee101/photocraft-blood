@@ -1,0 +1,69 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct LightEdit {
+    op: str,
+    name: str = "",
+    mode: str = "",
+    opacity: f64 = 1.0,
+    exposure: Option<f32> = .None,
+    contrast: Option<f32> = .None,
+    highlights: Option<f32> = .None,
+    shadows: Option<f32> = .None,
+    whites: Option<f32> = .None,
+    blacks: Option<f32> = .None,
+}
+
+// Color Balance uses arrays for shadows/highlights; Light uses scalars.
+priv fn lt_keys(raw: std.json.Value) -> bool {
+    let .Object { keys,values } = raw else { return false }
+    for k in 0u64..keys.len() {
+        let key = keys[k]
+        if key == "whites" || key == "blacks" || ((key == "highlights" || key == "shadows") && values[k].is_number()) { return true }
+    }
+    false
+}
+
+priv fn lt_decode(json: str,raw: std.json.Value) -> Option<PressAdjust> {
+    let .Object { keys,values } = raw else { return .None }
+    let p = std.json.decode<LightEdit>(json) catch { _ => return .None }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if p.op != "layer.setAdjustment" && (key == "name" || key == "mode" || key == "opacity") { continue }
+        if key != "op" && key != "exposure" && key != "contrast" && key != "highlights" && key != "shadows" && key != "whites" && key != "blacks" { return .None }
+    }
+    .Some(PressAdjust { op: p.op.clone(),name: p.name.clone(),mode: p.mode.clone(),opacity: p.opacity,light: .Some(move p) })
+}
+
+priv fn lt_limit(i: u64,v: f32) -> f32 {
+    let max = if i == 0u64 { 5.0f32 } else { 100.0f32 }
+    std.num.max(-max,std.num.min(max,v))
+}
+
+priv fn lt_update(old: LightSettings,c: PressAdjust) -> LightSettings {
+    let v = [c.exposure,c.contrast,.None,.None,.None,.None]
+    if c.light is .Some(p) { v = [p.exposure,p.contrast,p.highlights,p.shadows,p.whites,p.blacks] }
+    let next = old
+    for i in 0u64..6u64 {
+        if v[i] is .Some(x) {
+            let q = lt_limit(i,x)
+            next.values[i] = if i == 0u64 { q } else { std.f32.round(q) }
+            if next.values[i] != old.values[i] { next.original = false }
+        }
+    }
+    next
+}
+
+priv fn lt_warning(p: LightSettings) -> str {
+    let v = p.values
+    let loss = ""
+    if v[0] != 0.0f32 || v[2] != 0.0f32 || v[3] != 0.0f32 || v[4] != 0.0f32 || v[5] != 0.0f32 {
+        loss = "without exposure, highlights, shadows, whites and blacks"
+    }
+    if v[1] < -50.0f32 {
+        if !loss.is_empty() { loss = "$loss, and " }
+        loss = "${loss}with the contrast held at -50, its lowest there"
+    }
+    if loss.is_empty() { return "" }
+    "Light needs an 8 or 16-bit RGB document: a Brightness/Contrast layer with the contrast was made, $loss"
+}

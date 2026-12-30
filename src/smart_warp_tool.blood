@@ -1,0 +1,134 @@
+namespace openshopblood
+
+priv fn smart_warp_reopen(mut s: AppState,i: u64) -> bool {
+    let .Some(obj) = s.doc.layers.layers[i].smart else { return false }
+    let .Some(w) = obj.warp else { return false }
+    let .Some(k) = warp_kind(w.style) else { return false }
+    let .Some(m) = warp_placement(obj.quad,warp_rect(obj.width,obj.height)) else { return false }
+    if w.mesh is .Some(mesh) {
+        let points: Vec<Vec<f64>> = []
+        for p in mesh.points {
+            let .Some(q) = warp_project(m,p[0],p[1]) else { return false }
+            points.push([q.x,q.y])
+        }
+        s.outline_editor.corners = move points
+        s.outline_editor.cols = 3u64*mesh.us.len()-2u64
+        s.outline_editor.us = mesh.us.clone()
+        s.outline_editor.vs = mesh.vs.clone()
+    }
+    let amount = if k == 16 { w.values[6]*100.0 } else { w.bend }
+    s.outline_editor.bend = std.f64.round(std.num.min(100.0,std.num.max(-100.0,amount))).to_i32()
+    s.outline_editor.vertical = w.vertical
+    s.outline_editor.style = k
+    s.outline_editor.stored = true
+    s.status = "Edit Smart Object warp   |   R: restore stored settings   Shift+W: previous style"
+    true
+}
+
+// Keep the stored source grid, including uneven knots. Only convert the
+// dragged handles back from screen placement, not the whole warp on reopen.
+priv fn smart_adjusted(e: OutlineEditor,obj: SmartObject,m: [f64; 9]) -> Option<WarpSpec> {
+    let .Some(w) = obj.warp else { return .None }
+    let result = w.clone()
+    if e.style == 17 {
+        let inv = outline_inverse(m)?
+        let .Some(mesh) = std.mem.replace(mut result.mesh,.None) else { return .None }
+        if mesh.points.len() != e.corners.len() {
+            mesh.points = e.corners.clone()
+            mesh.us = e.us.clone()
+            mesh.vs = e.vs.clone()
+        }
+        for j in 0u64..e.corners.len() {
+            let p = e.corners[j]
+            let q = warp_project(inv,p[0],p[1])?
+            if std.f64.abs(q.x-mesh.points[j][0]) > 1e-8 || std.f64.abs(q.y-mesh.points[j][1]) > 1e-8 {
+                mesh.points[j] = [q.x,q.y]
+            }
+        }
+        result.mesh = .Some(move mesh)
+    } else if e.style == 16 {
+        result.values[6] = e.bend.to_f64()/100.0
+    } else {
+        result.vertical = e.vertical
+        if std.f64.round(w.bend) != e.bend.to_f64() { result.bend = e.bend.to_f64() }
+    }
+    .Some(move result)
+}
+
+priv fn smart_warp_adjust(mut s: AppState) {
+    let .Some(i) = warp_target(s.doc,OutlineCommand {}) else { return }
+    let l = s.doc.layers.layers[i]
+    let .Some(obj) = l.smart else { return }
+    let .Some(m) = warp_placement(obj.quad,warp_rect(obj.width,obj.height)) else { return }
+    let .Some(spec) = smart_adjusted(s.outline_editor,obj,m) else { return }
+    let .Some(grid) = warp_spec_grid(spec) else { return }
+    let .Some(src) = smart_source(obj.data) else { return }
+    let change = WarpEdit { index: i,canvas: Canvas.empty() }
+    if !grid.points.is_empty() {
+        if l.has_mask && l.mask_linked {
+            let .Some(shown) = warp_reframe(spec,m) else { return }
+            let .Some(g) = warp_spec_grid(shown) else { return }
+            let .Some(mask) = warp_carried(l.mask,l.mask_default,g,1) else { return }
+            change.mask = .Some(move mask)
+        }
+        change.warp = .Some(move spec)
+    }
+    let .Some(canvas) = smart_draw(src,obj.quad,s.doc.width(),s.doc.height(),change.warp,obj.interpolation,obj.basis) else { return }
+    if !obj.fx.render(mut canvas) { return }
+    change.canvas = move canvas
+    if !warp_show_preview(mut s,move change) { return }
+    s.outline_editor.changed = true
+    s.outline_editor.valid = true
+    s.status = "Preview from embedded source   |   R: restore   Enter: apply"
+}
+
+priv fn test_ui_smart_warp(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let tool = s.tool
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    let .Some(src) = Canvas.new(200,130) else { return false }
+    src.clear(0xff193353u32)
+    for j in 0i32..6i32 {
+        src.draw_rect_filled(10,10+j*20,190,19+j*20,if j%2 == 0 { 0xff78dacau32 } else { 0xffedad51u32 })
+    }
+    let .Ok(bytes) = encode_png(src,true,0,true) else { return false }
+    if !s.doc.smart_place(bytes.clone(),"Bands.png",[150.0,140.0,650.0,140.0,650.0,465.0,150.0,465.0]) { return false }
+    s.tool = .Move
+    s.needs_composite = true
+    render_frame(mut s)
+    let original = s.doc.layers.layers[1].canvas.checksum_fnv1a()
+    handle_mouse_down(mut s,58,12,0u16)
+    handle_mouse_down(mut s,68,489,0u16)
+    if !s.outline_editor.smart || s.outline_editor.style != 17 { return false }
+    handle_key(mut s,SDLK_c,0u16)
+    if s.outline_editor.cols != 7u64 || s.outline_editor.corners.len() != 49u64 { return false }
+    let p = outline_screen(s,1u64)
+    handle_mouse_down(mut s,p.0,p.1,0u16)
+    handle_mouse_up(mut s,p.0+20,p.1-103)
+    if !s.preview_active { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    let changed = s.doc.layers.layers[1].canvas.checksum_fnv1a()
+    if changed == original { return false }
+    layer_warp_begin(mut s)
+    if !s.outline_editor.stored || s.outline_editor.changed { return false }
+    if s.outline_editor.cols != 7u64 || s.outline_editor.corners.len() != 49u64 { return false }
+    let pin = outline_screen(s,1u64)
+    if pin.0 != p.0+20 || pin.1 != p.1-103 { return false }
+    handle_mouse_down(mut s,pin.0,pin.1,0u16)
+    handle_mouse_up(mut s,pin.0+28,pin.1+175)
+    if !s.preview_active { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/smart-warp.bmp") { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.layers.layers[1].canvas.checksum_fnv1a() != changed { return false }
+    layer_warp_begin(mut s)
+    handle_key(mut s,SDLK_BACKSPACE,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.layers.layers[1].canvas.checksum_fnv1a() != original { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(obj) = s.doc.layers.layers[1].smart else { return false }
+    if obj.data != bytes || obj.warp.is_none() || s.doc.layers.layers[1].canvas.checksum_fnv1a() != changed { return false }
+    close_tab(mut s,true)
+    s.tool = tool
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

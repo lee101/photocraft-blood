@@ -1,0 +1,144 @@
+namespace openshopblood
+
+priv fn mix_layers_ok(d: Document) -> bool {
+    for l in d.layers.layers {
+        if l.visible && (l.node.kind != .Raster || l.node.clipped || !l.canvas.is_valid()) { return false }
+    }
+    true
+}
+
+priv fn mix_composite(d: Document,f: MixFormat,layer: u64,x: i32,y: i32,pixel: [u32; 2]) -> [f32; 4] {
+    let outside = x < 0 || y < 0 || x >= d.width() || y >= d.height()
+    let k = if outside { 0u64 } else { (y*d.width()+x).to_u64() }
+    if !outside && !f.lab && !f.press { return mix_visible(d,layer,k,pixel[0]) }
+    let out = [0.0f32; 5]
+    for j in 0u64..d.layers.layers.len() {
+        let l = d.layers.layers[j]
+        if !l.visible { continue }
+        let raw = if j == layer { pixel } else if outside { mix_outside(d,f,j,x,y) } else { mix_original(d,f,j,k) }
+        let v = mix_unpack(f,raw)
+        // Separable CMYK stacks blend ink amounts before display conversion.
+        let color = !f.press || f.composite_rgb
+        let top = if color { mix_rgba(f,v) } else { [v[0],v[1],v[2],v[3]] }
+        if outside {
+            let mask = 1.0f32
+            if l.has_mask && l.mask_enabled {
+                mask = spill_sample(l,x.to_i64(),y.to_i64()).to_f32()/255.0f32
+                if l.properties.density < 1.0f32 { mask = openshopblood.press_math.density(mask,l.properties.density) }
+            }
+            let grain = if l.blend_mode == .Dissolve {
+                shadow_grain(spill_coord(x.to_i64()).to_u64(),spill_coord(y.to_i64()).to_u64()).to_f32()
+            } else { 0.0f32 }
+            out = press_composite_sample(out,top,l,color,false,v[4],mask,grain)
+        } else { out = press_composite_at(out,top,l,k,color,false,v[4]) }
+    }
+    if f.press && !f.composite_rgb && out[4] > 0.0f32 { return mix_rgba(f,out) }
+    [out[0],out[1],out[2],out[4]]
+}
+
+priv fn mix_source(d: Document,f: MixFormat,layer: u64,x: i32,y: i32,all: bool) -> [f32; 4] {
+    if x < 0 || y < 0 || x >= d.width() || y >= d.height() {
+        if f.stacked || mix_rgb(f) {
+            let raw = mix_outside(d,f,layer,x,y)
+            if all { return mix_composite(d,f,layer,x,y,raw) }
+            return mix_rgba(f,mix_unpack(f,raw))
+        }
+        if f.plane == .Color { return [0.0f32; 4] }
+        return ramp_rgba(mix_outside(d,f,layer,x,y)[0])
+    }
+    let k = (y*d.width()+x).to_u64()
+    let raw = mix_original(d,f,layer,k)
+    if all { mix_composite(d,f,layer,x,y,raw) } else { mix_rgba(f,mix_unpack(f,raw)) }
+}
+
+priv fn mix_average(d: Document,x: i32,y: i32,size: i32,all: bool) -> Option<[f32; 4]> {
+    if size != 1 && size != 3 && size != 5 && size != 11 && size != 31 && size != 51 && size != 101 { return .None }
+    let layer = mix_read_layer(d)?
+    let fmt = mix_format(d,color_bits(d.channels))?
+    if size == 1 { return .Some(mix_source(d,fmt,layer,x,y,all)) }
+    let r = size/2
+    let sum = [0.0f64; 4]
+    let n = 0u64
+    for j in std.num.max(0,y-r)..std.num.min(d.height(),y+r+1) {
+        for i in std.num.max(0,x-r)..std.num.min(d.width(),x+r+1) {
+            let p = mix_source(d,fmt,layer,i,j,all)
+            let values = if fmt.lab { lab_swatch(p) } else { [p[0],p[1],p[2]] }
+            for u in 0u64..3u64 { sum[u] += (values[u]*255.0f32).to_f64()*p[3].to_f64() }
+            sum[3] += p[3].to_f64()
+            n += 1u64
+        }
+    }
+    let out = [0.0f32; 4]
+    if sum[3] > 0.0 && n > 0u64 {
+        for i in 0u64..3u64 {
+            let v = sum[i]/sum[3]
+            let a = std.f64.floor(v)
+            if v-a > 0.5 || (v-a == 0.5 && a.to_u64()%2u64 == 1u64) { a += 1.0 }
+            out[i] = a.to_f32()/255.0f32
+        }
+        if fmt.lab { out = lab_render([out[0],out[1],out[2]]) }
+        out[3] = ink_byte8((sum[3]/n.to_f64()).to_f32()).to_f32()/255.0f32
+    }
+    .Some(out)
+}
+
+priv fn mix_capture(d: Document,c: InkPaint,g: BrushGrain,m: AbrMixer,fg: [f32; 4],follow: bool,mut state: PaintSupply) -> Option<str> {
+    let surface = if !follow && c.target.is_none() {
+        MixSurface { index: mix_read_layer(d)?,bits: color_bits(d.channels) }
+    } else { mix_surface(d,c)? }
+    let all = m.sampleAllLayers && surface.plane == .Color
+    if c.points.len() != 1u64 || c.size > 1024.0 || (all && !mix_layers_ok(d)) { return .None }
+    let layer = surface.index
+    let fmt = mix_surface_format(d,surface)?
+    let run = ink_placement(c,!g.primary.levels.is_empty())?
+    let dabs = mix_dabs(c,g,run,m)?
+    if dabs.is_empty() { return .None }
+    let dab = dabs[0]
+    let r = dab.rect
+    let cap = (r[2]-r[0]).to_u64()*(r[3]-r[1]).to_u64()
+    if cap > 4194304u64 { return .None }
+    let w = MixWork { layer,locked: false,pixels: [],cover: Vec.filled(cap,0.0f32),
+        samples: Vec.filled(if g.per_tip { cap } else { 0u64 },0.0f32),
+        stamp: DabTile { wet: Vec.filled(if c.brush.wetEdges { cap } else { 0u64 },0.0f32) } }
+    mix_cover(mut w,dab,g)
+    let grid: Vec<[f32; 4]> = Vec.with_capacity(4096u64)
+    let average = [0.0f32; 4]
+    let t = dab.tip.pose
+    let half = std.num.max(0.5f32,dab.tip.radius*t.ratio)*t.height
+    for row in 0..64 {
+        for col in 0..64 {
+            let u = ((col.to_f32()+0.5f32)/32.0f32-1.0f32)*dab.tip.radius*t.fx
+            let v = ((row.to_f32()+0.5f32)/32.0f32-1.0f32)*half*t.fy
+            let dx = u*t.cs+v*t.sn
+            let up = u*t.sn-v*t.cs
+            if t.skew > 0.0f32 {
+                let along = (dx*t.px+up*t.py)*(1.0f32/(1.0f32+t.skew)-1.0f32)
+                dx += along*t.px
+                up += along*t.py
+            }
+            let x = std.f32.floor(dab.center.x.to_f32()+dx).to_i32()
+            let y = std.f32.floor(dab.center.y.to_f32()-up).to_i32()
+            let p = mix_source(d,fmt,layer,x,y,all)
+            if x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
+                p[3] *= ramp_unit(w.cover[((y-r[1])*(r[2]-r[0])+x-r[0]).to_u64()])
+            } else { p[3] = 0.0f32 }
+            for k in 0u64..3u64 { average[k] += p[k]*p[3] }
+            average[3] += p[3]
+            grid.push(p)
+        }
+    }
+    let color = "null"
+    if average[3] > 0.0f32 {
+        for k in 0u64..3u64 { average[k] /= average[3] }
+        average[3] = 1.0f32
+        mix_load(mut state,average)
+        color = std.json.encode(mix_values(average))
+    } else {
+        if !m.loadAfterStroke { return .None }
+        state = PaintSupply { cleaned: state.cleaned }
+    }
+    state.spatial = .Some(move grid)
+    state.pickup = .None
+    state.color = .Some(fg)
+    .Some("{\"width\":64,\"height\":64,\"color\":$color}")
+}

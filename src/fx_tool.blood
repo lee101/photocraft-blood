@@ -1,0 +1,473 @@
+namespace openshopblood
+
+pub struct FxPanel {
+    pub pin_frame: Option<SelectionBounds> = .None,
+    pub knot: u64 = 0u64,
+    pub grab_x: i32 = 0,
+    pub grab_y: i32 = 0,
+    pub moving: bool = false,
+    pub point_x: f64 = 0.0,
+    pub point_y: f64 = 0.0,
+    pub pin: u64 = 0u64,
+    pub gallery_control: i32 = 0,
+    pub wave_control: i32 = 0,
+    pub lens_control: i32 = 0,
+    pub layer_mask: bool,
+    pub mask_drag: bool,
+    pub copy_mask: bool,
+    pub copy_filters: bool = false,
+    pub node: i32,
+    pub selected: i32,
+    pub drag: i32,
+    pub mask: bool,
+    pub collapsed: bool,
+}
+
+pub fn FxPanel.new() -> FxPanel {
+    FxPanel { node: -1, selected: -1, drag: -1, mask: false, collapsed: false, layer_mask: false, mask_drag: false, copy_mask: false }
+}
+
+pub struct FxStroke {
+    pub layer_mask: bool,
+    pub before: Snapshot,
+    pub base: Canvas,
+    pub filtered: Canvas,
+    pub previous_x: i32,
+    pub previous_y: i32,
+    pub changed: bool,
+}
+
+priv fn fx_count(s: AppState) -> i32 {
+    let i = s.doc.active_layer()
+    if i < 0 || i >= s.doc.layer_count() { return 0 }
+    if s.doc.layers.layers[i.to_u64()].smart is .Some(obj) { return obj.fx.items.len().to_i32() }
+    0
+}
+
+priv fn fx_current(s: AppState) -> bool {
+    fx_count(s) > 0 && s.doc.layers.layers[s.doc.active_layer().to_u64()].node.id == s.fx.node
+}
+
+priv fn fx_height(s: AppState) -> i32 {
+    let n = fx_count(s)
+    if n == 0 { return 0 }
+    if fx_current(s) && s.fx.collapsed { 30 } else { 30 + 26 * n }
+}
+
+priv fn fx_top(s: AppState) -> i32 {
+    354 + (s.doc.layer_count() - s.doc.active_layer()) * 44 - s.panel_scroll
+}
+
+priv fn fx_draw_rows(s: AppState) needs { Sdl, std.Unsafe } {
+    if fx_count(s) == 0 { return }
+    let .Some(obj) = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart else { return }
+    let x = s.layout.right_panel.x + 8
+    let w = s.layout.right_panel.width - 16
+    let y = fx_top(s)
+    let ren = s.renderer
+    let current = fx_current(s)
+    let collapsed = current && s.fx.collapsed
+    let fg = 0xffeeeeeeu32
+    sdl_fill_rect(ren, x, y, w, 28, 0xff393942u32)
+    sdl_draw_text(ren, s.font, if obj.fx.enabled { "On" } else { "Off" }, x + 4, y + 6, fg)
+    let width = s.doc.width().to_u64()
+    let height = s.doc.height().to_u64()
+    for row in 0u64..18u64 {
+        for col in 0u64..22u64 {
+            let k = (row * height / 18u64) * width + col * width / 22u64
+            let a = if obj.fx.mask.is_empty() { 255u32 } else { obj.fx.mask[k].to_u32() }
+            sdl_fill_rect(ren, x + 32 + col.to_i32(), y + 5 + row.to_i32(), 1, 1, 0xff000000u32 | (a * 65793u32))
+        }
+    }
+    if current && s.fx.mask { sdl_draw_rect(ren, x + 30, y + 3, 26, 22, 0xff54b8ffu32) }
+    if !obj.fx.mask_enabled {
+        let _ = Sdl.set_draw_color(ren, 255u8, 32u8, 32u8, 255u8)
+        let _ = Sdl.render_draw_line(ren, x + 31, y + 4, x + 54, y + 23)
+    }
+    sdl_draw_text(ren, s.font, if collapsed { "+ Smart Filters" } else { "- Smart Filters" }, x + 63, y + 6, fg)
+    if collapsed { return }
+    for row in 0i32..obj.fx.items.len().to_i32() {
+        let j = obj.fx.items.len().to_i32() - 1 - row
+        let item = obj.fx.items[j.to_u64()]
+        let top = y + 30 + 26 * row
+        if top < 324 || top >= s.layout.window_height { continue }
+        let active = current && s.fx.selected == j && !s.fx.mask
+        sdl_fill_rect(ren, x + 10, top, w - 10, 24, if active { 0xff285885u32 } else { 0xff303038u32 })
+        sdl_draw_text(ren, s.font, if item.visible { "On" } else { "Off" }, x + 14, top + 5, fg)
+        sdl_draw_text(ren, s.font, os_filter_name(item.kind), x + 44, top + 5, if item.visible { fg } else { 0xff999999u32 })
+        sdl_draw_text(ren, s.font, "${type_round(item.opacity)}%", x + w - 66, top + 5, 0xff90cefau32)
+        sdl_draw_text(ren, s.font, "x", x + w - 14, top + 5, fg)
+    }
+}
+
+priv fn fx_draw_options(s: AppState) needs { Sdl, std.Unsafe } {
+    let .Some(obj) = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart else { return }
+    if s.fx.mask {
+        sdl_draw_text(s.renderer, s.font, "Filter mask   Brush paints gray   |   Eraser restores white   |   Shift-click mask to bypass", 12, 30, 0xff90cefau32)
+        return
+    }
+    if s.fx.selected < 0 || s.fx.selected >= obj.fx.items.len().to_i32() { return }
+    let item = obj.fx.items[s.fx.selected.to_u64()]
+    let p = item.params
+    let count = if item.kind == .RadialBlur { 8i32 } else if item.kind == .AddNoise || item.kind == .Wave || item.kind == .Shear || item.kind == .Displace || fx_gallery_kind(item.kind) || item.kind == .SmartBlur || item.kind == .LensBlur { 7i32 } else { 6i32 }
+    for i in 0i32..count {
+        let label = if fx_editor_kind(item.kind) && i == 0 {
+            if item.kind == .FilterGallery { "Edit stack" } else if item.kind == .ColorToAlpha { "Edit key" } else if item.kind == .ReduceNoise { "Edit noise" } else if item.kind == .LightingEffects { "Edit lamps" } else if item.kind == .Relight { "Edit light" } else if item.kind == .LensFlare { "Edit flare" } else if fx_texture_kind(item.kind) { "Edit seed" } else if item.kind == .OilPaint { "Edit paint" } else if item.kind == .Extrude { "Edit depth" } else if item.kind == .Tiles { "Edit tiles" } else if fx_wind_kind(item.kind) { "Edit mode" } else if item.kind == .Emboss { "Edit relief" } else if item.kind == .TraceContour { "Edit contour" } else if item.kind == .Mezzotint { "Edit pattern" } else if fx_cell_kind(item.kind) || item.kind == .Pixelate { "Edit cells" } else if item.kind == .ColorHalftone { "Edit screen" } else if item.kind == .Custom { "Edit matrix" } else if item.kind == .DeInterlace { "Edit fields" } else { "Edit HSB/HSL" }
+        } else if (fx_extreme_kind(item.kind) || item.kind == .Offset) && (i == 1 || i == 2 || i == 5) {
+            fx_other_label(item,i)
+        } else if fx_distort_kind(item.kind) && (i == 1 || i == 2 || i >= 5) {
+            if item.kind == .Wave { fx_wave_label(item.wave,i,s.fx.wave_control) } else { fx_distort_label(item,i) }
+        } else if i == 0 && item.kind == .Displace { if item.distort.missing_map { "Pick map" } else { "Change map" } }
+        else if fx_gallery_kind(item.kind) && (i == 1 || i == 2 || i >= 5) {
+            fx_gallery_label(item,s.fx,i)
+        } else { match i {
+            0 => if item.kind == .Shear {
+                if s.fx.pin_frame.is_some() { "Done editing" } else { "Edit curve" }
+            } else if fx_gallery_kind(item.kind) {
+                if s.fx.pin_frame.is_some() { "Done editing" } else { "Edit pins" }
+            } else { os_filter_name(item.kind) },
+            1 => if item.kind == .AddNoise { if item.gaussian_noise { "Gaussian" } else { "Uniform" } }
+                else if item.kind == .RadialBlur { if item.zoom { "Zoom" } else { "Spin" } }
+                else if fx_has_radius(item.kind) { "-  ${std.json.encode(fx_detail_radius(item))} px  +" } else { "" },
+            2 => if item.kind == .LensBlur { fx_iris_name(item.lens.blades) }
+                else if item.kind == .ShapeBlur { if item.shape_path.is_empty() { fx_shape_name(item.shape) } else { "Custom" } }
+                else if item.kind == .SmartBlur { fx_smart_quality(item.quality) }
+                else if fx_has_amount(item.kind) { "-  Amt ${std.json.encode(fx_strength(item))}  +" } else { "" },
+            3 => "-  ${type_round(item.opacity)}%  +",
+            4 => blend_mode_name(item.mode),
+            6 => if item.kind == .AddNoise { "Seed ${p.seed}" }
+                else if item.kind == .LensBlur { fx_lens_label(item.lens,s.fx.lens_control) }
+                else if item.kind == .SmartBlur { if item.edge_mode == 0 { "Normal" } else if item.edge_mode == 1 { "Edge Only" } else { "Overlay Edge" } }
+                else { "- X ${type_round(item.center_x*100.0)}% +" },
+            7 => "- Y ${type_round(item.center_y*100.0)}% +",
+            _ => if item.kind == .AddNoise { if item.monochromatic { "Mono" } else { "Color" } }
+                else if item.kind == .LensBlur { fx_lens_control(s.fx.lens_control) }
+                else if item.kind == .RadialBlur { fx_quality(item.quality) }
+                else if item.kind == .SmartSharpen { "-  NR ${std.json.encode(item.reduce_noise)}%  +" }
+                else if item.kind == .SmartBlur || item.kind == .UnsharpMask || item.kind == .DustScratches || item.kind == .SurfaceBlur { "-  Th ${std.json.encode(item.threshold)}  +" }
+                else if item.kind == .Emboss || item.kind == .MotionBlur { "-  ${p.angle_degrees} deg  +" } else { "" },
+        } }
+        let x = 8 + 104 * i
+        if label.is_empty() { continue }
+        sdl_fill_rect(s.renderer, x, 27, 101, 21, 0xff414149u32)
+        sdl_draw_text(s.renderer, s.font, label, x + 4, 30, 0xffeeeeeeu32)
+    }
+}
+
+pub fn fx_has_radius(f: OsFilter) -> bool {
+    f == .Emboss || f == .LensBlur || f == .ShapeBlur || f == .SmartBlur || f == .SurfaceBlur || f == .BoxBlur || f == .GaussianBlur || f == .HighPass || f == .Median || f == .DustScratches || fx_cell_kind(f) || fx_pixel_editor(f) || f == .MotionBlur || f == .SmartSharpen || f == .UnsharpMask
+}
+
+pub fn fx_has_amount(f: OsFilter) -> bool {
+    f == .RadialBlur || f == .SmartSharpen || f == .UnsharpMask || f == .Emboss || f == .AddNoise
+}
+
+priv fn fx_commit(mut s: AppState, move fx: SmartFilters) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if !s.doc.fx_store(move fx) { s.status = "Smart Filter edit rejected"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    clamp_layer_scroll(mut s)
+    s.status = "Smart Filters updated"
+}
+
+priv fn fx_menu_rows(height: i32) -> i32 {
+    let usable = std.num.max(1,(height-26)/24)
+    let columns = (OS_FILTER_COUNT+1+usable-1)/usable
+    (OS_FILTER_COUNT+1+columns-1)/columns
+}
+
+priv fn fx_menu_columns(height: i32) -> i32 {
+    let rows = fx_menu_rows(height)
+    (OS_FILTER_COUNT+rows)/rows
+}
+
+priv fn fx_menu_pitch(width: i32,height: i32) -> i32 {
+    std.num.max(1,std.num.min(136,width/fx_menu_columns(height)))
+}
+
+priv fn fx_menu_width(width: i32,height: i32) -> i32 {
+    fx_menu_pitch(width,height)*fx_menu_columns(height)
+}
+
+priv fn fx_menu_left(width: i32,height: i32) -> i32 {
+    std.num.max(0,std.num.min(148,width-fx_menu_width(width,height)))
+}
+
+priv fn fx_option_click(mut s: AppState, mx: i32, mods: u16) {
+    if s.fx.mask || mx < 8 || s.fx.selected < 0 { return }
+    let .Some(fx) = s.doc.fx_stack() else { return }
+    let j = s.fx.selected.to_u64()
+    if j >= fx.items.len() { return }
+    let slot = (mx - 8) / 104
+    let step = if (mx - 8) % 104 < 52 { -1 } else { 1 }
+    let item = fx.items[j].clone()
+    if slot == 0 && fx_editor_kind(item.kind) { fx_matrix_begin(mut s,item.kind,j.to_i32()); return }
+    if item.kind == .Shear && slot == 0 {
+        fx_pin_toggle(mut s,true)
+        s.fx.knot = 1u64
+        s.fx.pin = 0u64
+        return
+    }
+    if slot == 0 && item.kind == .Displace { begin_file(mut s,.ChangeMap); return }
+    if slot == 0 && fx_gallery_kind(item.kind) {
+        fx_pin_toggle(mut s,item.gallery.canvas_space)
+        return
+    }
+    if item.kind == .LensBlur && slot == 5 {
+        s.fx.lens_control = (s.fx.lens_control+step+11)%11
+        return
+    }
+    if (fx_extreme_kind(item.kind) || item.kind == .Offset) && (slot == 1 || slot == 2 || slot == 5) {
+        if !fx_other_step(mut item,slot,step,mods & KMOD_SHIFT != 0u16) { return }
+    }
+    else if fx_distort_kind(item.kind) && (slot == 1 || slot == 2 || slot == 5 || slot == 6) {
+        if item.kind == .Wave {
+            if slot == 5 { s.fx.wave_control = (s.fx.wave_control+step+6)%6; return }
+            if !fx_wave_step(mut item.wave,slot,s.fx.wave_control,step,mods & KMOD_SHIFT != 0u16) { return }
+        } else if item.kind == .Shear && slot == 6 {
+            if !fx_shear_step(mut item,mut s.fx,step) { return }
+        } else if !fx_distort_step(mut item,slot,step,mods & KMOD_SHIFT != 0u16) { return }
+    }
+    else if fx_gallery_kind(item.kind) && (slot == 1 || slot == 2 || slot == 5 || slot == 6) {
+        if !fx_gallery_step(mut s.fx,mut item,slot,step,mods & KMOD_SHIFT != 0u16) { return }
+    }
+    else if item.kind == .LensBlur && (slot == 1 || slot == 2 || slot == 6) {
+        let control = if slot == 1 { 11 } else if slot == 2 { 12 } else { s.fx.lens_control }
+        if !fx_lens_step(mut item,control,step,mods & KMOD_SHIFT != 0u16) { return }
+    }
+    else if item.kind == .ShapeBlur && slot == 2 { item.shape_path = ""; item.shape = (item.shape+step+9)%9 }
+    else if item.kind == .SmartBlur && slot == 2 { item.quality = (item.quality+step+3)%3 }
+    else if item.kind == .SmartBlur && slot == 6 { item.edge_mode = (item.edge_mode+step+3)%3 }
+    else if item.kind == .SmartBlur && slot == 5 {
+        let delta = if mods & KMOD_SHIFT != 0u16 { 0.1 } else { 1.0 }
+        let value = std.f64.round((item.threshold+delta*step.to_f64())*10.0)/10.0
+        item.threshold = std.num.max(0.1,std.num.min(100.0,value))
+    } else if item.kind == .RadialBlur && slot == 1 { item.zoom = !item.zoom }
+    else if item.kind == .RadialBlur && slot == 2 {
+        let delta = if mods & KMOD_SHIFT != 0u16 { 1 } else { 5 }
+        let amount = std.num.max(1.0,std.num.min(100.0,fx_strength(item)+(delta*step).to_f64()))
+        item.params.amount_percent = type_round(amount)
+        item.strength = .Some(amount)
+    } else if item.kind == .RadialBlur && slot == 5 { item.quality = (item.quality+step+3)%3 }
+    else if item.kind == .RadialBlur && (slot == 6 || slot == 7) {
+        let delta = if mods & KMOD_SHIFT != 0u16 { 1 } else { 5 }
+        let old = if slot == 6 { item.center_x } else { item.center_y }
+        let value = std.num.max(0,std.num.min(100,type_round(old*100.0)+step*delta)).to_f64()/100.0
+        if slot == 6 { item.center_x = value } else { item.center_y = value }
+        item.explicit_center = true
+    } else if item.kind == .AddNoise && (slot == 1 || slot == 2 || slot == 5 || slot == 6) {
+        if slot == 1 { item.gaussian_noise = !item.gaussian_noise }
+        else if slot == 2 {
+            let step_size = if mods & KMOD_SHIFT != 0u16 { 0.1 } else { 1.0 }
+            let amount = std.f64.round((fx_strength(item)+step.to_f64()*step_size)*10.0)/10.0
+            item.strength = .Some(std.num.max(0.1,std.num.min(400.0,amount)))
+            item.params.amount_percent = type_round(fx_strength(item))
+        } else if slot == 5 { item.monochromatic = !item.monochromatic }
+        else { item.params.seed = ((item.params.seed.to_i64()+step.to_i64()+4294967296i64)%4294967296i64).to_u32() }
+    } else if item.kind == .Emboss && (slot == 1 || slot == 2 || slot == 5) {
+        let values = fx_pixel_settings(item)
+        let delta = step.to_f64()
+        if slot == 1 { values[1] = std.num.max(1.0,std.num.min(100.0,values[1]+delta)) }
+        else if slot == 2 { values[2] = std.num.max(1.0,std.num.min(500.0,values[2]+delta*5.0)) }
+        else { values[0] = std.num.max(-180.0,std.num.min(180.0,values[0]+delta*5.0)) }
+        fx_pixel_store(mut item,values)
+    } else if slot == 1 && (fx_cell_kind(item.kind) || fx_pixel_editor(item.kind)) {
+        let values = fx_pixel_settings(item)
+        values[0] += step.to_f64()
+        fx_pixel_store(mut item,values)
+    } else if slot == 1 && fx_has_radius(item.kind) {
+        if item.kind == .Median || item.kind == .DustScratches || item.kind == .ShapeBlur || item.kind == .GaussianBlur || item.kind == .BoxBlur || item.kind == .SmartBlur || item.kind == .SurfaceBlur || item.kind == .SmartSharpen || item.kind == .HighPass || item.kind == .UnsharpMask || item.kind == .MotionBlur {
+            let small = mods & KMOD_SHIFT != 0u16
+            let delta = if small { 0.1 } else { 1.0 }
+            let lower = if item.kind == .ShapeBlur { 5.0 } else if item.kind == .Median || item.kind == .DustScratches || item.kind == .BoxBlur || item.kind == .MotionBlur || item.kind == .SurfaceBlur { 1.0 } else { 0.1 }
+            let upper = if item.kind == .Median || item.kind == .DustScratches { 500.0 } else if item.kind == .SmartBlur || item.kind == .SurfaceBlur { 100.0 } else if item.kind == .BoxBlur || item.kind == .MotionBlur { 2000.0 } else if item.kind == .SmartSharpen { 64.0 } else { 1000.0 }
+            let value = std.f64.round((fx_detail_radius(item)+delta*step.to_f64())*10.0)/10.0
+            let size = std.num.max(lower,std.num.min(upper,value))
+            item.radius_px = .Some(size)
+            item.params.radius = type_round(size)
+        } else { item.params.radius += step }
+    } else if slot == 2 && fx_has_amount(item.kind) {
+        item.strength = .None
+        item.params.amount_percent += 5 * step
+    } else if slot == 3 {
+        item.opacity = std.num.max(0.0, std.num.min(100.0, item.opacity + 5.0 * step.to_f64()))
+    } else if slot == 4 {
+        let dir = if mods & KMOD_SHIFT != 0u16 { 25 } else { 1 }
+        item.mode = blend_mode_from_i32((blend_mode_to_i32(item.mode) + dir) % 26)
+    } else if slot == 5 && item.kind == .SmartSharpen {
+        let delta = if mods & KMOD_SHIFT != 0u16 { 0.1 } else { 1.0 }
+        let noise = std.f64.round((item.reduce_noise+step.to_f64()*delta)*10.0)/10.0
+        item.reduce_noise = std.num.max(0.0,std.num.min(100.0,noise))
+    } else if slot == 5 && item.kind == .SurfaceBlur {
+        item.threshold = std.num.min(255.0,std.num.max(2.0,item.threshold+step.to_f64()))
+    } else if slot == 5 && (item.kind == .UnsharpMask || item.kind == .DustScratches) {
+        item.threshold = std.num.min(255.0,std.num.max(0.0,item.threshold+step.to_f64()))
+    } else if slot == 5 && item.kind == .MotionBlur {
+        item.params.angle_degrees = (item.params.angle_degrees + 5 * step) % 360
+    } else { return }
+    fx.items[j] = item
+    fx_commit(mut s, move fx)
+}
+
+priv fn fx_row_click(mut s: AppState, mx: i32, my: i32, mods: u16) -> bool {
+    let y = my - fx_top(s)
+    if y < 0 || y >= fx_height(s) { return false }
+    let .Some(fx) = s.doc.fx_stack() else { s.status = "Unlock the Smart Object first"; return true }
+    if !fx_current(s) { s.fx = FxPanel.new() }
+    s.fx.layer_mask = false
+    s.fx.node = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.id
+    s.fx.copy_filters = mods & KMOD_ALT != 0u16
+    let x = mx - s.layout.right_panel.x - 8
+    if y < 30 {
+        if x < 29 { fx.enabled = !fx.enabled; fx_commit(mut s, move fx) }
+        else if x < 59 {
+            if mods & KMOD_SHIFT != 0u16 { fx.mask_enabled = !fx.mask_enabled; fx_commit(mut s, move fx) }
+            else {
+                s.fx.mask = !s.fx.mask
+                if s.fx.mask { s.tool = .Brush; s.status = "Filter mask: paint black to hide, white to reveal" }
+            }
+        } else {
+            s.fx.drag = FX_LIMIT.to_i32()
+            s.status = "Click to collapse or drag the stack to another Smart Object; Alt copies"
+        }
+        return true
+    }
+    let index = fx.items.len().to_i32() - 1 - (y - 30) / 26
+    let j = index.to_u64()
+    s.fx.mask = false
+    s.fx.pin_frame = .None
+    s.fx.selected = index
+    if x < 40 {
+        fx.items[j].visible = !fx.items[j].visible
+        fx_commit(mut s, move fx)
+    } else if x >= s.layout.right_panel.width - 40 {
+        if fx.drop_at(j) {
+            s.fx.selected = std.num.min(index, fx.items.len().to_i32() - 1)
+            fx_commit(mut s, move fx)
+        }
+    } else {
+        s.fx.drag = index
+        s.status = "Drag to reorder or move to another Smart Object; Alt copies"
+    }
+    true
+}
+
+priv fn fx_row_release(mut s: AppState, mx: i32, my: i32) {
+    let from = s.fx.drag
+    s.fx.drag = -1
+    if !fx_current(s) || !s.layout.right_panel.contains(mx,my) || my < 350 { return }
+    let y = my - fx_top(s)
+    let all = from == FX_LIMIT.to_i32()
+    if all && y >= 0 && y < 30 {
+        s.fx.collapsed = !s.fx.collapsed
+        clamp_layer_scroll(mut s)
+        return
+    }
+    for row in 0..s.doc.layer_count() {
+        if layer_row_rect(s,row).contains(mx,my) {
+            fx_drop(mut s,row,if all { .None } else { .Some(from) })
+            return
+        }
+    }
+    if all || y < 30 || y >= fx_height(s) { return }
+    let .Some(fx) = s.doc.fx_stack() else { return }
+    let to = fx.items.len().to_i32() - 1 - (y - 30) / 26
+    if from != to && fx.reorder(from.to_u64(), to.to_u64()) {
+        s.fx.selected = to
+        fx_commit(mut s, move fx)
+    }
+}
+
+pub fn fx_luma(color: u32) -> u8 {
+    os_luminance_rgb(((color >> 16) & 255u32).to_u8(), ((color >> 8) & 255u32).to_u8(), (color & 255u32).to_u8())
+}
+
+// Cache both endpoints for one stroke. Each dab touches only mask pixels
+// under the brush, not the decoder or the full filter pipeline.
+priv fn fx_stroke_start(mut s: AppState, x: i32, y: i32) {
+    if mask_target(s) {
+        if mask_locked(s.doc.layers, s.doc.active_layer()) { s.status = "Unlock the layer to paint"; return }
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+        s.fx_stroke = .Some(FxStroke { before, layer_mask: true, base: Canvas.empty(), filtered: Canvas.empty(), previous_x: x, previous_y: y, changed: false })
+        fx_stroke_move(mut s, x, y)
+        return
+    }
+    let .Some(i) = s.doc.fx_target() else { return }
+    let .Some(obj) = s.doc.layers.layers[i].smart else { return }
+    if !obj.fx.enabled || !obj.fx.mask_enabled { s.status = "Enable the filters and their mask to paint"; return }
+    let .Some(src) = smart_source(obj.data) else { return }
+    let .Some(base) = smart_draw(src, obj.quad, s.doc.width(), s.doc.height(), obj.warp,obj.interpolation,obj.basis) else { return }
+    let filtered = base.clone()
+    if !obj.fx.apply(mut filtered) { return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    s.fx_stroke = .Some(FxStroke { before, layer_mask: false, base, filtered, previous_x: x, previous_y: y, changed: false })
+    fx_stroke_move(mut s, x, y)
+}
+
+priv fn fx_stroke_move(mut s: AppState, x: i32, y: i32) {
+    let .Some(stroke) = std.mem.replace(mut s.fx_stroke, .None) else { return }
+    let i = s.doc.active_layer().to_u64()
+    let plane: Vec<u8> = []
+    if !stroke.layer_mask {
+        let .Some(obj) = std.mem.replace(mut s.doc.layers.layers[i].smart, .None) else { return }
+        plane = std.mem.replace(mut obj.fx.mask, [])
+        if plane.is_empty() { plane = Vec.filled(stroke.base.pixels.len(), 255u8) }
+        s.doc.layers.layers[i].smart = .Some(move obj)
+    }
+    let value = if s.tool == .Eraser { 255u8 } else { fx_luma(s.fg_rgb) }
+    let x0 = stroke.previous_x
+    let y0 = stroke.previous_y
+    let r = s.brush_radius
+    let dx = (x - x0).to_f64()
+    let dy = (y - y0).to_f64()
+    let len = std.num.max(1.0, dx * dx + dy * dy)
+    let w = s.doc.width()
+    let h = s.doc.height()
+    for row in std.num.max(0, std.num.min(y, y0) - r)..std.num.min(h, std.num.max(y, y0) + r + 1) {
+        for col in std.num.max(0, std.num.min(x, x0) - r)..std.num.min(w, std.num.max(x, x0) + r + 1) {
+            let vx = (col - x0).to_f64()
+            let vy = (row - y0).to_f64()
+            let t = std.num.max(0.0, std.num.min(1.0, (vx * dx + vy * dy) / len))
+            let a = vx - t * dx
+            let b = vy - t * dy
+            if a*a + b*b > r.to_f64()*r.to_f64() { continue }
+            let k = (row*w+col).to_u64()
+            let cov = s.doc.selection.coverage(col, row).to_u32()
+            let alpha = (cov * s.brush_opacity.to_u32() + 50u32) / 100u32
+            let old = if stroke.layer_mask { s.doc.layers.layers[i].mask.pixels[k] >> 24 } else { plane[k].to_u32() }
+            let next = (old * (255u32 - alpha) + value.to_u32() * alpha + 127u32) / 255u32
+            if next == old { continue }
+            if stroke.layer_mask {
+                s.doc.layers.layers[i].mask.pixels[k] = mask_color(next.to_u8())
+            } else {
+                plane[k] = next.to_u8()
+                s.doc.layers.layers[i].canvas.pixels[k] = fx_mask_pixel(stroke.base.pixels[k],stroke.filtered.pixels[k],next.to_u8(),false)
+            }
+            stroke.changed = true
+        }
+    }
+    if !stroke.layer_mask {
+        let .Some(obj) = std.mem.replace(mut s.doc.layers.layers[i].smart, .None) else { return }
+        obj.fx.mask = plane
+        s.doc.layers.layers[i].smart = .Some(move obj)
+    }
+    if stroke.layer_mask {
+        mask_redraw(mut s.doc.layers.layers[i], std.num.min(x,x0)-r, std.num.min(y,y0)-r,
+            std.num.max(x,x0)+r+1, std.num.max(y,y0)+r+1)
+    }
+    stroke.previous_x = x
+    stroke.previous_y = y
+    s.fx_stroke = .Some(move stroke)
+    s.needs_composite = true
+}
+
+priv fn fx_stroke_finish(mut s: AppState, commit: bool) {
+    let .Some(stroke) = std.mem.replace(mut s.fx_stroke, .None) else { return }
+    if commit && stroke.changed {
+        s.history.record(move stroke.before)
+        s.doc.dirty = true
+        s.status = if stroke.layer_mask { "Painted layer mask" } else { "Painted Smart Filter mask" }
+    } else { let _ = stroke.before.apply(mut s.doc.layers) }
+    s.needs_composite = true
+}

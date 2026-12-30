@@ -1,0 +1,50 @@
+namespace openshopblood
+
+priv fn abr_folders(d: [u8],seen: u64,mut book: AbrLibrary) -> bool {
+    let r = TyReader { pos: 0u64,little: false }
+    let tree: Vec<AbrField> = [AbrField {}]
+    if r.num(d,4u64) != .Some(16u64) || abr_fields(d,mut r,mut tree,"","Objc",0).is_none() { return false }
+    let list = abr_find(tree,1u64,"hierarchy")
+    if tree[list].kind != "VlLs" { return false }
+    let stack: Vec<str> = []
+    let overflow = 0u64
+    let total = 0u64
+    let listed = 0u64
+    let index = 0u64
+    let i = list+1u64
+    while i < tree[list].end {
+        let item = tree[i]
+        if item.kind == "Objc" && item.value == "Grup" {
+            if stack.len() >= 32u64 {
+                overflow += 1u64
+                book.partial = true
+            } else {
+                let name = std.text.trim(abr_text(tree,i,"Nm  "))
+                let title = ""
+                let chars = 0u64
+                for ch in name.chars() {
+                    if chars == 255u64 { break }
+                    std.text.push_scalar(mut title,ch)
+                    chars += 1u64
+                }
+                if title.is_empty() { title = "Group" }
+                stack.push(move title)
+            }
+        } else if item.kind == "Objc" && item.value == "groupEnd" {
+            if overflow > 0u64 { overflow -= 1u64 }
+            else if stack.is_empty() { book.partial = true }
+            else { let _ = stack.pop() catch { _ => return false } }
+        } else if item.kind == "Objc" && item.value == "preset" {
+            listed += 1u64
+            // Skipped brush types still consume their token.
+            if index < book.presets.len() && book.presets[index].ordinal == listed {
+                for s in stack { total += s.len()+24u64 }
+                if total > 16777216u64 { return false }
+                book.presets[index].folder = stack.clone()
+                index += 1u64
+            }
+        }
+        i = item.end
+    }
+    listed == seen
+}

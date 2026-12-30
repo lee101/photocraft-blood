@@ -1,0 +1,337 @@
+namespace openshopblood
+
+priv fn fx_editor_kind(kind: OsFilter) -> bool { kind == .FilterGallery || fx_grid_editor(kind) || kind == .DeInterlace || fx_matrix_kind(kind) }
+
+pub struct FxMatrixEditor {
+    pub art: Vec<ArtEffect> = [],
+    pub art_picker: i32 = -1,
+    pub lamps: FxLighting = FxLighting {},
+    pub page: i32 = 0,
+    pub lamp: u64 = 0u64,
+    pub ink: [f64; 4] = [0.0,0.0,0.0,1.0],
+    pub paper: [f64; 4] = [1.0; 4],
+    pub pixel: [f64; 7] = [0.0; 7],
+    pub field: FxField = FxField {},
+    pub value: FxMatrix = FxMatrix {},
+    pub edit: i32 = -1,
+    pub fraction: i32 = -1,
+}
+
+priv fn fx_swatch(p: u32) -> [f64; 4] {
+    [((p>>16)&255u32).to_f64()/255.0,((p>>8)&255u32).to_f64()/255.0,(p&255u32).to_f64()/255.0,1.0]
+}
+
+priv fn fx_matrix_begin(mut s: AppState,kind: OsFilter,index: i32) {
+    if kind == .ColorToAlpha && fx_key_target(s.doc).is_none() {
+        s.status = "Choose an unlocked RGB or grayscale layer"
+        return
+    }
+    if kind == .HsbHsl && !fx_hsb_available(s.doc) { s.status = "HSB/HSL needs all three RGB channels"; return }
+    if kind == .DeInterlace && (!s.doc.channels.cmyk.is_empty() || s.doc.palette.is_some()) { s.status = "Cannot de-interlace this color mode"; return }
+    let ink = fx_swatch(s.fg_rgb)
+    let paper = fx_swatch(s.bg_rgb)
+    let art: Vec<ArtEffect> = []
+    if kind == .FilterGallery { art.push(ArtEffect {}) }
+    let lamps = FxLighting {}
+    let pixel = fx_grid_defaults(s,kind)
+    if kind == .Crystallize { pixel[0] = s.doc.last_crystal.to_f64() }
+    let field = FxField {}
+    let value = fx_matrix_default(kind)
+    if index >= 0 {
+        let .Some(fx) = s.doc.fx_stack() else { return }
+        if index.to_u64() >= fx.items.len() || fx.items[index.to_u64()].kind != kind { return }
+        if kind == .FilterGallery { art = fx.items[index.to_u64()].art.clone() }
+        if kind == .LightingEffects { lamps = fx.items[index.to_u64()].lamps.clone() }
+        ink = fx.items[index.to_u64()].ink
+        paper = fx.items[index.to_u64()].paper
+        pixel = fx_pixel_settings(fx.items[index.to_u64()])
+        field = fx.items[index.to_u64()].field
+        value = fx.items[index.to_u64()].matrix.clone()
+    }
+    if kind == .Custom { while value.kernel.len() < 25u64 { value.kernel.push(0.0) } }
+    s.matrix_editor = FxMatrixEditor { art:move art,lamps:move lamps,ink,paper,pixel,field,value:move value,edit:index }
+    if kind == .LightingEffects { lamp_load(mut s.matrix_editor) }
+    s.other_dialog = FxOtherDialog { kind,field:if kind == .Custom { 12 } else { 0 } }
+    s.file_mode = .OtherFilter
+    s.status = "Tab: Next field   Arrows: Adjust   Space: Preview   Enter: Apply   Esc: Cancel"
+}
+
+priv fn fx_matrix_item(s: AppState) -> SmartFilter {
+    let kind = s.other_dialog.kind
+    let item = fx_default(kind,os_filter_default_params(kind))
+    if kind == .FilterGallery { item.art = s.matrix_editor.art.clone() }
+    if kind == .LightingEffects { item.lamps = lamp_settings(s.matrix_editor) }
+    else if fx_grid_editor(kind) { fx_pixel_store(mut item,s.matrix_editor.pixel) }
+    if kind == .FilterGallery || kind == .Tiles || fx_texture_kind(kind) { item.ink = s.matrix_editor.ink; item.paper = s.matrix_editor.paper }
+    item.field = s.matrix_editor.field
+    item.matrix = s.matrix_editor.value.clone()
+    item
+}
+
+priv fn fx_matrix_stack(s: AppState) -> Option<SmartFilters> {
+    let fx = s.doc.fx_stack()?
+    let edit = s.matrix_editor.edit
+    if edit >= 0 {
+        let i = edit.to_u64()
+        if i >= fx.items.len() || fx.items[i].kind != s.other_dialog.kind { return .None }
+        if s.other_dialog.kind == .FilterGallery { fx.items[i].art = s.matrix_editor.art.clone() }
+        if s.other_dialog.kind == .LightingEffects { fx.items[i].lamps = lamp_settings(s.matrix_editor) }
+        else if fx_grid_editor(s.other_dialog.kind) { fx_pixel_store(mut fx.items[i],s.matrix_editor.pixel) }
+        if s.other_dialog.kind == .FilterGallery || s.other_dialog.kind == .Tiles || fx_texture_kind(s.other_dialog.kind) {
+            fx.items[i].ink = s.matrix_editor.ink
+            fx.items[i].paper = s.matrix_editor.paper
+        }
+        fx.items[i].field = s.matrix_editor.field
+        fx.items[i].matrix = s.matrix_editor.value.clone()
+    } else {
+        if fx.items.len() >= FX_LIMIT { return .None }
+        if s.doc.selection.active && fx.mask.is_empty() { fx.mask = s.doc.selection.mask.clone() }
+        fx.items.push(fx_matrix_item(s))
+    }
+    .Some(move fx)
+}
+
+priv fn fx_matrix_preview(mut s: AppState,k: u64) {
+    let .Some(stack) = fx_matrix_stack(s) else { return }
+    let .Some(change) = fx_prepare(s.doc,k,move stack) else { return }
+    if s.preview_canvas.width != s.doc.width() || s.preview_canvas.height != s.doc.height() {
+        let .Some(c) = Canvas.new(s.doc.width(),s.doc.height()) else { return }
+        s.preview_canvas = move c
+    }
+    fx_exchange(mut s.doc,mut change)
+    std.mem.swap(mut s.doc.composite,mut s.preview_canvas)
+    let ok = s.doc.refresh_composite()
+    std.mem.swap(mut s.doc.composite,mut s.preview_canvas)
+    fx_exchange(mut s.doc,mut change)
+    s.preview_active = ok
+}
+
+priv fn fx_matrix_commit(mut s: AppState,k: u64) {
+    let .Some(stack) = fx_matrix_stack(s) else { s.status = "Cannot edit filter stack"; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    let added = s.matrix_editor.edit < 0
+    let next: Option<SmartFilter> = if added { .Some(stack.items[stack.items.len()-1u64].clone()) } else { .None }
+    if !s.doc.fx_store(move stack) { s.status = "Cannot apply Smart Filter"; return }
+    if added { s.last_filter = move next }
+    if s.other_dialog.kind == .Crystallize { s.doc.last_crystal = fx_matrix_item(s).params.radius }
+    s.history.record(move before)
+    s.fx = FxPanel.new()
+    s.fx.node = s.doc.layers.layers[k].node.id
+    s.fx.selected = if s.matrix_editor.edit < 0 { fx_count(s)-1 } else { s.matrix_editor.edit }
+    reveal_active_layer(mut s)
+    s.status = "Smart Filters updated"
+}
+
+priv fn fx_matrix_value(m: FxMatrix,field: i32) -> f64 {
+    if field == 25 { m.scale } else if field == 26 { m.offset } else { m.kernel[field.to_u64()] }
+}
+
+priv fn fx_matrix_set(mut m: FxMatrix,field: i32,v: f64) {
+    if field == 25 { m.scale = std.num.max(1.0,std.num.min(9999.0,v)) }
+    else if field == 26 { m.offset = std.num.max(-9999.0,std.num.min(9999.0,v)) }
+    else { m.kernel[field.to_u64()] = std.num.max(-999.0,std.num.min(999.0,v)) }
+}
+
+priv fn fx_matrix_focus(mut s: AppState,field: i32) {
+    s.other_dialog.field = field
+    s.other_dialog.replace = true
+    s.other_dialog.negative = false
+    s.matrix_editor.fraction = -1
+}
+
+priv fn fx_matrix_key(mut s: AppState,key: i32,mods: u16) {
+    if s.other_dialog.kind == .FilterGallery { art_key(mut s,key,mods); return }
+    if fx_grid_editor(s.other_dialog.kind) { fx_pixel_key(mut s,key,mods); return }
+    let field = s.other_dialog.field
+    let custom = s.other_dialog.kind == .Custom
+    let shift = mods&KMOD_SHIFT != 0u16
+    let count = if custom { 27 } else { 2 }
+    if key == SDLK_TAB {
+        fx_matrix_focus(mut s,(field+count+(if shift { -1 } else { 1 }))%count)
+        return
+    }
+    let arrows = key == SDLK_UP || key == SDLK_DOWN || key == SDLK_LEFT || key == SDLK_RIGHT
+    let step = if key == SDLK_LEFT || key == SDLK_DOWN { -1i32 } else { 1i32 }
+    if !custom {
+        if !arrows { return }
+        if s.other_dialog.kind == .DeInterlace {
+            if field == 0 { s.matrix_editor.field.even = !s.matrix_editor.field.even }
+            else { s.matrix_editor.field.duplicate = !s.matrix_editor.field.duplicate }
+        } else if field == 0 { s.matrix_editor.value.input = (s.matrix_editor.value.input+step+3)%3 }
+        else { s.matrix_editor.value.output = (s.matrix_editor.value.output+step+3)%3 }
+    } else {
+        let v = fx_matrix_value(s.matrix_editor.value,field)
+        let replace = s.other_dialog.replace
+        if arrows {
+            v = std.f64.round((v+step.to_f64()*(if shift { 0.1 } else { 1.0 }))*10.0)/10.0
+            fx_matrix_focus(mut s,field)
+        } else if key == SDLK_MINUS && field != 25 {
+            if replace { v = 0.0 }
+            s.other_dialog.negative = if v == 0.0 { !s.other_dialog.negative } else { v > 0.0 }
+            v = -v
+            s.other_dialog.replace = false
+        } else if key == 46 {
+            if replace { v = if field == 25 { 1.0 } else { 0.0 } }
+            s.matrix_editor.fraction = 0
+            s.other_dialog.replace = false
+        } else if key == SDLK_BACKSPACE {
+            if s.matrix_editor.fraction > 0 {
+                s.matrix_editor.fraction -= 1
+                let mul = std.f64.pow(10.0,s.matrix_editor.fraction.to_f64())
+                v = std.f64.trunc(std.f64.round(v*mul*10.0)/10.0)/mul
+            } else if s.matrix_editor.fraction == 0 { s.matrix_editor.fraction = -1 }
+            else { v = std.f64.trunc(v/10.0) }
+            s.other_dialog.replace = false
+        } else if key >= SDLK_0 && key < SDLK_0+10 {
+            if replace { v = 0.0; s.other_dialog.negative = false }
+            let digit = (key-SDLK_0).to_f64()*(if v < 0.0 || s.other_dialog.negative { -1.0 } else { 1.0 })
+            if s.matrix_editor.fraction < 0 { v = v*10.0+digit }
+            else if s.matrix_editor.fraction < 3 {
+                s.matrix_editor.fraction += 1
+                let mul = std.f64.pow(10.0,s.matrix_editor.fraction.to_f64())
+                v = (std.f64.round(v*mul)+digit)/mul
+            }
+            s.other_dialog.replace = false
+        } else { return }
+        fx_matrix_set(mut s.matrix_editor.value,field,v)
+    }
+    s.other_dialog.pending = true
+}
+
+priv fn fx_matrix_bottom(kind: OsFilter) -> i32 {
+    if kind == .FilterGallery || kind == .ColorToAlpha || kind == .ReduceNoise || kind == .LightingEffects || kind == .Relight || kind == .LensFlare || fx_texture_kind(kind) || kind == .OilPaint || kind == .Extrude || kind == .Tiles || kind == .Custom || kind == .ColorHalftone || kind == .Pointillize { 372 }
+    else if kind == .Wind { 282 } else { 238 }
+}
+
+priv fn fx_matrix_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    if x < 0 || x >= 312 || y < 0 || y >= 420 { return }
+    if s.other_dialog.kind == .FilterGallery && s.matrix_editor.art_picker >= 0 { art_pick_click(mut s,x,y); return }
+    let custom = s.other_dialog.kind == .Custom
+    let bottom = fx_matrix_bottom(s.other_dialog.kind)
+    if y >= bottom && y < bottom+32 {
+        if x >= 208 { fx_other_finish(mut s,true) }
+        else if x >= 112 { fx_other_finish(mut s,false) }
+        else {
+            let kind = s.other_dialog.kind
+            s.matrix_editor.ink = fx_swatch(s.fg_rgb)
+            s.matrix_editor.paper = fx_swatch(s.bg_rgb)
+            s.matrix_editor.pixel = fx_grid_defaults(s,kind)
+            if kind == .FilterGallery { s.matrix_editor.art = [ArtEffect {}]; s.matrix_editor.page = 0 }
+            if kind == .LightingEffects {
+                s.matrix_editor.lamps = FxLighting {}
+                s.matrix_editor.page = 0
+                s.matrix_editor.lamp = 0u64
+                lamp_load(mut s.matrix_editor)
+            }
+            s.matrix_editor.field = FxField {}
+            s.matrix_editor.value = fx_matrix_default(s.other_dialog.kind)
+            fx_matrix_focus(mut s,if custom { 12 } else { 0 })
+            s.other_dialog.pending = true
+        }
+    } else if y >= bottom-42 && y < bottom-10 { fx_other_key(mut s,SDLK_SPACE,mods) }
+    else if s.other_dialog.kind == .FilterGallery { art_click(mut s,x,y,mods) }
+    else if fx_grid_editor(s.other_dialog.kind) {
+        if s.other_dialog.kind == .ColorToAlpha && y >= 274 && y < 301 && x >= 78 && x < 293 && (x-78)%111 < 104 {
+            let color = fx_swatch(if x < 189 { s.fg_rgb } else { s.bg_rgb })
+            for i in 0u64..3u64 { s.matrix_editor.pixel[i] = color[i]*255.0 }
+            fx_matrix_focus(mut s,0)
+            s.other_dialog.pending = true
+            return
+        }
+        let texture = fx_texture_kind(s.other_dialog.kind)
+        if texture && y >= 182 && y < 214 && x >= 16 && x < 296 {
+            s.matrix_editor.pixel[0] = fx_new_cloud_seed().to_f64()
+            fx_matrix_focus(mut s,0)
+            s.other_dialog.pending = true
+            return
+        }
+        if (s.other_dialog.kind == .Tiles || texture) && y >= 226 && y < 258 && x >= 16 && x < 296 {
+            s.matrix_editor.ink = fx_swatch(s.fg_rgb)
+            s.matrix_editor.paper = fx_swatch(s.bg_rgb)
+            s.other_dialog.pending = true
+            return
+        }
+        if s.other_dialog.kind == .LightingEffects && y >= 270 && y < 328 && x >= 16 && x < 300 {
+            if (y-270)%31 < 27 && (x-16)%71 < 67 { lamp_switch(mut s,(y-270)/31*4+(x-16)/71) }
+            return
+        }
+        let count = fx_grid_count(s.other_dialog.kind,s.matrix_editor.page)
+        let pitch = fx_grid_pitch(s.other_dialog.kind)
+        if y >= 52 && y < 52+count*pitch && (y-52)%pitch < 32 {
+            fx_matrix_focus(mut s,(y-52)/pitch)
+            if x >= 250 || (x >= 105 && x < 142) { fx_pixel_key(mut s,if x >= 250 { SDLK_UP } else { SDLK_DOWN },mods) }
+        }
+    } else if custom {
+        if x >= 16 && x < 296 && y >= 52 && y < 242 {
+            fx_matrix_focus(mut s,(y-52)/38*5+(x-16)/56)
+        } else if y >= 250 && y < 287 { fx_matrix_focus(mut s,if x < 156 { 25 } else { 26 }) }
+        else if y >= 292 && y < 325 && x >= 220 { fx_matrix_key(mut s,if x < 258 { SDLK_DOWN } else { SDLK_UP },mods) }
+    } else if y >= 53 && y < 165 {
+        fx_matrix_focus(mut s,(y-53)/56)
+        fx_matrix_key(mut s,if x < 156 { SDLK_LEFT } else { SDLK_RIGHT },mods)
+    }
+}
+
+priv fn fx_matrix_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let x = tone_left(s)
+    let y = tone_top(s)
+    let q = s.other_dialog
+    let custom = q.kind == .Custom
+    let bottom = fx_matrix_bottom(s.other_dialog.kind)
+    let fg = 0xfff4f6f9u32
+    let blue = 0xff65c2ffu32
+    let m = s.matrix_editor.value
+    sdl_fill_rect(ren,x+4,y+5,312,bottom+48,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,bottom+48,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,bottom+48,0xff686b75u32)
+    if q.kind == .FilterGallery && s.matrix_editor.art_picker >= 0 { art_pick_draw(s,x,y); return }
+    sdl_draw_text(ren,s.font,if q.kind == .FilterGallery || fx_grid_editor(q.kind) { os_filter_name(q.kind) } else if custom { "Custom  /  5 x 5 kernel" } else if q.kind == .DeInterlace { "De-Interlace" } else { "HSB/HSL  /  Channel conversion" },x+16,y+16,fg)
+    if q.kind == .FilterGallery { art_draw(s,x,y) }
+    else if fx_grid_editor(q.kind) { fx_pixel_draw(s,x,y) }
+    else if custom {
+        for i in 0i32..27i32 {
+            let left = x+(if i < 25 { 16+i%5*56 } else if i == 25 { 66 } else { 218 })
+            let top = y+(if i < 25 { 52+i/5*38 } else { 250 })
+            let width = if i < 25 { 52 } else { 76 }
+            let value = fx_matrix_value(m,i)
+            let text = if value == std.f64.trunc(value) { "${value.to_i32()}" } else { std.json.encode(value) }
+            if i == q.field {
+                if q.negative && value == 0.0 { text = "-0" }
+                if s.matrix_editor.fraction == 0 && value == std.f64.trunc(value) { text = "$text." }
+                sdl_draw_text(ren,s.font,"Value: $text",x+16,y+298,fg)
+            }
+            if text.len() > 6u64 { text = "..." }
+            sdl_fill_rect(ren,left,top,width,32,if i == q.field && q.replace { 0xff24577au32 } else { 0xff1d1f26u32 })
+            sdl_draw_rect(ren,left,top,width,32,if i == q.field { blue } else if i == 12 { fg } else { 0xff686b75u32 })
+            sdl_draw_text(ren,s.font,text,left+5,top+7,fg)
+        }
+        sdl_draw_text(ren,s.font,"Scale",x+16,y+257,fg)
+        sdl_draw_text(ren,s.font,"Offset",x+162,y+257,fg)
+        sdl_draw_text(ren,s.font,"-        +",x+232,y+298,blue)
+    } else {
+        for i in 0i32..2i32 {
+            let top = y+53+i*56
+            let model = if i == 0 { m.input } else { m.output }
+            let label = if model == 0 { "RGB" } else if model == 1 { "HSB" } else { "HSL" }
+            let heading = if i == 0 { "Input" } else { "Row order" }
+            if q.kind == .DeInterlace {
+                heading = if i == 0 { "Eliminate" } else { "Create by" }
+                if i == 0 { label = if s.matrix_editor.field.even { "Even fields" } else { "Odd fields" } }
+                else { label = if s.matrix_editor.field.duplicate { "Duplication" } else { "Interpolation" } }
+            }
+            sdl_draw_text(ren,s.font,heading,x+16,top+11,fg)
+            sdl_draw_rect(ren,x+110,top,186,40,if q.field == i { blue } else { fg })
+            sdl_draw_text(ren,s.font,"<",x+125,top+11,blue)
+            sdl_draw_text(ren,s.font,label,x+(if q.kind == .DeInterlace { 154 } else { 187 }),top+11,fg)
+            sdl_draw_text(ren,s.font,">",x+270,top+11,blue)
+        }
+    }
+    sdl_draw_text(ren,s.font,if q.preview { "[x] Preview" } else { "[ ] Preview" },x+16,y+bottom-37,fg)
+    if q.kind != .FilterGallery && !fx_grid_editor(q.kind) && (!custom || !fx_matrix_whole(m)) { sdl_draw_text(ren,s.font,"Private PSD settings",x+130,y+bottom-37,blue) }
+    for i in 0i32..3i32 {
+        let left = x+16+i*96
+        sdl_fill_rect(ren,left,y+bottom,88,32,if i == 2 { 0xff186399u32 } else { 0xff414149u32 })
+        sdl_draw_text(ren,s.font,if i == 0 { "Reset" } else if i == 1 { "Cancel" } else { "Apply" },left+18,y+bottom+7,fg)
+    }
+}

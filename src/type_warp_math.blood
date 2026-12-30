@@ -1,0 +1,10 @@
+namespace openshopblood.type_warp_math
+
+pub fn tw_quad(v_a: f64, v_b: f64, v_c: f64, v_t: f64) -> f64 {
+    let v_s = (1.0 - v_t)
+    ((((v_s * v_s) * v_a) + (((2.0 * v_s) * v_t) * v_b)) + ((v_t * v_t) * v_c))
+}
+
+pub fn tw_curve_squared(v_dx: f64, v_dy: f64) -> f64 {
+    ((v_dx * v_dx) + (v_dy * v_dy))
+}

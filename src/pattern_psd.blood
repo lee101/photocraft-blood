@@ -1,0 +1,105 @@
+namespace openshopblood
+
+priv fn pat_blocks(s: LayerStack,mut out: std.bytes.Bytes) -> Option<()> {
+    if s.patterns.is_empty() { return .Some(()) }
+    out.push_str("8BIMPatt")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    for tile in s.patterns {
+        let bytes = tile.encode_pat()?
+        let n = bytes.len()-10u64
+        out.push_u32_be(n.to_u32())
+        out.push_bytes(bytes[10u64..bytes.len()])
+        for _ in 0u64..((4u64-n%4u64)%4u64) { out.push_byte(0u8) }
+    }
+    smart_block_end(mut out,at)
+    .Some(())
+}
+
+priv fn pat_blocks_read(d: [u8],mut stack: LayerStack) -> Option<()> {
+    let r = PsdCursor { pos: 0u64,end: d.len(),little: false,bad: false }
+    let budget = PSD_MAX_PIXELS
+    for tile in stack.patterns { budget -= tile.image.pixels.len() }
+    while r.pos < r.end {
+        let n = psd_take(d,mut r,4u64).to_u64()
+        let record = psd_sub(mut r,n)
+        if r.bad || stack.patterns.len() >= 100000u64 { return .None }
+        let sub = PsdCursor { pos: 0u64,end: n,little: false,bad: false }
+        let tile = pat_entry(d[record.pos..record.end],mut sub,budget)?
+        if sub.pos != n { return .None }
+        budget -= tile.image.pixels.len()
+        stack.patterns.push(move tile)
+        let _ = psd_sub(mut r,(4u64-n%4u64)%4u64)
+        if r.bad { return .None }
+    }
+    .Some(())
+}
+
+priv fn pat_descriptor(mut out: std.bytes.Bytes,pt: PatternPlacement,tile: PatternTile,b: [i32; 4]) {
+    out.push_str("8BIMPtFl")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(16u32)
+    pat_content(mut out,pt,tile,b,"null")
+    smart_block_end(mut out,at)
+}
+
+priv fn pat_content(mut out: std.bytes.Bytes,pt: PatternPlacement,tile: PatternTile,b: [i32; 4],class: str) {
+    smart_desc(mut out,class,5u32)
+    pat_fields(mut out,pt,tile,b)
+}
+
+priv fn pat_fields(mut out: std.bytes.Bytes,pt: PatternPlacement,tile: PatternTile,b: [i32; 4]) {
+    pat_fields_for(mut out,pt,tile,b,false)
+}
+
+priv fn pat_fields_for(mut out: std.bytes.Bytes,pt: PatternPlacement,tile: PatternTile,b: [i32; 4],stroke: bool) {
+    pat_placement(mut out,pt,tile,b,stroke,false)
+}
+
+priv fn pat_placement(mut out: std.bytes.Bytes,pt: PatternPlacement,tile: PatternTile,b: [i32; 4],stroke: bool,bevel: bool) {
+    ol_unit(mut out,"Scl ","#Prc",(pt.scale*100.0f32).to_f64())
+    shape_obj(mut out,"Ptrn","Ptrn",2u32)
+    ty_id(mut out,"Nm  ")
+    out.push_str("TEXT")
+    smart_unicode(mut out,tile.name)
+    ty_id(mut out,"Idnt")
+    out.push_str("TEXT")
+    smart_unicode(mut out,tile.id)
+    if !stroke && !bevel { ol_unit(mut out,"Angl","#Ang",pt.angle.to_f64()) }
+    fx_bool(mut out,if stroke { "Lnkd" } else { "Algn" },pt.link)
+    shape_obj(mut out,"phase","Pnt ",2u32)
+    shape_num(mut out,"Hrzn",(pt.dx+b[0].to_f32()).to_f64(),false)
+    shape_num(mut out,"Vrtc",(pt.dy+b[1].to_f32()).to_f64(),false)
+}
+
+priv fn pat_desc_read(d: [u8],mut r: TyReader,mut pt: PatternPlacement,scope: str) -> Option<()> {
+    let count = ramp_header(d,mut r)?
+    for _ in 0u64..count {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        pat_field(d,mut r,mut pt,scope,key,tag)?
+    }
+    .Some(())
+}
+
+priv fn pat_field(d: [u8],mut r: TyReader,mut pt: PatternPlacement,scope: str,key: str,tag: str) -> Option<()> {
+    if tag == "Objc" && scope.is_empty() && (key == "Ptrn" || key == "phase") {
+        pat_desc_read(d,mut r,mut pt,key)?
+    } else if tag == "TEXT" {
+        let name = r.text(d)?
+        if scope == "Ptrn" && !name.is_empty() && (key == "Idnt" || (key == "Nm  " && pt.id.is_empty())) { pt.id = name }
+    } else {
+        let v = ol_number(d,mut r,tag)?
+        if !(v >= -11000000.0 && v <= 11000000.0) { return .None }
+        match key {
+            "Angl" => pt.angle = v.to_f32(),
+            "Scl " => pt.scale = v.to_f32()/100.0f32,
+            "Hrzn" => pt.dx = v.to_f32(),
+            "Vrtc" => pt.dy = v.to_f32(),
+            "Algn" => pt.link = v != 0.0,
+            _ => {},
+        }
+    }
+    .Some(())
+}

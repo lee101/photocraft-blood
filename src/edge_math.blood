@@ -1,0 +1,28 @@
+namespace openshopblood.edge_math
+
+pub fn band(v_width: f64, v_distance: f64) -> f64 {
+    let v_t = ((v_width + 1.0) - v_distance)
+    if (v_t < 0.0) {
+        return 0.0
+    }
+    if (v_t > 1.0) {
+        return 1.0
+    }
+    v_t
+}
+
+pub fn crossing(v_p: f64, v_q: f64, v_a: f64, v_b: f64) -> f64 {
+    (((v_b + (v_q * v_q)) - (v_a + (v_p * v_p))) / ((2.0 * v_q) - (2.0 * v_p)))
+}
+
+pub fn outside_share(v_shape: f64, v_layer: f64) -> f64 {
+    let v_outside = (1.0 - v_shape)
+    if (v_outside <= 0.000001) {
+        return 0.0
+    }
+    let v_rest = (1.0 - v_layer)
+    if (v_rest <= v_outside) {
+        return 1.0
+    }
+    (v_outside / v_rest)
+}

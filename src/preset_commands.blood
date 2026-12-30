@@ -1,0 +1,202 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct BrushEdit {
+    op: str,
+    name: str = "",
+    newName: str = "",
+    group: Option<str> = .None,
+    folder: Option<Vec<str>> = .None,
+    before: Option<str> = .None,
+    beforeOccurrence: i32 = 0,
+    into: Option<BrushDestination> = .None,
+    index: Option<u64> = .None,
+    occurrence: i32 = 0,
+    preset: Option<str> = .None,
+    presetOccurrence: i32 = 0,
+    full: bool = false,
+    newPreset: bool = false,
+    captureSize: bool = true,
+    toolSettings: Option<bool> = .None,
+    allowZeroOpacity: bool = false,
+    reset: bool = false,
+    brush: Option<std.json.Value> = .None,
+}
+
+priv fn preset_command(op: str) -> bool {
+    op == "brush.presets.rename" || op == "brush.presets.move" || op == "brush.presets.moveGroup"
+        || op == "brush.presets.renameGroup" || op == "brush.presets.deleteGroup"
+        || op == "tools.setBrush" || op == "brush.get" || op == "brush.presets.list" || op == "brush.presets.save"
+        || op == "brush.presets.update" || op == "brush.presets.delete" || op == "brush.presets.setCurrent"
+}
+
+priv fn preset_apply(mut book: BrushLibrary,c: BrushEdit,raw: std.json.Value,mut pair: BatchSwatches,mut picked: bool) -> Option<str> {
+    if !preset_init(mut book) { return .None }
+    if c.op == "brush.get" { return .Some(book.live.clone()) }
+    if c.op == "brush.presets.list" { return preset_list(book,c.full) }
+    if c.op == "brush.presets.moveGroup" || c.op == "brush.presets.renameGroup" || c.op == "brush.presets.deleteGroup" {
+        return preset_group(mut book,c)
+    }
+    let b = preset_json(book.live)?
+    if c.op == "tools.setBrush" {
+        if c.preset is .Some(name) {
+            let i = preset_find(book,name,c.presetOccurrence)?
+            b = preset_pick(book.items[i],b)?
+            book.selected = i.to_i32()
+            if book.items[i].color && !c.reset {
+                pair.fg = batch_swatch(preset_field(b,"color")?)?
+                picked = true
+            }
+        }
+        if c.reset {
+            b = preset_json(preset_unpack(0)?)?
+            book.selected = -1
+        }
+        let opacity = c.preset.is_some() || preset_has(raw,"opacity")
+        if c.brush is .Some(patch) {
+            opacity = opacity || preset_has(patch,"opacity")
+            b = preset_patch(b,patch)?
+            if !preset_valid(b) { return .None }
+        }
+        b = preset_patch(b,raw)?
+        if !preset_valid(b) { return .None }
+        if opacity && !c.allowZeroOpacity && preset_num(b,"opacity") < 0.01 {
+            preset_put(mut b,"opacity",preset_json("0.01")?)
+        }
+        let mixer = preset_field(b,"mixer")?
+        for k in ["load","flow"] {
+            if preset_num(mixer,k) < 0.01 { preset_put(mut mixer,k,preset_json("0.01")?) }
+        }
+        preset_put(mut b,"mixer",move mixer)
+        book.live = std.json.encode(b)
+        book.edited = true
+        return .Some(book.live.clone())
+    }
+    let update = c.op == "brush.presets.update"
+    let save = c.op == "brush.presets.save"
+    let index = book.items.len()
+    if update && !preset_has(raw,"name") {
+        if book.selected < 0 || preset_has(raw,"occurrence") { return .None }
+        index = book.selected.to_u64()
+    } else {
+        if std.text.trim(c.name).is_empty() { return .None }
+        if save {
+            if !c.newPreset { index = preset_find(book,c.name,0) ?? index }
+        } else { index = preset_find(book,c.name,c.occurrence)? }
+    }
+    if c.op == "brush.presets.move" { return preset_move(mut book,c,index) }
+    if c.op == "brush.presets.rename" {
+        let name = std.text.trim(c.newName)
+        if name.is_empty() || !preset_name_ok(name) { return .None }
+        if !preset_same(name,book.items[index].name) && preset_find(book,name,0).is_some() { return .None }
+        if name != book.items[index].name {
+            book.items[index].name = name.clone()
+            book.items[index].builtin = false
+        }
+        return .Some("{\"name\":${std.json.encode(name)}}")
+    }
+    if c.op == "brush.presets.delete" {
+        let _ = book.items.remove(index) catch { _ => return .None }
+        if book.selected == index.to_i32() { book.selected = -1 }
+        else if book.selected > index.to_i32() { book.selected -= 1 }
+        return .Some("{\"count\":${book.items.len()}}")
+    }
+    if c.op == "brush.presets.setCurrent" {
+        book.selected = index.to_i32()
+        let name = std.json.encode(book.items[index].name)
+        return .Some("{\"name\":$name}")
+    }
+    if !save && !update { return .None }
+    if c.brush is .Some(patch) { b = preset_patch(b,patch)? }
+    if !preset_valid(b) { return .None }
+    let entry = BrushEntry { name: c.name.clone(),capture: c.captureSize,tool: c.toolSettings ?? true,color: preset_on(raw,"color") }
+    if update {
+        let old = book.items[index]
+        entry.name = old.name.clone()
+        entry.group = old.group.clone()
+        entry.folder = old.folder.clone()
+        entry.tool = c.toolSettings ?? old.tool
+        entry.capture = old.capture
+        entry.color = old.color
+    } else if entry.color {
+        let v: Vec<f64> = []
+        for component in pair.fg { v.push(component.to_f64()) }
+        preset_put(mut b,"color",preset_json(std.json.encode(v))?)
+    }
+    entry.size = preset_num(b,"size")
+    entry.hardness = preset_num(b,"hardness")
+    let tip = preset_field(b,"tip")?
+    if tip is .Object { .. } { entry.sampled = true }
+    entry.data = std.json.encode(b)
+    let name = std.json.encode(entry.name)
+    if update {
+        let group = std.json.encode(entry.group)
+        let tool = std.json.encode(entry.tool)
+        book.items[index] = move entry
+        return .Some("{\"name\":$name,\"group\":$group,\"toolSettings\":$tool}")
+    }
+    if index < book.items.len() { book.items[index] = move entry }
+    else { book.items.push(move entry) }
+    book.selected = index.to_i32()
+    .Some("{\"name\":$name,\"count\":${book.items.len()}}")
+}
+
+priv fn preset_toggle(mut book: BrushLibrary,op: str,c: MixerCommand) -> Option<str> {
+    if !preset_init(mut book) { return .None }
+    let b = preset_json(book.live)?
+    let mixer = preset_field(b,"mixer")?
+    let key = if op == "brush.mixer.autoLoad" { "loadAfterStroke" }
+        else if op == "brush.mixer.autoClean" { "cleanAfterStroke" } else { "sampleAllLayers" }
+    let on = c.on ?? !preset_on(mixer,key)
+    preset_put(mut mixer,key,.Bool { value: on })
+    preset_put(mut b,"mixer",move mixer)
+    book.live = std.json.encode(b)
+    book.edited = true
+    .Some("{\"on\":$on}")
+}
+
+priv fn preset_untimed(mut c: InkPaint) {
+    for point in mut c.points { if point.len() > 6u64 { point[6u64] = 0.0 } }
+}
+
+priv fn preset_ink(mut book: BrushLibrary,raw: std.json.Value) -> Option<InkPaint> {
+    let c = ink_parse(raw)?
+    if c.op == "edit.fill" { return .Some(move c) }
+    if !book.edited && !preset_has(raw,"preset") {
+        if retouch_op(c.op) || stamp_op(c.op) { preset_untimed(mut c) }
+        return .Some(move c)
+    }
+    if !preset_init(mut book) { return .None }
+    let b = preset_json(book.live)?
+    let retouch = retouch_op(c.op) || stamp_op(c.op)
+    if !retouch {
+        if preset_field(raw,"preset") is .Some(v) && v is .Str { value } {
+            b = preset_pick(book.items[preset_find(book,value,0)?],b)?
+        }
+        if preset_field(raw,"brush") is .Some(patch) { b = preset_patch(b,patch)? }
+        if preset_has(raw,"size") {
+            let old = preset_num(b,"size")
+            if !preset_resize(mut b,old,c.size) { return .None }
+        }
+    }
+    let pen = std.json.decode<PenAxes>(std.json.encode(b)) catch { _ => return .None }
+    if !preset_has(raw,"size") { c.size = preset_num(b,"size") }
+    if !preset_has(raw,"hardness") { c.hardness = preset_num(b,"hardness") }
+    if !preset_has(raw,"spacing") { c.spacing = preset_num(b,"spacing") }
+    if retouch {
+        if stamp_op(c.op) {
+            pen.smoothing.enabled = false
+            preset_untimed(mut c)
+        } else {
+            pen.buildUp = pen.buildUp && (c.op == "paint.dodge" || c.op == "paint.burn")
+            if !pen.buildUp && (c.op != "paint.smudge" || pen.spacingEnabled) { preset_untimed(mut c) }
+        }
+    } else if c.op == "paint.stroke" || c.op == "paint.pencil" || c.op == "paint.mixerBrush" {
+        if !preset_has(raw,"flow") { c.flow = if c.op == "paint.pencil" { 1.0 } else { preset_num(b,"flow") } }
+        if !preset_has(raw,"opacity") { c.opacity = .Some(preset_num(b,"opacity")) }
+        if !preset_has(raw,"mode") && preset_field(b,"mode") is .Some(v) && v is .Str { value } { c.mode = value }
+    }
+    c.brush = move pen
+    if c.op == "paint.pencil" && !c.block && !pencil_prepare(mut c) { return .None }
+    .Some(move c)
+}

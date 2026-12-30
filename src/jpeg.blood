@@ -1,0 +1,995 @@
+namespace openshopblood
+
+// Zigzag index to row-major coefficient offset.
+priv fn jpg_zig() -> Vec<u64> {
+    [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25,
+        18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56,
+        57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54,
+        47, 55, 62, 63,
+    ]
+}
+
+// Pair mirrored samples before the transform. Odd frequencies use differences,
+// even frequencies use sums. Both transforms carry 14 fractional bits per pass.
+priv fn jpg_dct(x: [i64; 8]) -> [i64; 8] {
+    let a = x[0] + x[7]
+    let b = x[1] + x[6]
+    let c = x[2] + x[5]
+    let d = x[3] + x[4]
+    let e = x[0] - x[7]
+    let f = x[1] - x[6]
+    let g = x[2] - x[5]
+    let h = x[3] - x[4]
+    [
+        5793i64 * (a + b + c + d),
+        8035i64 * e + 6811i64 * f + 4551i64 * g + 1598i64 * h,
+        7568i64 * (a - d) + 3135i64 * (b - c),
+        6811i64 * e - 1598i64 * f - 8035i64 * g - 4551i64 * h,
+        5793i64 * (a - b - c + d),
+        4551i64 * e - 8035i64 * f + 1598i64 * g + 6811i64 * h,
+        3135i64 * (a - d) - 7568i64 * (b - c),
+        1598i64 * e - 4551i64 * f + 6811i64 * g - 8035i64 * h,
+    ]
+}
+
+priv fn jpg_idct(x: [i64; 8]) -> [i64; 8] {
+    let ad = 5793i64 * (x[0] + x[4])
+    let bc = 5793i64 * (x[0] - x[4])
+    let da = 7568i64 * x[2] + 3135i64 * x[6]
+    let cb = 3135i64 * x[2] - 7568i64 * x[6]
+    let a = ad + da
+    let b = bc + cb
+    let c = bc - cb
+    let d = ad - da
+    let e = 8035i64 * x[1] + 6811i64 * x[3] + 4551i64 * x[5] + 1598i64 * x[7]
+    let f = 6811i64 * x[1] - 1598i64 * x[3] - 8035i64 * x[5] - 4551i64 * x[7]
+    let g = 4551i64 * x[1] - 8035i64 * x[3] + 1598i64 * x[5] + 6811i64 * x[7]
+    let h = 1598i64 * x[1] - 4551i64 * x[3] + 6811i64 * x[5] - 8035i64 * x[7]
+    [a + e, b + f, c + g, d + h, d - h, c - g, b - f, a - e]
+}
+
+// Standard T.81 Annex K quantizers in scan order and Huffman specifications.
+priv fn jpg_q0() -> Vec<i32> {
+    [
+        16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17,
+        16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37,
+        29, 40, 58, 51, 61, 60, 57, 51, 56, 55, 64, 72,
+        92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87,
+        95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120,
+        92, 101, 103, 99,
+    ]
+}
+
+priv fn jpg_q1() -> Vec<i32> {
+    [
+        17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66,
+        56, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99,
+    ]
+}
+
+priv fn jpg_standard() -> Vec<u8> {
+    [
+        0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 0, 3, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3,
+        4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 1, 3,
+        3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125,
+        1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6,
+        19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8,
+        35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114,
+        130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40,
+        41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69,
+        70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89,
+        90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117,
+        118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137,
+        138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163,
+        164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182,
+        183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201,
+        202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226,
+        227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244,
+        245, 246, 247, 248, 249, 250, 0, 2, 1, 2, 4, 4,
+        3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1,
+        2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7,
+        97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177,
+        193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22,
+        36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40,
+        41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70,
+        71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90,
+        99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118,
+        119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137,
+        138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163,
+        164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182,
+        183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201,
+        202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227,
+        228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246,
+        247, 248, 249, 250,
+    ]
+}
+
+pub fn jpeg_percent(level: i32) -> i32 {
+    if level < 0 || level > 12 { return 0 }
+    openshopblood.jpeg_scale.quality_percent(level.to_u64()).to_i32()
+}
+
+priv fn jpg_scale(base: i32, quality: i32) -> i32 {
+    let scale = if quality < 50 { 5000 / quality } else { 200 - quality * 2 }
+    std.num.max(1, std.num.min(255, (base * scale + 50) / 100))
+}
+
+priv fn jpg_estimate(table: [i32]) -> i32 {
+    let base = jpg_q0()
+    let best = 0
+    let error = 10000000
+    for quality in 1i32..101i32 {
+        let diff = 0
+        for k in 0u64..64u64 {
+            let d = table[k] - jpg_scale(base[k], quality)
+            diff += if d < 0 { -d } else { d }
+        }
+        if diff < error { best = quality; error = diff }
+    }
+    best
+}
+
+priv struct JPlane {
+    id: u8,
+    h: u64,
+    v: u64,
+    stride: u64,
+    width: u64,
+    height: u64,
+    q: u64,
+    data: Vec<i16>,
+    approx: [i32; 64],
+}
+
+priv fn jpg_plane(w: u64, h: u64, mh: u64, mv: u64, id: u8, sx: u64, sy: u64, q: u64) -> JPlane {
+    let stride = ((w + 8u64 * mh - 1u64) / (8u64 * mh)) * sx
+    let rows = ((h + 8u64 * mv - 1u64) / (8u64 * mv)) * sy
+    JPlane {
+        id, h: sx, v: sy, stride, q,
+        width: (w * sx + mh - 1u64) / mh,
+        height: (h * sy + mv - 1u64) / mv,
+        data: Vec.filled(stride * rows * 64u64, 0i16),
+        approx: [-1i32; 64],
+    }
+}
+
+priv fn jpg_round(v: i64, d: i64) -> i32 {
+    if v < 0i64 { -(((-v + d / 2i64) / d).to_i32()) } else { ((v + d / 2i64) / d).to_i32() }
+}
+
+priv fn jpg_rgb(p: u32, shift: u32) -> i32 {
+    let c = (p >> shift) & 255u32
+    let a = p >> 24
+    if a == 255u32 { return c.to_i32() }
+    (255u32 - ((255u32 - c) * a + 127u32) / 255u32).to_i32()
+}
+
+priv fn jpg_forward(c: Canvas, mut p: JPlane, quant: [i32], zig: [u64]) {
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    let step = if p.id == 1u8 { 1u64 } else { 2u64 }
+    let temp = [0i64; 64]
+    let row = [0i64; 8]
+    for block in 0u64..(p.data.len() / 64u64) {
+        let bx = block % p.stride * 8u64
+        let by = block / p.stride * 8u64
+        for y in 0u64..8u64 {
+            for x in 0u64..8u64 {
+                let sum = 0i64
+                for dy in 0u64..step {
+                    let base = std.num.min(h - 1u64, (by + y) * step + dy) * w
+                    for dx in 0u64..step {
+                        let px = c.pixels[base + std.num.min(w - 1u64, (bx + x) * step + dx)]
+                        let r = jpg_rgb(px, 16u32)
+                        let g = jpg_rgb(px, 8u32)
+                        let b = jpg_rgb(px, 0u32)
+                        let v = if p.id == 1u8 {
+                            19595 * r + 38470 * g + 7471 * b - 8388608
+                        } else if p.id == 2u8 {
+                            -11059 * r - 21709 * g + 32768 * b
+                        } else {
+                            32768 * r - 27439 * g - 5329 * b
+                        }
+                        sum += v.to_i64()
+                    }
+                }
+                row[x] = jpg_round(sum, if step == 1u64 { 65536i64 } else { 262144i64 }).to_i64()
+            }
+            let freq = jpg_dct(row)
+            for u in 0u64..8u64 { temp[u * 8u64 + y] = freq[u] }
+        }
+        let spatial = [0i64; 64]
+        for u in 0u64..8u64 {
+            for y in 0u64..8u64 { row[y] = temp[u * 8u64 + y] }
+            let freq = jpg_dct(row)
+            for v in 0u64..8u64 { spatial[v * 8u64 + u] = freq[v] }
+        }
+        for k in 0u64..64u64 {
+            let val = jpg_round(spatial[zig[k]], 268435456i64 * quant[k].to_i64())
+            p.data[block * 64u64 + k] = val.to_i16()
+        }
+    }
+}
+
+priv struct JWriter {
+    bytes: std.bytes.Bytes,
+    buffer: u32,
+    bits: u32,
+    counts: Vec<u64>,
+    codes: Vec<u32>,
+    lengths: Vec<u32>,
+    collecting: bool,
+    failed: bool,
+}
+
+priv fn JWriter.put(mut b: JWriter, value: u32, n: u32) {
+    b.buffer = (b.buffer << n) | value
+    b.bits += n
+    while b.bits >= 8u32 {
+        b.bits -= 8u32
+        let byte = ((b.buffer >> b.bits) & 255u32).to_u8()
+        b.bytes.push_byte(byte)
+        if byte == 255u8 { b.bytes.push_byte(0u8) }
+    }
+}
+
+priv fn JWriter.symbol(mut b: JWriter, table: u64, run: u64, val: i32) {
+    let mag = (if val < 0 { -val } else { val }).to_u32()
+    let n = 0u32
+    let v = mag
+    while v != 0u32 { v = v >> 1; n += 1u32 }
+    if n > 11u32 || (table >= 2u64 && n > 10u32) { b.failed = true; return }
+    let idx = table * 256u64 + run * 16u64 + n.to_u64()
+    if b.collecting { b.counts[idx] += 1u64; return }
+    let len = b.lengths[idx]
+    if len == 0u32 { b.failed = true; return }
+    b.put(b.codes[idx], len)
+    if n > 0u32 {
+        b.put(if val < 0 { (1u32 << n) - 1u32 - mag } else { mag }, n)
+    }
+}
+
+priv fn JWriter.block(mut b: JWriter, p: JPlane, pos: u64, prev: i32, dc: bool, ac: bool) -> i32 {
+    let first = p.data[pos].to_i32()
+    if dc { b.symbol(p.q, 0u64, first - prev) }
+    if ac {
+        let zeros = 0u64
+        for i in 1u64..64u64 {
+            let val = p.data[pos + i].to_i32()
+            if val == 0 { zeros += 1u64; continue }
+            while zeros >= 16u64 { b.symbol(2u64 + p.q, 15u64, 0); zeros -= 16u64 }
+            b.symbol(2u64 + p.q, zeros, val)
+            zeros = 0u64
+        }
+        if zeros != 0u64 { b.symbol(2u64 + p.q, 0u64, 0) }
+    }
+    first
+}
+
+priv fn jpg_scan(mut b: JWriter, planes: [JPlane], progressive: bool, scan: u64) {
+    let dc = scan == 0u64
+    let ac = !progressive || !dc
+    if !b.collecting {
+        b.bytes.push_u16_be(0xFFDAu16)
+        b.bytes.push_u16_be(if dc { 12u16 } else { 8u16 })
+        b.bytes.push_byte(if dc { 3u8 } else { 1u8 })
+        for i in 0u64..3u64 {
+            if !dc && i + 1u64 != scan { continue }
+            b.bytes.push_byte(planes[i].id)
+            let q = planes[i].q.to_u8()
+            b.bytes.push_byte(if dc && ac { q * 17u8 } else if dc { q * 16u8 } else { q })
+        }
+        b.bytes.push_byte(if dc { 0u8 } else { 1u8 })
+        b.bytes.push_byte(if ac { 63u8 } else { 0u8 })
+        b.bytes.push_byte(0u8)
+    }
+    if dc {
+        let preds = [0i32; 3]
+        for m in 0u64..(planes[1u64].data.len() / 64u64) {
+            let mx = m % planes[1u64].stride
+            let my = m / planes[1u64].stride
+            for j in 0u64..3u64 {
+                let p = planes[j]
+                for y in 0u64..p.v {
+                    for x in 0u64..p.h {
+                        let idx = ((my * p.v + y) * p.stride + mx * p.h + x) * 64u64
+                        preds[j] = b.block(p, idx, preds[j], true, ac)
+                    }
+                }
+            }
+        }
+    } else {
+        let p = planes[scan - 1u64]
+        for y in 0u64..((p.height + 7u64) / 8u64) {
+            for x in 0u64..((p.width + 7u64) / 8u64) {
+                let _ = b.block(p, (y * p.stride + x) * 64u64, 0, false, true)
+            }
+        }
+    }
+    if b.bits > 0u32 {
+        let n = 8u32 - b.bits
+        b.put((1u32 << n) - 1u32, n)
+    }
+}
+
+// Annex K length limiting. A dummy symbol reserves the all-ones padding code.
+priv fn jpg_optimal(freq: [u64]) -> Option<Vec<u8>> {
+    let weight = Vec.filled(257u64, 0u64)
+    let parent = Vec.filled(257u64, 257u64)
+    let depth = Vec.filled(257u64, 0u64)
+    for i in 0u64..256u64 { weight[i] = freq[i] }
+    weight[256u64] = 1u64
+    loop {
+        let a = 257u64
+        let b = 257u64
+        for i in 0u64..257u64 {
+            if weight[i] == 0u64 { continue }
+            if a == 257u64 || weight[i] <= weight[a] { b = a; a = i }
+            else if b == 257u64 || weight[i] <= weight[b] { b = i }
+        }
+        if b == 257u64 { break }
+        weight[a] += weight[b]
+        weight[b] = 0u64
+        let k = a
+        loop {
+            depth[k] += 1u64
+            if parent[k] == 257u64 { break }
+            k = parent[k]
+        }
+        parent[k] = b
+        k = b
+        while k < 257u64 { depth[k] += 1u64; k = parent[k] }
+    }
+    let counts = Vec.filled(257u64, 0u64)
+    let longest = 0u64
+    for n in depth {
+        counts[n] += 1u64
+        if n > longest { longest = n }
+    }
+    let i = longest
+    while i > 16u64 {
+        while counts[i] != 0u64 {
+            let j = i - 2u64
+            while j > 0u64 && counts[j] == 0u64 { j -= 1u64 }
+            if j == 0u64 || counts[i] < 2u64 { return .None }
+            counts[i] -= 2u64
+            counts[i - 1u64] += 1u64
+            counts[j + 1u64] += 2u64
+            counts[j] -= 1u64
+        }
+        i -= 1u64
+    }
+    while i > 0u64 && counts[i] == 0u64 { i -= 1u64 }
+    if i == 0u64 { return .None }
+    counts[i] -= 1u64
+    let spec: Vec<u8> = []
+    for n in 1u64..17u64 { spec.push(counts[n].to_u8()) }
+    for n in 1u64..(longest + 1u64) {
+        for j in 0u64..256u64 { if depth[j] == n { spec.push(j.to_u8()) } }
+    }
+    .Some(spec)
+}
+
+priv fn jpg_dht(mut b: JWriter, idx: u64, spec: [u8]) -> u64 {
+    let pos = 16u64
+    let code = 0u32
+    for n in 0u64..16u64 {
+        for _i in 0u64..spec[n].to_u64() {
+            let k = idx * 256u64 + spec[pos].to_u64()
+            b.codes[k] = code
+            b.lengths[k] = n.to_u32() + 1u32
+            pos += 1u64
+            code += 1u32
+        }
+        code = code << 1
+    }
+    b.bytes.push_u16_be(0xFFC4u16)
+    b.bytes.push_u16_be((pos + 3u64).to_u16())
+    b.bytes.push_byte(((idx / 2u64) * 16u64 + idx % 2u64).to_u8())
+    b.bytes.push_bytes(spec[0u64..pos])
+    pos
+}
+
+pub fn jpeg_encode(c: Canvas, quality: i32, format: str) -> Option<Vec<u8>> {
+    if quality < 1 || quality > 100 || !c.is_valid() || c.width > 65535 || c.height > 65535 { return .None }
+    let progressive = format == "progressive"
+    if !progressive && format != "baseline" && format != "optimized" { return .None }
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    if ((w + 15u64) / 16u64) * ((h + 15u64) / 16u64) > 300000u64 { return .None }
+    let b = JWriter {
+        bytes: std.bytes.Bytes.with_capacity(w * h / 4u64 + 1024u64),
+        buffer: 0u32, bits: 0u32, counts: Vec.filled(1024u64, 0u64),
+        codes: Vec.filled(1024u64, 0u32), lengths: Vec.filled(1024u64, 0u32),
+        collecting: format != "baseline", failed: false,
+    }
+    b.bytes.push_u16_be(0xFFD8u16)
+    b.bytes.push_u16_be(0xFFE0u16)
+    b.bytes.push_u16_be(16u16)
+    b.bytes.push_str("JFIF")
+    b.bytes.push_u32_be(0x00010200u32)
+    b.bytes.push_u32_be(0x00010001u32)
+    b.bytes.push_u16_be(0u16)
+    let tables = [jpg_q0(), jpg_q1()]
+    for i in 0u64..2u64 {
+        b.bytes.push_u16_be(0xFFDBu16)
+        b.bytes.push_u16_be(67u16)
+        b.bytes.push_byte(i.to_u8())
+        for k in 0u64..64u64 {
+            let v = jpg_scale(tables[i][k], quality)
+            tables[i][k] = v
+            b.bytes.push_byte(v.to_u8())
+        }
+    }
+    b.bytes.push_u16_be(if progressive { 0xFFC2u16 } else { 0xFFC0u16 })
+    b.bytes.push_u16_be(17u16)
+    b.bytes.push_byte(8u8)
+    b.bytes.push_u16_be(h.to_u16())
+    b.bytes.push_u16_be(w.to_u16())
+    b.bytes.push_byte(3u8)
+    let zig = jpg_zig()
+    let planes: Vec<JPlane> = []
+    for j in 0u64..3u64 {
+        let q = if j == 0u64 { 0u64 } else { 1u64 }
+        let s = 2u64 - q
+        let id = (j + 1u64).to_u8()
+        b.bytes.push_byte(id)
+        b.bytes.push_byte((17u64 * s).to_u8())
+        b.bytes.push_byte(q.to_u8())
+        let p = jpg_plane(w, h, 2u64, 2u64, id, s, s, q)
+        jpg_forward(c, mut p, tables[q], zig)
+        planes.push(p)
+    }
+    let scans = if progressive { 4u64 } else { 1u64 }
+    if b.collecting {
+        for scan in 0u64..scans { jpg_scan(mut b, planes, progressive, scan) }
+        b.collecting = false
+        for i in 0u64..4u64 {
+            let spec = jpg_optimal(b.counts[(256u64 * i)..(256u64 * (i + 1u64))])?
+            let _ = jpg_dht(mut b, i, spec)
+        }
+    } else {
+        let spec = jpg_standard()
+        let pos = 0u64
+        for i in 0u64..4u64 { pos += jpg_dht(mut b, i, spec[pos..spec.len()]) }
+    }
+    for scan in 0u64..scans { jpg_scan(mut b, planes, progressive, scan) }
+    if b.failed { return .None }
+    b.bytes.push_u16_be(0xFFD9u16)
+    .Some(std.bytes.Bytes.into_vec(move b.bytes))
+}
+
+priv struct JHuff {
+    first: [u32; 16],
+    limit: [u32; 16],
+    offset: [u64; 16],
+    symbols: Vec<u8>,
+    fast: [u32; 256],
+}
+
+priv fn jpg_huff(spec: [u8]) -> Option<JHuff> {
+    if spec.len() < 16u64 { return .None }
+    let h = JHuff { first: [0u32; 16], limit: [0u32; 16], offset: [0u64; 16], symbols: [], fast: [0u32; 256] }
+    let code = 0u32
+    for i in 0u64..16u64 {
+        h.first[i] = code
+        h.offset[i] = h.symbols.len()
+        code += spec[i].to_u32()
+        h.limit[i] = code
+        if code >= (2u32 << i.to_u32()) { return .None }
+        for j in 0u64..spec[i].to_u64() {
+            let pos = h.symbols.len() + 16u64
+            if pos >= spec.len() || h.symbols.len() >= 256u64 { return .None }
+            if i < 8u64 {
+                let shift = 7u32 - i.to_u32()
+                let prefix = h.first[i] + j.to_u32()
+                let entry = ((i.to_u32() + 1u32) << 8) | spec[pos].to_u32()
+                for slot in (prefix << shift)..((prefix + 1u32) << shift) {
+                    h.fast[slot.to_u64()] = entry
+                }
+            }
+            h.symbols.push(spec[pos])
+        }
+        code = code << 1
+    }
+    if h.symbols.is_empty() { return .None }
+    .Some(h)
+}
+
+priv struct JBits {
+    pos: u64,
+    byte: u32,
+    left: u32,
+    bad: bool,
+}
+
+priv fn JBits.take(mut b: JBits, data: [u8], n: u32) -> u32 {
+    let remain = n
+    let v = 0u32
+    while remain > 0u32 {
+        if b.left == 0u32 {
+            if b.pos >= data.len() { b.bad = true; return 0u32 }
+            b.byte = data[b.pos].to_u32()
+            b.pos += 1u64
+            if b.byte == 255u32 {
+                if b.pos >= data.len() || data[b.pos] != 0u8 { b.bad = true; return 0u32 }
+                b.pos += 1u64
+            }
+            b.left = 8u32
+        }
+        let count = std.num.min(b.left, remain)
+        b.left -= count
+        remain -= count
+        v = (v << count) | ((b.byte >> b.left) & ((1u32 << count) - 1u32))
+    }
+    v
+}
+
+priv fn JBits.huff(mut b: JBits, data: [u8], h: JHuff) -> Option<u32> {
+    // Only peek across ordinary bytes; marker and stuffing handling stays in take().
+    if b.pos < data.len() && data[b.pos] != 255u8 {
+        let next = data[b.pos].to_u32()
+        let prefix = ((b.byte << (8u32 - b.left)) | (next >> b.left)) & 255u32
+        let entry = h.fast[prefix.to_u64()]
+        if entry != 0u32 {
+            let size = entry >> 8
+            if size > b.left { b.byte = next; b.pos += 1u64; b.left += 8u32 }
+            b.left -= size
+            return .Some(entry & 255u32)
+        }
+    }
+    let code = 0u32
+    for i in 0u64..16u64 {
+        code = (code << 1) | b.take(data, 1u32)
+        if code < h.limit[i] {
+            if b.bad || code < h.first[i] { return .None }
+            return .Some(h.symbols[h.offset[i] + (code - h.first[i]).to_u64()].to_u32())
+        }
+    }
+    .None
+}
+
+priv fn JBits.signed(mut b: JBits, data: [u8], n: u32) -> i32 {
+    if n == 0u32 { return 0 }
+    let v = b.take(data, n)
+    if v < (1u32 << (n - 1u32)) { v.to_i32() + 1 - (1i32 << n.to_i32()) } else { v.to_i32() }
+}
+
+@derive(Copy)
+priv struct JScan {
+    start: u64,
+    end: u64,
+    high: u32,
+    low: u32,
+    eob: u32,
+    pred: [i32; 4],
+    precision: u32,
+}
+
+priv fn jpg_read_block(data: [u8], mut b: JBits, mut scan: JScan, mut p: JPlane,
+    pos: u64, idx: u64, dc: JHuff, ac: JHuff) -> Option<()> {
+    let bit = 1i32 << scan.low.to_i32()
+    if scan.start == 0u64 {
+        if scan.high == 0u32 {
+            let size = b.huff(data, dc)?
+            if size > scan.precision + 3u32 { return .None }
+            scan.pred[idx] += b.signed(data, size)
+            let coeff = scan.pred[idx] * bit
+            if coeff < -32768 || coeff > 32767 { return .None }
+            p.data[pos] = coeff.to_i16()
+        } else if b.take(data, 1u32) != 0u32 {
+            p.data[pos] = (p.data[pos].to_i32() | bit).to_i16()
+        }
+        if scan.end == 0u64 { return .Some(()) }
+    }
+    let k = std.num.max(scan.start, 1u64)
+    if scan.high == 0u32 {
+        if scan.eob != 0u32 { scan.eob -= 1u32; return .Some(()) }
+        while k <= scan.end {
+            let rs = b.huff(data, ac)?
+            let run = rs >> 4
+            let n = rs & 15u32
+            if n == 0u32 {
+                if run < 15u32 {
+                    if scan.start == 0u64 && run != 0u32 { return .None }
+                    scan.eob = (1u32 << run) - 1u32 + b.take(data, run)
+                    break
+                }
+                k += 16u64
+                if k > scan.end + 1u64 { return .None }
+            } else {
+                k += run.to_u64()
+                if n > scan.precision + 2u32 || k > scan.end { return .None }
+                let v = b.signed(data, n) * bit
+                if v < -32767 || v > 32767 { return .None }
+                p.data[pos + k] = v.to_i16()
+                k += 1u64
+            }
+        }
+        return .Some(())
+    }
+    // AC refinement: runs count only zero coefficients. Existing nonzero
+    // coefficients each consume a correction bit, even inside an EOB run.
+    while k <= scan.end {
+        let zeros = 0u32
+        let insert = 0
+        if scan.eob == 0u32 {
+            let rs = b.huff(data, ac)?
+            zeros = rs >> 4
+            let n = rs & 15u32
+            if n == 1u32 {
+                insert = if b.take(data, 1u32) != 0u32 { bit } else { -bit }
+            } else if n != 0u32 { return .None }
+            else if zeros != 15u32 {
+                scan.eob = (1u32 << zeros) + b.take(data, zeros)
+                zeros = 0u32
+            } else { zeros = 16u32 }
+        }
+        while k <= scan.end {
+            let off = pos + k
+            let v = p.data[off].to_i32()
+            k += 1u64
+            if v != 0 {
+                if b.take(data, 1u32) != 0u32 {
+                    let adjusted = if v < 0 { v - bit } else { v + bit }
+                    if adjusted < -32767 || adjusted > 32767 { return .None }
+                    p.data[off] = adjusted.to_i16()
+                }
+            } else if scan.eob == 0u32 {
+                if zeros == 0u32 {
+                    p.data[off] = insert.to_i16()
+                    insert = 0
+                    break
+                }
+                zeros -= 1u32
+                if zeros == 0u32 && insert == 0 { break }
+            }
+        }
+        if insert != 0 || zeros != 0u32 { return .None }
+    }
+    if scan.eob > 0u32 { scan.eob -= 1u32 }
+    .Some(())
+}
+
+priv struct JFrame {
+    precision: u32,
+    w: u64,
+    h: u64,
+    mh: u64,
+    mv: u64,
+    planes: Vec<JPlane>,
+    quant: Vec<Vec<i32>>,
+    huff: Vec<JHuff>,
+    interval: u64,
+    progressive: bool,
+    adobe: i32,
+    orientation: u64,
+}
+
+priv fn jpg_read_scan(data: [u8], header: [u8], pos: u64, mut f: JFrame) -> Option<u64> {
+    if header.len() < 6u64 { return .None }
+    let n = header[0u64].to_u64()
+    if n < 1u64 || n > f.planes.len() || header.len() != 4u64 + 2u64 * n { return .None }
+    let tail = 1u64 + 2u64 * n
+    let scan = JScan {
+        start: header[tail].to_u64(), end: header[tail + 1u64].to_u64(),
+        high: header[tail + 2u64].to_u32() >> 4, low: header[tail + 2u64].to_u32() & 15u32,
+        eob: 0u32, pred: [0i32; 4], precision: f.precision,
+    }
+    if scan.end > 63u64 || scan.start > scan.end || scan.low > 13u32
+        || (scan.high != 0u32 && scan.high != scan.low + 1u32) { return .None }
+    if f.progressive {
+        if (scan.start == 0u64 && scan.end != 0u64) || (scan.start > 0u64 && n != 1u64) { return .None }
+    } else if scan.start != 0u64 || scan.end != 63u64 || scan.low != 0u32 || scan.high != 0u32 { return .None }
+    let indices = [0u64; 4]
+    let dcs = [0u64; 4]
+    let acs = [0u64; 4]
+    for j in 0u64..n {
+        let id = header[1u64 + 2u64 * j]
+        let tables = header[2u64 + 2u64 * j].to_u64()
+        let i = 0u64
+        while i < f.planes.len() && f.planes[i].id != id { i += 1u64 }
+        if i == f.planes.len() || (tables & 0xCCu64) != 0u64 || f.quant[f.planes[i].q].is_empty() { return .None }
+        indices[j] = i
+        dcs[j] = tables >> 4
+        acs[j] = 4u64 + (tables & 3u64)
+        for k in scan.start..(scan.end + 1u64) {
+            let last = f.planes[i].approx[k]
+            if (scan.high == 0u32 && last != -1) || (scan.high != 0u32 && last != scan.high.to_i32()) { return .None }
+            f.planes[i].approx[k] = scan.low.to_i32()
+        }
+    }
+    let cols = if n == 1u64 { (f.planes[indices[0]].width + 7u64) / 8u64 } else { (f.w + f.mh * 8u64 - 1u64) / (f.mh * 8u64) }
+    let rows = if n == 1u64 { (f.planes[indices[0]].height + 7u64) / 8u64 } else { (f.h + f.mv * 8u64 - 1u64) / (f.mv * 8u64) }
+    let b = JBits { pos, byte: 0u32, left: 0u32, bad: false }
+    let rst = 0u8
+    for m in 0u64..(cols * rows) {
+        if m != 0u64 && f.interval != 0u64 && m % f.interval == 0u64 {
+            if scan.eob != 0u32 || b.pos >= data.len() || data[b.pos] != 255u8 { return .None }
+            while b.pos < data.len() && data[b.pos] == 255u8 { b.pos += 1u64 }
+            if b.pos == data.len() || data[b.pos] != 208u8 + rst { return .None }
+            b.pos += 1u64
+            b.left = 0u32
+            rst = (rst + 1u8) & 7u8
+            scan.pred = [0i32; 4]
+        }
+        for j in 0u64..n {
+            let i = indices[j]
+            let sx = if n == 1u64 { 1u64 } else { f.planes[i].h }
+            let sy = if n == 1u64 { 1u64 } else { f.planes[i].v }
+            for y in 0u64..sy {
+                for x in 0u64..sx {
+                    let at = ((m / cols * sy + y) * f.planes[i].stride + m % cols * sx + x) * 64u64
+                    jpg_read_block(data, mut b, mut scan, mut f.planes[i], at, j, f.huff[dcs[j]], f.huff[acs[j]])?
+                    if b.bad { return .None }
+                }
+            }
+        }
+    }
+    if scan.eob != 0u32 { return .None }
+    .Some(b.pos)
+}
+
+priv fn jpg_clamp(x: i32, max: i32) -> i32 {
+    if x > max { max } else if x < 0 { 0 } else { x }
+}
+
+// Reuse the coefficient storage for decoded samples instead of allocating more image planes.
+priv fn jpg_inverse(mut p: JPlane, quant: [i32], zig: [u64], center: i32) {
+    let max = 2 * center - 1
+    let temp = [0i64; 64]
+    let block = [0i64; 64]
+    for i in 0u64..(p.data.len() / 64u64) {
+        let start = i * 64u64
+        let ac = false
+        for k in 0u64..64u64 {
+            let v = p.data[start + k].to_i64() * quant[k].to_i64()
+            block[zig[k]] = v
+            if k != 0u64 && v != 0i64 { ac = true }
+        }
+        if !ac {
+            let sample = jpg_clamp(center + ((block[0] + 4i64) >> 3).to_i32(), max).to_i16()
+            for k in 0u64..64u64 { p.data[start + k] = sample }
+            continue
+        }
+        let row = [0i64; 8]
+        for v in 0u64..8u64 {
+            for u in 0u64..8u64 { row[u] = block[v * 8u64 + u] }
+            let spatial = jpg_idct(row)
+            for x in 0u64..8u64 { temp[x * 8u64 + v] = spatial[x] }
+        }
+        for x in 0u64..8u64 {
+            for v in 0u64..8u64 { row[v] = temp[x * 8u64 + v] }
+            let spatial = jpg_idct(row)
+            for y in 0u64..8u64 {
+                let value = center.to_i64() + ((spatial[y] + 134217728i64) >> 28)
+                p.data[start + y * 8u64 + x] = std.num.max(0i64, std.num.min(max.to_i64(), value)).to_i16()
+            }
+        }
+    }
+}
+
+priv fn jpg_at(p: JPlane, x: u64, y: u64) -> i32 {
+    p.data[((y / 8u64) * p.stride + x / 8u64) * 64u64 + y % 8u64 * 8u64 + x % 8u64].to_i32()
+}
+
+priv fn jpg_sample(p: JPlane, x: u64, y: u64, mh: u64, mv: u64) -> i32 {
+    if p.h == mh && p.v == mv { return jpg_at(p, x, y) }
+    let dx = mh * 2u64
+    let dy = mv * 2u64
+    let xx = std.num.max((2u64 * x + 1u64) * p.h, mh) - mh
+    let yy = std.num.max((2u64 * y + 1u64) * p.v, mv) - mv
+    let x0 = xx / dx
+    let y0 = yy / dy
+    let x1 = std.num.min(x0 + 1u64, p.width - 1u64)
+    let y1 = std.num.min(y0 + 1u64, p.height - 1u64)
+    let wx = (xx % dx).to_i32()
+    let wy = (yy % dy).to_i32()
+    let ax = dx.to_i32() - wx
+    let ay = dy.to_i32() - wy
+    let area = (dx * dy).to_i32()
+    ((ax * jpg_at(p, x0, y0) + wx * jpg_at(p, x1, y0)) * ay
+        + (ax * jpg_at(p, x0, y1) + wx * jpg_at(p, x1, y1)) * wy + area / 2) / area
+}
+
+pub struct JpegImage {
+    pub canvas: Canvas,
+    pub quality: i32,
+    pub progressive: bool,
+}
+
+priv fn jpg_finish(mut f: JFrame) -> Option<JpegImage> {
+    let n = f.planes.len()
+    if n == 0u64 { return .None }
+    let center = if f.precision == 12u32 { 2048i32 } else { 128i32 }
+    let max = 2 * center - 1
+    let zig = jpg_zig()
+    for i in 0u64..n {
+        let q = f.planes[i].q
+        if f.planes[i].approx[0] < 0 || f.quant[q].len() != 64u64 { return .None }
+        jpg_inverse(mut f.planes[i], f.quant[q], zig, center)
+    }
+    let quality = jpg_estimate(f.quant[f.planes[0].q])
+    let rgb = n == 3u64 && (f.adobe == 0 || (f.planes[0].id == 82u8 && f.planes[1].id == 71u8 && f.planes[2].id == 66u8))
+    let o = f.orientation
+    let swap = o >= 5u64
+    let width = if swap { f.h } else { f.w }
+    let height = if swap { f.w } else { f.h }
+    let c = Canvas.new(width.to_i32(), height.to_i32())?
+    for y in 0u64..f.h {
+        for x in 0u64..f.w {
+            let l = jpg_sample(f.planes[0], x, y, f.mh, f.mv)
+            let r = l
+            let g = l
+            let b = l
+            if n >= 3u64 {
+                let u = jpg_sample(f.planes[1], x, y, f.mh, f.mv)
+                let v = jpg_sample(f.planes[2], x, y, f.mh, f.mv)
+                if rgb || (n == 4u64 && f.adobe != 2) {
+                    g = u
+                    b = v
+                } else {
+                    let cb = u - center
+                    let cr = v - center
+                    r = jpg_clamp(l + ((91881 * cr + 32768) >> 16), max)
+                    g = jpg_clamp(l + ((-22554 * cb - 46802 * cr + 32768) >> 16), max)
+                    b = jpg_clamp(l + ((116130 * cb + 32768) >> 16), max)
+                }
+                if n == 4u64 {
+                    let key = jpg_sample(f.planes[3], x, y, f.mh, f.mv)
+                    if f.adobe == 2 { r = max - r; g = max - g; b = max - b }
+                    r = (r * key + max / 2) / max
+                    g = (g * key + max / 2) / max
+                    b = (b * key + max / 2) / max
+                }
+            }
+            if f.precision == 12u32 {
+                r = (r * 255 + 2047) / 4095
+                g = (g * 255 + 2047) / 4095
+                b = (b * 255 + 2047) / 4095
+            }
+            let ox = if o == 2u64 || o == 3u64 || o == 7u64 || o == 8u64 { f.w - x - 1u64 } else { x }
+            let oy = if o == 3u64 || o == 4u64 || o == 6u64 || o == 7u64 { f.h - y - 1u64 } else { y }
+            let pos = if swap { ox * width + oy } else { oy * width + ox }
+            c.pixels[pos] = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+        }
+    }
+    .Some(JpegImage { canvas: c, quality, progressive: f.progressive })
+}
+
+priv fn jpg_word(data: [u8], i: u64) -> u64 {
+    data[i].to_u64() * 256u64 + data[i + 1u64].to_u64()
+}
+
+priv fn jpg_exif(data: [u8]) -> u64 {
+    if data.len() < 16u64 || jpg_word(data, 0u64) != 0x4578u64 || jpg_word(data, 2u64) != 0x6966u64
+        || jpg_word(data, 4u64) != 0u64 { return 1u64 }
+    let little = jpg_word(data, 6u64) == 0x4949u64
+    if !little && jpg_word(data, 6u64) != 0x4D4Du64 { return 1u64 }
+    let offset = if little {
+        data[10].to_u64() + 256u64 * data[11].to_u64() + 65536u64 * data[12].to_u64() + 16777216u64 * data[13].to_u64()
+    } else { jpg_word(data, 10u64) * 65536u64 + jpg_word(data, 12u64) }
+    let base = 6u64 + offset
+    if base + 2u64 > data.len() { return 1u64 }
+    let count = if little { data[base].to_u64() + 256u64 * data[base + 1u64].to_u64() } else { jpg_word(data, base) }
+    if base + 2u64 + count * 12u64 > data.len() { return 1u64 }
+    for k in 0u64..count {
+        let entry = base + 2u64 + 12u64 * k
+        if jpg_word(data, entry) == (if little { 0x1201u64 } else { 0x0112u64 }) {
+            let value = data[entry + (if little { 8u64 } else { 9u64 })].to_u64()
+            if value > 0u64 && value <= 8u64 { return value }
+        }
+    }
+    1u64
+}
+
+priv fn jpg_frame(segment: [u8], mut f: JFrame) -> Option<()> {
+    if !f.planes.is_empty() || segment.len() < 9u64 { return .None }
+    f.precision = segment[0].to_u32()
+    if f.precision != 8u32 && f.precision != 12u32 { return .None }
+    let n = segment[5].to_u64()
+    if (n != 1u64 && n != 3u64 && n != 4u64) || segment.len() != 6u64 + 3u64 * n { return .None }
+    f.h = jpg_word(segment, 1u64)
+    f.w = jpg_word(segment, 3u64)
+    if f.h == 0u64 || f.w == 0u64 || f.w * f.h > PSD_MAX_PIXELS { return .None }
+    let total = 0u64
+    for i in 0u64..n {
+        let s = segment[7u64 + 3u64 * i].to_u64()
+        let x = s >> 4
+        let y = s & 15u64
+        if x == 0u64 || x > 4u64 || y == 0u64 || y > 4u64 { return .None }
+        f.mh = std.num.max(f.mh, x)
+        f.mv = std.num.max(f.mv, y)
+        total += x * y
+    }
+    let cols = (f.w + 8u64 * f.mh - 1u64) / (8u64 * f.mh)
+    let rows = (f.h + 8u64 * f.mv - 1u64) / (8u64 * f.mv)
+    if total > 10u64 || cols * rows * total * 64u64 > 201326592u64 { return .None }
+    for i in 0u64..n {
+        let id = segment[6u64 + 3u64 * i]
+        let s = segment[7u64 + 3u64 * i].to_u64()
+        let q = segment[8u64 + 3u64 * i].to_u64()
+        if q >= 4u64 { return .None }
+        for p in f.planes { if p.id == id { return .None } }
+        f.planes.push(jpg_plane(f.w, f.h, f.mh, f.mv, id, s >> 4, s & 15u64, q))
+    }
+    .Some(())
+}
+
+pub fn jpeg_decode(data: [u8]) -> Option<JpegImage> {
+    if data.len() < 4u64 || data.len() > IO_LIMIT || jpg_word(data, 0u64) != 0xFFD8u64 { return .None }
+    let f = JFrame {
+        precision: 8u32, w: 0u64, h: 0u64, mh: 0u64, mv: 0u64, planes: [], quant: [], huff: [],
+        interval: 0u64, progressive: false, adobe: -1, orientation: 1u64,
+    }
+    for _i in 0..4 { f.quant.push([]) }
+    for _i in 0..8 { f.huff.push(JHuff { first: [0u32; 16], limit: [0u32; 16], offset: [0u64; 16], symbols: [], fast: [0u32; 256] }) }
+    let pos = 2u64
+    let scans = 0i32
+    while pos < data.len() {
+        if data[pos] != 255u8 { return .None }
+        while pos < data.len() && data[pos] == 255u8 { pos += 1u64 }
+        if pos == data.len() { return .None }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 217u8 { return jpg_finish(mut f) }
+        if pos + 2u64 > data.len() { return .None }
+        let len = jpg_word(data, pos)
+        if len < 2u64 || pos + len > data.len() { return .None }
+        let seg = data[(pos + 2u64)..(pos + len)]
+        pos += len
+        if marker == 192u8 || marker == 193u8 || marker == 194u8 {
+            f.progressive = marker == 194u8
+            jpg_frame(seg, mut f)?
+            if marker == 192u8 && f.precision != 8u32 { return .None }
+        } else if marker == 219u8 {
+            let k = 0u64
+            while k < seg.len() {
+                let q = seg[k].to_u64() & 15u64
+                let size = (seg[k].to_u64() >> 4) + 1u64
+                k += 1u64
+                if q >= 4u64 || size > 2u64 || k + size * 64u64 > seg.len() { return .None }
+                for p in f.planes { if p.q == q && p.approx[0] >= 0 { return .None } }
+                f.quant[q].clear()
+                for _i in 0u64..64u64 {
+                    let v = if size == 1u64 { seg[k].to_u64() } else { jpg_word(seg, k) }
+                    if v == 0u64 { return .None }
+                    f.quant[q].push(v.to_i32())
+                    k += size
+                }
+            }
+        } else if marker == 196u8 {
+            let k = 0u64
+            while k < seg.len() {
+                let code = seg[k].to_u64()
+                if (code & 0xECu64) != 0u64 { return .None }
+                let spec = jpg_huff(seg[(k + 1u64)..seg.len()])?
+                k += 17u64 + spec.symbols.len()
+                f.huff[(code >> 4) * 4u64 + (code & 3u64)] = spec
+            }
+        } else if marker == 221u8 {
+            if seg.len() != 2u64 { return .None }
+            f.interval = jpg_word(seg, 0u64)
+        } else if marker == 218u8 {
+            scans += 1
+            if scans > 100 { return .None }
+            pos = jpg_read_scan(data, seg, pos, mut f)?
+        } else if marker == 225u8 && seg.len() >= 6u64 && jpg_word(seg, 0u64) == 0x4578u64 {
+            f.orientation = jpg_exif(seg)
+        } else if marker == 238u8 && seg.len() >= 12u64 && jpg_word(seg, 0u64) == 0x4164u64
+            && jpg_word(seg, 2u64) == 0x6F62u64 && seg[4] == 101u8 {
+            f.adobe = seg[11].to_i32()
+        } else if (marker < 224u8 || marker > 239u8) && marker != 254u8 { return .None }
+    }
+    .None
+}

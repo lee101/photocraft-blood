@@ -1,0 +1,119 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct FxPoint {
+    pub x: f32,
+    pub y: f32,
+    pub corner: bool = false,
+}
+
+pub struct FxCurve {
+    pub name: str = "Linear",
+    pub points: Vec<FxPoint> = [],
+}
+
+@derive(std.Json)
+priv struct FxCurveSpec {
+    name: str = "Custom",
+    points: Vec<Vec<f32>>,
+    corners: Vec<bool> = [],
+}
+
+priv fn fx_curve_named(c: FxCurve,lower: str) -> bool {
+    if c.name.len() != lower.len() { return false }
+    for i in 0u64..lower.len() {
+        if ascii_lower(c.name.byte(i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fx_curve_equal(a: FxCurve,b: FxCurve) -> bool {
+    if a.name != b.name || a.points.len() != b.points.len() { return false }
+    for i in 0u64..a.points.len() {
+        let p = a.points[i]
+        let q = b.points[i]
+        if p.x != q.x || p.y != q.y || p.corner != q.corner { return false }
+    }
+    true
+}
+
+priv fn fx_curve_add(mut c: FxCurve,p: FxPoint) -> bool {
+    let i = 0u64
+    while i < c.points.len() && c.points[i].x <= p.x { i += 1u64 }
+    if i > 0u64 && p.x-c.points[i-1u64].x < 1e-6f32 { return true }
+    if i < c.points.len() && c.points[i].x-p.x < 1e-6f32 { c.points[i] = p; return true }
+    if c.points.len() >= 64u64 { return false }
+    c.points.insert(i,p) catch { std.NotFound { .. } => return false }
+    true
+}
+
+priv fn fx_curve_parse(input: Option<std.json.Value>) -> Option<FxCurve> {
+    let .Some(v) = input else { return .Some(FxCurve {}) }
+    if v is .Str { value: name } {
+        let i = fx_preset_index(name)
+        if i < 0 { return .None }
+        return .Some(fx_preset(i))
+    }
+    let spec = std.json.decode<FxCurveSpec>(std.json.encode(v)) catch { std.json.Bad { .. } => return .None }
+    if spec.points.len() > 64u64 || spec.name.len() > 1024u64 { return .None }
+    let c = FxCurve { name: spec.name.clone() }
+    for i in 0u64..spec.points.len() {
+        let pair = spec.points[i]
+        if pair.len() < 2u64 { return .None }
+        let p = FxPoint { x: ramp_unit(pair[0]),y: ramp_unit(pair[1]),corner: i < spec.corners.len() && spec.corners[i] }
+        if !fx_curve_add(mut c,p) { return .None }
+    }
+    if c.points.len() < 2u64 { return .None }
+    .Some(move c)
+}
+
+// Corners split the tridiagonal solve. Evaluate each table entry only once,
+// rather than rebuilding the entire 4096-sample table per smooth section.
+priv fn fx_curve_lut(c: FxCurve) -> Vec<f32> { fx_curve_samples(c,4096u64) }
+
+priv fn fx_curve_samples(c: FxCurve,count: u64) -> Vec<f32> {
+    let n = c.points.len()
+    if n < 2u64 { return [] }
+    let slope = Vec.filled(n,0.0f64)
+    let second = Vec.filled(n,0.0f64)
+    for i in 1u64..(n-1u64) {
+        let p = c.points[i]
+        if p.corner { continue }
+        let a = c.points[i-1u64]
+        let b = c.points[i+1u64]
+        let left = p.x.to_f64()-a.x.to_f64()
+        let right = b.x.to_f64()-p.x.to_f64()
+        let r = (b.y.to_f64()-p.y.to_f64())/right-(p.y.to_f64()-a.y.to_f64())/left
+        let denom = (left+right)/3.0-left/6.0*slope[i-1u64]
+        slope[i] = right/6.0/denom
+        second[i] = (r-left/6.0*second[i-1u64])/denom
+    }
+    let i = n-1u64
+    while i > 1u64 {
+        i -= 1u64
+        second[i] -= slope[i]*second[i+1u64]
+    }
+    let table = Vec.filled(count,0.0f32)
+    i = 0u64
+    for k in 0u64..count {
+        let x = k.to_f32()/(count-1u64).to_f32()
+        while i+2u64 < n && c.points[i+1u64].x < x { i += 1u64 }
+        let a = c.points[i]
+        let b = c.points[i+1u64]
+        if x <= a.x { table[k] = a.y }
+        else if x >= b.x { table[k] = b.y }
+        else {
+            table[k] = ramp_unit(openshopblood.contour_math.segment(x.to_f64(),a.x.to_f64(),b.x.to_f64(),
+                a.y.to_f64(),b.y.to_f64(),second[i],second[i+1u64]).to_f32())
+        }
+    }
+    table
+}
+
+priv fn fx_curve_at(table: [f32],v: f32) -> f32 {
+    if table.len == 0u64 { return v }
+    let x = ramp_unit(v)*4095.0f32
+    let i = x.to_u64()
+    if i >= 4095u64 { return table[4095] }
+    table[i]+(table[i+1u64]-table[i])*(x-i.to_f32())
+}

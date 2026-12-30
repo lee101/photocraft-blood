@@ -1,0 +1,92 @@
+namespace openshopblood
+
+test "Solid fills protect alpha and masks, reject pixel edits and rasterize explicitly" {
+    let .Some(d) = Document.new(64,32,0u32) else { assert false }
+    d.selection.select_rect(4,4,20,22,.Replace)
+    let create = FillCommand { op: "layer.newFillLayer.solidColor",color: .Some(.Str { value: "#137ab088" }) }
+    assert fill_command(mut d,create) && d.refresh_composite()
+    assert !d.selection.active && d.layers.layers[1].has_mask
+    assert !d.draw_stroke(6,7,12,13,2,0xffffffffu32,.Round)
+    let mask = d.layers.layers[1].mask.checksum_fnv1a()
+    let set = FillCommand { op: "layer.fill.solidColor.set",color: .Some(.Str { value: "#da1122" }) }
+    d.layers.layers[1].protection = 1u32
+    assert fill_command(mut d,set)
+    assert !fill_command(mut d,FillCommand { op: "layer.fill.solidColor.set",color: .Some(.Str { value: "#abcdeecc" }) })
+    assert d.layers.layers[1].canvas.get_pixel(6,7) == 0x88da1122u32
+    assert d.layers.layers[1].mask.checksum_fnv1a() == mask
+    d.layers.layers[1].protection = 0u32
+    assert d.layers.toggle_lock(1)
+    assert !fill_command(mut d,FillCommand { op: "layer.fill.solidColor.set",color: .Some(.Str { value: "#abcdef" }) })
+    assert d.layers.toggle_lock(1)
+    assert d.duplicate_layer(1,"Copy") == 2
+    assert fill_command(mut d,FillCommand { op: "layer.rasterize.fill" })
+    assert d.layers.layers[2].node.kind == .Raster && d.layers.layers[1].node.kind == .Fill
+    assert d.layers.layers[2].mask.checksum_fnv1a() == mask
+    assert d.resize_canvas(80,40,4,4) && d.layers.layers[1].canvas.get_pixel(79,39) == 0x88da1122u32
+}
+
+test "Linked gradients follow the mask, not the old layer cache" {
+    let .Some(d) = Document.new(64,32,0u32) else { assert false }
+    d.selection.select_rect(10,5,29,22,.Replace)
+    assert fill_command(mut d,FillCommand { op: "layer.newFillLayer.gradient",method: "classic",angle: .Some(0.0f32),to: .Some(.Str { value: "#ffffff" }) })
+    assert d.refresh_composite()
+    let initial = d.layers.layers[1].canvas.get_pixel(20,12)
+    assert initial == 0xff808080u32
+    assert d.translate_mask(10,0)
+    assert d.layers.layers[1].canvas.get_pixel(30,12) == initial
+    assert d.set_layer_mask_enabled(1,false)
+    assert d.layers.layers[1].canvas.get_pixel(32,12) == initial
+    assert d.resize_image(128,64) && d.layers.layers[1].canvas.get_pixel(64,12) == initial
+    assert !fill_command(mut d,FillCommand { op: "gradient.fill.set",scale: .Some(0.0f32) })
+    let .Some(data) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(s) = psd_decode_layers(data) else { assert false }
+    assert s.layers[1].node.kind == .Fill && !s.layers[1].mask_enabled
+    assert s.layers[1].canvas.checksum_fnv1a() == d.layers.layers[1].canvas.checksum_fnv1a()
+}
+
+test "Fill Behind goes below the clip base and does not consume a selection" {
+    let .Some(d) = Document.new(32,32,0u32) else { assert false }
+    assert d.layers.add("Base",0xff55aa00u32) == 1
+    assert d.layers.add("Clip",0xff112233u32) == 2
+    assert d.layers.set_clipping(2,true)
+    d.selection.select_all()
+    assert fill_command(mut d,FillCommand { op: "layer.fillBehind" })
+    assert d.selection.active && d.active_layer() == 1 && !d.layers.layers[1].has_mask
+    assert d.layers.layers[3].node.clipped && node_base(d.layers,3) == 2
+}
+
+test "Stripe holds are transient; PSD saves the hard stops and an ordinary editable ramp" {
+    let .Some(d) = Document.new(64,32,0u32) else { assert false }
+    let g = Ramp { method: 4,angle: 0.0f32,stops: [
+        RampStop { t: 0.0f32,color: 0xff882277u32 },
+        RampStop { t: 0.5f32,color: 0xff22aa77u32 },
+        RampStop { t: 1.0f32,color: 0xff0011ffu32 }] }
+    assert fill_insert(mut d,LiveFill { ramp: .Some(g.clone()) },0,false,false,false)
+    assert d.layers.layers[1].canvas.get_pixel(31,8) == g.stops[0].color
+    assert d.layers.layers[1].canvas.get_pixel(32,8) == g.stops[1].color
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    let .Some(p) = stack.layers[1].paint else { assert false }
+    let .Some(saved) = p.ramp else { assert false }
+    assert saved.method == 0 && saved.stops.len() == 5u64
+    assert saved.stops[1].t*4096.0f32 == 2047.0f32 && saved.stops[2].t == 0.5f32
+    assert saved.stops[3].t == saved.stops[4].t && saved.stops[4].t < 1.0f32
+    let .Some(source) = d.layers.layers[1].paint else { assert false }
+    let .Some(original) = source.ramp else { assert false }
+    assert original.method == 4 && original.stops.len() == 3u64
+}
+
+test "Opacity midpoint survives PSD and controls the first uncached render" {
+    let .Some(d) = Document.new(64,32,0u32) else { assert false }
+    let g = Ramp { angle: 0.0f32,stops: [RampStop { t: 0.0f32,color: 0xffffffffu32 },RampStop { t: 1.0f32,color: 0xffffffffu32 }],
+        opacity: [RampOpacity { t: 0.0f32,alpha: 0.0f32 },RampOpacity { t: 1.0f32,alpha: 1.0f32,mid: 0.25f32 }] }
+    assert fill_insert(mut d,LiveFill { ramp: .Some(move g) },0,false,false,false)
+    assert (d.layers.layers[1].canvas.get_pixel(16,8) >> 24) == 128u32
+    d.layers.layers[1].canvas.clear(0xff010203u32)
+    let .Some(bytes) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    d.layers = move stack
+    assert d.refresh_composite() && d.layers.layers[1].canvas.get_pixel(16,8) == 0xff010203u32
+    assert fill_command(mut d,FillCommand { op: "gradient.fill.set",reverse: .Some(true) })
+    assert (d.layers.layers[1].canvas.get_pixel(48,8) >> 24) == 128u32
+}

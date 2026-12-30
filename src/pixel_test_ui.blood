@@ -1,0 +1,153 @@
+namespace openshopblood
+
+priv fn test_ui_pixels(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let old = s.doc.layers.layers[0].canvas.pixels.clone()
+    let dirty = s.doc.dirty
+    let width = s.doc.width().to_u64()
+    let height = s.doc.height().to_u64()
+    for k in 0u64..old.len() {
+        let col = k%width
+        let row = k/width
+        s.doc.layers.layers[0].canvas.pixels[k] = hsv_to_rgb_u32((col*360u64/width).to_i32(),190,(row*255u64/height).to_i32())
+    }
+    let src = s.doc.layers.layers[0].canvas.pixels.clone()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    s.doc.selection.select_rect(60,50,650,540,.Replace)
+    let middle = width*300u64+400u64
+    for i in 0..PIXEL_MENU_COUNT {
+        handle_mouse_down(mut s,255,12,0u16)
+        if s.menu != .ImageAdjust { return false }
+        handle_mouse_down(mut s,271,34+i*24,0u16)
+        render_frame(mut s)
+        if i != 0 {
+            if s.file_mode != .PressTone || s.tone_dialog.pixel.is_none() { return false }
+            if i == 1 {
+                handle_mouse_down(mut s,x+44,y+278,0u16)
+                handle_mouse_up(mut s,x+44,y+278)
+                render_frame(mut s)
+                handle_key(mut s,SDLK_LEFT,KMOD_SHIFT)
+                render_frame(mut s)
+                if !capture_renderer_bmp(s,"test-artifacts/pixel-posterize.bmp") { return false }
+            }
+            if i == 11 {
+                handle_mouse_down(mut s,x+284,y+105,0u16)
+                handle_mouse_up(mut s,x+284,y+105)
+                handle_key(mut s,SDLK_l,0u16)
+                if s.doc.layers.layers[0].node.adjustment.bright.brightness != 100.0f32 { return false }
+                handle_mouse_down(mut s,x+54,y+390,0u16)
+                handle_mouse_up(mut s,x+54,y+390)
+                render_frame(mut s)
+                if s.doc.layers.layers[0].canvas.pixels != src { return false }
+                handle_mouse_down(mut s,x+201,y+105,0u16)
+                handle_mouse_up(mut s,x+201,y+105)
+                handle_key(mut s,SDLK_TAB,0u16)
+                handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+                render_frame(mut s)
+                let p = s.doc.layers.layers[0].node.adjustment.bright
+                if p.legacy || p.brightness != 53.0f32 || p.contrast != 10.0f32 { return false }
+                if !capture_renderer_bmp(s,"test-artifacts/brightness.bmp") { return false }
+            }
+            if i == 13 {
+                handle_mouse_down(mut s,x+216,y+121,0u16)
+                handle_mouse_up(mut s,x+216,y+121)
+                render_frame(mut s)
+                if !capture_renderer_bmp(s,"test-artifacts/pixel-hue.bmp") { return false }
+            }
+            if i == 12 {
+                handle_mouse_down(mut s,x+230,y+176,0u16)
+                handle_mouse_up(mut s,x+230,y+176)
+                handle_key(mut s,SDLK_l,0u16)
+                render_frame(mut s)
+                if !s.doc.layers.layers[0].node.adjustment.vib.legacy { return false }
+                if !capture_renderer_bmp(s,"test-artifacts/pixel-vibrance.bmp") { return false }
+            }
+            if i == 2 {
+                handle_mouse_down(mut s,x+132,y+278,0u16)
+                handle_mouse_up(mut s,x+132,y+278)
+            }
+            handle_key(mut s,if i == 1 || i == 2 || i >= 11 { SDLK_RETURN } else { SDLK_ESCAPE },0u16)
+        }
+        render_frame(mut s)
+        if s.file_mode != .None || !s.doc.selection.active || s.doc.layer_count() != 1 { return false }
+        if i <= 2 || i >= 11 {
+            if s.doc.layers.layers[0].canvas.pixels[0] != src[0] || s.doc.layers.layers[0].canvas.pixels[middle] == src[middle] { return false }
+            if i == 1 {
+                let v = ramp_rgba(src[middle])
+                let red = openshopblood.press_math.posterize(ink_byte8(v[0]).to_u32(),6u32)
+                if ((s.doc.layers.layers[0].canvas.pixels[middle]>>16)&255u32) != red { return false }
+            }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            render_frame(mut s)
+        }
+        if s.doc.layers.layers[0].canvas.pixels != src || !s.doc.layers.layers[0].tones.is_empty() { return false }
+    }
+    handle_key(mut s,SDLK_b,KMOD_CTRL|KMOD_SHIFT|KMOD_ALT)
+    render_frame(mut s)
+    if s.tone_dialog.pixel.is_none() || s.tone_dialog.kind != .BlackWhite { return false }
+    handle_mouse_down(mut s,x+240,y+19,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    let path = "test-artifacts/pixel-bw.psd"
+    let .Ok(_) = s.doc.save(path) else { return false }
+    let .Ok(copy) = Document.open(path) else { return false }
+    if copy.layer_count() != 1 || copy.composite.pixels != s.doc.composite.pixels { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels != src { return false }
+    s.doc.selection.deselect()
+    s.doc.layers.layers[0].canvas.pixels = move old
+    s.doc.dirty = dirty
+    s.history = HistoryStack.new(APP_MAX_HISTORY)
+    s.needs_composite = true
+    render_frame(mut s)
+    !s.ui_failed
+}
+
+priv fn test_ui_ink_adjust(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let a = s.doc.active_layer().to_u64()
+    let src = ink_source(s.doc,a)
+    let merged = s.doc.channels.cmyk.clone()
+    let pixels = s.doc.composite.pixels.clone()
+    let stack = press_stack(s.doc.layers)
+    for i in 0..PIXEL_MENU_COUNT {
+        handle_mouse_down(mut s,255,12,0u16)
+        if s.menu != .ImageAdjust { return false }
+        handle_mouse_down(mut s,271,34+i*24,0u16)
+        render_frame(mut s)
+        if i == 5 || i == 10 || i == 12 {
+            if s.file_mode != .None { return false }
+            continue
+        }
+        if i != 0 {
+            if s.file_mode != .PressTone || s.tone_dialog.pixel.is_none() { return false }
+            if i == 1 {
+                handle_key(mut s,SDLK_RIGHT,0u16)
+                render_frame(mut s)
+                if stack && !capture_renderer_bmp(s,"test-artifacts/ink-posterize.bmp") { return false }
+            }
+            if i == 11 {
+                handle_key(mut s,SDLK_l,0u16)
+                handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+                render_frame(mut s)
+                if src == ink_source(s.doc,a) { return false }
+            }
+            if i == 13 {
+                handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+                render_frame(mut s)
+                if src == ink_source(s.doc,a) { return false }
+            }
+            handle_key(mut s,if i == 1 { SDLK_RETURN } else { SDLK_ESCAPE },0u16)
+            render_frame(mut s)
+        }
+        if i < 2 {
+            if src == ink_source(s.doc,a) { return false }
+            if stack && !press_valid(s.doc) { return false }
+            if !stack && !cmyk_valid(s.doc) { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            render_frame(mut s)
+        }
+        if s.file_mode != .None || ink_source(s.doc,a) != src || s.doc.channels.cmyk != merged
+            || s.doc.composite.pixels != pixels { return false }
+    }
+    true
+}

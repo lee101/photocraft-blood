@@ -1,0 +1,33 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct VibEdit {
+    eyedropper: Option<VibDrop> = .None,
+    temperature: Option<f32> = .None,
+    tint: Option<f32> = .None,
+    vibrance: Option<f32> = .None,
+    saturation: Option<f32> = .None,
+    useLegacy: Option<bool> = .None,
+}
+
+priv fn vib_keys(raw: std.json.Value) -> bool {
+    let .Object { keys,values } = raw else { return false }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "eyedropper" || key == "vibrance" || key == "saturation" || key == "temperature" || key == "useLegacy" || (key == "tint" && values[i].is_number()) { return true }
+    }
+    false
+}
+
+priv fn vib_update(old: VibSettings,c: PressAdjust) -> VibSettings {
+    let p = old
+    if c.vib is .Some(edit) {
+        let fields = [edit.temperature,edit.tint,edit.vibrance,edit.saturation]
+        for i in 0u64..4u64 {
+            if fields[i] is .Some(v) { p.values[i] = lt_limit(1u64,v) }
+        }
+        p.legacy = edit.useLegacy ?? old.legacy
+        if p.values != old.values || p.legacy != old.legacy { p.original = false }
+    }
+    p
+}

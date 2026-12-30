@@ -1,0 +1,133 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct BalanceSettings {
+    values: [i32; 9] = [0i32; 9],
+    preserve: bool = true,
+}
+
+@derive(Copy)
+priv struct BalanceCurve {
+    black: f32,
+    white: f32,
+    power: f32,
+    knee: f32 = 0.0f32,
+    slope: f32 = 0.0f32,
+    value: f32 = 0.0f32,
+    derivative: f32 = 0.0f32,
+}
+
+priv fn balance_limit(v: i32) -> i32 { std.num.min(100,std.num.max(-100,v)) }
+
+priv fn balance_update(mut b: BalanceSettings,c: PressAdjust) -> bool {
+    b.preserve = c.preserveLuminosity ?? b.preserve
+    for i in 0u64..3u64 {
+        let input = if i == 0u64 { c.shadows.clone() } else if i == 1u64 { c.midtones.clone() } else { c.highlights.clone() }
+        let .Some(row) = input else { continue }
+        if row.len() != 3u64 { return false }
+        for j in 0u64..3u64 { b.values[3u64*i+j] = balance_limit(mixer_percent(row[j])) }
+    }
+    true
+}
+
+priv fn balance_curve(b: BalanceSettings,i: u64) -> BalanceCurve {
+    let v = b.values
+    let black = std.num.max(0,-v[i])
+    let white = std.num.max(0,v[i+6u64])
+    let mid = v[i+3u64].to_f32()+(v[i]+v[i+6u64]).to_f32()/2.0f32
+    if b.preserve {
+        black = std.num.max(v[0],std.num.max(v[1],v[2]))-v[i]
+        white = v[i+6u64]-std.num.min(v[6],std.num.min(v[7],v[8]))
+        let high = std.num.max(v[3],std.num.max(v[4],v[5]))
+        let low = std.num.min(v[3],std.num.min(v[4],v[5]))
+        mid = v[i+3u64].to_f32()-(high+low).to_f32()/2.0f32
+    }
+    let gamma = tone_pow(2.0f32,mid/100.0f32)
+    let power = 1.0f32/gamma
+    let curve = BalanceCurve { black: black.to_f32()/255.0f32,white: 1.0f32-white.to_f32()/255.0f32,power }
+    if gamma > 1.0f32 {
+        curve.slope = tone_pow(2.0f32,gamma)
+        curve.knee = std.num.min(1.0f32,2.0f32*tone_pow(curve.slope,1.0f32/(power-1.0f32)))
+        if curve.knee > 0.0f32 {
+            curve.value = tone_pow(curve.knee,power)
+            curve.derivative = power*tone_pow(curve.knee,power-1.0f32)
+        }
+    }
+    curve
+}
+
+priv fn balance_value(c: BalanceCurve,v: f32) -> f32 {
+    // The white cutoff wins when opposing sliders cross.
+    if v >= c.white { return 1.0f32 }
+    if v <= c.black { return 0.0f32 }
+    let u = (v-c.black)/(c.white-c.black)
+    if u < c.knee {
+        return ramp_unit(openshopblood.press_math.balance_join(u/c.knee,c.knee,c.slope,c.value,c.derivative))
+    }
+    if c.power == 1.0f32 { u } else { tone_pow(u,c.power) }
+}
+
+priv fn balance_prepare(mut t: PressTree,n: u64,index: u64,b: BalanceSettings) {
+    if t.balance_rows.is_empty() { t.balance_rows = Vec.filled(n,0u64) }
+    t.balance_rows[index] = t.balance_curves.len()
+    for i in 0u64..3u64 { t.balance_curves.push(balance_curve(b,i)) }
+}
+
+priv fn balance_content(base: [f32; 5],t: PressTree,index: u64,display: [f32],separate: [f32]) -> [f32; 5] {
+    let first = t.balance_rows[index]
+    let out = base
+    if t.rgb {
+        for i in 0u64..3u64 {
+            let j = first+i
+            let b = ink_byte8(base[i])
+            out[i] = if !t.balance_bytes.is_empty() && base[i] == b.to_f32()/255.0f32 {
+                t.balance_bytes[j*256u64+b.to_u64()]
+            } else { balance_value(t.balance_curves[j],base[i]) }
+        }
+    } else {
+        let ink = if t.color { coated_inks(separate,[base[0],base[1],base[2]]) }
+            else { [base[0],base[1],base[2],base[3]] }
+        for i in 0u64..3u64 { ink[i] = 1.0f32-balance_value(t.balance_curves[first+i],1.0f32-ink[i]) }
+        if t.color {
+            let rgb = coated_rgb(display,ink)
+            for i in 0u64..3u64 { out[i] = rgb[i] }
+        } else {
+            for i in 0u64..3u64 { out[i] = ink[i] }
+        }
+    }
+    out
+}
+
+// The general compositor has already converted this buffer to straight RGB8.
+priv fn balance_pixels(mut pixels: Vec<u32>,b: BalanceSettings) {
+    let table = Vec.filled(768u64,0u32)
+    for i in 0u64..3u64 {
+        let curve = balance_curve(b,i)
+        let shift = (16u64-8u64*i).to_u32()
+        for j in 0u64..256u64 {
+            table[256u64*i+j] = ink_byte8(balance_value(curve,j.to_f32()/255.0f32)).to_u32()<<shift
+        }
+    }
+    for p in mut pixels {
+        p = (p & 0xff000000u32) | table[((p>>16)&255u32).to_u64()]
+            | table[256u64+((p>>8)&255u32).to_u64()] | table[512u64+(p&255u32).to_u64()]
+    }
+}
+
+priv fn balance_read(data: [u8],mut r: PsdCursor) -> Option<BalanceSettings> {
+    let b = BalanceSettings {}
+    for i in 0u64..9u64 {
+        let v = psd_take(data,mut r,2u64).to_i32()
+        b.values[i] = balance_limit(if v >= 32768 { v-65536 } else { v })
+    }
+    b.preserve = psd_take(data,mut r,1u64) != 0u32
+    if r.bad { return .None }
+    .Some(b)
+}
+
+priv fn balance_write(b: BalanceSettings,mut out: std.bytes.Bytes) {
+    out.push_str("8BIMblnc")
+    out.push_u32_be(20u32)
+    for v in b.values { out.push_u16_be((v & 65535).to_u16()) }
+    out.push_u16_be(if b.preserve { 256u16 } else { 0u16 })
+}

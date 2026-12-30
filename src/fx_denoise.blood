@@ -1,0 +1,195 @@
+namespace openshopblood
+
+// The tile includes the entire dependency halo. Only interior window
+// outputs can reach the final crop; the unused rim need not be clamped.
+priv fn noise_box(mut data: Vec<[f32; 2]>,mut tmp: Vec<[f32; 2]>,w: u64,h: u64,r: u64) {
+    let taps = r*2u64+1u64
+    let norm = 1.0/taps.to_f64()
+    for y in 0u64..h {
+        let base = y*w
+        let a = 0.0f64
+        let b = 0.0f64
+        for x in 0u64..taps {
+            a += data[base+x][0].to_f64()
+            b += data[base+x][1].to_f64()
+        }
+        tmp[base+r] = [(a*norm).to_f32(),(b*norm).to_f32()]
+        for x in taps..w {
+            let i = base+x
+            a += data[i][0].to_f64()-data[i-taps][0].to_f64()
+            b += data[i][1].to_f64()-data[i-taps][1].to_f64()
+            tmp[i-r] = [(a*norm).to_f32(),(b*norm).to_f32()]
+        }
+    }
+    let sums = Vec.filled(w,[0.0f64; 2])
+    for y in 0u64..taps {
+        for x in r..w-r {
+            let v = tmp[y*w+x]
+            sums[x][0] += v[0].to_f64()
+            sums[x][1] += v[1].to_f64()
+        }
+    }
+    for x in r..w-r { data[r*w+x] = [(sums[x][0]*norm).to_f32(),(sums[x][1]*norm).to_f32()] }
+    for y in taps..h {
+        let offset = y*w
+        for x in r..w-r {
+            let i = offset+x
+            let a = sums[x][0]+(tmp[i][0].to_f64()-tmp[i-taps*w][0].to_f64())
+            let b = sums[x][1]+(tmp[i][1].to_f64()-tmp[i-taps*w][1].to_f64())
+            sums[x] = [a,b]
+            data[i-r*w] = [(a*norm).to_f32(),(b*norm).to_f32()]
+        }
+    }
+}
+
+priv fn noise_stats(guide: [f32],mut pairs: Vec<[f32; 2]>,mut tmp: Vec<[f32; 2]>,w: u64,h: u64,r: u64,eps: f32,self_guided: bool) {
+    for i in 0u64..guide.len() {
+        let g = guide[i]
+        pairs[i] = [g,g*g]
+    }
+    noise_box(mut pairs,mut tmp,w,h,r)
+    for pair in mut pairs {
+        let mean = pair[0]
+        let covariance = openshopblood.fx_denoise_math.covariance(pair[1],mean,mean)
+        let denom = std.num.max(0.0f32,covariance)+eps
+        if self_guided {
+            let a = covariance/denom
+            pair = [a,mean-a*mean]
+        } else { pair[1] = denom }
+    }
+}
+
+priv fn noise_chroma(guide: [f32],stats: [[f32; 2]],mut plane: Vec<f32>,mut pairs: Vec<[f32; 2]>,
+                    mut tmp: Vec<[f32; 2]>,w: u64,h: u64,r: u64,amount: f32) {
+    for i in 0u64..guide.len() { pairs[i] = [plane[i],guide[i]*plane[i]] }
+    noise_box(mut pairs,mut tmp,w,h,r)
+    for i in 0u64..guide.len() {
+        let mean = pairs[i][0]
+        let a = openshopblood.fx_denoise_math.covariance(pairs[i][1],stats[i][0],mean)/stats[i][1]
+        pairs[i] = [a,mean-a*stats[i][0]]
+    }
+    noise_box(mut pairs,mut tmp,w,h,r)
+    for i in 0u64..guide.len() {
+        plane[i] = openshopblood.fx_denoise_math.guided(plane[i],pairs[i][0],guide[i],pairs[i][1],amount)
+    }
+}
+
+priv fn noise_sharpen(mut luma: Vec<f32>,alpha: [f32],w: u64,h: u64,amount: f32) {
+    let share = 0.95f32*std.f32.pow(amount,2.2f32)
+    let tmp = Vec.filled(w*h,0.0f32)
+    for pass in 1u64..4u64 {
+        for y in pass..h-pass {
+            for x in pass..w-pass {
+                let i = y*w+x
+                let v = luma[i]
+                tmp[i] = v
+                if alpha[i] <= 0.0f32 { continue }
+                let sum = 0.0f32
+                let weight = 0.0f32
+                for j in [i-w,i+w,i-1u64,i+1u64] {
+                    sum += alpha[j]*(v-luma[j])
+                    weight += alpha[j]
+                }
+                if weight > 0.0f32 { tmp[i] += share*sum/weight }
+            }
+        }
+        std.mem.swap(mut luma,mut tmp)
+    }
+}
+
+priv fn noise_fade(rgb: [f32; 4],orig: [f32; 4],coverage: f32) -> [f32; 4] {
+    let value = rgb
+    let y = openshopblood.fx_lighting_math.luminance(rgb[0]-orig[0],rgb[1]-orig[1],rgb[2]-orig[2])
+    for k in 0u64..3u64 {
+        let faded = openshopblood.fx_denoise_math.fade(rgb[k],rgb[k]-orig[k],y,coverage)
+        value[k] = orig[k]+(faded-orig[k])*coverage
+    }
+    value
+}
+
+priv fn noise_tile(src: [u32],mut c: Canvas,p: FxDenoise,b: SelectionBounds,mask: [u8],full: bool) {
+    let strength = p.strength.to_f32()/10.0f32
+    let color = p.reduceColorNoise.to_f32()/100.0f32
+    let sharp = p.sharpenDetails.to_f32()/100.0f32
+    let ry = if strength > 0.0f32 { std.f64.round((1.0f32+p.strength.to_f32()*0.4f32).to_f64()).to_u64() } else { 0u64 }
+    let rc = if color > 0.0f32 { std.f64.round((1.0f32+color*8.0f32).to_f64()).to_u64() } else { 0u64 }
+    let pad = if full { 39u64 } else { 2u64*(ry+rc)+(if sharp > 0.0f32 { 3u64 } else { 0u64 })+(if p.removeJpegArtifact { 8u64 } else { 0u64 }) }
+    let x0 = b.x0-pad.to_i32()
+    let y0 = b.y0-pad.to_i32()
+    let width = (b.x1-b.x0+1).to_u64()
+    let height = (b.y1-b.y0+1).to_u64()
+    let w = width+2u64*pad
+    let h = height+2u64*pad
+    let n = w*h
+    let luma = Vec.filled(n,0.0f32)
+    let cb = Vec.filled(n,0.0f32)
+    let cr = Vec.filled(n,0.0f32)
+    let alpha = Vec.filled(if sharp > 0.0f32 { n } else { 0u64 },0.0f32)
+    for y in 0u64..h {
+        let row = std.num.min(c.height-1,std.num.max(0,y0+y.to_i32()))*c.width
+        for x in 0u64..w {
+            let j = row+std.num.min(c.width-1,std.num.max(0,x0+x.to_i32()))
+            let rgb = fx_rgba(src[j.to_u64()])
+            let v = openshopblood.fx_lighting_math.luminance(rgb[0],rgb[1],rgb[2])
+            let i = y*w+x
+            luma[i] = v
+            cb[i] = rgb[2]-v
+            cr[i] = rgb[0]-v
+            if sharp > 0.0f32 { alpha[i] = rgb[3] }
+        }
+    }
+    if p.removeJpegArtifact { jpeg_noise_clean(mut luma,w,h,x0,y0) }
+    if ry+rc > 0u64 {
+        let stats = Vec.filled(n,[0.0f32; 2])
+        let tmp = Vec.filled(n,[0.0f32; 2])
+        if ry > 0u64 {
+            let sigma = 0.004f32+0.05f32*strength
+            let eps = sigma*sigma*(1.05f32-p.preserveDetails.to_f32()/100.0f32)
+            noise_stats(luma,mut stats,mut tmp,w,h,ry,eps,true)
+            noise_box(mut stats,mut tmp,w,h,ry)
+            let amount = std.f32.sqrt(strength)
+            for i in 0u64..n {
+                luma[i] = openshopblood.fx_denoise_math.guided(luma[i],stats[i][0],luma[i],stats[i][1],amount)
+            }
+        }
+        if rc > 0u64 {
+            let sigma = 0.01f32+0.05f32*color
+            noise_stats(luma,mut stats,mut tmp,w,h,rc,sigma*sigma,false)
+            let pairs = Vec.filled(n,[0.0f32; 2])
+            noise_chroma(luma,stats,mut cb,mut pairs,mut tmp,w,h,rc,color)
+            noise_chroma(luma,stats,mut cr,mut pairs,mut tmp,w,h,rc,color)
+        }
+    }
+    if sharp > 0.0f32 { noise_sharpen(mut luma,alpha,w,h,sharp) }
+    for y in 0u64..height {
+        let row = (y+b.y0.to_u64())*c.width.to_u64()+b.x0.to_u64()
+        for x in 0u64..width {
+            let at = row+x
+            if !mask.is_empty() && mask[at] == 0u8 { continue }
+            let i = (y+pad)*w+x+pad
+            let r = cr[i]+luma[i]
+            let blue = cb[i]+luma[i]
+            let g = openshopblood.fx_denoise_math.green(luma[i],r,blue)
+            let original = fx_rgba(src[at])
+            let rgb = [r,g,blue,original[3]]
+            if !mask.is_empty() && mask[at] < 255u8 {
+                rgb = noise_fade(rgb,original,mask[at].to_f32()/255.0f32)
+            }
+            c.pixels[at] = fx_straight_pack(rgb)
+        }
+    }
+}
+
+priv fn fx_denoise_render(src: [u32],mut c: Canvas,p: FxDenoise,b: SelectionBounds,mask: [u8],full: bool) {
+    if p.strength == 0.0 && p.reduceColorNoise == 0.0 && p.sharpenDetails == 0.0 && !p.removeJpegArtifact { return }
+    let y = b.y0
+    while y <= b.y1 {
+        let x = b.x0
+        while x <= b.x1 {
+            let tile = SelectionBounds { x0:x,y0:y,x1:std.num.min(x+255,b.x1),y1:std.num.min(y+255,b.y1) }
+            noise_tile(src,mut c,p,tile,mask,full)
+            x += 256
+        }
+        y += 256
+    }
+}

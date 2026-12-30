@@ -1,0 +1,33 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct GlobalLight {
+    pub angle: f32 = 120.0f32,
+    pub altitude: f32 = 30.0f32,
+}
+
+priv struct ImageResources {
+    color_count: i32 = 256,
+    transparent: i32 = -1,
+    paths: PathBook,
+    dpi: f32 = 72.0f32,
+    light: GlobalLight = GlobalLight {},
+}
+
+@derive(std.Json)
+priv struct LightParams {
+    angle: Option<f32> = .None,
+    altitude: Option<f32> = .None,
+}
+
+priv fn light_custom(light: GlobalLight) -> bool {
+    light.angle != 120.0f32 || light.altitude != 30.0f32
+}
+
+priv fn light_edit(previous: GlobalLight,p: LightParams) -> GlobalLight {
+    let raw = (p.angle ?? previous.angle).to_f64()
+    let angle = raw-360.0*std.f64.floor((raw+180.0)/360.0)
+    if angle == -180.0 && raw > 0.0 { angle = 180.0 }
+    let altitude = std.num.max(0.0f32,std.num.min(90.0f32,p.altitude ?? previous.altitude))
+    GlobalLight { angle: angle.to_f32(),altitude }
+}

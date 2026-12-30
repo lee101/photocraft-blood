@@ -1,0 +1,152 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct FxExtrude {
+    pub pyramids: bool = false,
+    pub level_based: bool = false,
+    pub solid: bool = false,
+    pub mask: bool = false,
+}
+
+priv fn fx_extrude_origin(lo: i32,len: i32,side: i32) -> i32 {
+    let cut = (len%side)/2
+    if cut == 0 { lo } else { lo+cut-side }
+}
+
+priv fn fx_block_color(src: [u32],w: i32,b: SelectionBounds,side: i32) -> [f32; 4] {
+    let step = std.num.max(1,side/8)
+    let col = [0.0f32; 4]
+    let count = 0.0f32
+    let y = b.y0
+    while y <= b.y1 {
+        let x = b.x0
+        while x <= b.x1 {
+            let p = fx_rgba(src[(y*w+x).to_u64()])
+            for k in 0u64..3u64 { col[k] += p[k]*p[3] }
+            col[3] += p[3]
+            count += 1.0f32
+            x += step
+        }
+        y += step
+    }
+    for k in 0u64..4u64 { col[k] /= count }
+    if col[3] > 0.0000001f32 {
+        for k in 0u64..3u64 { col[k] /= col[3] }
+    }
+    col
+}
+
+priv fn fx_block_shade(col: [f32; 4],v: f32) -> u32 {
+    fx_straight_pack([col[0]*v,col[1]*v,col[2]*v,col[3]])
+}
+
+priv fn fx_pyramid(mut c: Canvas,b: SelectionBounds,col: [f32; 4],mx: f32,my: f32,half: f32,peak: f32) {
+    let norm = std.f32.sqrt(peak*peak+half*half)
+    let lit = openshopblood.fx_extrude_math.light(-peak,half,norm)
+    let dim = openshopblood.fx_extrude_math.light(peak,half,norm)
+    let bright = fx_block_shade(col,0.35f32+0.9f32*std.num.max(0.0f32,lit))
+    let dark = fx_block_shade(col,0.35f32+0.9f32*std.num.max(0.0f32,dim))
+    for y in b.y0..b.y1+1 {
+        let v = y.to_f32()+0.5f32-my
+        for x in b.x0..b.x1+1 {
+            let u = x.to_f32()+0.5f32-mx
+            let light = if std.f32.abs(u) >= std.f32.abs(v) { u < 0.0f32 } else { v < 0.0f32 }
+            c.pixels[(y*c.width+x).to_u64()] = if light { bright } else { dark }
+        }
+    }
+}
+
+priv fn fx_block_interval(p: f32,o: f32,half: f32) -> [f32; 2] {
+    if std.f32.abs(o) < 0.000001f32 {
+        if std.f32.abs(p) <= half { return [0.0f32,1.0f32] }
+        return [1.0f32,0.0f32]
+    }
+    let a = (p-half)/o
+    let b = (p+half)/o
+    [std.num.max(0.0f32,std.num.min(a,b)),std.num.min(1.0f32,std.num.max(a,b))]
+}
+
+priv fn fx_block_sweep(src: [u32],mut c: Canvas,mut heights: Vec<f32>,band: SelectionBounds,
+    r: SelectionBounds,side: i32,k: i32,col: [f32; 4],h: f32,ox: f32,oy: f32,solid: bool,tight: bool) {
+    let half = side.to_f32()*0.5f32
+    let mx = r.x0.to_f32()+half
+    let my = r.y0.to_f32()+half
+    let top = std.num.max(band.y0,r.y0+std.num.max(-k*side,std.num.min(0,oy.to_i32()-2)))
+    let bottom = std.num.min(band.y1,r.y1+std.num.min(k*side,std.num.max(0,oy.to_i32()+2)))
+    let front = fx_block_shade(col,1.0f32)
+    let vertical = fx_block_shade(col,if ox > 0.0f32 { 0.9375f32 } else { 0.875f32 })
+    let horizontal = fx_block_shade(col,if oy > 0.0f32 { 1.125f32 } else { 0.8125f32 })
+    for y in top..bottom+1 {
+        let iy = fx_block_interval(y.to_f32()+0.5f32-my,oy,half)
+        if iy[0] > iy[1] { continue }
+        // Only the portion of the sweep visible on this scanline can win.
+        let a = if tight { ox*iy[0] } else { 0.0f32 }
+        let b = if tight { ox*iy[1] } else { ox }
+        let left = std.num.max(band.x0,r.x0+std.num.max(-k*side,std.num.min(a,b).to_i32()-2))
+        let right = std.num.min(band.x1,r.x1+std.num.min(k*side,std.num.max(a,b).to_i32()+2))
+        let sy = fx_tile_sample(y,oy,std.num.max(0,r.y0),std.num.min(c.height-1,r.y1))
+        for x in left..right+1 {
+            let i = ((y-band.y0)*(band.x1-band.x0+1)+x-band.x0).to_u64()
+            if heights[i] >= h { continue }
+            let ix = fx_block_interval(x.to_f32()+0.5f32-mx,ox,half)
+            let hi = std.num.min(ix[1],iy[1])
+            if std.num.max(ix[0],iy[0]) > hi { continue }
+            heights[i] = h
+            let pixel = if hi < 1.0f32 { if ix[1] < iy[1] { vertical } else { horizontal } }
+                else if solid { front }
+                else {
+                    let sx = fx_tile_sample(x,ox,std.num.max(0,r.x0),std.num.min(c.width-1,r.x1))
+                    src[(sy*c.width+sx).to_u64()]
+                }
+            c.pixels[(y*c.width+x).to_u64()] = pixel
+        }
+    }
+}
+
+priv fn fx_extrude(src: [u32],mut c: Canvas,item: SmartFilter,b: SelectionBounds,tight: bool) {
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let spec = item.extrude
+    let side = type_round(fx_detail_radius(item).to_f32().to_f64())
+    let depth = fx_strength(item).to_f32()
+    let half = side.to_f32()*0.5f32
+    let x0 = fx_extrude_origin(b.x0,w,side)
+    let y0 = fx_extrude_origin(b.y0,h,side)
+    let cx = (b.x0+b.x1+1).to_f32()*0.5f32
+    let cy = (b.y0+b.y1+1).to_f32()*0.5f32
+    let diagonal = std.num.max(1.0f32,std.f64.sqrt(w.to_f64()*w.to_f64()+h.to_f64()*h.to_f64()).to_f32()*0.5f32)
+    let k = std.f64.ceil((depth*0.25f32/side.to_f32()).to_f64()).to_i32()+1
+    // Reuse a bounded depth buffer across strips; pyramids never overlap.
+    let rows = if spec.pyramids { h } else { std.num.min(h,std.num.max(1,1048576/w)) }
+    let heights: Vec<f32> = []
+    if !spec.pyramids { for _i in 0..rows*w { heights.push(-1.0f32) } }
+    let top = b.y0
+    while top <= b.y1 {
+        let band = SelectionBounds { x0:b.x0,x1:b.x1,y0:top,y1:std.num.min(b.y1,top+rows-1) }
+        if top != b.y0 { for v in mut heights { v = -1.0f32 } }
+        let first = std.num.max(0,(top-y0)/side-k)
+        let last = std.num.min((b.y1-y0)/side,(band.y1-y0)/side+k)
+        for gy in first..last+1 {
+            let y = y0+gy*side
+            for gx in 0..(b.x1-x0)/side+1 {
+                let x = x0+gx*side
+                let r = SelectionBounds { x0:x,y0:y,x1:x+side-1,y1:y+side-1 }
+                if spec.mask && (x < b.x0 || y < b.y0 || r.x1 > b.x1 || r.y1 > b.y1) { continue }
+                let clip = SelectionBounds { x0:std.num.max(x,b.x0),y0:std.num.max(y,b.y0),
+                    x1:std.num.min(b.x1,r.x1),y1:std.num.min(b.y1,r.y1) }
+                let col = fx_block_color(src,c.width,clip,side)
+                let height = if spec.level_based { std.num.min(1.0f32,openshopblood.fx_extrude_math.level(col[0],col[1],col[2])) }
+                    else { fx_hash01(gx,gy,21u64,item.params.seed) }
+                let mx = x.to_f32()+half
+                let my = y.to_f32()+half
+                if spec.pyramids {
+                    fx_pyramid(mut c,clip,col,mx,my,half,openshopblood.fx_extrude_math.peak(height,depth,side.to_f32()))
+                } else {
+                    let off = openshopblood.fx_extrude_math.offset(depth,height,diagonal)
+                    fx_block_sweep(src,mut c,mut heights,band,r,side,k,col,height,(mx-cx)*off,(my-cy)*off,spec.solid,tight)
+                }
+            }
+        }
+        top += rows
+    }
+}

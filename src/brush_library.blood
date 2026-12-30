@@ -1,0 +1,126 @@
+namespace openshopblood
+
+priv struct BrushEntry {
+    name: str,
+    group: str = "",
+    folder: Vec<str> = [],
+    builtin: bool = false,
+    slot: i32 = -1,
+    capture: bool = true,
+    tool: bool = true,
+    color: bool = false,
+    size: f64 = 20.0,
+    hardness: f64 = 1.0,
+    sampled: bool = false,
+    data: str = "",
+}
+
+priv struct BrushLibrary {
+    items: Vec<BrushEntry> = [],
+    live: str = "",
+    selected: i32 = -1,
+    edited: bool = false,
+}
+
+priv fn preset_unpack(slot: i32) -> Option<str> {
+    let text = preset_data(slot)
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    let packed = std.enc.base64_decode_vec(std.bytes.Bytes.into_vec(move data),.Standard) catch { _ => return .None }
+    let opts = std.compress.deflate.Options { max_out: 1048576u64,size_hint: 4096u64,max_blocks: 1000u64 }
+    let bytes = std.compress.deflate.inflate_zlib(packed,opts) catch { _ => return .None }
+    .Some(std.text.from_utf8_slice(bytes) catch { _ => return .None })
+}
+
+priv fn preset_text(item: BrushEntry) -> Option<str> {
+    if item.slot >= 0 { return preset_unpack(item.slot) }
+    .Some(item.data.clone())
+}
+
+priv fn preset_init(mut book: BrushLibrary) -> bool {
+    if !book.live.is_empty() { return true }
+    let .Some(text) = preset_unpack(0) else { return false }
+    let .Some(base) = preset_json(text) else { return false }
+    let .Some(initial) = preset_json(r#"{"smoothing":{"amount":0.10000000149011612}}"#) else { return false }
+    let .Some(b) = preset_patch(base,initial) else { return false }
+    book.live = std.json.encode(b)
+    book.items = preset_factory()
+    true
+}
+
+priv fn preset_same(a: str,b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false } }
+    true
+}
+
+priv fn preset_find(book: BrushLibrary,name: str,occurrence: i32) -> Option<u64> {
+    let n = 0i32
+    for i in 0u64..book.items.len() {
+        if preset_same(book.items[i].name,name) {
+            if n == occurrence { return .Some(i) }
+            n += 1
+        }
+    }
+    .None
+}
+
+priv fn preset_list(book: BrushLibrary,full: bool) -> Option<str> {
+    let out = r#"{"presets":["#
+    for i in 0u64..book.items.len() {
+        let p = book.items[i]
+        let n = 0i32
+        for j in 0u64..i { if preset_same(book.items[j].name,p.name) { n += 1 } }
+        let name = std.json.encode(p.name)
+        let group = std.json.encode(p.group)
+        let kind = if p.sampled { "sampled" } else { "round" }
+        let builtin = std.json.encode(p.builtin)
+        let size = std.json.encode(p.size)
+        let hardness = std.json.encode(p.hardness)
+        if i != 0u64 { out.push(",") }
+        out.push("{\"name\":$name,\"group\":$group,\"occurrence\":$n,\"builtin\":$builtin,\"size\":$size,\"hardness\":$hardness,\"tip\":\"$kind\"")
+        if full {
+            out.push(",\"brush\":")
+            out.push(preset_text(p)?)
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    .Some(out)
+}
+
+priv fn preset_pick(item: BrushEntry,base: std.json.Value) -> Option<std.json.Value> {
+    let b = preset_json(preset_text(item)?)?
+    if !item.capture {
+        let old = preset_num(b,"size")
+        if !preset_resize(mut b,old,preset_num(base,"size")) { return .None }
+    }
+    let locks = preset_field(base,"locks")?
+    let smooth = preset_field(base,"smoothing")?
+    if item.tool && !preset_on(locks,"smoothing") {
+        let amount = preset_field(preset_field(b,"smoothing")?,"amount")?
+        preset_put(mut smooth,"amount",move amount)
+    }
+    preset_put(mut b,"smoothing",move smooth)
+    if preset_on(base,"protectTexture") {
+        let current = preset_field(base,"texture")?
+        let next = preset_field(b,"texture")?
+        if preset_on(current,"enabled") && preset_on(next,"enabled") {
+            for k in ["pattern","patternId","scale"] {
+                if preset_field(current,k) is .Some(v) { preset_put(mut next,k,move v) }
+                else { preset_drop(mut next,k) }
+            }
+            preset_put(mut b,"texture",move next)
+            preset_put(mut b,"protectTexture",.Bool { value: true })
+        }
+    }
+    for k in ["shapeDynamics","scattering","texture","dualBrush","colorDynamics","transfer","pose","noise","wetEdges","buildUp","protectTexture"] {
+        if preset_on(locks,k) { preset_put(mut b,k,preset_field(base,k)?) }
+    }
+    if preset_on(locks,"buildUp") { preset_put(mut b,"buildUpRate",preset_field(base,"buildUpRate")?) }
+    preset_put(mut b,"locks",move locks)
+    if !item.tool {
+        for k in ["mode","opacity","flow","pressureSize","pressureOpacity"] { preset_put(mut b,k,preset_field(base,k)?) }
+    }
+    .Some(move b)
+}

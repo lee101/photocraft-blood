@@ -1,0 +1,84 @@
+namespace openshopblood
+
+priv fn press_paint_ok(d: Document,table: [f32]) -> bool {
+    if press_stack(d.layers) { return press_matches(d,table) }
+    cmyk_matches(d,table)
+}
+
+priv fn press_keep(bits: u32) -> u32 {
+    let mask = 0xffffffffu32
+    let shifts = [16u32,8u32,0u32,24u32]
+    for i in 0i32..4i32 {
+        if (bits&component_bit(i)) != 0u32 { mask = mask & ~(255u32<<shifts[i.to_u64()]) }
+    }
+    mask
+}
+
+priv fn press_dab(mut l: Layer,k: u64,bits: u32,brush: CmykBrush,inks: [f32; 4],w: f32,noise: f32,locked: bool,erase: bool) {
+    let pair = press_dab_sample(l.process[k],l.canvas.pixels[k]>>24,l.process_alpha,bits,inks,w,noise,locked,erase)
+    l.process[k] = pair[0]
+    l.canvas.pixels[k] = press_display(pair[0],pair[1],brush.display)
+}
+
+priv fn press_dab_sample(old: u32,start: u32,transparent: bool,bits: u32,inks: [f32; 4],w: f32,noise: f32,locked: bool,erase: bool) -> [u32; 2] {
+    let alpha = start
+    let a = alpha.to_f32()/255.0f32
+    let jitter = (noise-0.5f32)/255.0f32
+    let out = old
+    if !transparent || locked {
+        if alpha == 0u32 { return [old,alpha] }
+        out = cmyk_stroke(old,bits,inks,w,noise)
+    } else if erase && bits == 15u32 {
+        alpha = ink_byte8(a*(1.0f32-w)+jitter).to_u32()
+    } else {
+        let ao = w+a*(1.0f32-w)
+        let ink = ramp_rgba(~old)
+        for i in 0u64..4u64 {
+            if (bits&component_bit(i.to_i32())) != 0u32 {
+                ink[i] = (inks[i]*w+ink[i]*a*(1.0f32-w))/ao+jitter
+            }
+        }
+        out = cmyk_pack(ink)
+        if bits == 15u32 { alpha = ink_byte8(ao+jitter).to_u32() }
+    }
+    [out,alpha]
+}
+
+priv fn press_fill(mut l: Layer,sel: Selection,bits: u32,src: [f32; 4],rgba: [f32; 4],opacity: f32,mode: BlendMode,picked: bool,locked: bool,display: [f32],separate: [f32]) {
+    let keep = press_keep(bits)
+    let width = l.canvas.width.to_u64()
+    let solid = cmyk_pack(src)
+    for k in 0u64..l.process.len() {
+        let w = if sel.active { opacity*(sel.mask[k].to_f32()/255.0f32) } else { opacity }
+        if w <= 0.0f32 { continue }
+        if mode == .Dissolve {
+            let threshold = (ramp_threshold(k%width,k/width)*255.0f32).to_u32()+1u32
+            if threshold > (w*255.0f32+0.5001f32).to_u32() { continue }
+            w = 1.0f32
+        }
+        let alpha = l.canvas.pixels[k]>>24
+        let a = alpha.to_f32()/255.0f32
+        let ao = w+a*(1.0f32-w)
+        let old = l.process[k]
+        let out = solid
+        if w < 1.0f32 {
+            let base = ramp_rgba(~old)
+            if picked {
+                let weight = if locked { w } else { w/ao }
+                for i in 0u64..4u64 { base[i] = openshopblood.lab_math.mix(base[i],src[i],weight) }
+                out = cmyk_pack(base)
+            } else {
+                let rgb = coated_rgb(display,base)
+                for i in 0u64..3u64 {
+                    rgb[i] = if locked { openshopblood.lab_math.mix(rgb[i],rgba[i],w) }
+                        else { ((1.0f32-w)*a*rgb[i]+(1.0f32-a)*w*rgba[i]+w*a*rgba[i])/ao }
+                }
+                out = cmyk_pack(coated_inks(separate,rgb))
+            }
+        }
+        if !locked && bits == 15u32 { alpha = ink_byte8(ao).to_u32() }
+        out = (old&keep) | (out&~keep)
+        l.process[k] = out
+        l.canvas.pixels[k] = press_display(out,alpha,display)
+    }
+}

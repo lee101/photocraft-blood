@@ -1,0 +1,20 @@
+namespace openshopblood
+
+test "brush preflight rejects invalid settings and unresolved library entries" {
+    for raw in [
+        r#"[{"op":"tools.setBrush","size":-1}]"#,
+        r#"[{"op":"tools.setBrush","brush":{"spacing":11}}]"#,
+        r#"[{"op":"tools.setBrush","preset":"No such preset"}]"#,
+        r#"[{"op":"tools.setBrush","preset":"Hard Pencil","presetOccurrence":99}]"#,
+        r#"[{"op":"brush.presets.delete","index":999}]"#
+    ] {
+        let cmds = std.json.decode<Vec<std.json.Value>>(raw) catch { _ => { assert false; return } }
+        if batch_steps(cmds) is .Ok(_) { assert false }
+    }
+}
+
+test "a translucent starting layer is not its own backdrop" {
+    let .Some(d) = Document.new(20,16,0x80665544u32) else { assert false }
+    assert d.background_color == 0u32
+    assert d.composite.pixels[0] == 0x80665544u32
+}

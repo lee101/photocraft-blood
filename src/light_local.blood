@@ -1,0 +1,152 @@
+namespace openshopblood
+
+priv struct LtMove {
+    a: Vec<f32> = [],
+    b: Vec<f32> = [],
+    color: f32 = 0.0f32,
+}
+
+priv fn lt_pass(v: [f32],n: u64,lines: u64,r: u64,vertical: bool) -> Vec<f32> {
+    let out = Vec.filled(v.len,0.0f32)
+    let prefix = Vec.filled(n+1u64,0.0f64)
+    let step = if vertical { lines } else { 1u64 }
+    for line in 0u64..lines {
+        let start = if vertical { line } else { line*n }
+        for i in 0u64..n { prefix[i+1u64] = prefix[i]+v[start+i*step].to_f64() }
+        for i in 0u64..n {
+            let left = if i > r { i-r } else { 0u64 }
+            let right = std.num.min(i+r+1u64,n)
+            out[start+i*step] = ((prefix[right]-prefix[left])/(right-left).to_f64()).to_f32()
+        }
+    }
+    out
+}
+
+priv fn lt_box(v: [f32],w: u64,h: u64,r: u64) -> Vec<f32> {
+    let rows = lt_pass(v,w,h,r,false)
+    lt_pass(rows,h,w,r,true)
+}
+
+priv fn lt_gauss(v: Vec<f32>,w: u64,h: u64,sigma: f32) -> Vec<f32> {
+    let out = v.clone()
+    if sigma < 0.3f32 { return out }
+    let d = 12.0f32*sigma*sigma
+    let width = std.f32.sqrt(d/3.0f32+1.0f32).to_u64()
+    if width%2u64 == 0u64 { width -= 1u64 }
+    let x = width.to_f32()
+    let m = std.f32.round((d-3.0f32*x*x-12.0f32*x-9.0f32)/(-4.0f32*x-4.0f32))
+    for i in 0u64..3u64 {
+        let r = width/2u64
+        if i.to_f32() >= m || (width == 1u64 && m >= 3.0f32 && i == 0u64) { r += 1u64 }
+        if r > 0u64 { out = lt_box(out,w,h,r) }
+    }
+    out
+}
+
+priv fn lt_range(u: [f32],w: u64,h: u64) -> (f32,f32) {
+    let f = std.num.min((std.num.max(w,h)+255u64)/256u64,std.num.min(w,h))
+    let sorted: Vec<f32> = []
+    for y in 0u64..(h/f) {
+        for x in 0u64..(w/f) {
+            let sum = 0.0f32
+            for j in 0u64..f {
+                for i in 0u64..f { sum += u[(y*f+j)*w+x*f+i] }
+            }
+            sorted.push(sum/(f*f).to_f32())
+        }
+    }
+    std.slice.sort_f32(mut sorted)
+    (lt_quantile(sorted,0.01f32),lt_quantile(sorted,0.99f32))
+}
+
+priv fn lt_local_table(shadow: bool,up: bool,full: bool) -> Vec<f32> {
+    if shadow {
+        if up { return if full { lt_data_shadows_up_100() } else { lt_data_shadows_up_50() } }
+        return if full { lt_data_shadows_down_100() } else { lt_data_shadows_down_50() }
+    }
+    if up { return if full { lt_data_highlights_up_100() } else { lt_data_highlights_up_50() } }
+    if full { lt_data_highlights_down_100() } else { lt_data_highlights_down_50() }
+}
+
+priv fn lt_fit_move(t: [f32],u: [f32],blurs: Vec<Vec<f32>>,lo: f32,span: f32,mut out: Vec<f32>,f: f32,full: bool) {
+    let amplitude = span*photo_power(span/6.0f32,t[0]-1.0f32)
+    let limit = std.num.min(6.0f32,span)
+    for i in 0u64..u.len {
+        let x = std.num.max(0.0f32,std.num.min(13.0f32,((u[i]-lo)/span+0.1f32)/0.1f32))
+        let j = std.num.min(12u64,x.to_u64())
+        let s = x-j.to_f32()
+        let v = openshopblood.light_math.local(t[j+1u64],t[j+2u64],s)
+        for k in 0u64..5u64 {
+            let delta = (u[i]-blurs[k][i])/span
+            let r = j+15u64+28u64*k+(if delta < 0.0f32 { 14u64 } else { 0u64 })
+            v += openshopblood.light_math.local(t[r],t[r+1u64],s)*delta
+        }
+        let d = std.num.max(-limit,std.num.min(limit,amplitude*v))
+        out[i] = if full { openshopblood.light_math.mix(out[i],d,f) } else { d*f }
+    }
+}
+
+priv fn lt_keep(d: f32,u: f32) -> f32 {
+    if d < 0.0f32 { d*ramp_unit(-u/0.2f32) } else { d }
+}
+
+priv fn lt_moves(mut cells: Vec<[f32; 4]>,w: u64,h: u64,exact: bool,amount: f32,shadow: bool) -> LtMove {
+    let u = Vec.filled(cells.len(),0.0f32)
+    let sum = 0.0
+    let count = 0u64
+    for i in 0u64..cells.len() {
+        let c = cells[i]
+        if c[3] > 0.0f32 {
+            u[i] = lt_level([c[0],c[1],c[2]])
+            sum += u[i].to_f64()
+            count += 1u64
+        }
+    }
+    if count == 0u64 { return LtMove {} }
+    let mean = (sum/count.to_f64()).to_f32()
+    for i in 0u64..cells.len() { if cells[i][3] <= 0.0f32 { u[i] = mean } }
+    let (lo,hi) = lt_range(u,w,h)
+    let span = hi-lo
+    if span <= 0.0001f32 { return LtMove {} }
+    let blurs: Vec<Vec<f32>> = []
+    for scale in [0.01f32,0.03f32,0.1f32,0.3f32,1.0f32] {
+        blurs.push(lt_gauss(u,w,h,scale*std.num.max(w,h).to_f32()))
+    }
+    let up = amount > 0.0f32
+    let f = std.f32.abs(amount/100.0f32)*2.0f32
+    let d = Vec.filled(u.len(),0.0f32)
+    lt_fit_move(lt_local_table(shadow,up,false),u,blurs,lo,span,mut d,std.num.min(1.0f32,f),false)
+    if f > 1.0f32 { lt_fit_move(lt_local_table(shadow,up,true),u,blurs,lo,span,mut d,f-1.0f32,true) }
+    let color = if shadow { if up { 0.082f32 } else { 0.05f32 } } else if up { 0.8f32 } else { 0.787f32 }
+    for i in 0u64..d.len() {
+        let z = if shadow { lt_keep(d[i],u[i]) } else { d[i] }
+        if !exact { d[i] = z }
+        let c = cells[i]
+        if c[3] > 0.0f32 {
+            let o = lt_moved([c[0],c[1],c[2]],z,color)
+            cells[i] = [o[0],o[1],o[2],c[3]]
+        }
+    }
+    if exact { return LtMove { a: move d,color } }
+    let mu = lt_box(u,w,h,2u64)
+    let md = lt_box(d,w,h,2u64)
+    for i in 0u64..u.len() { d[i] *= u[i]; u[i] *= u[i] }
+    let ud = lt_box(d,w,h,2u64)
+    let uu = lt_box(u,w,h,2u64)
+    for i in 0u64..u.len() {
+        u[i] = openshopblood.light_math.guided(mu[i],md[i],ud[i],uu[i])
+        d[i] = md[i]-u[i]*mu[i]
+    }
+    LtMove { a: lt_box(u,w,h,2u64),b: lt_box(d,w,h,2u64),color }
+}
+
+priv fn lt_sample(v: [f32],w: u64,h: u64,x: f32,y: f32) -> f32 {
+    let i = std.num.min(w-1u64,std.num.max(0.0f32,x).to_u64())
+    let j = std.num.min(h-1u64,std.num.max(0.0f32,y).to_u64())
+    let r = std.num.min(i+1u64,w-1u64)
+    let b = std.num.min(j+1u64,h-1u64)
+    let tx = ramp_unit(x-i.to_f32())
+    let top = openshopblood.light_math.mix(v[j*w+i],v[j*w+r],tx)
+    let bottom = openshopblood.light_math.mix(v[b*w+i],v[b*w+r],tx)
+    openshopblood.light_math.mix(top,bottom,ramp_unit(y-j.to_f32()))
+}

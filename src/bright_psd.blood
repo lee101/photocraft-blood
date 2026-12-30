@@ -1,0 +1,104 @@
+namespace openshopblood
+
+priv fn bright_word(data: [u8],mut r: PsdCursor) -> f32 {
+    let v = psd_take(data,mut r,2u64).to_i32()
+    (if v >= 32768 { v-65536 } else { v }).to_f32()
+}
+
+priv fn bright_descriptor(d: [u8],little: bool) -> Option<BrightSettings> {
+    let r = TyReader { pos: 0u64,little }
+    if r.num(d,4u64)? != 16u64 { return .None }
+    let n = ramp_header(d,mut r)?
+    let p = BrightSettings { original: !little }
+    let b = false
+    let c = false
+    for _ in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "presetFileName" && tag == "TEXT" { let _ = r.text(d)?; continue }
+        let v = bw_number(d,mut r,tag)?
+        if key == "Brgh" { p.brightness = v.to_f32(); b = true }
+        else if key == "Cntr" { p.contrast = v.to_f32(); c = true }
+        else if key == "useLegacy" { p.legacy = v != 0.0 }
+        else if key != "Vrsn" && key != "means" && key != "Lab " && key != "Auto" && key != "presetKind" {
+            // The extended Light adjustment also uses brit. Never flatten it into two sliders.
+            return .None
+        }
+    }
+    if !b || !c { return .None }
+    .Some(p)
+}
+
+priv fn bright_read(data: [u8],brit: PsdCursor,cged: Option<PsdCursor>,mut l: Layer,press: bool) -> Option<()> {
+    if l.node.kind != .Raster || brit.end-brit.pos < 4u64 { return .None }
+    let r = brit
+    let p = BrightSettings { legacy: true,original: !brit.little }
+    p.brightness = bright_word(data,mut r)
+    p.contrast = bright_word(data,mut r)
+    let light: Option<LightSettings> = .None
+    if cged is .Some(desc) {
+        let body = data[desc.pos..desc.end]
+        light = lt_descriptor(body,desc.little)
+        if light is .Some(v) {
+            p = BrightSettings { contrast: std.num.max(-50.0f32,v.values[1]),original: v.original }
+        } else { p = bright_descriptor(body,desc.little)? }
+    }
+    let limit = if p.legacy { 100.0f32 } else { 150.0f32 }
+    if std.f32.abs(p.brightness) > limit || std.f32.abs(p.contrast) > 100.0f32 { return .None }
+    l.node.rgb_adjust = !press
+    l.node.kind = .Adjustment
+    l.node.adjustment = LayerAdjustment.default(.BrightnessContrast)
+    l.node.adjustment.bright = p
+    if !press && light is .Some(settings) {
+        l.node.adjustment.kind = .Light
+        l.node.adjustment.light = settings
+    }
+    if p.original {
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        bright_block(mut out,"brit",data[brit.pos..brit.end])
+        if cged is .Some(desc) { bright_block(mut out,"CgEd",data[desc.pos..desc.end]) }
+        l.adjust_descriptor = std.bytes.Bytes.into_vec(move out)
+    }
+    .Some(())
+}
+
+// PSD writers count layer-info padding in the length. Some legacy brit
+// records arrive as seven bytes plus an external pad; normalize on save.
+priv fn bright_block(mut out: std.bytes.Bytes,key: str,body: [u8]) {
+    out.push_str("8BIM")
+    out.push_str(key)
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_bytes(body)
+    smart_block_end(mut out,at)
+}
+
+priv fn bright_write(p: BrightSettings,raw: [u8],mut out: std.bytes.Bytes) {
+    if p.original && raw.len != 0u64 { out.push_bytes(raw); return }
+    let b = std.f32.round(p.brightness).to_i32()
+    let c = std.f32.round(p.contrast).to_i32()
+    out.push_str("8BIMbrit")
+    out.push_u32_be(8u32)
+    out.push_u16_be((b&65535).to_u16())
+    out.push_u16_be((c&65535).to_u16())
+    out.push_u16_be(127u16)
+    out.push_u16_be(0u16)
+    out.push_str("8BIMCgEd")
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(16u32)
+    smart_desc(mut out,"null",7u32)
+    let keys = ["Vrsn","Brgh","Cntr","means","Lab ","useLegacy","Auto"]
+    let values = [1i32,b,c,127]
+    for i in 0u64..7u64 {
+        ty_id(mut out,keys[i])
+        if i < 4u64 {
+            out.push_str("long")
+            out.push_u32_be(values[i].to_u32())
+        } else {
+            out.push_str("bool")
+            out.push_byte(if i == 5u64 && p.legacy { 1u8 } else { 0u8 })
+        }
+    }
+    smart_block_end(mut out,at)
+}

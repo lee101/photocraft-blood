@@ -1,0 +1,132 @@
+namespace openshopblood
+
+// A merged CMYK source is separated again from the floating point
+// composite. A layer source supplies its original ink densities.
+priv fn calc_cmyk_read(d: Document,mut plane: CalcPlane,part: i32,layer: i32,mono: bool,invert: bool) -> bool {
+    if press_stack(d.layers) { return press_source(d,mut plane,part,layer,mono,invert,false) }
+    let merged = layer < 0
+    let .Some(display) = coated_table(true) else { return false }
+    if !cmyk_matches(d,display) || part > 3 { return false }
+    if !merged && !mono && part < 0 {
+        plane.plates = d.channels.cmyk.clone()
+        plane.inverted = invert
+        return true
+    }
+    let separate: Vec<f32> = []
+    if merged {
+        let .Some(table) = coated_table(false) else { return false }
+        separate = move table
+    }
+    let n = d.channels.cmyk.len()
+    let color = !mono && part < 0
+    if color { plane.tones = Vec.filled(n,[0.0f32; 4]) }
+    else { plane.mono = Vec.filled(n,0.0f32) }
+    let previous = 0u32
+    let level = 0.0f32
+    let tones = [0.0f32; 4]
+    for k in 0u64..n {
+        let p = d.channels.cmyk[k]
+        if k == 0u64 || p != previous {
+            previous = p
+            let ink = ramp_rgba(~p)
+            if merged { ink = coated_inks(separate,coated_rgb(display,ink)) }
+            if color {
+                tones = calc_ink_tones(ink,invert)
+            } else {
+                if part >= 0 { level = 1.0f32-ink[part.to_u64()] }
+                else {
+                    let rgb = coated_rgb(display,ink)
+                    level = openshopblood.palette_math.gray(rgb[0],rgb[1],rgb[2])
+                }
+            }
+        }
+        if color { plane.tones[k] = tones }
+        else { plane.mono[k] = level }
+    }
+    true
+}
+
+priv fn calc_ink_tones(ink: [f32; 4],invert: bool) -> [f32; 4] {
+    let tones = ink
+    for v in mut tones {
+        let density = if invert { 1.0f32-v } else { v }
+        v = openshopblood.calc_math.tone(density)
+    }
+    tones
+}
+
+priv fn calc_tones(src: CalcPlane,k: u64) -> [f32; 4] {
+    if !src.plates.is_empty() { calc_ink_tones(ramp_rgba(~src.plates[k]),src.inverted) }
+    else { src.tones[k] }
+}
+
+priv fn cmyk_reblend(mut pixels: Vec<u32>,sel: Selection,bits: u32,blend: CalcBlend,src: CalcPlane,mask: [f32],keep: bool) -> bool {
+    if bits == 15u32 && blend.whole { return false }
+    let n = pixels.len()
+    if mask.len != 0u64 && mask.len != n { return false }
+    if src.plates.len() != n && src.tones.len() != n && src.samples.len() != n && src.rgb.len() != n && src.mono.len() != n { return false }
+    if keep && bits == 15u32 && n >= 131072u64 && src.plates.len() == n && mask.len == 0u64 && !sel.active {
+        calc_table(mut pixels,src,blend,false)
+        return true
+    }
+    cmyk_direct(mut pixels,sel,bits,blend,src,mask,keep)
+    true
+}
+
+priv fn cmyk_direct(mut pixels: Vec<u32>,sel: Selection,bits: u32,blend: CalcBlend,src: CalcPlane,mask: [f32],keep: bool) {
+    for k in 0u64..pixels.len() {
+        let w = calc_weight(sel,blend.opacity,mask,k)
+        if w <= 0.0f32 { continue }
+        pixels[k] = calc_process_pixel(pixels[k],bits,blend,src,k,keep,w,1.0f32,1.0f32)
+    }
+}
+
+priv fn calc_process_pixel(p: u32,bits: u32,blend: CalcBlend,src: CalcPlane,k: u64,keep: bool,w: f32,a: f32,ao: f32) -> u32 {
+    let top = [0.0f32; 4]
+    if !src.tones.is_empty() || !src.plates.is_empty() { top = calc_tones(src,k) }
+    else {
+        let v = calc_rgb(src,k)
+        top = [v[0],v[1],v[2],v[0]]
+    }
+    let ink = ramp_rgba(~p)
+    for i in 0i32..4i32 {
+        if (bits&component_bit(i)) == 0u32 { continue }
+        let j = i.to_u64()
+        let b = 1.0f32-ink[j]
+        let mixed = calc_apply(blend,b,top[j])
+        ink[j] = if keep { openshopblood.calc_math.plate_mix(b,mixed,w) }
+            else { 1.0f32-openshopblood.calc_math.over(b,top[j],mixed,a,w,ao) }
+    }
+    cmyk_pack(ink)
+}
+
+priv fn calc_cmyk_apply(mut d: Document,t: ApplyTarget,blend: CalcBlend,src: CalcPlane,mask: [f32],keep: bool) -> bool {
+    let .Some(table) = coated_table(true) else { return false }
+    if press_stack(d.layers) {
+        if !press_matches(d,table) { return false }
+        let j = d.active_layer().to_u64()
+        return press_apply(mut d.layers.layers[j],d.selection,t,blend,src,mask,keep,table)
+    }
+    if !cmyk_matches(d,table) || !cmyk_reblend(mut d.channels.cmyk,d.selection,t.bits,blend,src,mask,keep) { return false }
+    cmyk_render(d.channels.cmyk,mut d.layers.layers[0].canvas.pixels,table,0u32)
+    true
+}
+
+// The modal owns the document and validates its preview at entry. The
+// composite preview can reuse the plate scratch buffer until commit.
+priv fn cmyk_apply_picture(d: Document,c: CalcCommand,blend: CalcBlend,src: CalcPlane,mask: [f32]) -> Option<Vec<u32>> {
+    let t = calc_target(d,c)?
+    let locked = stroke_lock(d.layers,d.active_layer())?
+    if !cmyk_flat(d) || d.channels.cmyk.len() != d.composite.pixels.len() { return .None }
+    let pixels = d.channels.cmyk.clone()
+    let keep = c.preserveTransparency || locked || opaque_background(d)
+    if !cmyk_reblend(mut pixels,d.selection,t.bits,blend,src,mask,keep) { return .None }
+    let table = coated_table(true)?
+    let previous = 0u32
+    let display = 0u32
+    for p in mut pixels {
+        if display == 0u32 || p != previous { previous = p; display = coated_display(table,p) }
+        p = display
+    }
+    .Some(move pixels)
+}

@@ -1,0 +1,78 @@
+namespace openshopblood
+
+priv fn calc_gray_picture(blend: CalcBlend,top: CalcPlane,base: CalcPlane,mask: CalcPlane) -> Vec<u32> {
+    let pixels = Vec.filled(top.mono.len(),0u32)
+    for k in 0u64..pixels.len() {
+        let a = if mask.mono.is_empty() { 1.0f32 } else { mask.mono[k] }
+        let level = calc_level(blend,base.mono[k],top.mono[k],a,true)
+        pixels[k] = openshopblood.channel_math.gray_pixel(level.to_u32())
+    }
+    pixels
+}
+
+priv fn run_calc_preview_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1920,1080,0u32) else { return 1u8 }
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[0].canvas.pixels[k] = 0xff000000u32 | ((k*137119u64)&0xffffffu64).to_u32()
+    }
+    let spec = CalcSpec { channel: .Some(.Str { value: "green" }) }
+    let blend = CalcBlend { mode: .Screen,opacity: 0.63f32 }
+    let mask = CalcPlane {}
+    let a = std.perf.now_ns()
+    let .Some(top) = calc_read(mut d,CalcSpec {},true,false) else { return 1u8 }
+    let .Some(base) = calc_read(mut d,spec,true,false) else { return 1u8 }
+    let first = calc_gray_picture(blend,top,base,mask)
+    let b = std.perf.now_ns()
+    let second = calc_gray_picture(blend,top,base,mask)
+    let end = std.perf.now_ns()
+    if first != second { return 1u8 }
+    let full = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let reuse = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1920x1080 Calculations preview, identical pixels: read + blend $full ms, cached sources $reuse ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_lab_preview_benchmark()
+}
+
+priv fn run_lab_preview_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0u32) else { return 1u8 }
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[0].canvas.pixels[k] = 0xff000000u32 | ((k*137119u64)&0xffffffu64).to_u32()
+    }
+    if !lab_finish(mut d) { return 1u8 }
+    let c = CalcCommand { op: "image.applyImage",blending: "softLight",opacity: 63.0 }
+    let .Some(blend) = calc_blending(c) else { return 1u8 }
+    let a = std.perf.now_ns()
+    let .Some(top) = calc_read(mut d,c.source,false,true) else { return 1u8 }
+    let .Some(first) = lab_apply_picture(d,c,blend,top,[]) else { return 1u8 }
+    let b = std.perf.now_ns()
+    let .Some(second) = lab_apply_picture(d,c,blend,top,[]) else { return 1u8 }
+    let end = std.perf.now_ns()
+    if first != second || !apply_image(mut d,c,blend,top,[]) || d.layers.layers[0].canvas.pixels != second { return 1u8 }
+    let full = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let reuse = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1024x1024 Lab Apply Image, identical preview and commit: read + blend $full ms, cached source $reuse ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_cmyk_preview_benchmark()
+}
+
+priv fn run_cmyk_preview_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(1024,1024,0u32) else { return 1u8 }
+    for k in 0u64..d.composite.pixels.len() {
+        d.layers.layers[0].canvas.pixels[k] = ((k*137119u64)&0xffffffffu64).to_u32()
+    }
+    if !cmyk_finish(mut d) { return 1u8 }
+    let c = CalcCommand { op: "image.applyImage",blending: "softLight",opacity: 63.0 }
+    let .Some(blend) = calc_blending(c) else { return 1u8 }
+    let a = std.perf.now_ns()
+    let .Some(top) = calc_read(mut d,c.source,false,true) else { return 1u8 }
+    let .Some(first) = cmyk_apply_picture(d,c,blend,top,[]) else { return 1u8 }
+    let b = std.perf.now_ns()
+    let .Some(second) = cmyk_apply_picture(d,c,blend,top,[]) else { return 1u8 }
+    let end = std.perf.now_ns()
+    if first != second || !apply_image(mut d,c,blend,top,[]) || d.layers.layers[0].canvas.pixels != second { return 1u8 }
+    let full = fmt_f64_3((b-a).to_f64()/1000000.0)
+    let reuse = fmt_f64_3((end-b).to_f64()/1000000.0)
+    let msg = "1024x1024 CMYK Apply Image, identical preview and commit: read + blend $full ms, cached source $reuse ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_cmyk_benchmark()
+}

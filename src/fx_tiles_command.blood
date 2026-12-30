@@ -1,0 +1,75 @@
+namespace openshopblood
+
+priv fn fx_tile_fill(i: i32,psd: bool) -> str {
+    if psd { return match i { 0 => "FlBc",1 => "FlFr",2 => "FlIn",_ => "FlSm" } }
+    match i { 0 => "background",1 => "foreground",2 => "inverse",_ => "unaltered" }
+}
+
+priv fn fx_tile_mode(name: str,psd: bool) -> Option<i32> {
+    for i in 0i32..4i32 { if name == fx_tile_fill(i,psd) { return .Some(i) } }
+    .None
+}
+
+priv fn fx_tiles_update(mut item: SmartFilter,p: FxDetailArgs) -> bool {
+    if p.count is .Some(v) {
+        if !(v >= 1.0 && v <= 99.0) { return false }
+        item.params.levels = type_round(v)
+    }
+    if p.maxOffset is .Some(v) {
+        if !(v >= 1.0 && v <= 99.0) { return false }
+        let offset = v
+        item.strength = .Some(offset)
+        item.params.amount_percent = type_round(offset)
+    }
+    if p.fill is .Some(name) {
+        let .Some(mode) = fx_tile_mode(name,false) else { return false }
+        item.pattern_mode = mode
+    }
+    if p.foreground is .Some(fg) {
+        item.ink = fx_paper(fg) ?? [0.0,0.0,0.0,1.0]
+    }
+    if p.background is .Some(bg) {
+        item.paper = fx_paper(bg) ?? [1.0f64; 4]
+    }
+    fx_valid(item)
+}
+
+priv fn fx_pattern_color(color: [f64; 4]) -> str {
+    let values: Vec<f64> = []
+    for v in color { values.push(v.to_f32().to_f64()) }
+    std.json.encode(values)
+}
+
+priv fn fx_tiles_reply(item: SmartFilter) -> str {
+    let count = item.params.levels
+    let seed = item.params.seed
+    let offset = std.json.encode(fx_strength(item).to_f32().to_f64())
+    let fill = fx_tile_fill(item.pattern_mode,false)
+    let fg = fx_pattern_color(item.ink)
+    let bg = fx_pattern_color(item.paper)
+    "{\"filter\":\"tiles\",\"count\":$count,\"maxOffset\":$offset,\"fill\":\"$fill\",\"foreground\":$fg,\"background\":$bg,\"seed\":$seed}"
+}
+
+priv fn fx_read_tiles(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 3u64 { return .None }
+    item.params.seed = 0u32
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "FlCl" {
+            if tag != "enum" || r.id(d,false)? != "FlCl" { return .None }
+            item.pattern_mode = fx_tile_mode(r.id(d,false)?,true)?
+            seen |= 4u32
+        } else {
+            if tag != "long" { return .None }
+            let v = fx_read_num(d,mut r,tag)?
+            if v < 1 || v > 99 { return .None }
+            if key == "TlNm" { item.params.levels = v; seen |= 1u32 }
+            else if key == "TlOf" { item.params.amount_percent = v; seen |= 2u32 }
+            else { return .None }
+        }
+    }
+    if seen != 7u32 { return .None }
+    .Some(())
+}

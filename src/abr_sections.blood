@@ -1,0 +1,109 @@
+namespace openshopblood
+
+priv struct AbrSources {
+    pattern_ids: std.Map<str,u64> = std.Map.new<str,u64>(),
+    pattern_names: std.Map<str,u64> = std.Map.new<str,u64>(),
+    ids: std.Map<str,u64> = std.Map.new<str,u64>(),
+    sizes: Vec<i32> = [],
+}
+
+priv fn abr_sample(data: [u8],mut r: PsdCursor,sub: u32,mut book: AbrLibrary,mut src: AbrSources,mut budget: u64) -> Option<()> {
+    let length = psd_take(data,mut r,1u64).to_u64()
+    let name = psd_sub(mut r,length)
+    let _ = psd_sub(mut r,if sub == 1u32 { 10u64 } else { 264u64 })
+    if r.bad { return .None }
+    let id = std.text.from_utf8_lossy(data[name.pos..name.end])
+    let p = abr_plane(data,mut r,"",false,0.25f32,mut book,mut budget)?
+    if src.ids.lookup_str(id).is_none() { src.ids.insert(move id,src.sizes.len()) }
+    src.sizes.push(p.size)
+    .Some(())
+}
+
+priv fn abr_signature(data: [u8],pos: u64) -> bool {
+    pos+4u64 <= data.len && data[pos] == 56u8 && data[pos+1u64] == 66u8 && data[pos+2u64] == 73u8 && data[pos+3u64] == 77u8
+}
+
+priv fn abr_sections(data: [u8],mut r: PsdCursor) -> Option<AbrLibrary> {
+    let sub = psd_take(data,mut r,2u64)
+    if sub != 1u32 && sub != 2u32 { return .None }
+    let book = AbrLibrary {}
+    let src = AbrSources {}
+    let hierarchy: Option<PsdCursor> = .None
+    let lists: Vec<PsdCursor> = []
+    let budget = 134217728u64
+    while r.end-r.pos >= 12u64 {
+        if !psd_tag(data,mut r,"8BIM") { book.partial = true; break }
+        let key = psd_sub(mut r,4u64)
+        let length = psd_take(data,mut r,4u64).to_u64()
+        if length > r.end-r.pos { book.partial = true }
+        let actual = std.num.min(length,r.end-r.pos)
+        let section = psd_sub(mut r,actual)
+        // Some writers omit the inter-section padding.
+        let pad = (4u64-length%4u64)%4u64
+        if pad != 0u64 && !abr_signature(data,r.pos) && abr_signature(data,r.pos+pad) { r.pos += pad }
+        if psd_key(data,key,"samp") {
+            while section.end-section.pos >= 4u64 {
+                if book.samples.len() >= 20000u64 { book.partial = true; break }
+                let n = psd_take(data,mut section,4u64).to_u64()
+                if n == 0u64 { break }
+                if n > section.end-section.pos { book.skipped += 1u64; break }
+                let padded = std.num.min((n+3u64)/4u64*4u64,section.end-section.pos)
+                let part = psd_sub(mut section,padded)
+                if abr_sample(data,mut part,sub,mut book,mut src,mut budget).is_none() {
+                    if budget == 0u64 { return .None }
+                    book.skipped += 1u64
+                }
+            }
+        } else if psd_key(data,key,"patt") {
+            // Only publish complete blocks. Failed records still spend the shared budget.
+            if abr_patterns(data,mut section,mut budget,20000u64-book.patterns.len()) is .Some(tiles) {
+                for tile in move tiles {
+                    let index = book.patterns.len()
+                    if !tile.id.is_empty() && src.pattern_ids.lookup_str(tile.id).is_none() {
+                        src.pattern_ids.insert(tile.id.clone(),index)
+                    }
+                    if !tile.name.is_empty() && src.pattern_names.lookup_str(tile.name).is_none() {
+                        src.pattern_names.insert(tile.name.clone(),index)
+                    }
+                    book.patterns.push(move tile)
+                }
+            } else { book.partial = true }
+        } else if psd_key(data,key,"desc") {
+            if lists.len() >= 20000u64 { return .None }
+            lists.push(section)
+        } else if psd_key(data,key,"phry") { hierarchy = .Some(section) }
+        else if !psd_key(data,key,"lPdc") { book.partial = true }
+    }
+    // References may precede the samples, and many settings can share one grid.
+    let seen = 0u64
+    for section in lists {
+        let d = data[section.pos..section.end]
+        let reader = TyReader { pos: 0u64,little: false }
+        let t: Vec<AbrField> = [AbrField {}]
+        if reader.num(d,4u64) != .Some(16u64) || abr_fields(d,mut reader,mut t,"","Objc",0).is_none() {
+            book.partial = true
+            continue
+        }
+        let list = abr_find(t,1u64,"Brsh")
+        if t[list].kind != "VlLs" { book.partial = true; continue }
+        let i = list+1u64
+        while i < t[list].end {
+            if seen >= 20000u64 { book.partial = true; break }
+            if t[i].kind == "Objc" {
+                seen += 1u64
+                if abr_map(t,i,seen,src,mut book) is .Some(p) { book.presets.push(move p) }
+                else { book.skipped += 1u64 }
+            }
+            i = t[i].end
+        }
+    }
+    if seen == 0u64 {
+        for j in 0u64..book.samples.len() {
+            book.presets.push(AbrPreset { name: "Sampled Brush ${j+1u64}",size: src.sizes[j],spacing: 0.25f32,sample: .Some(j),
+                settings: std.json.encode(AbrMotion { size: src.sizes[j].to_f64() }) })
+        }
+    }
+    if hierarchy is .Some(h) && !abr_folders(data[h.pos..h.end],seen,mut book) { book.partial = true }
+    if book.presets.is_empty() { return .None }
+    .Some(move book)
+}

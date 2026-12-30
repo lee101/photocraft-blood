@@ -1,0 +1,133 @@
+namespace openshopblood
+
+// Decode the profile once per gesture, not per pointer sample.
+priv struct CmykBrush {
+    display: Vec<f32> = [],
+    inks: [f32; 4] = [0.0f32; 4],
+}
+
+priv fn cmyk_brush(press: bool,swatch: u32) -> Option<CmykBrush> {
+    if !press { return .Some(CmykBrush {}) }
+    let separate = coated_table(false)?
+    let rgb = ramp_rgba(swatch)
+    let inks = coated_inks(separate,[rgb[0],rgb[1],rgb[2]])
+    .Some(CmykBrush { display: coated_table(true)?,inks })
+}
+
+priv fn cmyk_stroke(p: u32,bits: u32,inks: [f32; 4],amount: f32,noise: f32) -> u32 {
+    let shifts = [16u32,8u32,0u32,24u32]
+    let out = p
+    for i in 0i32..4i32 {
+        if (bits&component_bit(i)) == 0u32 { continue }
+        let shift = shifts[i.to_u64()]
+        let old = ((~p>>shift)&255u32).to_f32()/255.0f32
+        let ink = openshopblood.channel_math.stroke(old,inks[i.to_u64()],amount,noise)
+        out = (out & ~(255u32<<shift)) | ((255u8-ink_byte8(ink)).to_u32()<<shift)
+    }
+    out
+}
+
+priv fn cmyk_pack(inks: [f32; 4]) -> u32 {
+    ~((ink_byte8(inks[0]).to_u32()<<16) | (ink_byte8(inks[1]).to_u32()<<8)
+        | ink_byte8(inks[2]).to_u32() | (ink_byte8(inks[3]).to_u32()<<24))
+}
+
+priv fn cmyk_fill(mut d: Document,bits: u32,rgba: [f32; 4],opacity: f32,mode: BlendMode,picked: Option<Vec<f64>>) -> Option<()> {
+    let display = coated_table(true)?
+    if !press_paint_ok(d,display) { return .None }
+    let separate = coated_table(false)?
+    let normal = mode == .Normal || mode == .Dissolve
+    let src = coated_inks(separate,[rgba[0],rgba[1],rgba[2]])
+    if picked is .Some(inks) {
+        if inks.len() != 4u64 || rgba[3] != 1.0f32 { return .None }
+        for i in 0u64..4u64 { src[i] = ramp_unit(inks[i].to_f32()) }
+    }
+    if press_stack(d.layers) {
+        let j = d.active_layer().to_u64()
+        let locked = stroke_lock(d.layers,d.active_layer())?
+        if !normal || press_virtual(d.layers.layers[j]) { return .None }
+        press_fill(mut d.layers.layers[j],d.selection,bits,src,rgba,opacity,mode,picked.is_some(),locked,display,separate)
+        return .Some(())
+    }
+    let solid = cmyk_pack(src)
+    let preview = coated_display(display,solid)
+    let width = d.width().to_u64()
+    let mask = 0u32
+    let shifts = [16u32,8u32,0u32,24u32]
+    for i in 0i32..4i32 {
+        if (bits&component_bit(i)) != 0u32 { mask |= 255u32<<shifts[i.to_u64()] }
+    }
+    let previous = 0u32
+    let coverage = 0.0f32
+    let stored = 0u32
+    let shown = 0u32
+    for k in 0u64..d.channels.cmyk.len() {
+        let weight = if d.selection.active { opacity*(d.selection.mask[k].to_f32()/255.0f32) } else { opacity }
+        if weight <= 0.0f32 { continue }
+        if mode == .Dissolve {
+            let threshold = (ramp_threshold(k%width,k/width)*255.0f32).to_u32()+1u32
+            if threshold > (weight*255.0f32+0.5001f32).to_u32() { continue }
+            weight = 1.0f32
+        }
+        let p = d.channels.cmyk[k]
+        if normal && weight == 1.0f32 && bits == 15u32 {
+            d.channels.cmyk[k] = solid
+            d.layers.layers[0].canvas.pixels[k] = preview
+            continue
+        }
+        if p != previous || weight != coverage {
+            let out = solid
+            if !normal || weight < 1.0f32 {
+                let base = ramp_rgba(~p)
+                // Picked process values mix in ink space. Ordinary RGB
+                // swatches blend in working RGB before separation.
+                if normal && picked.is_some() {
+                    for i in 0u64..4u64 { base[i] = openshopblood.lab_math.mix(base[i],src[i],weight) }
+                    out = cmyk_pack(base)
+                } else {
+                    let rgb = working_blend(coated_rgb(display,base),rgba,mode,weight)
+                    out = cmyk_pack(coated_inks(separate,rgb))
+                }
+            }
+            stored = (p & ~mask) | (out & mask)
+            shown = coated_display(display,stored)
+            previous = p
+            coverage = weight
+        }
+        d.channels.cmyk[k] = stored
+        d.layers.layers[0].canvas.pixels[k] = shown
+    }
+    .Some(())
+}
+
+priv fn run_cmyk_paint_benchmark() -> u8 needs { std.sys.Stdio } {
+    let .Some(d) = Document.new(640,480,0xffffffffu32) else { return 1u8 }
+    if !cmyk_finish(mut d) { return 1u8 }
+    let c = InkPaint { op: "paint.stroke",points: [[81.5,90.5],[145.5,96.5]],size: 19.0,hardness: 0.45,seed: .Some(73u64) }
+    let swatch = 0xff4288c4u32
+    let .Some(device) = cmyk_brush(true,swatch) else { return 1u8 }
+    let tiles: Vec<u64> = []
+    let start = std.perf.now_ns()
+    for _ in 0..12 {
+        let .Some(fresh) = cmyk_brush(true,swatch) else { return 1u8 }
+        if ink_brush(mut d,c,-1,0.0f32,swatch,15u32,mut tiles,fresh,0xffffffu32).is_none() { return 1u8 }
+    }
+    let mid = std.perf.now_ns()
+    let plates = d.channels.cmyk.clone()
+    let preview = d.layers.layers[0].canvas.pixels.clone()
+    for k in 0u64..plates.len() {
+        d.channels.cmyk[k] = 0xffffffffu32
+        d.layers.layers[0].canvas.pixels[k] = 0xffffffffu32
+    }
+    let replay = std.perf.now_ns()
+    for _ in 0..12 {
+        if ink_brush(mut d,c,-1,0.0f32,swatch,15u32,mut tiles,device,0xffffffu32).is_none() { return 1u8 }
+    }
+    let end = std.perf.now_ns()
+    if tiles.is_empty() || d.channels.cmyk != plates || d.layers.layers[0].canvas.pixels != preview || !cmyk_valid(d) { return 1u8 }
+    let full = fmt_f64_3((mid-start).to_f64()/12000000.0)
+    let reuse = fmt_f64_3((end-replay).to_f64()/12000000.0)
+    let msg = "12 CMYK brush passes, identical plates and preview: rebuild $full ms, reuse $reuse ms per pass\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return 1u8 }
+    run_press_benchmark()
+}

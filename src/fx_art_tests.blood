@@ -1,0 +1,56 @@
+namespace openshopblood
+
+test "Filter Gallery dot lookup keeps exact lower bounds at ties and bin edges" {
+    let ranks = art_ranks()
+    let bins = art_bins(ranks)
+    for v in ranks { assert art_dot(ranks,[],v) == art_dot(ranks,bins,v) }
+    for i in 0u64..4097u64 {
+        let v = i.to_f32()/2048.0f32-1.0f32
+        assert art_dot(ranks,[],v) == art_dot(ranks,bins,v)
+    }
+}
+
+test "Filter Gallery halos and screen coordinates agree across tiles" {
+    let .Some(c) = Canvas.new(523,39) else { assert false }
+    for i in 0u64..c.pixels.len() { c.pixels[i] = ((i*8719219u64)&0xffffffffu64).to_u32() }
+    let p = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    p.art = [ArtEffect { a:3.0,b:0.0 },ArtEffect { pattern:0,a:4.0 },ArtEffect { pattern:1,a:8.0,b:25.0 }]
+    let a = c.clone()
+    art_render(mut a,p,[],.None,true)
+    let b = c.clone()
+    let area = SelectionBounds { x0:0,y0:0,x1:522,y1:38 }
+    art_tile(c.pixels,mut b,p,[],false,art_ranks(),[],3u64,area,32,area,false)
+    assert a.pixels == b.pixels && a.pixels != c.pixels
+    for i in 0u64..a.pixels.len() { assert a.pixels[i]>>24 == c.pixels[i]>>24 }
+}
+
+test "GEfc preserves hidden entries and rejects unsupported shapes" {
+    let item = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    item.art = [ArtEffect { visible:false },ArtEffect { pattern:2,a:6.0,b:14.0 }]
+    assert !fx_private(item)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut out,item)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert std.json.encode(item.art) == std.json.encode(back.art)
+    assert r.pos == bytes.len()
+    for i in 3u64..bytes.len() {
+        if bytes[i-3u64] == 83u8 && bytes[i-2u64] == 99u8 && bytes[i-1u64] == 114u8 && bytes[i] == 76u8 {
+            bytes[i] = 88u8
+            break
+        }
+    }
+    r.pos = 0u64
+    assert fx_read_item(bytes,mut r).is_none()
+}
+
+test "Gallery catalogue queries do not replace Last Filter" {
+    provide { std.sys.MemFs } {
+        let job = r#"{"width":8,"height":8,"commands":[{"op":"filter","value":1},{"op":"filter.filterGallery","list":true},{"op":"filter.lastFilter"}]}"#
+        let reports: Vec<str> = []
+        let .Ok(doc) = batch_with_reports(job,mut reports) else { assert false }
+        assert reports.len() == 1u64 && reports[0] == art_catalogue()
+        assert doc.composite.pixels[0] == 0xffffffffu32
+    }
+}

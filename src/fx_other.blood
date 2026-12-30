@@ -1,0 +1,65 @@
+namespace openshopblood
+
+priv fn fx_extreme_kind(f: OsFilter) -> bool { f == .Minimum || f == .Maximum }
+
+priv fn fx_other_distance(v: f64) -> i32 {
+    std.num.max(-2147483648.0,std.num.min(2147483647.0,std.f64.round(v))).to_i32()
+}
+
+priv fn fx_other_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if item.kind == .Offset {
+        if replace { item.shift_x = 0; item.shift_y = 0; item.edge_mode = 0 }
+        if p.horizontal is .Some(x) { item.shift_x = fx_other_distance(x) }
+        if p.vertical is .Some(y) { item.shift_y = fx_other_distance(y) }
+        if p.undefinedAreas is .Some(edge) {
+            item.edge_mode = match edge { "wrap" => 0, "repeat" => 1, "transparent" => 2, _ => return false }
+        }
+        return true
+    }
+    let old_disc = item.disc
+    let old = item.radius_px ?? item.params.radius.to_f64()
+    if replace { item.disc = false }
+    if p.preserve is .Some(mode) {
+        if mode != "roundness" && mode != "squareness" { return false }
+        item.disc = mode == "roundness"
+    }
+    let radius = p.radius ?? (if replace { 1.0 } else { old })
+    if !std.f64.is_finite(radius) { return false }
+    if item.kind == .Minimum {
+        radius = std.num.max(if item.disc { 0.2 } else { 1.0 },std.num.min(500.0,radius))
+    } else if !item.disc && radius.to_f32() < 1.0f32 && (replace || old_disc || old.to_f32() != radius.to_f32()) {
+        radius = 1.0
+    }
+    item.radius_px = .Some(radius)
+    item.params.radius = type_round(fx_detail_radius(item))
+    true
+}
+
+priv fn fx_other_reply(item: SmartFilter,radius: str) -> str {
+    if item.kind == .Offset {
+        let x = item.shift_x
+        let y = item.shift_y
+        let edge = if item.edge_mode == 1 { "repeat" } else if item.edge_mode == 2 { "transparent" } else { "wrap" }
+        return "{\"filter\":\"offset\",\"horizontal\":$x,\"vertical\":$y,\"undefined\":\"$edge\"}"
+    }
+    let name = if item.kind == .Minimum { "minimum" } else { "maximum" }
+    let mode = if item.disc { "roundness" } else { "squareness" }
+    "{\"filter\":\"$name\",\"radius\":$radius,\"preserve\":\"$mode\"}"
+}
+
+priv fn fx_read_offset(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 3u64 { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        if key == "Hrzn" && tag == "long" { item.shift_x = fx_read_num(d,mut r,tag)?; seen |= 1u32 }
+        else if key == "Vrtc" && tag == "long" { item.shift_y = fx_read_num(d,mut r,tag)?; seen |= 2u32 }
+        else if key == "Fl  " && tag == "enum" && r.id(d,false)? == "FlMd" {
+            item.edge_mode = match r.id(d,false)? { "Wrp " => 0, "Rpt " => 1, "Bckg" => 2, _ => return .None }
+            seen |= 4u32
+        } else { return .None }
+    }
+    if seen != 7u32 { return .None }
+    .Some(())
+}

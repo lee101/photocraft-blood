@@ -1,0 +1,69 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct DabScatter {
+    enabled: bool = false,
+    scatter: DabControl = DabControl {},
+    bothAxes: bool = false,
+    count: u32 = 1u32,
+    countJitter: DabControl = DabControl {},
+}
+
+priv fn scatter_normal(dx: f64,dy: f64) -> [f64; 2] {
+    if dx*dx+dy*dy <= 1e-18 { return [0.0,1.0] }
+    let angle = std.f64.atan2(-dy,dx).to_f32().to_f64()
+    [std.f64.sin(angle).to_f32().to_f64(),std.f64.cos(angle).to_f32().to_f64()]
+}
+
+priv fn dab_scale(shape: DabAxis,seed: u64,j: u64) -> f32 {
+    if shape.jitter <= 0.0f32 { return 1.0f32 }
+    std.num.max(shape.minimum,1.0f32-shape.jitter*dab_random(seed,j,1u64))
+}
+
+// A spacing step owns one pressure and Fade value. Its individual dabs
+// have distinct random streams indexed in stroke order, before binning.
+priv fn scatter_run(c: InkPaint,mut run: StrokeRun,normals: [[f64; 2]]) -> bool {
+    let sc = c.brush.scattering
+    let jitter = sc.scatter.jitter.to_f32()
+    if jitter < 0.0f32 || jitter > 10.0f32 { return false }
+    let .Some(spread) = dab_axis(sc.scatter,true) else { return false }
+    let .Some(count) = dab_axis(sc.countJitter,true) else { return false }
+    let limit = std.num.min(16u32,std.num.max(1u32,sc.count)).to_f32()
+    let seed = c.seed ?? ink_seed(std.json.encode(c.points))
+    let centers: Vec<PathPoint> = []
+    let pressure: Vec<Stylus> = []
+    let sizes: Vec<f32> = []
+    for i in 0u64..run.centers.len() {
+        let p = if run.stylus.is_empty() { Stylus {} } else { run.stylus[i] }
+        let factor = if run.sizes.is_empty() { 1.0f32 } else { run.sizes[i] }
+        if run.size_axis.fade && run.size_axis.minimum == 0.0f32 && factor <= 0.0f32 { continue }
+        let fade = air_step(c.brush.buildUp,i)
+        let n = std.num.max(1u64,std.f32.round(limit*dab_factor(count,seed,i,fade,p,8u64)).to_u64())
+        if centers.len()+n > 500000u64 { return false }
+        let control = dab_input(spread,fade,p,false)
+        for _ in 0u64..n {
+            let j = centers.len()
+            let point = run.centers[i]
+            if jitter > 0.0f32 {
+                let diameter = c.size.to_f32()*factor*dab_scale(run.size_axis,seed,j)
+                let amount = openshopblood.dab_math.spread(jitter,control,diameter).to_f64()
+                let offset = openshopblood.dab_math.signed(dab_random(seed,j,6u64)).to_f64()*amount
+                if sc.bothAxes {
+                    point.x += offset
+                    point.y += openshopblood.dab_math.signed(dab_random(seed,j,7u64)).to_f64()*amount
+                } else {
+                    point.x += normals[i][0]*offset
+                    point.y += normals[i][1]*offset
+                }
+            }
+            centers.push(point)
+            run.steps.push(i)
+            if !run.stylus.is_empty() { pressure.push(p) }
+            if !run.sizes.is_empty() { sizes.push(factor) }
+        }
+    }
+    run.centers = move centers
+    run.stylus = move pressure
+    run.sizes = move sizes
+    true
+}

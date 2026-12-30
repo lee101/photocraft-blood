@@ -1,13 +1,79 @@
 namespace openshopblood
 
+priv fn convert_usage(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2u8
+}
+
+priv fn convert_file(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 3u64 { return convert_usage("convert INPUT OUTPUT [--quality 1-100] [--jpeg-format baseline|optimized|progressive] [--tiff-page N] [--bigtiff] [--tiff-layers] [--tiff-pyramid] [--tiff-compression none|zip|lzw|packbits] [--tiff-transparency on|off]") }
+    let dst = args[2]
+    if dst == args[1] { return convert_usage("choose a different output file") }
+    let fmt = image_format_from_path(dst)
+    let quality = 90i32
+    let method = "baseline"
+    let tif = TiffOptions { layered: false, zip: false, transparency: true }
+    let page: Option<i32> = .None
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1u64
+        if flag == "--tiff-layers" && fmt == .Tiff { tif.layered = true; continue }
+        if flag == "--bigtiff" && fmt == .Tiff { tif.big = true; continue }
+        if flag == "--tiff-pyramid" && fmt == .Tiff { tif.pyramid = true; continue }
+        if i == args.len() { return convert_usage("missing value for $flag") }
+        let v = args[i]
+        i += 1u64
+        if flag == "--jpeg-format" && fmt == .Jpeg {
+            if v != "baseline" && v != "optimized" && v != "progressive" {
+                return convert_usage("--jpeg-format: expected baseline, optimized or progressive")
+            }
+            method = v.clone()
+        } else if flag == "--quality" && fmt == .Jpeg {
+            let q = std.num.parse_i64(v) catch { _ => 0i64 }
+            if q < 1i64 || q > 100i64 { return convert_usage("--quality: expected 1-100") }
+            quality = q.to_i32()
+        } else if flag == "--tiff-page" && image_format_from_path(args[1]) == .Tiff {
+            let n = std.num.parse_i64(v) catch { _ => -1i64 }
+            if n < 0i64 || n >= 10000i64 { return convert_usage("--tiff-page: expected index 0-9999") }
+            page = .Some(n.to_i32())
+        } else if flag == "--tiff-compression" && fmt == .Tiff {
+            let .Some(codec) = tif_compression(v) else { return convert_usage("--tiff-compression: expected none, zip, lzw or packbits") }
+            if codec == 0u64 { return convert_usage("missing TIFF compression") }
+            tif.compression = codec
+        } else if flag == "--tiff-transparency" && fmt == .Tiff {
+            if v != "on" && v != "off" { return convert_usage("--tiff-transparency: expected on or off") }
+            tif.transparency = v == "on"
+        } else { return convert_usage("unsupported option for this output: $flag") }
+    }
+    let input = if page.is_some() { tif_open(args[1],page) } else { Document.open(args[1]) }
+    let doc = match input {
+        .Ok(image) => image,
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 },
+    }
+    let result = if fmt == .Jpeg { doc.export_jpeg(dst, quality, method) }
+        else if fmt == .Tiff { doc.save_tiff(dst, tif) }
+        else { doc.save(dst) }
+    match result {
+        .Ok(()) => 0u8,
+        .Err(e) => { std.sys.Stdio.eprintln(e); 1u8 },
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() > 0u64 {
             let cmd = args[0u64]
+            if cmd == "--abr-export" && args.len() == 3u64 { return abr_convert(args[1],args[2]) }
+            if cmd == "--abr" && args.len() == 2u64 { return abr_export(args[1]) }
+            if cmd == "convert" { return convert_file(args) }
             if cmd == "--self-test-ui" {
                 return provide { Sdl, std.Unsafe } { run_ui_self_test() }
             }
+            if cmd == "--bench-inks" { return run_ink_benchmark() }
+            if cmd == "--bench-palette" { return run_palette_benchmark() }
+            if cmd == "--bench-type" { return run_type_benchmark() }
             if cmd == "--bench" {
                 let iters = if args.len() > 1u64 {
                     std.num.parse_i64(args[1u64]) catch { _ => 3i64 }
@@ -23,8 +89,12 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
-                match run_batch_script(text) {
+                let reports: Vec<str> = []
+                match batch_with_reports(text,mut reports) {
                     .Ok(_) => {
+                        for line in reports {
+                            let _ = try { std.sys.Stdio.write_out("$line\n")?; () } catch { _ => () }
+                        }
                         let _ = try { std.sys.Stdio.write_out("script ok\n")?; () } catch { _ => () }
                         return 0u8
                     },
@@ -35,11 +105,11 @@ pub fn main() -> u8 {
                 }
             }
             if cmd == "--help" || cmd == "-h" {
-                let msg = "openshopblood - pure-Blood Photoshop-parity image editor\nUsage:\n  openshopblood                  Launch SDL2 desktop editor\n  openshopblood --self-test-ui   Run headless UI self-test (SDL_VIDEODRIVER=dummy)\n  openshopblood --bench [N]      Run 23-benchmark suite (default N=3)\n  openshopblood --script FILE    Run JSON batch command script\n"
+                let msg = "openshopblood - pure-Blood Photoshop-parity image editor\nUsage:\n  openshopblood [FILE ...]       Launch editor with document tabs\n  openshopblood --self-test-ui   Run headless UI self-test (SDL_VIDEODRIVER=dummy)\n  openshopblood --bench-inks     Compare CMY, Quick Mask, RGB and spot kernels\n  openshopblood --bench-palette  Compare Indexed PSD mapping with and without cache\n  openshopblood --bench-type     Compare full and dirty type repaints\n  openshopblood --bench [N]      Run 23-benchmark suite (default N=3)\n  openshopblood convert INPUT OUTPUT [--quality 1-100] [--jpeg-format baseline|optimized|progressive]\n  openshopblood --script FILE    Run JSON batch command script\n"
                 let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { _ => () }
                 return 0u8
             }
         }
-        provide { Sdl, std.Unsafe } { run_editor() }
+        provide { Sdl, std.Unsafe } { run_editor(args) }
     }
 }

@@ -1,0 +1,94 @@
+namespace openshopblood
+
+test "PAT captures only sharp rectangles, preserves alpha and rejects truncated libraries" {
+    let .Some(d) = Document.new(20,18,0u32) else { assert false }
+    assert d.capture_pattern("Empty") is .None
+    let _ = d.draw_shape(.FilledRect,2,2,16,16,1,0x97335577u32)
+    d.selection.select_ellipse(2,2,16,16,.Replace)
+    assert d.capture_pattern("Ellipse") is .None
+    d.selection.select_rect(1,1,8,6,.Replace)
+    let .Some(p) = d.capture_pattern("Sample") else { assert false }
+    let .Some(data) = p.encode_pat() else { assert false }
+    let .Some(q) = read_pat(data,0) else { assert false }
+    assert q.name == p.name && q.id == p.id && q.image.width == 8 && q.image.height == 6
+    assert q.image.checksum_fnv1a() == p.image.checksum_fnv1a()
+    assert read_pat(data,-1) is .None
+    assert read_pat(data,1) is .None
+    for i in 0u64..data.len() { assert read_pat(data[0u64..i],0) is .None }
+    data[9] = 2u8
+    assert read_pat(data,0) is .None
+}
+
+test "Pattern fill repeats fractional samples, keeps phase on relink and follows cross-document paste" {
+    let .Some(d) = Document.new(83,63,0u32) else { assert false }
+    d.selection.select_rect(7,4,70,62,.Replace)
+    let create = FillCommand { op: "layer.newFillLayer.pattern",pattern: "Paper Noise",
+        phase: .Some([0.25f32,-0.75f32]),scale: .Some(50.0f32) }
+    assert fill_command(mut d,create) && d.layer_count() == 1 && !d.selection.active
+    let sum = d.layers.layers[0].canvas.checksum_fnv1a()
+    assert d.layers.layers[0].canvas.get_pixel(1,2) == d.layers.layers[0].canvas.get_pixel(65,34)
+    let toggle = FillCommand { op: "layer.fill.pattern.set",link: .Some(false) }
+    assert fill_command(mut d,toggle)
+    assert d.layers.layers[0].canvas.checksum_fnv1a() == sum
+    let .Some(clip) = d.layers.copy_tree(0) else { assert false }
+    let .Some(other) = Document.new(89,73,0u32) else { assert false }
+    assert other.layers.paste_tree(clip)
+    assert other.layers.patterns.len() == 1u64
+    let change = FillCommand { op: "layer.fill.pattern.set",angle: .Some(29.0f32) }
+    assert fill_command(mut other,change)
+    assert other.layers.layers[1].canvas.get_pixel(37,23) != d.layers.layers[0].canvas.get_pixel(37,23)
+    assert !fill_command(mut other,FillCommand { op: "layer.fill.pattern.set",scale: .Some(0.0f32) })
+    assert !fill_command(mut other,FillCommand { op: "layer.fill.pattern.set",pattern: "unknown" })
+    assert !fill_command(mut other,FillCommand { op: "layer.fill.pattern.set",phase: .Some([1.0f32]) })
+    assert !fill_command(mut other,FillCommand { op: "layer.fill.pattern.set",angle: .Some(-181.0f32) })
+    assert !fill_command(mut other,FillCommand { op: "layer.fill.solidColor.set",color: .Some(.Str { value: "#110011" }) })
+}
+
+test "Pattern presets convert only blank layers and keep custom labels" {
+    let .Some(d) = Document.new(29,27,0xffffffffu32) else { assert false }
+    let create = FillCommand { op: "layer.newFillLayer.pattern" }
+    assert d.add_layer("Layer 2") == 1
+    assert fill_command(mut d,create)
+    assert d.layer_count() == 2 && d.layers.layers[1].name == "Pattern Fill 1"
+    assert d.layers.patterns[0].id == "059289fb-e0b5-6144-cf07-4e299f48629e"
+    assert d.add_layer("Layer Notes") == 2
+    assert fill_command(mut d,create)
+    assert d.layer_count() == 3 && d.layers.layers[2].name == "Layer Notes"
+    assert d.layers.patterns.len() == 1u64
+    assert fill_command(mut d,create)
+    assert d.layer_count() == 4 && d.layers.layers[3].name == "Pattern Fill 2"
+}
+
+test "Pattern shape carries independent paints across clipboard, resizing and layered PSD" {
+    let .Some(doc) = Document.new(75,68,0u32) else { assert false }
+    let sh = shape_free(0u32)
+    sh.kind = .Rect
+    sh.a = PathPoint { x: 9.0,y: 10.0 }
+    sh.b = PathPoint { x: 53.0,y: 50.0 }
+    sh.texture = .Some(PatternPlacement { id: "Checkerboard" })
+    sh.stroke = Outline { enabled: true,width: 6.0f32,texture: .Some(PatternPlacement { id: "Paper Noise",angle: -27.0f32,link: false,dx: 3.5f32 }) }
+    let .Some(parts) = shape_parts(sh) else { assert false }
+    let vm = VectorMask.new()
+    vm.contours = move parts
+    assert shape_commit(mut doc,-1,"Fabric",sh,vm.clone())
+    assert doc.layers.patterns.len() == 2u64
+    let px = doc.layers.layers[1].canvas.get_pixel(14,15)
+    assert px == 0xffccccccu32
+    assert doc.translate_active(8,0)
+    assert doc.layers.layers[1].canvas.get_pixel(22,15) == px
+    let .Some(copy) = doc.layers.copy_tree(1) else { assert false }
+    let .Some(dst) = Document.new(81,72,0u32) else { assert false }
+    assert dst.layers.paste_tree(copy) && dst.layers.patterns.len() == 2u64
+    assert dst.layers.layers[1].canvas.get_pixel(25,17) == px
+    assert dst.resize_image(162,144)
+    let .Some(data) = psd_encode_layers(dst.layers,0u32) else { assert false }
+    let .Some(back) = psd_decode_layers(data) else { assert false }
+    let .Some(restored) = back.layers[1].shape else { assert false }
+    let .Some(rim) = restored.stroke.texture else { assert false }
+    assert !restored.texture.is_none() && !rim.link && rim.dx == 3.5f32 && rim.angle == -27.0f32
+    assert back.layers[1].canvas.checksum_fnv1a() == dst.layers.layers[1].canvas.checksum_fnv1a()
+    sh.texture = .Some(PatternPlacement { id: "Dots" })
+    sh.stroke.texture = .Some(PatternPlacement { id: "unavailable" })
+    assert !shape_commit(mut doc,1,"",sh,move vm)
+    assert doc.layers.patterns.len() == 2u64 && doc.layers.layers[1].canvas.get_pixel(22,15) == px
+}

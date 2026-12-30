@@ -1,0 +1,27 @@
+namespace openshopblood
+
+test "Exposure preserves identity shadows and encodes below the fitted toe" {
+    for i in 0u32..256u32 {
+        let v = i.to_f32()/255.0f32
+        assert exposure_value(ExposureSettings {},v) == v
+    }
+    let e = exposure_settings(0.0f32,0.0001f32,1.0f32)
+    assert ink_byte8(exposure_value(e,0.0f32)) == 2u8
+    assert ink_byte8(exposure_value(exposure_settings(0.0f32,0.1738f32,1.0f32),76.0f32/255.0f32)) == 134u8
+}
+
+test "Exposure table and fractional backdrop match uncached pixels after partial edit" {
+    let .Some(d) = Document.new(1024,2,0xff6d4130u32) else { assert false }
+    if d.add_layer("Mixed") != 1 { assert false }
+    for k in 0u64..2048u64 {
+        let alpha = if k < 1024u64 { 0xff000000u32 } else { 0x61000000u32 }
+        d.layers.layers[1].canvas.pixels[k] = alpha | ((k.to_u32()*12719u32)&0xffffffu32)
+    }
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.exposure",exposure: .Some(1.5f32),offset: .Some(-0.01f32) }) == 2
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.setAdjustment",gamma: .Some(0.91f32) }) == 2
+    let e = d.layers.layers[2].node.adjustment.exposure
+    assert e.stops == 1.5f32 && e.offset == -0.01f32 && e.gamma == 0.91f32
+    let pixels = Vec.filled(2048u64,0u32)
+    assert rgb_adjust_render(d.layers,mut pixels,0u32,0,false)
+    assert pixels == d.composite.pixels
+}

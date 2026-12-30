@@ -1,0 +1,94 @@
+namespace openshopblood
+
+priv fn glow_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    let e = s.doc.layers.layers[j].style.items[i].clone()
+    if y >= 48 && y < 79 {
+        if x >= 190 {
+            if e.gradient.is_none() {
+                e.gradient = .Some(Ramp { stops: [RampStop { t: 0.0f32,color: e.color },
+                    RampStop { t: 1.0f32,color: s.bg_rgb | 0xff000000u32 }],
+                    opacity: [RampOpacity { t: 0.0f32,alpha: 1.0f32 },RampOpacity { t: 1.0f32,alpha: 0.0f32 }] })
+            }
+            s.ranges.ramp_tab = 1
+            s.ranges.stop = 0u64
+            s.ranges.gradient_page = true
+        } else {
+            e.gradient = .None
+            if x >= 76 { e.color = (if x < 132 { s.fg_rgb } else { s.bg_rgb }) | 0xff000000u32 }
+        }
+    } else if y >= 88 && y < 119 {
+        if x < 244 { e.precise = x >= 129 }
+        else if e.glow == 1 { e.center = !e.center }
+    } else if y >= 130 && y < 330 && (y-130)%40 < 31 && x >= 248 && x < 329 {
+        let step = if (mods & KMOD_SHIFT) != 0u16 { 10.0f32 } else if (mods & KMOD_ALT) != 0u16 { 0.1f32 } else { 1.0f32 }
+        let d = if x < 290 { -step } else { step }
+        let row = (y-130)/40
+        if row == 0 { e.size = ol_ui_step(e.size,d,0.0f32,250.0f32) }
+        else if row == 1 { e.spread = ramp_unit(e.spread+d/100.0f32) }
+        else if row == 2 { e.range = ol_ui_step(e.range,d/100.0f32,0.01f32,1.0f32) }
+        else if row == 3 { e.noise = ramp_unit(e.noise+d/100.0f32) }
+        else if !e.gradient.is_none() { e.jitter = ramp_unit(e.jitter+d/100.0f32) }
+    } else if y >= 338 && y < 369 {
+        if x < 250 { s.ranges.curve_point = 0u64; s.ranges.curve_page = true; return }
+        e.aa = !e.aa
+    } else { return }
+    s.doc.layers.layers[j].style.items[i] = move e
+    s.needs_composite = true
+}
+
+priv fn glow_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.doc.active_layer().to_u64()
+    let e = s.doc.layers.layers[j].style.items[s.ranges.selected]
+    let inner = e.glow == 1
+    let fg = 0xfff1f2f6u32
+    sdl_draw_text(s.renderer,s.font,if inner { "Inner Glow" } else { "Outer Glow" },x+16,y+13,fg)
+    shape_button(s,x+210,y+5,156,"< Layer Effects",false)
+    sdl_fill_rect(s.renderer,x+14,y+48,58,31,e.color)
+    shape_button(s,x+76,y+48,52,"FG",false)
+    shape_button(s,x+132,y+48,54,"BG",false)
+    shape_button(s,x+190,y+48,176,"Gradient >",!e.gradient.is_none())
+    shape_button(s,x+14,y+88,111,"Softer",!e.precise)
+    shape_button(s,x+129,y+88,111,"Precise",e.precise)
+    if inner { shape_button(s,x+244,y+88,122,if e.center { "From center" } else { "From edge" },e.center) }
+    ol_stepper(s,x+39,y+130,"Size (px)",e.size)
+    ol_stepper(s,x+39,y+170,if inner { "Choke (%)" } else { "Spread (%)" },e.spread*100.0f32)
+    ol_stepper(s,x+39,y+210,"Range (%)",e.range*100.0f32)
+    ol_stepper(s,x+39,y+250,"Noise (%)",e.noise*100.0f32)
+    if !e.gradient.is_none() { ol_stepper(s,x+39,y+290,"Jitter (%)",e.jitter*100.0f32) }
+    let name = if e.curve.name.len() > 16u64 || e.curve.name == "" { "Custom" } else { e.curve.name.clone() }
+    shape_button(s,x+14,y+338,232,"Contour: $name >",false)
+    shape_button(s,x+250,y+338,116,"Anti-alias",e.aa)
+    sdl_draw_text(s.renderer,s.font,"Mode, opacity and RGB: Layer Effects",x+16,y+381,fg)
+}
+
+priv fn test_ui_glow(mut s: AppState,x: i32,y: i32) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    ranges_begin(mut s)
+    handle_mouse_down(mut s,x+250,y+15,0u16)
+    handle_mouse_down(mut s,x+143,y+397,0u16)
+    handle_mouse_down(mut s,x+304,y+142,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+216,y+58,0u16)
+    handle_mouse_down(mut s,x+88,y+162,0u16)
+    if !s.ranges.gradient_page { return false }
+    handle_mouse_down(mut s,x+260,y+15,0u16)
+    handle_mouse_down(mut s,x+305,y+300,KMOD_SHIFT)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/outer-glow.bmp") { return false }
+    handle_mouse_down(mut s,x+260,y+15,0u16)
+    handle_mouse_down(mut s,x+326,y+397,0u16)
+    handle_mouse_down(mut s,x+165,y+99,0u16)
+    handle_mouse_down(mut s,x+281,y+99,0u16)
+    handle_mouse_down(mut s,x+305,y+224,KMOD_SHIFT)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/inner-glow.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].style.items.len() != 3u64 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let items = s.doc.layers.layers[1].style.items
+    if items.len() != 5u64 { return false }
+    let .Some(g) = items[3].gradient else { return false }
+    items[1].glow == 1 && items[1].precise && items[1].center && items[1].range == 0.6f32 &&
+        items[3].glow == 2 && items[3].size == 17.0f32 && items[3].jitter == 0.1f32 && g.stops.len() == 3u64
+}

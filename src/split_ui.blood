@@ -1,0 +1,119 @@
+namespace openshopblood
+
+priv fn lab_ui(mut s: AppState,to_lab: bool) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.channels_change = .Some(s.doc.channels.clone())
+    if !lab_convert(mut s.doc,to_lab) { s.status = "Requires one raster with the default profile and an unedited preview"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = if to_lab { "Lab: Brush, Eraser or Alt+Backspace to fill" } else { "Converted Lab to RGB" }
+}
+
+priv fn split_ui(mut s: AppState) needs { Sdl } {
+    let .Some(parts) = split_documents(mut s.doc) else {
+        s.status = "Split requires a single raster and at most 64M output samples"
+        return
+    }
+    let names: Vec<str> = []
+    let id = s.next_tab_id
+    for k in 0u64..parts.len() {
+        let colors = if !s.doc.channels.cmyk.is_empty() { 4u64 } else if s.doc.channels.gray { 1u64 } else { 3u64 }
+        let name = if k >= colors { "Extra${k-colors+1u64}" } else if colors == 4u64 { cmyk_name(k.to_i32()) }
+            else if colors == 1u64 { "Gray" } else { plane_name(s.doc.channels,k.to_i32()) }
+        names.push("Split$id-$name.psd")
+    }
+    let i = 0u64
+    for part in move parts {
+        if !add_tab(mut s,move part,names[i]) { return }
+        i += 1u64
+    }
+    s.status = "Split into $i Gray tabs; original retained"
+}
+
+priv fn merge_ui(mut s: AppState,lab: bool,press: bool) needs { Sdl } {
+    let colors = if press { 4u64 } else { 3u64 }
+    let .Some(out) = merge_start(s.doc,colors,colors) else { s.status = "Choose a flat Gray image within merge limits"; return }
+    let k = 0u64
+    for tab in s.tabs {
+        if tab is .Some(other) {
+            if !other.doc.channels.gray || other.doc.width() != s.doc.width() || other.doc.height() != s.doc.height() { continue }
+            if !merge_plane(mut out,other.doc,k,colors) { s.status = "Merge needs flat grayscale pixels"; return }
+        } else if !merge_plane(mut out,s.doc,k,colors) { s.status = "Merge needs flat grayscale pixels"; return }
+        k += 1u64
+        if k == colors { break }
+    }
+    if press && (k < 4u64 || !cmyk_finish(mut out)) { s.status = "Open four matching Gray tabs in C, M, Y, K order"; return }
+    if k < colors || !out.refresh_composite() { s.status = "Open three same-size Gray tabs in R, G, B order"; return }
+    if !press && lab && !lab_finish(mut out) { s.status = "Lab merge failed"; return }
+    let mode = if press { "CMYK" } else if lab { "Lab" } else { "RGB" }
+    let name = "Merged${s.next_tab_id}.psd"
+    if add_tab(mut s,move out,name) { s.status = "Merged $colors matching Gray tabs into $mode; inputs retained" }
+}
+
+priv fn test_ui_split(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    let n = s.tabs.len()
+    let .Some(seed) = Document.new(240,160,0xff739ccau32) else { return false }
+    if !add_tab(mut s,move seed,"") { return false }
+    let fg = s.fg_rgb
+    let tool = s.tool
+    channel_panel_toggle(mut s)
+    let x = s.layout.right_panel.x+s.layout.right_panel.width-95
+    handle_mouse_down(mut s,x,252,0u16)
+    if s.tabs.len() != n+4u64 || !s.doc.channels.gray || s.doc.composite.pixels[0] != 0xffcacacau32 { return false }
+    s.fg_rgb = 0x4288c4u32
+    handle_key(mut s,SDLK_BACKSPACE,KMOD_ALT)
+    if s.doc.layers.layers[0].canvas.pixels[0] != 0xff828282u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[0] != 0xffcacacau32 { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    render_frame(mut s)
+    let pt = app_layout_canvas_to_screen(s.layout,30,45)
+    handle_mouse_down(mut s,pt.0,pt.1,0u16)
+    handle_mouse_up(mut s,pt.0,pt.1)
+    let k = 45u64*240u64+30u64
+    let p = s.doc.layers.layers[0].canvas.pixels[k]
+    if p == 0xffcacacau32 || p != openshopblood.channel_math.gray_pixel(p&255u32) { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/split.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/split.psd") else { return false }
+    let .Ok(saved) = Document.open("test-artifacts/split.psd") else { return false }
+    if !saved.channels.gray || saved.composite.pixels[k] != p { return false }
+    handle_key(mut s,SDLK_n,KMOD_CTRL)
+    if s.doc.layer_count() != 2 { return false }
+    handle_mouse_down(mut s,pt.0,pt.1,0u16)
+    handle_mouse_up(mut s,pt.0,pt.1)
+    let painted = s.doc.layers.layers[1].canvas.pixels[k]
+    if painted>>24 == 0u32 || (painted&255u32)*0x010101u32 != (painted&0xffffffu32) { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/gray-paint.tif") else { return false }
+    let .Ok(again) = Document.open("test-artifacts/gray-paint.tif") else { return false }
+    if !again.channels.gray || again.layer_count() != 2 || again.layers.layers[1].canvas.pixels[k] != painted { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].canvas.pixels[k] != 0u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layer_count() != 1 { return false }
+    handle_mouse_down(mut s,x,252,KMOD_SHIFT)
+    if s.tabs.len() != n+5u64 || s.doc.channels.lab.len() != 38400u64 || s.doc.channels.lab[k] != (0xff739c00u32 | (p&255u32)) { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/lab.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/lab.psd") else { return false }
+    let .Ok(reopened) = Document.open("test-artifacts/lab.psd") else { return false }
+    if reopened.channels.lab[k] != s.doc.channels.lab[k] || !test_ui_lab_paint(mut s) || !test_ui_lab_calc(mut s) { return false }
+    close_tab(mut s,true)
+    handle_mouse_down(mut s,x,252,0u16)
+    if s.tabs.len() != n+5u64 || s.doc.channels.gray || s.doc.composite.pixels[k] != (0xff739c00u32 | (p&255u32))
+        || s.doc.composite.pixels[0] != 0xff739ccau32 { return false }
+    handle_mouse_down(mut s,14,12,0u16)
+    handle_mouse_down(mut s,30,274,0u16)
+    if !lab_valid(s.doc) { return false }
+    let native = s.doc.channels.lab[k]
+    handle_mouse_down(mut s,14,12,0u16)
+    handle_mouse_down(mut s,30,154,0u16)
+    if !s.doc.channels.lab.is_empty() { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !lab_valid(s.doc) || s.doc.channels.lab[k] != native { return false }
+    channel_panel_toggle(mut s)
+    for _i in 0..5 { close_tab(mut s,true) }
+    s.tool = tool
+    s.fg_rgb = fg
+    s.tabs.len() == n
+}

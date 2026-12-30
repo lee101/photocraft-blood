@@ -1,0 +1,35 @@
+namespace openshopblood
+
+test "Motion blur crosses strip boundaries and extends single-pixel edges" {
+    let .Some(src) = Canvas.new(1025,5) else { assert false }
+    let .Some(out) = Canvas.new(1025,5) else { assert false }
+    for i in 0u64..src.pixels.len() {
+        src.pixels[i] = if i%1025u64 == 512u64 { 0xffff0000u32 } else { 0x0000ff00u32 }
+    }
+    fx_motion(src.pixels,mut out,fx_motion_taps(2.0f32,0,true))
+    for i in 0u64..out.pixels.len() {
+        let x = i%1025u64
+        assert out.pixels[i] == (if x >= 511u64 && x <= 513u64 { 0x55ff0000u32 } else { 0u32 })
+    }
+    let .Some(d) = Document.new(1,1,0xff123456u32) else { assert false }
+    for distance in [63.0f64,2000.0f64] {
+        assert fx_detail_command(mut d,.MotionBlur,FxDetailArgs { angle:.Some(0.0),distance:.Some(distance) }).is_some()
+        assert d.composite.pixels[0] == 0xff123456u32
+    }
+}
+
+test "Fractional detail settings and custom filter mask overlay survive layered TIFF" {
+    let .Some(d) = Document.new(8,8,0xff123456u32) else { assert false }
+    assert d.smart_convert()
+    let p = FxDetailArgs { radius:.Some(1.25),amount:.Some(75.5),threshold:.Some(13.0) }
+    assert fx_detail_command(mut d,.UnsharpMask,p).is_some()
+    let color = [0u16,111u16,222u16,333u16,0u16,72u16]
+    d.layers.filter_overlay = .Some(color)
+    let .Some(data) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered:true,zip:true,transparency:true }) else { assert false }
+    let .Some(copy) = tiff_decode(data,true) else { assert false }
+    let .Some(overlay) = copy.filter_overlay else { assert false }
+    for i in 0u64..6u64 { assert overlay[i] == color[i] }
+    let .Some(obj) = copy.layers[0].smart else { assert false }
+    let f = obj.fx.items[0]
+    assert fx_detail_radius(f) == 1.25 && fx_strength(f) == 75.5 && f.threshold == 13.0
+}

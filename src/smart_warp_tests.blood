@@ -1,0 +1,66 @@
+namespace openshopblood
+
+test "Smart Warp is per-placement and source replacement survives layered TIFF and filters" {
+    let .Some(d) = Document.new(80,64,0u32) else { assert false }
+    let .Some(src) = Canvas.new(32,24) else { assert false }
+    src.clear(0xffff5500u32)
+    let .Ok(bytes) = encode_png(src,true,0,true) else { assert false }
+    assert d.smart_place(bytes.clone(),"Band.png",[8.0,20.0,40.0,20.0,40.0,44.0,8.0,44.0])
+    assert d.smart_copy(false)
+    assert d.translate_active(32,0)
+    assert layer_warp(mut d,OutlineCommand { style: .Some("flag"),smart_only: true }).is_some()
+    let warped = d.layers.layers[2].canvas.checksum_fnv1a()
+    assert d.apply_filter(.Invert,os_filter_default_params(.Invert))
+    let .Some(fx) = d.fx_stack() else { assert false }
+    fx.enabled = false
+    assert d.fx_store(move fx)
+    assert d.layers.layers[2].canvas.checksum_fnv1a() == warped
+    let .Some(next) = Canvas.new(16,30) else { assert false }
+    next.clear(0xff117799u32)
+    let .Ok(other) = encode_png(next,true,0,true) else { assert false }
+    assert d.smart_replace(other,"New.png")
+    let .Some(tif) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: true,transparency: true }) else { assert false }
+    let .Some(stack) = tiff_decode(tif,true) else { assert false }
+    let .Some(a) = stack.layers[1].smart else { assert false }
+    let .Some(b) = stack.layers[2].smart else { assert false }
+    assert a.id == b.id && a.warp.is_none() && a.data == other && b.data == other
+    let .Some(stored) = b.warp else { assert false }
+    let .Some(m) = stored.mesh else { assert false }
+    assert stored.style == "custom" && m.us.len() == 5u64 && m.points.len() == 169u64
+    assert d.smart_transform([33.0,5.0,72.0,7.0,79.0,55.0,32.0,56.0])
+    let .Some(after) = d.layers.layers[2].smart else { assert false }
+    assert after.warp.is_some() && after.data == other
+    assert layer_warp(mut d,OutlineCommand { style: .Some("none"),smart_only: true }).is_some()
+    let .Some(flat) = d.layers.layers[2].smart else { assert false }
+    assert flat.warp.is_none() && flat.data == other
+}
+
+test "Smart Warp rejects malformed cylinders and leaves locked source untouched" {
+    let .Some(d) = Document.new(32,32,0xffff5500u32) else { assert false }
+    let cmd = OutlineCommand { style: .Some("arc"),smart_only: true }
+    assert layer_warp(mut d,cmd).is_none()
+    assert d.smart_convert()
+    let .Some(reply) = layer_warp(mut d,OutlineCommand { style: .Some("none"),smart_only: true }) else { assert false }
+    let id = d.layers.layers[0].node.id
+    assert reply == "{\"layer\":$id,\"changed\":true,\"rect\":[0,0,32,32]}"
+    let prior = d.layers.layers[0].canvas.checksum_fnv1a()
+    assert layer_warp(mut d,OutlineCommand { style: .Some("cylinder"),values: [4.0,8.0] }).is_none()
+    assert d.set_layer_locked(0,true)
+    assert layer_warp(mut d,cmd).is_none()
+    assert prior == d.layers.layers[0].canvas.checksum_fnv1a()
+    let .Some(obj) = d.layers.layers[0].smart else { assert false }
+    assert obj.warp.is_none()
+}
+
+test "Exact mesh splits preserve the patch surface and reject existing seams" {
+    let spec = WarpSpec { style: "twist",bounds: [7.0,9.0,92.0,61.0],bend: 63.0 }
+    let .Some(grid) = warp_spec_grid(spec) else { assert false }
+    let p = warp_map(grid,51.25,22.5)
+    warp_absolute(mut grid)
+    assert warp_split_axis(mut grid,0.35,true)
+    assert warp_split_axis(mut grid,0.49,false)
+    assert !warp_split_axis(mut grid,0.49,false)
+    assert !warp_split_axis(mut grid,0.999,true)
+    let q = warp_map(grid,51.25,22.5)
+    assert grid.points.len() == 49u64 && tr_len(tr_sub(p,q)) < 1e-10
+}

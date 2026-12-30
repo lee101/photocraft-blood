@@ -1,0 +1,30 @@
+namespace openshopblood
+
+test "Smart sampling is per instance, atomic on failure and reset on PSD import" {
+    let .Some(d) = Document.new(64,48,0u32) else { assert false }
+    let .Some(src) = Canvas.new(8,8) else { assert false }
+    for i in 0u64..64u64 {
+        src.pixels[i] = if i%8u64 < 4u64 { 0xff000000u32 } else { 0xffffffffu32 }
+    }
+    let .Ok(png) = encode_png(src,true,0,true) else { assert false }
+    assert d.smart_place(png,"Mark.png",[16.0,8.0,48.0,8.0,48.0,40.0,16.0,40.0])
+    assert d.smart_copy(false)
+    assert smart_set_sampling(mut d,1,0)
+    assert smart_set_sampling(mut d,2,1)
+    let edge = 24u64*64u64+31u64
+    assert d.layers.layers[1].canvas.pixels[edge] == 0xff000000u32
+    assert d.layers.layers[2].canvas.pixels[edge] == 0xff606060u32
+    let pixels = d.layers.layers[2].canvas.pixels.clone()
+    d.dirty = false
+    assert smart_set_sampling(mut d,2,1)
+    assert !smart_set_sampling(mut d,-1,1)
+    assert !smart_set_sampling(mut d,0,1)
+    assert !smart_set_sampling(mut d,2,3)
+    d.layers.layers[2].locked = true
+    assert !smart_set_sampling(mut d,2,0)
+    assert !d.dirty && d.layers.layers[2].canvas.pixels == pixels
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(s) = psd_decode_layers(bytes) else { assert false }
+    let .Some(opened) = s.layers[2].smart else { assert false }
+    assert opened.interpolation == -1 && s.layers[2].canvas.pixels == pixels
+}

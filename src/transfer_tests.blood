@@ -1,0 +1,36 @@
+namespace openshopblood
+
+test "Rejected transfers leave source and inactive tab available" {
+    let .Some(d) = Document.new(17,13,0xff005577u32) else { assert false }
+    let .Some(other) = Document.new(13,17,0xff117799u32) else { assert false }
+    let tabs = BatchTabs {}
+    batch_append(mut tabs,mut d,move other)
+    let c = ChannelCommand { op: "channel.duplicate",channel: .Some(.Str { value: "red" }),document: ch_index(0) }
+    assert batch_channel(mut tabs,mut d,c).is_none()
+    c.document = ch_index(2)
+    assert batch_channel(mut tabs,mut d,c).is_none()
+    assert tabs.active == 1 && !d.dirty && d.channels.count() == 0
+    assert batch_activate(mut tabs,mut d,WorkspaceCommand { op: "document.activate",offset: .Some(-1) }).is_some()
+    assert d.width() == 17 && !d.dirty && d.channels.count() == 0
+    c.document = .Some(.Str { value: "new" })
+    c.channel = ch_index(0)
+    assert batch_channel(mut tabs,mut d,c).is_none()
+    assert tabs.slots.len() == 2u64 && tabs.active == 0
+}
+
+test "RGB luminosity lookup preserves rounding across transfer curves" {
+    let pixels = Vec.filled(65536u64,0u32)
+    let mask = Vec.filled(pixels.len(),0u8)
+    for i in 0u64..pixels.len() { pixels[i] = ((i*239183u64)&0xffffffu64).to_u32() }
+    pixels[1] = 0x8c515fu32
+    for load in [false,true] {
+        transfer_luma(pixels,mut mask,load)
+        if load { assert mask[1] == 76u8 }
+        for k in 0u64..pixels.len() {
+            let rgb = ramp_rgba(pixels[k] | 0xff000000u32)
+            let y = openshopblood.range_math.y(range_decode(rgb[0]),range_decode(rgb[1]),range_decode(rgb[2])).to_f32()
+            let power = if load { 1.0/1.732 } else { 1.0/2.2 }
+            assert mask[k] == ink_byte8(std.f64.pow(y.to_f64(),power).to_f32())
+        }
+    }
+}

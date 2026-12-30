@@ -1,0 +1,126 @@
+namespace openshopblood.press_math
+
+pub fn extent_words(v_samples: u64) -> u64 {
+    (v_samples + ((v_samples + 3) / 4))
+}
+
+pub fn normal(v_base: f32, v_ink: f32, v_remaining: f32, v_coverage: f32, v_inv: f32) -> f32 {
+    (((v_remaining * v_base) + (v_coverage * v_ink)) * v_inv)
+}
+
+pub fn blend(v_base: f32, v_ink: f32, v_mixed: f32, v_wb: f32, v_ws: f32, v_both: f32) -> f32 {
+    (((v_wb * v_base) + (v_ws * v_ink)) + (v_both * v_mixed))
+}
+
+pub fn matted(v_ink: f32, v_alpha: f32) -> f32 {
+    (1.0 - (v_ink * v_alpha))
+}
+
+pub fn density(v_raw: f32, v_amount: f32) -> f32 {
+    (1.0 - (v_amount * (1.0 - v_raw)))
+}
+
+pub fn filtered(v_acc: f32, v_below: f32, v_above: f32, v_end: f32, v_n: f32) -> f32 {
+    ((v_acc + (v_end * (v_below + v_above))) / v_n)
+}
+
+pub fn fill_ink(v_base: f32, v_mixed: f32, v_top: f32, v_wb: f32, v_both: f32, v_ws: f32) -> f32 {
+    (1.0 - (((v_wb * v_base) + (v_both * v_mixed)) + (v_ws * v_top)))
+}
+
+pub fn display_mix(v_base: f32, v_top: f32, v_mixed: f32, v_a: f32, v_w: f32, v_out: f32) -> f32 {
+    ((((((1.0 - v_w) * v_a) * v_base) + (((1.0 - v_a) * v_w) * v_top)) + ((v_w * v_a) * v_mixed)) / v_out)
+}
+
+pub fn clipped(v_base: f32, v_top: f32, v_a: f32, v_b: f32, v_coverage: f32, v_out: f32) -> f32 {
+    (((v_base * v_a) + (((v_top * v_b) - (v_base * v_a)) * v_coverage)) / v_out)
+}
+
+pub fn group_mix(v_before: f32, v_after: f32, v_wa: f32, v_wb: f32, v_alpha: f32) -> f32 {
+    (((v_before * v_wa) + (v_after * v_wb)) / v_alpha)
+}
+
+pub fn posterize(v_x: u32, v_levels: u32) -> u32 {
+    ((((v_x * v_levels) / 256) * 255) / (v_levels - 1))
+}
+
+pub fn adjusted(v_base: f32, v_blended: f32, v_amount: f32) -> f32 {
+    (v_base + ((v_blended - v_base) * v_amount))
+}
+
+pub fn lookup(v_left: f32, v_right: f32, v_fraction: f32) -> f32 {
+    ((v_left * (1.0 - v_fraction)) + (v_right * v_fraction))
+}
+
+pub fn toe(v_linear: f32, v_input: f32, v_bend: f32, v_raised: f32) -> f32 {
+    ((v_linear * v_input) - (v_bend * v_raised))
+}
+
+pub fn threshold(v_red: u32, v_green: u32, v_blue: u32, v_level: u32) -> bool {
+    (((((4915 * v_red) + (9667 * v_green)) + (1802 * v_blue)) + 8192) >= (16384 * v_level))
+}
+
+pub fn rgb_matte(v_sample: f32, v_alpha: f32) -> f32 {
+    ((v_sample * v_alpha) + (1.0 - v_alpha))
+}
+
+pub fn exposure_linear(v_decoded: f32, v_gain: f32, v_offset: f32) -> f32 {
+    ((v_decoded * v_gain) + v_offset)
+}
+
+pub fn mixer(v_a: f32, v_b: f32, v_c: f32, v_d: f32, v_x: f32, v_y: f32, v_z: f32, v_k: f32, v_bias: f32) -> f32 {
+    (((((v_a * v_x) + (v_b * v_y)) + (v_c * v_z)) + (v_d * v_k)) + v_bias)
+}
+
+pub fn balance_join(v_t: f32, v_end: f32, v_slope: f32, v_value: f32, v_derivative: f32) -> f32 {
+    let v_square = (v_t * v_t)
+    let v_cube = (v_square * v_t)
+    ((((((v_cube - (2.0 * v_square)) + v_t) * v_end) * v_slope) + (((3.0 * v_square) - (2.0 * v_cube)) * v_value)) + (((v_cube - v_square) * v_end) * v_derivative))
+}
+
+pub fn selective_shift(v_ink: f32, v_black: f32) -> f32 {
+    ((v_ink + v_black) + (v_ink * v_black))
+}
+
+pub fn selective_accumulate(v_delta: f32, v_shift: f32, v_weight: f32) -> f32 {
+    (v_delta + (v_shift * v_weight))
+}
+
+pub fn photo_dot(v_x: f32, v_y: f32, v_z: f32, v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((v_x * v_r) + (v_y * v_g)) + (v_z * v_b))
+}
+
+pub fn photo_scale(v_density: f32, v_sample: f32, v_white: f32) -> f32 {
+    ((1.0 - v_density) + ((v_density * v_sample) / v_white))
+}
+
+pub fn photo_residual(v_r: f64) -> f64 {
+    (1.0 + (v_r * (1.0000009160913992 + (0.5 * v_r))))
+}
+
+pub fn light_hermite(v_t: f32, v_h: f32, v_y0: f32, v_y1: f32, v_s: f32, v_e: f32) -> f32 {
+    let v_t2 = (v_t * v_t)
+    let v_t3 = ((v_t * v_t) * v_t)
+    (((((((2.0 * v_t3) - (3.0 * v_t2)) + 1.0) * v_y0) + ((((v_t3 - (2.0 * v_t2)) + v_t) * v_h) * v_s)) + (((3.0 * v_t2) - (2.0 * v_t3)) * v_y1)) + (((v_t3 - v_t2) * v_h) * v_e))
+}
+
+pub fn contrast_half(v_t: f32, v_k: f32) -> f32 {
+    (((((1.0 - v_k) * 0.5) * ((((v_t * v_t) * v_t) - ((2.0 * v_t) * v_t)) + v_t)) + ((((3.0 * v_t) * v_t) - (((2.0 * v_t) * v_t) * v_t)) * 0.5)) + (((1.0 + v_k) * 0.5) * (((v_t * v_t) * v_t) - (v_t * v_t))))
+}
+
+pub fn legacy_line(v_v: f32, v_pre: f32, v_slope: f32, v_pivot: f32, v_post: f32) -> f32 {
+    (((((v_v + v_pre) - v_pivot) * v_slope) + v_pivot) + v_post)
+}
+
+pub fn bw_gray(v_low: f32, v_mid: f32, v_high: f32, v_secondary: f32, v_primary: f32) -> f32 {
+    ((v_low + (((v_mid - v_low) * v_secondary) / 100.0)) + (((v_high - v_mid) * v_primary) / 100.0))
+}
+
+pub fn selected(v_original: f32, v_edited: f32, v_coverage: f32) -> f32 {
+    ((v_original * (1.0 - v_coverage)) + (v_edited * v_coverage))
+}
+
+pub fn ink_luma(v_c: f32, v_m: f32, v_y: f32, v_k: f32) -> f32 {
+    let v_paper = (1.0 - v_k)
+    (((0.299 * ((1.0 - v_c) * v_paper)) + (0.587 * ((1.0 - v_m) * v_paper))) + (0.114 * ((1.0 - v_y) * v_paper)))
+}

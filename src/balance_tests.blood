@@ -1,0 +1,41 @@
+namespace openshopblood
+
+test "Color Balance white point wins for crossed inputs and preserve cancels equal shifts" {
+    let b = BalanceSettings {}
+    b.values = [-100i32,100,10,0,0,0,100,-100,0]
+    let curve = balance_curve(b,0u64)
+    assert curve.black > curve.white
+    assert balance_value(curve,curve.white) == 1.0f32
+    assert balance_value(curve,0.1f32) == 0.0f32
+    b.values = [50i32; 9]
+    for i in 0u64..3u64 {
+        let neutral = balance_curve(b,i)
+        assert balance_value(neutral,0.33f32) == 0.33f32
+    }
+    b.preserve = false
+    assert balance_value(balance_curve(b,1u64),0.33f32) > 0.33f32
+}
+
+test "Color Balance byte tables, mixed compositor and floating path agree on an opaque RGB ramp" {
+    let .Some(d) = Document.new(1024,1,0u32) else { assert false }
+    for k in 0u64..1024u64 {
+        d.layers.layers[0].canvas.pixels[k] = 0xff000000u32 | ((k.to_u32() * 13711u32) & 0xffffffu32)
+    }
+    let pixels = d.layers.layers[0].canvas.pixels.clone()
+    let mid: Vec<f32> = [74.0f32,-54.0f32,28.0f32]
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.colorBalance",midtones: .Some(move mid) }) == 1
+    balance_pixels(mut pixels,d.layers.layers[1].node.adjustment.balance)
+    assert pixels == d.composite.pixels
+    assert rgb_adjust_render(d.layers,mut pixels,0u32,0,false)
+    assert pixels == d.composite.pixels
+}
+
+test "Color Balance native ink evaluation preserves the black channel" {
+    let tree = PressTree {}
+    let b = BalanceSettings {}
+    b.values[3] = 70
+    balance_prepare(mut tree,1u64,0u64,b)
+    let empty: Vec<f32> = []
+    let v = balance_content([0.6f32,0.1f32,0.5f32,0.37f32,0.9f32],tree,0u64,empty,empty)
+    assert v[0] < 0.6f32 && v[3] == 0.37f32 && v[4] == 0.9f32
+}

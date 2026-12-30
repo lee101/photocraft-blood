@@ -1,0 +1,11 @@
+namespace openshopblood.fx_extreme_math
+
+pub fn higher(v_a: u32, v_b: u32) -> u32 {
+    let v_flags = (((16777472 + v_a) - v_b) & 16777472)
+    let v_mask = ((v_flags >> 8) * 255)
+    (v_b ^ ((v_a ^ v_b) & v_mask))
+}
+
+pub fn wrapped(v_position: i64, v_distance: i64, v_length: i64) -> i64 {
+    ((((v_position - v_distance) % v_length) + v_length) % v_length)
+}

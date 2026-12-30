@@ -1,0 +1,41 @@
+namespace openshopblood
+
+test "Sharpen line cache preserves tap order across a short plateau and solid margins" {
+    let kernel = fx_gaussian(3.0f32)
+    let n = 131u64
+    let line = Vec.filled(n+kernel.len()-1u64,[0.1f32,0.7f32,0.3f32,0.9f32])
+    let tmp = Vec.filled(line.len(),[0.0f32; 4])
+    line[46] = [0.0f32; 4]
+    line[64] = [0.4f32; 4]
+    line[86] = [1.0f32; 4]
+    let original = line.clone()
+    fx_line(mut line,mut tmp,n,[],kernel)
+    for i in 0u64..n {
+        for k in 0u64..4u64 {
+            let sum = 0.0f32
+            for j in 0u64..kernel.len() { sum += original[i+j][k]*kernel[j] }
+            assert line[i][k] == sum
+        }
+    }
+}
+
+test "Smart Sharpen refuses legacy, lens and duplicate settings" {
+    for variant in 0i32..4i32 {
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        fx_bool(mut out,"useLegacy",variant == 1)
+        fx_decimal(mut out,"Amnt","#Prc",275.5)
+        fx_decimal(mut out,"Rds ","#Pxl",2.75)
+        fx_decimal(mut out,if variant == 3 { "Amnt" } else { "noiseReduction" },"#Prc",0.75)
+        fx_enum(mut out,"blur","blurType",if variant == 2 { "lensBlur" } else { "GsnB" })
+        fx_enum(mut out,"presetKind","presetKindType","presetKindCustom")
+        let data = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let f = SmartFilter { kind:.SmartSharpen,params:os_filter_default_params(.SmartSharpen),
+            visible:true,opacity:100.0,mode:.Normal }
+        let ok = fx_read_sharpen(data,mut r,mut f,6u64).is_some()
+        assert ok == (variant == 0)
+        if ok {
+            assert fx_detail_radius(f) == 2.75 && fx_strength(f) == 275.5 && f.reduce_noise == 0.75
+        }
+    }
+}

@@ -1,0 +1,97 @@
+namespace openshopblood
+
+priv fn stamp_op(op: str) -> bool {
+    op == "paint.cloneStamp" || op == "paint.healingBrush"
+}
+
+priv struct HealDot {
+    x: i32,
+    y: i32,
+    amount: f32,
+    color: [f32; 4],
+}
+
+priv fn stamp_texture(d: Document,j: u64,saved: [Vec<u32>],source: StampMap,x: i32,y: i32,tabs: [Option<Document>],editor: [Option<EditorTab>],other: i32) -> [f32; 4] {
+    if source.pattern is .Some(tile) { return heal_tile(tile.image,x.to_f64()-source.sx,y.to_f64()-source.sy) }
+    if other < 0 { return stamp_sample(d,j,saved,source,x,y) }
+    let n = other.to_u64()
+    if n < editor.len && editor[n] is .Some(tab) { return stamp_sample(tab.doc,source.layer.to_u64(),saved,source,x,y) }
+    if n < tabs.len && tabs[n] is .Some(ext) { return stamp_sample(ext,source.layer.to_u64(),saved,source,x,y) }
+    [0.0f32; 4]
+}
+
+// Blend the texture before solving, not the corrected result.
+priv fn heal_texture(dst: [f32; 4],src: [f32; 4],mode: BlendMode) -> [f32; 4] {
+    if src[3] <= 0.0f32 {
+        if mode == .Normal { return [dst[0],dst[1],dst[2],0.0f32] }
+        return dst
+    }
+    if mode == .Normal { return src }
+    let mixed = working_blend([dst[0],dst[1],dst[2]],src,mode,1.0f32)
+    let out = src
+    out[3] = src[3]+dst[3]*(1.0f32-src[3])
+    for i in 0u64..3u64 {
+        out[i] = openshopblood.press_math.display_mix(dst[i],src[i],mixed[i],dst[3],src[3],out[3])
+    }
+    out
+}
+
+priv fn heal_apply(mut d: Document,j: u64,mut dots: Vec<HealDot>,source: StampMap,mode: BlendMode,locked: bool,tabs: [Option<Document>],editor: [Option<EditorTab>],other: i32) -> bool {
+    if dots.is_empty() { return true }
+    let left = d.width()
+    let top = d.height()
+    let right = 0i32
+    let bottom = 0i32
+    for dot in dots {
+        left = std.num.min(left,dot.x-1)
+        top = std.num.min(top,dot.y-1)
+        right = std.num.max(right,dot.x+2)
+        bottom = std.num.max(bottom,dot.y+2)
+    }
+    left = std.num.max(0,left)
+    top = std.num.max(0,top)
+    right = std.num.min(d.width(),right)
+    bottom = std.num.min(d.height(),bottom)
+    let w = (right-left).to_u64()
+    let h = (bottom-top).to_u64()
+    if w*h > 16777216u64 { return false }
+    let mask = Vec.filled(w*h,false)
+    let delta = Vec.filled(w*h,[0.0f32; 4])
+    let saved: Vec<Vec<u32>> = []
+    let ground = StampMap { layers: source.layers }
+    for dot in mut dots {
+        let k = (dot.y-top).to_u64()*w+(dot.x-left).to_u64()
+        mask[k] = true
+        if mode != .Normal {
+            dot.color = heal_texture(stamp_read(d,j,saved,ground,dot.x,dot.y),dot.color,mode)
+        }
+    }
+    // Include every known pixel in the cropped box: the coarse initial
+    // guess depends on their mean, even away from the one-pixel ring.
+    for y in top..bottom {
+        for x in left..right {
+            let k = (y-top).to_u64()*w+(x-left).to_u64()
+            if mask[k] { continue }
+            let dst = stamp_read(d,j,saved,ground,x,y)
+            let src = stamp_texture(d,j,saved,source,x,y,tabs,editor,other)
+            let value = if source.pattern.is_some() && mode == .Normal { src } else { heal_texture(dst,src,mode) }
+            for ch in 0u64..4u64 { delta[k][ch] = openshopblood.heal_math.correction(dst[ch],value[ch]) }
+        }
+    }
+    let plane = Vec.filled(w*h,0.0f32)
+    for ch in 0u64..4u64 {
+        for k in 0u64..plane.len() { plane[k] = delta[k][ch] }
+        heal_membrane(w,h,mask,mut plane,0)
+        for dot in mut dots {
+            let k = (dot.y-top).to_u64()*w+(dot.x-left).to_u64()
+            dot.color[ch] = ramp_unit(dot.color[ch]+plane[k])
+        }
+    }
+    for dot in dots {
+        let k = (dot.y*d.width()+dot.x).to_u64()
+        let a = if d.selection.active { dot.amount*(d.selection.mask[k].to_f32()/255.0f32) } else { dot.amount }
+        let p = d.layers.layers[j].canvas.pixels[k]
+        d.layers.layers[j].canvas.pixels[k] = stamp_blend(p,dot.color,a,.Normal,locked,false)
+    }
+    true
+}

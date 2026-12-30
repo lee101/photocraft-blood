@@ -1,0 +1,104 @@
+namespace openshopblood
+
+priv fn fx_surface_direct(src: [u32],mut c: Canvas,r: i32,t: f32) {
+    let w = c.width
+    let h = c.height
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y*w+x).to_u64()
+            let center = fx_rgba(src[at])
+            let sum = [0.0f32; 3]
+            let weights = [0.0f32; 3]
+            for j in y-r..=y+r {
+                let v = std.num.max(0,std.num.min(h-1,j))
+                for i in x-r..=x+r {
+                    let u = std.num.max(0,std.num.min(w-1,i))
+                    let pixel = src[(v*w+u).to_u64()]
+                    if pixel>>24 == 0u32 { continue }
+                    let p = fx_rgba(pixel)
+                    for k in 0u64..3u64 {
+                        let d = p[k]-center[k]
+                        let a = openshopblood.fx_blur_math.surface_weight(std.num.max(d,-d),t)
+                        sum[k] += p[k]*a
+                        weights[k] += a
+                    }
+                }
+            }
+            let out = src[at]&0xff000000u32
+            for k in 0u64..3u64 {
+                let value = if weights[k] > 0.0f32 { sum[k]/weights[k] } else { center[k] }
+                out |= ink_byte8(value).to_u32()<<(16u32-8u32*k.to_u32())
+            }
+            c.pixels[at] = out
+        }
+    }
+}
+
+// Surface Blur includes all nonzero-alpha samples once, not scaled by
+// opacity. Update all three histograms in a single pass over a column.
+priv fn fx_surface_column(src: [u32],w: i32,h: i32,x: i32,top: i32,bottom: i32,delta: i32,mut bins: Vec<i32>) {
+    for j in top..bottom {
+        let y = std.num.max(0,std.num.min(h-1,j))
+        let p = src[(y*w+x).to_u64()]
+        if p>>24 == 0u32 { continue }
+        bins[(p&255u32).to_u64()] += delta
+        bins[256u64+((p>>8)&255u32).to_u64()] += delta
+        bins[512u64+((p>>16)&255u32).to_u64()] += delta
+    }
+}
+
+priv fn fx_surface_hist(src: [u32],mut c: Canvas,r: i32,t: f32,reach: i32) {
+    let w = c.width
+    let h = c.height
+    let bins = Vec.filled(768u64,0i32)
+    let lut = Vec.filled(65536u64,[0.0f32; 2])
+    for i in 0i32..256i32 {
+        for j in std.num.max(0,i-reach)..=std.num.min(255,i+reach) {
+            let v = j.to_f32()/255.0f32
+            let d = v-i.to_f32()/255.0f32
+            let a = openshopblood.fx_blur_math.surface_weight(std.num.max(d,-d),t)
+            lut[(256*i+j).to_u64()] = [v*a,a]
+        }
+    }
+    for y in 0..h {
+        let top = y-r
+        let bottom = y+r+1
+        for v in mut bins { v = 0 }
+        for x in -r..=r { fx_surface_column(src,w,h,std.num.max(0,std.num.min(w-1,x)),top,bottom,1,mut bins) }
+        for x in 0..w {
+            let at = (y*w+x).to_u64()
+            let p = src[at]
+            let out = p&0xff000000u32
+            for k in 0u32..3u32 {
+                let level = ((p>>(8u32*k))&255u32).to_i32()
+                let base = (level*256).to_u64()
+                let plane = k.to_u64()*256u64
+                let sum = 0.0f64
+                let weights = 0.0f64
+                for j in std.num.max(0,level-reach).to_u64()..=std.num.min(255,level+reach).to_u64() {
+                    let n = bins[plane+j]
+                    if n == 0 { continue }
+                    let a = lut[base+j]
+                    sum += a[0].to_f64()*n.to_f64()
+                    weights += a[1].to_f64()*n.to_f64()
+                }
+                let value = if weights > 0.0 { ink_byte8((sum/weights).to_f32()).to_u32() } else { level.to_u32() }
+                out |= value<<(8u32*k)
+            }
+            c.pixels[at] = out
+            if x+1 < w {
+                fx_surface_column(src,w,h,std.num.max(0,x-r),top,bottom,-1,mut bins)
+                fx_surface_column(src,w,h,std.num.min(w-1,x+r+1),top,bottom,1,mut bins)
+            }
+        }
+    }
+}
+
+priv fn fx_surface(src: [u32],mut c: Canvas,item: SmartFilter) {
+    let r = std.f64.round(fx_detail_radius(item).to_f32().to_f64()).to_i32()
+    let t = item.threshold.to_f32()/255.0f32*2.5f32
+    let reach = std.num.min(255,std.f64.ceil((t*255.0f32).to_f64()).to_i32())
+    let side = 2*r+1
+    if r >= 10 || side*side > 2*reach+1+4*side { fx_surface_hist(src,mut c,r,t,reach) }
+    else { fx_surface_direct(src,mut c,r,t) }
+}

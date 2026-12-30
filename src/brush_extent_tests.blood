@@ -1,0 +1,28 @@
+namespace openshopblood
+
+test "Transparent RGB padding and hidden CMYK ink do not extend the paintable area" {
+    let p = SizePlane { box: MaskBox { x: -5i64,y: -3i64,right: -1i64,bottom: -2i64 },
+        pixels: [0x00123456u32,0x01123456u32,0u32,0xff000000u32] }
+    assert brush_clip(p,6,7) == [-4i32,-3,6,7]
+    p.alpha = [0u8,0u8,1u8,0u8]
+    assert brush_clip(p,6,7) == [-3i32,-3,6,7]
+    p.alpha[2] = 0u8
+    assert brush_clip(p,6,7) == [0i32,0,6,7]
+}
+
+test "Live replay rolls back signed RGB samples and newly allocated gaps" {
+    let .Some(d) = Document.new(8,8,0u32) else { assert false }
+    let p = SizePlane { box: MaskBox { x: -6i64,y: 1i64,right: -5i64,bottom: 2i64 },pixels: [0xff998877u32] }
+    d.layers.layers[0].extent = p.clone()
+    let changes = [BrushChange { x: -6,y: 1,value: [0xff112233u32,0u32] }]
+    assert brush_apply_edge(mut d.layers,0u64,false,changes)
+    assert d.layers.layers[0].extent.pixels[0] == 0xff112233u32
+    brush_reset(mut d.layers.layers[0].extent,p,changes)
+    assert d.layers.layers[0].extent.pixels == p.pixels
+    changes[0].x = -2
+    assert brush_apply_edge(mut d.layers,0u64,false,changes)
+    assert d.layers.layers[0].extent.pixels == [0xff998877u32,0u32,0u32,0u32,0xff112233u32]
+    brush_reset(mut d.layers.layers[0].extent,p,changes)
+    assert d.layers.layers[0].extent.pixels == p.pixels
+    assert d.layers.layers[0].extent.box.right == -5i64
+}

@@ -1,0 +1,260 @@
+namespace openshopblood
+
+priv fn shadow_parse(p: OverlayParams,inner: bool) -> Option<OverlayEffect> {
+    let curve = fx_curve_parse(p.contour)?
+    let mode = paths_mode(if p.blend == "" { "Multiply" } else { p.blend.clone() })?
+    if blend_mode_to_i32(mode) >= 26 { return .None }
+    let size = p.size ?? (if inner { 5.0f32 } else { 7.0f32 })
+    let opacity = p.opacity ?? (if inner { 75.0f32 } else { 35.0f32 })
+    let distance = p.distance ?? (if inner { 5.0f32 } else { 3.0f32 })
+    let color = fill_color(p.color,0xff000000u32)?
+    let angle = std.num.min(360.0f32,std.num.max(-360.0f32,p.angle ?? 120.0f32))
+    if angle < -180.0f32 || angle > 180.0f32 {
+        angle -= (360.0*std.f64.floor((angle.to_f64()+180.0)/360.0)).to_f32()
+    }
+    .Some(OverlayEffect { shadow: if inner { 1 } else { 2 },mode,color: color | 0xff000000u32,
+        enabled: p.enabled,opacity: ramp_unit(opacity/100.0f32),angle,global: p.useGlobalLight,
+        distance: std.num.max(0.0f32,std.num.min(30000.0f32,distance)),
+        size: std.num.max(0.0f32,std.num.min(250.0f32,size)),knock: !inner && p.knocksOut,
+        spread: ramp_unit((if inner { p.choke } else { p.spread })/100.0f32),
+        curve: move curve,aa: p.antiAlias ?? false,noise: ramp_unit(p.noise/100.0f32) })
+}
+
+priv fn shadow_grain(x: u64,y: u64) -> f64 {
+    let h = ((x*0x8da6b343u64) ^ (y*0xd8163841u64) ^ 0x9e3779b9u64) & 0xffffffffu64
+    h = ((h ^ (h >> 15))*0x2c1b3c6du64) & 0xffffffffu64
+    ((h ^ (h >> 12)) & 65535u64).to_f64()/65536.0
+}
+
+// A pair of fractional box passes on each axis. Keep a single padded
+// scanline of prefix sums, independent of the distance to the caster.
+priv fn shadow_blur(mut a: Vec<f32>,w: u64,h: u64,width: f64,one: bool) {
+    if width <= 1.0 && !one { return }
+    let radius = if one { 1u64 } else { std.f64.ceil((width-1.0)*0.5).to_u64() }
+    let end = if one { 0.5 } else { width*0.5-radius.to_f64()+0.5 }
+    let norm = if one { 2.0 } else { width }
+    let sum = Vec.filled(std.num.max(w,h)+2u64*radius+1u64,0.0f64)
+    for axis in 0..2 {
+        let n = if axis == 0 { w } else { h }
+        let lines = if axis == 0 { h } else { w }
+        let stride = if axis == 0 { 1u64 } else { w }
+        for line in 0u64..lines {
+            let start = if axis == 0 { line*w } else { line }
+            for _ in 0i32..(if one { 1i32 } else { 2i32 }) {
+                for i in 0u64..n {
+                    sum[radius+i+1u64] = sum[radius+i]+a[start+i*stride].to_f64()
+                }
+                for k in 1u64..(radius+1u64) { sum[n+radius+k] = sum[n+radius] }
+                for i in 0u64..n {
+                    let j = i+2u64*radius
+                    a[start+i*stride] = openshopblood.shadow_math.box_sample(sum[j]-sum[i+1u64],
+                        sum[i+1u64]-sum[i],sum[j+1u64]-sum[j],end,norm).to_f32()
+                }
+            }
+        }
+    }
+}
+
+priv struct ShadowWindow {
+    paint: Option<Ramp> = .None,
+    lut: Vec<f32> = [],
+    aa: bool = false,
+    dx: i32 = 0,
+    dy: i32 = 0,
+    left: i32 = 0,
+    top: i32 = 0,
+    cols: i32 = 0,
+    rows: i32 = 0,
+    plane: u64 = 0u64,
+}
+
+// The blur depends on the caster, not the shadow's displacement or colour.
+// Crop to nonzero coverage plus the kernel support and share equal kernels.
+priv fn shadow_prepare(mut plan: OverlayPlan,l: Layer,light: GlobalLight,tiles: [PatternTile]) {
+    let w = l.canvas.width
+    let h = l.canvas.height
+    let x0 = w
+    let y0 = h
+    let x1 = 0i32
+    let y1 = 0i32
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y*w+x).to_u64()
+            if (l.transparency_shapes && l.canvas.pixels[p] >> 24 == 0u32) || layer_mask_alpha_at(l,p) == 0u32 { continue }
+            x0 = std.num.min(x0,x)
+            x1 = std.num.max(x1,x+1)
+            y0 = std.num.min(y0,y)
+            y1 = y+1
+        }
+    }
+    for i in 0u64..l.style.items.len() {
+        let e = l.style.items[i]
+        if e.bevel != 0 && e.enabled && x1 > x0 {
+            bevel_prepare(mut plan,l,e,light,[x0,y0,x1,y1],tiles)
+        }
+        if e.glow != 0 && e.enabled && e.opacity > 0.0f32 && x1 > x0 {
+            glow_prepare(mut plan,l,e,[x0,y0,x1,y1])
+            continue
+        }
+        if (e.shadow == 0 && !e.satin) || !e.enabled || e.opacity <= 0.0f32 || x1 <= x0 {
+            plan.shadows.push(ShadowWindow {})
+            continue
+        }
+        // Satin reads the curve backwards relative to its final value.
+        let lut = fx_curve_lut(e.curve)
+        if e.satin && !lut.is_empty() {
+            let end = lut[4095]
+            for k in 0u64..2048u64 {
+                let other = 4095u64-k
+                let a = lut[k]-end
+                let b = lut[other]-end
+                lut[k] = if b < 0.0f32 { -b } else { b }
+                lut[other] = if a < 0.0f32 { -a } else { a }
+            }
+        }
+        let inner = e.shadow == 1
+        let rad = ((if e.global { light.angle } else { e.angle })*0.01745329252f32).to_f64()
+        let distance = if e.satin { std.num.max(1.0f32,e.distance) } else { e.distance }
+        let dx = round_to_i32(((-std.f64.cos(rad)).to_f32()*distance).to_f64())
+        let dy = round_to_i32((std.f64.sin(rad).to_f32()*distance).to_f64())
+        let grow = round_to_i32((e.size*e.spread).to_f64())
+        let width = (e.size*(1.0f32-e.spread)).to_f64()
+        let pad = std.f64.ceil(e.size.to_f64()).to_i32()+2
+        let cols = x1-x0+pad*2
+        let rows = y1-y0+pad*2
+        let left = x0+dx-pad
+        let top = y0+dy-pad
+        if !e.satin && (left >= w || top >= h || left+cols <= 0 || top+rows <= 0) {
+            plan.shadows.push(ShadowWindow { lut: move lut })
+            continue
+        }
+        let plane = plan.planes.len()
+        for k in 0u64..i {
+            let prev = l.style.items[k]
+            if plan.shadows[k].cols > 0 && prev.glow == 0 && prev.shadow == e.shadow && prev.size == e.size && prev.spread == e.spread {
+                plane = plan.shadows[k].plane
+                break
+            }
+        }
+        let aa = e.aa && (fx_curve_named(e.curve,"gaussian") || (e.satin && fx_curve_named(e.curve,"ring"))) && grow == 0 && width > 1.0
+        plan.shadows.push(ShadowWindow { dx,dy,left,top,cols,rows,plane,aa,lut: move lut })
+        if plane < plan.planes.len() { continue }
+        let data = Vec.filled(cols.to_u64()*rows.to_u64(),if inner { 1.0f32 } else { 0.0f32 })
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y*w+x).to_u64()
+                let a = if l.transparency_shapes { l.canvas.pixels[i] >> 24 } else { 255u32 }
+                let v = (a*layer_mask_alpha_at(l,i)).to_f32()/65025.0f32
+                data[((y-y0+pad)*cols+x-x0+pad).to_u64()] = if inner { 1.0f32-v } else { v }
+            }
+        }
+        if grow > 0 {
+            let d = edge_chamfer(data,cols,rows,false,false)
+            for i in 0u64..data.len() {
+                data[i] = ramp_unit(grow.to_f32()+1.0f32-d[i])
+            }
+        }
+        // Blur the complement so the off-canvas inner shadow stays opaque.
+        if inner { for k in 0u64..data.len() { data[k] = 1.0f32-data[k] } }
+        shadow_blur(mut data,cols.to_u64(),rows.to_u64(),width,(inner || e.satin) && e.size == 1.0f32 && e.spread == 0.0f32)
+        plan.planes.push(move data)
+    }
+    // Outer glow is zero outside its sampled plane. A drop shadow's
+    // contour can lift zero, and strokes have independent distance fields.
+    if plan.bevel != 0 {
+        x0 = plan.relief_left
+        y0 = plan.relief_top
+        x1 = x0+plan.relief_width
+        y1 = y0+plan.relief_height
+    }
+    if edge_end(l.style) > plan.bevel_count || overlay_start(l.style,9) < l.style.items.len() { return }
+    for i in plan.exterior_start..plan.shadows.len() {
+        let win = plan.shadows[i]
+        if win.cols == 0 { continue }
+        x0 = std.num.min(x0,win.left)
+        y0 = std.num.min(y0,win.top)
+        x1 = std.num.max(x1,win.left+win.cols)
+        y1 = std.num.max(y1,win.top+win.rows)
+    }
+    plan.bounds = [x0,y0,x1,y1]
+    plan.bounded = true
+}
+
+priv fn shadow_at(plan: OverlayPlan,window: ShadowWindow,x: i32,y: i32) -> f32 {
+    if x >= 0 && x < window.cols && y >= 0 && y < window.rows {
+        let plane = plan.planes[window.plane]
+        let j = (y*window.cols+x).to_u64()
+        if window.aa && x+1 < window.cols && y+1 < window.rows {
+            // Subpixel offset commutes with the blur when spread is zero.
+            let b = j+window.cols.to_u64()
+            (4.0f32*plane[j]+2.0f32*(plane[j+1u64]+plane[b])+plane[b+1u64])/9.0f32
+        } else { plane[j] }
+    } else { 0.0f32 }
+}
+
+priv fn shadow_sample(plan: OverlayPlan,e: OverlayEffect,i: u64,p: u64,w: u64) -> f64 {
+    let window = plan.shadows[i]
+    let x = (p%w).to_i32()-window.left
+    let y = (p/w).to_i32()-window.top
+    let v = shadow_at(plan,window,x,y)
+    if e.satin {
+        let diff = v-shadow_at(plan,window,x+2*window.dx,y+2*window.dy)
+        let t = fx_curve_at(window.lut,if diff < 0.0f32 { -diff } else { diff })
+        return (if e.invert { 1.0f32-t } else { t }).to_f64()
+    }
+    if e.shadow == 1 { v = 1.0f32-v }
+    v = fx_curve_at(window.lut,v)
+    if e.noise <= 0.0f32 || v <= 0.0f32 { return v.to_f64() }
+    std.num.min(1.0,openshopblood.shadow_math.scatter(v.to_f64(),e.noise.to_f64(),shadow_grain(p%w,p/w)))
+}
+
+priv fn shadow_back(l: Layer,plan: OverlayPlan,p: u64,shape: f64,original: u32) -> u32 {
+    let hide = l.fill_alpha < 255u8 || (l.blend_mode != .Normal && l.blend_mode != .Dissolve)
+    let back = original
+    let i = l.style.items.len()
+    while i > plan.exterior_start {
+        i -= 1u64
+        let e = l.style.items[i]
+        if !e.enabled || e.opacity <= 0.0f32 { continue }
+        let strength = e.opacity.to_f64()
+        let color = e.color
+        if e.glow == 2 {
+            let knock = 1.0f32-shape.to_f32()*(1.0f32-l.fill_alpha.to_f32()/255.0f32)
+            if e.gradient.is_none() {
+                strength *= (glow_value(plan,e,i,p,l.canvas.width.to_u64())*knock).to_f64()
+            } else {
+                let c = glow_sample(plan,e,i,p,l.canvas.width.to_u64(),knock)
+                strength *= c[3].to_f64()
+                color = ramp_pack(c) | 0xff000000u32
+            }
+            if strength <= 0.0 { continue }
+        } else {
+            strength *= shadow_sample(plan,e,i,p,l.canvas.width.to_u64())
+            if hide && e.knock { strength *= 1.0-shape }
+            if strength <= 0.0 { continue }
+        }
+        let paint = if e.mode == .Normal { color } else { blend_mode_composite(back,color,e.mode) }
+        let dst = back
+        back = 0u32
+        for k in 0u32..4u32 {
+            let shift = k*8u32
+            let a = ((dst>>shift)&255u32).to_f64()
+            let b = ((paint>>shift)&255u32).to_f64()
+            back = back | ((a+(b-a)*strength+0.5).to_u32()<<shift)
+        }
+    }
+    back
+}
+
+priv fn satin_parse(p: OverlayParams) -> Option<OverlayEffect> {
+    let mode = paths_mode(if p.blend == "" { "Multiply" } else { p.blend.clone() })?
+    if blend_mode_to_i32(mode) >= 26 { return .None }
+    let curve = fx_curve_parse(p.contour)?
+    let color = fill_color(p.color,0xff000000u32)?
+    .Some(OverlayEffect { satin: true,mode,curve: move curve,color: color | 0xff000000u32,
+        enabled: p.enabled,opacity: ramp_unit((p.opacity ?? 50.0f32)/100.0f32),
+        angle: std.num.max(-360.0f32,std.num.min(360.0f32,p.angle ?? 90.0f32)),global: false,
+        distance: std.num.max(1.0f32,std.num.min(250.0f32,p.distance ?? 50.0f32)),
+        size: std.num.max(0.0f32,std.num.min(250.0f32,p.size ?? 80.0f32)),
+        invert: p.invert,aa: p.antiAlias ?? true })
+}

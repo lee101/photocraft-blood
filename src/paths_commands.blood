@@ -1,0 +1,133 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct PathCommand {
+    op: str,
+    name: str = "",
+    to: str = "",
+    saved: bool = false,
+    layer: Option<i32> = .None,
+    vectorMask: bool = false,
+    path: Option<std.json.Value> = .None,
+    append: str = "",
+    flatness: f64 = 0.0,
+    tolerance: f64 = 2.0,
+    tool: str = "brush",
+    size: f64 = 20.0,
+    hardness: f64 = 1.0,
+    simulatePressure: bool = false,
+    target: str = "",
+    mode: str = "",
+    color: Option<std.json.Value> = .None,
+    contents: str = "color",
+    opacity: f64 = 100.0,
+    preserveTransparency: bool = false,
+    feather: f64 = 0.0,
+    antiAlias: bool = true,
+    subpaths: Option<Vec<u64>> = .None,
+    anchors: Option<Vec<Vec<u64>>> = .None,
+    matrix: Option<Vec<f64>> = .None,
+    quad: Option<std.json.Value> = .None,
+    rect: Option<Vec<f64>> = .None,
+    translateX: Option<f64> = .None,
+    translateY: Option<f64> = .None,
+    scaleX: Option<f64> = .None,
+    scaleY: Option<f64> = .None,
+    angle: Option<f64> = .None,
+}
+
+priv fn path_resolve(s: LayerStack, name: str, saved: bool, fallback: bool) -> Option<VectorMask> {
+    let work = path_work(name)
+    let i = paths_find(s.paths,if work { "" } else { name })
+    if (name == "layer" && !saved) || (work && i < 0 && fallback) {
+        if s.active_layer < 0 || s.active_layer >= s.layer_count() { return .None }
+        let .Some(vm) = s.layers[s.active_layer.to_u64()].vector else { return .None }
+        let path = vm.clone()
+        path.enabled = true
+        path.linked = true
+        path.properties = MaskProperties.new()
+        return .Some(move path)
+    }
+    if i < 0 { return .None }
+    .Some(s.paths.items[i.to_u64()].geometry.clone())
+}
+
+priv fn paths_manage(mut book: PathBook, cmd: PathCommand) -> bool {
+    let name = if path_work(cmd.name) { "" } else { cmd.name.clone() }
+    let i = paths_find(book,name)
+    if cmd.op == "path.clippingPath.clear" {
+        book.clipping = ""
+        book.flatness = 0.0f32
+        return true
+    }
+    if cmd.op == "path.set" {
+        let .Some(value) = cmd.path else { return false }
+        let .Some(vm) = vm_parse(value) else { return false }
+        if !cmd.append.is_empty() {
+            let .Some(op) = vm_operation(cmd.append) else { return false }
+            if i >= 0 {
+                let next = book.items[i.to_u64()].geometry.clone()
+                for part in move vm.contours { part.op = op; next.contours.push(move part) }
+                return paths_put(mut book,name,move next)
+            }
+        }
+        return paths_put(mut book,name,move vm)
+    }
+    if i < 0 { return false }
+    if cmd.op == "path.clippingPath.set" {
+        if name.is_empty() || !std.f64.is_finite(cmd.flatness) || cmd.flatness < 0.0 || cmd.flatness > 100.0 { return false }
+        book.clipping = name
+        book.flatness = cmd.flatness.to_f32()
+    } else if cmd.op == "path.rename" {
+        if path_work(cmd.to) || cmd.to.len() > 255u64 || paths_find(book,cmd.to) >= 0 { return false }
+        if name.is_empty() && book.items.len() > 998u64 { return false }
+        if !name.is_empty() && book.clipping == name { book.clipping = cmd.to.clone() }
+        let j = i.to_u64()
+        book.items[j].name = cmd.to.clone()
+        if name.is_empty() {
+            for k in (j+1u64)..book.items.len() { book.items.swap(k-1u64,k) }
+        }
+    } else if cmd.op == "path.delete" {
+        if !name.is_empty() && book.clipping == name { book.clipping = ""; book.flatness = 0.0f32 }
+        for k in (i.to_u64()+1u64)..book.items.len() { book.items.swap(k-1u64,k) }
+        let _ = book.items.pop() catch { std.NotFound { .. } => return false }
+    } else { return false }
+    true
+}
+
+priv fn paths_command(mut d: Document, cmd: PathCommand) -> bool {
+    if cmd.op == "select.toWorkPath" {
+        let .Some(vm) = trace_outline(d.selection,cmd.tolerance) else { return false }
+        if !paths_put(mut d.layers.paths,"",move vm) { return false }
+        d.dirty = true
+        return true
+    }
+    if cmd.op == "path.fill" { return paths_fill(mut d,cmd,0u32,0xffffffu32) }
+    if cmd.op == "path.stroke" { return paths_stroke(mut d,cmd,0u32,0xffffffu32) && d.refresh_composite() }
+    let layer = cmd.name == "layer" && !cmd.saved
+    if cmd.op == "path.delete" && layer && !cmd.layer.is_none() {
+        return d.vector_command(ScriptCommand { op: "layer.vectorMask.delete", layer: cmd.layer })
+    }
+    if cmd.op == "path.transform" {
+        if cmd.vectorMask && !layer { return false }
+        if layer {
+            let i = match cmd.layer { .Some(id) => mask_index(d.layers,id), .None => d.active_layer() }
+            if mask_locked(d.layers,i) { return false }
+            let .Some(old) = d.layers.layers[i.to_u64()].vector else { return false }
+            let vm = old.clone()
+            if !paths_transform(mut vm,cmd) || !vm_install(mut d,i,move vm) { return false }
+            d.dirty = true
+            return d.refresh_composite()
+        }
+        let name = if path_work(cmd.name) { "" } else { cmd.name.clone() }
+        let i = paths_find(d.layers.paths,name)
+        if i < 0 { return false }
+        let path = d.layers.paths.items[i.to_u64()].geometry.clone()
+        if !paths_transform(mut path,cmd) || !paths_put(mut d.layers.paths,name,move path) { return false }
+    } else if cmd.op == "path.toSelection" || cmd.op == "path.addToSelection" || cmd.op == "path.subtractFromSelection" || cmd.op == "path.intersectWithSelection" {
+        let .Some(vm) = path_resolve(d.layers,cmd.name,cmd.saved,true) else { return false }
+        return paths_select(mut d.selection,move vm,cmd)
+    } else if !paths_manage(mut d.layers.paths,cmd) { return false }
+    d.dirty = true
+    true
+}

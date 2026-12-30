@@ -1,0 +1,74 @@
+namespace openshopblood
+
+test "Bitmap scanlines restart at byte boundaries and malformed planes are rejected" {
+    let .Some(d) = Document.new(9,2,0xffffffffu32) else { assert false }
+    d.composite.pixels[0] = 0xff000000u32
+    d.composite.pixels[8] = 0xff000000u32
+    d.composite.pixels[10] = 0xff000000u32
+    d.composite.pixels[11] = 0u32
+    let .Some(data) = palette_encode(d,PsdPalette { bitmap: true }) else { assert false }
+    let n = data.len()
+    assert data[n-4u64] == 128u8 && data[n-3u64] == 128u8 && data[n-2u64] == 64u8 && data[n-1u64] == 0u8
+    for k in 0u64..n { assert palette_read(data[0u64..k]).is_none() }
+    let .Some(image) = psd_decode_canvas(data) else { assert false }
+    assert image.pixels[10] == 0xff000000u32 && image.pixels[11] == 0xffffffffu32
+    data[13] = 2u8
+    assert palette_read(data).is_none()
+}
+
+test "Indexed PSD refuses invalid indices and layered writes, preserves duplicate entries" {
+    let .Some(d) = Document.new(3,1,0xff204080u32) else { assert false }
+    let p = PsdPalette { bitmap: false,colors: [0xff204080u32,0x00ff0000u32,0xff204080u32],transparent: 1 }
+    d.composite.pixels[1] = 0u32
+    let .Some(data) = palette_encode(d,p) else { assert false }
+    let i = data.len()-1u64
+    data[i] = 2u8
+    let .Some(doc) = palette_open(data) else { assert false }
+    let .Some(pal) = doc.palette else { assert false }
+    assert pal.colors == p.colors && pal.transparent == 1 && doc.composite.pixels[1] == 0u32
+    let .Some(saved) = palette_encode(doc,pal) else { assert false }
+    assert saved == data
+    data[i] = 3u8
+    assert palette_read(data).is_none()
+    assert doc.add_layer("New") == 1 && palette_encode(doc,pal).is_none()
+}
+
+test "Point text paints each run once, skips transparent indices and obeys layer locks" {
+    let .Some(d) = Document.new(200,90,0xffffffffu32) else { assert false }
+    d.palette = .Some(PsdPalette { bitmap: false,transparent: 0,colors: [0x00ff0000u32,0xffee1111u32,0xff0000ffu32,0xffffffffu32] })
+    let t = TypeSpec.new("HH",12.0,66.0,50.0,0x00ff0000u32)
+    type_set_color(mut t,1u64,2u64,0xff0000ffu32)
+    d.layers.layers[0].locked = true
+    assert palette_type(mut d,t.clone(),-1) == .Some(false)
+    assert d.selection.active && !d.dirty
+    for v in d.layers.layers[0].canvas.pixels { assert v == 0xffffffffu32 }
+    d.layers.layers[0].locked = false
+    d.selection.deselect()
+    assert palette_type(mut d,t.clone(),-1) == .Some(true)
+    let red = 0i32
+    let blue = 0i32
+    for v in d.layers.layers[0].canvas.pixels {
+        if v == 0xffee1111u32 { red += 1 }
+        else if v == 0xff0000ffu32 { blue += 1 }
+        else { assert v == 0xffffffffu32 }
+    }
+    assert red > 100 && blue > 100
+    t.vertical = true
+    assert palette_type(mut d,t.clone(),-1).is_none()
+    t.vertical = false
+    let _ = d.add_layer("second raster")
+    assert palette_type(mut d,t.clone(),-1) == .Some(false)
+}
+
+test "RGB conversion releases the Indexed layer restriction" {
+    provide { std.sys.MemFs } {
+        let .Some(d) = Document.new(128,96,0xffffffffu32) else { assert false }
+        d.palette = .Some(PsdPalette { bitmap: false,colors: [0xff000000u32,0xffffffffu32] })
+        assert d.save("table.psd") is .Ok(_)
+        let denied = r#"{"width":1,"height":1,"commands":[{"op":"open","path":"table.psd"},{"op":"type.create","text":"A"}]}"#
+        assert run_batch_script(denied) is .Err(_)
+        let convert = r#"{"width":1,"height":1,"commands":[{"op":"open","path":"table.psd"},{"op":"image.mode.rgb"},{"op":"type.create","text":"A","x":14,"y":50}]}"#
+        let .Ok(rgb) = run_batch_script(convert) else { assert false }
+        assert rgb.palette.is_none() && rgb.layers.layers[1].type_data.is_some()
+    }
+}

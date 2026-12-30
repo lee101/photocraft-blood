@@ -1,0 +1,28 @@
+namespace openshopblood
+
+test "Legacy Brightness adds before raised contrast and after lowered contrast" {
+    let v = 128.0f32/255.0f32
+    let up = BrightSettings { brightness: 40.0f32,contrast: 30.0f32,legacy: true }
+    let down = BrightSettings { brightness: -23.0f32,contrast: -26.0f32,legacy: true }
+    assert ink_byte8(bright_legacy(up,v,v)) == 185u8
+    assert ink_byte8(bright_legacy(down,v,v)) == 105u8
+    assert ink_byte8(bright_legacy(up,0.0f32,v)) == 2u8
+}
+
+test "Brightness command limits are checked before editing and legacy clamps brightness" {
+    let op = "image.adjustments.brightnessContrast"
+    let .Some(d) = Document.new(2,1,0xff808080u32) else { assert false }
+    assert !pixel_command(mut d,PressAdjust { op: op.clone(),brightness: .Some(151.0f32) })
+    assert !pixel_command(mut d,PressAdjust { op: op.clone(),legacy: .Some(true),contrast: .Some(-51.0f32) })
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff808080u32
+    assert pixel_command(mut d,PressAdjust { op: op.clone(),brightness: .Some(135.0f32),legacy: .Some(true) })
+    assert d.layers.layers[0].canvas.pixels[0] == 0xffe4e4e4u32
+}
+
+test "Modern Brightness inverse stays ordered across both roll-offs" {
+    for v in [-150.0f32,-120.0f32,-109.5f32,-81.0f32,-1.0f32,1.0f32,75.0f32,133.0f32,150.0f32] {
+        let lut = bright_table(BrightSettings { brightness: v,contrast: 38.0f32 })
+        assert lut[0] == 0.0f32 && ink_byte8(lut[4095]) == 255u8
+        for i in 1u64..4096u64 { assert ink_byte8(lut[i]) >= ink_byte8(lut[i-1u64]) }
+    }
+}

@@ -1,0 +1,113 @@
+namespace openshopblood
+
+// Convert to Shape fits both end tangents. Work Path instead rounds anchors to
+// the pixel grid and searches several corner windows.
+priv fn shape_generate(pts: [PathPoint], u: [f64], t1: PathPoint, t2: PathPoint) -> TraceCurve {
+    let a = pts[0]
+    let d = pts[pts.len-1u64]
+    let aa = 0.0
+    let ab = 0.0
+    let bb = 0.0
+    let left = 0.0
+    let right = 0.0
+    for i in 0u64..pts.len {
+        let t = u[i]
+        let mt = 1.0-t
+        let b1 = 3.0*mt*mt*t
+        let b2 = 3.0*mt*t*t
+        let v = tr_mul(t1,b1)
+        let w = tr_mul(t2,b2)
+        aa += tr_dot(v,v)
+        ab += tr_dot(v,w)
+        bb += tr_dot(w,w)
+        let residual = tr_sub(pts[i],tr_add(tr_mul(a,mt*mt*mt+b1),tr_mul(d,b2+t*t*t)))
+        left += tr_dot(v,residual)
+        right += tr_dot(w,residual)
+    }
+    let det = aa*bb-ab*ab
+    let l = 0.0
+    let r = 0.0
+    if std.f64.abs(det) > 1e-12 {
+        l = (left*bb-right*ab)/det
+        r = (aa*right-ab*left)/det
+    }
+    let len = tr_len(tr_sub(d,a))
+    if l < 1e-6*len || r < 1e-6*len { l = len/3.0; r = l }
+    TraceCurve { a, b: tr_add(a,tr_mul(t1,l)), c: tr_add(d,tr_mul(t2,r)), d }
+}
+
+priv fn shape_fit(pts: [PathPoint], t1: PathPoint, t2: PathPoint, err: f64, depth: i32, mut u: Vec<f64>, mut curves: Vec<TraceCurve>) -> bool {
+    let n = pts.len
+    if n < 2u64 || curves.len() >= 65535u64 { return false }
+    if n == 2u64 || depth > 40 {
+        let a = pts[0]
+        let d = pts[n-1u64]
+        let len = tr_len(tr_sub(d,a))/3.0
+        curves.push(TraceCurve { a, b: tr_add(a,tr_mul(t1,len)), c: tr_add(d,tr_mul(t2,len)), d })
+        return true
+    }
+    u.clear()
+    u.push(0.0)
+    let total = 0.0
+    for i in 1u64..n {
+        total += tr_len(tr_sub(pts[i],pts[i-1u64]))
+        u.push(total)
+    }
+    if total > 0.0 { for t in mut u { t /= total } }
+    let split = n/2u64
+    for step in 0..7 {
+        let curve = shape_generate(pts,u,t1,t2)
+        let worst = 0.0
+        for i in 1u64..(n-1u64) {
+            let diff = tr_sub(tr_eval(curve,u[i]),pts[i])
+            let e = tr_dot(diff,diff)
+            if e >= worst { worst = e; split = i }
+        }
+        if worst < err { curves.push(curve); return true }
+        if step == 6 || (step == 0 && worst >= err*16.0) { break }
+        for i in 0u64..n { u[i] = tr_refine(pts[i],curve,u[i]) }
+    }
+    let mid = tr_norm(tr_sub(pts[split-1u64],pts[split+1u64]))
+    if tr_len(mid) < 0.5 { mid = tr_norm(tr_sub(pts[split-1u64],pts[split])) }
+    shape_fit(pts[0u64..(split+1u64)],t1,mid,err,depth+1,mut u,mut curves) &&
+        shape_fit(pts[split..n],tr_mul(mid,-1.0),t2,err,depth+1,mut u,mut curves)
+}
+
+priv fn shape_trace(loops: [Vec<PathPoint>], tolerance: f64) -> Option<VectorMask> {
+    let vm = VectorMask.new()
+    let tol = std.num.max(0.5,std.num.min(10.0,tolerance))*0.5
+    let count = 0u64
+    let u: Vec<f64> = []
+    let pts: Vec<PathPoint> = []
+    for lp in loops {
+        let n = lp.len()
+        if n < 3u64 { continue }
+        let ends = tr_corners(lp,1.5)
+        let smooth = ends.is_empty()
+        if smooth { ends.push(0u64) }
+        let curves: Vec<TraceCurve> = []
+        let corners: Vec<bool> = []
+        for k in 0u64..ends.len() {
+            let a = ends[k]
+            let b = ends[(k+1u64)%ends.len()]
+            let span = if b > a { b-a } else { n-a+b }
+            pts.clear()
+            for j in 0u64..=span { pts.push(lp[(a+j)%n]) }
+            let t1 = tr_norm(tr_sub(pts[1],if smooth { lp[n-1u64] } else { pts[0] }))
+            let t2 = if smooth { tr_mul(t1,-1.0) } else { tr_norm(tr_sub(pts[span-1u64],pts[span])) }
+            let before = curves.len()
+            if !shape_fit(pts,t1,t2,tol*tol,0,mut u,mut curves) { return .None }
+            for j in before..curves.len() { corners.push(!smooth && j == before) }
+        }
+        count += curves.len()
+        if count > 100000u64 { return .None }
+        let knots: Vec<VectorKnot> = []
+        for i in 0u64..curves.len() {
+            let c = curves[i]
+            knots.push(VectorKnot { anchor: c.a, incoming: curves[tr_next(i,curves.len(),false)].c, outgoing: c.b, smooth: !corners[i] })
+        }
+        let op = if vm.contours.is_empty() { 1i32 } else { 0i32 }
+        vm.contours.push(VectorContour { knots, op, closed: true })
+    }
+    .Some(move vm)
+}

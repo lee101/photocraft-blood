@@ -1,0 +1,59 @@
+namespace openshopblood
+
+test "CMYK clipping chains retain the base alpha and release through the last member" {
+    let .Some(d) = Document.new(92,51,0x00537afdu32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert d.add_layer("Base") == 1 && d.add_layer("Color") == 2 && d.add_layer("Top") == 3
+    assert d.layers.toggle_visibility(0)
+    d.layers.layers[1].canvas.pixels[4096] = 0x77ffffffu32
+    d.layers.layers[2].canvas.pixels[4096] = 0xbbffffffu32
+    d.layers.layers[3].canvas.pixels[4096] = 0xffffffffu32
+    d.layers.layers[3].canvas.pixels[4097] = 0xffffffffu32
+    assert d.set_clipping_mask(2,true) && d.set_clipping_mask(3,true)
+    assert d.composite.pixels[4096]>>24 == 119u32 && d.composite.pixels[4097]>>24 == 0u32
+    let .Some(ids) = clip_change(mut d,2,false) else { assert false }
+    assert ids.len() == 2u64 && ids[0] == d.layers.layers[2].node.id && ids[1] == d.layers.layers[3].node.id
+    assert !d.layers.layers[2].node.clipped && !d.layers.layers[3].node.clipped
+    assert d.composite.pixels[4097]>>24 == 255u32 && !d.set_clipping_mask(0,true)
+}
+
+test "CMYK grouped and individual clips reuse only identical colour, coverage and backdrop" {
+    let .Some(d) = Document.new(113,53,0x00ffffffu32) else { assert false }
+    assert cmyk_finish(mut d)
+    assert d.add_layer("Masked") == 1 && d.add_layer("Clipped") == 2
+    assert d.layers.add_mask(1,255u8)
+    let n = d.composite.pixels.len()
+    for k in 0u64..n {
+        d.layers.layers[0].process[k] = (k/31u64).to_u32()*0x010101u32
+        d.layers.layers[1].canvas.pixels[k] = 0xaa000000u32
+        d.layers.layers[1].mask.pixels[k] = mask_color(((k/19u64)&255u64).to_u8())
+        d.layers.layers[2].process[k] = 0xffffff00u32
+        d.layers.layers[2].canvas.pixels[k] = if k%37u64 == 0u64 { 0xff000000u32 } else { 0x88000000u32 }
+    }
+    let .Some(table) = coated_table(true) else { assert false }
+    assert press_install(mut d.layers,table) && d.set_clipping_mask(2,true)
+    let raw = d.layers.layers[2].process.clone()
+    let pixels = Vec.filled(n,0u32)
+    let plates: Vec<u32> = []
+    for group in [true,false] {
+        d.layers.layers[1].advanced.blend_clipped = group
+        for mode in [BlendMode.Normal,BlendMode.ColorDodge,BlendMode.Hue,BlendMode.Dissolve] {
+            d.layers.layers[2].blend_mode = mode
+            assert press_bands(d.layers,mut plates,mut pixels,false,false)
+            assert d.refresh_composite() && plates == d.channels.cmyk && pixels == d.composite.pixels
+        }
+    }
+    assert raw == d.layers.layers[2].process && press_valid(d)
+}
+
+test "CMYK percentage controls keep live precision until PSD serialization" {
+    let .Some(d) = Document.new(8,8,0x00ffffffu32) else { assert false }
+    assert cmyk_finish(mut d) && d.add_layer("Plate") == 1
+    assert d.set_layer_opacity(1,50) && d.set_layer_fill(1,33)
+    assert press_strength(d.layers.layers[1]) == 0.5f32 && press_opacity(d.layers.layers[1]) == 128u8
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    assert d.set_layer_fill(1,90) && before.apply(mut d.layers)
+    assert d.layers.layers[1].process_fill == 33 && d.layers.layers[1].fill_alpha == 84u8
+    assert press_channel(.ColorBurn,0.99995f32,0.0f32) == 1.0f32
+    assert press_channel(.ColorDodge,0.00005f32,1.0f32) == 0.0f32
+}

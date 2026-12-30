@@ -1,0 +1,32 @@
+namespace openshopblood.focus_math
+
+pub fn detail(v_value: f32, v_blurred: f32) -> f32 {
+    let v_limit = (6.0 / 255.0)
+    let v_delta = (v_value - v_blurred)
+    let v_distance = if (v_delta < 0.0) {
+        (0.0 - v_delta)
+    } else {
+        v_delta
+    }
+    (v_value + ((v_delta * v_limit) / (v_limit + v_distance)))
+}
+
+pub fn sharpen(v_value: f32, v_sum: f32, v_weight: f32) -> f32 {
+    if (v_weight > 0.000001) {
+        return (v_value + (0.5 * (v_value - (v_sum / v_weight))))
+    }
+    v_value
+}
+
+pub fn share(v_distance: f32, v_radius: f32) -> f32 {
+    let v_r = if (v_radius < 0.5) {
+        0.5
+    } else {
+        v_radius
+    }
+    let v_amount = (v_distance / ((2.0 * v_r) * 0.25))
+    if (v_amount > 1.0) {
+        return 1.0
+    }
+    v_amount
+}

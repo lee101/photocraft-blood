@@ -1,0 +1,93 @@
+namespace openshopblood
+
+test "Live shape metadata follows duplicates, canvas and image resize, translation, masks and PSD" {
+    let .Some(d) = Document.new(32,24,0u32) else { assert false }
+    assert shape_command(mut d,ShapeCommand { op: "shape.create", kind: "roundedRect", radius: .Some(3.0),
+        rect: .Some([2.0,4.0,16.0,12.0]) },0x2468dfu32)
+    assert d.layers.layers[1].node.kind == .Shape && d.composite.get_pixel(7,8) == 0xff2468dfu32
+    assert !d.vector_command(ScriptCommand { op: "layer.vectorMask.delete" })
+    assert d.duplicate_layer(1,"Copy") == 2
+    assert d.translate_active(3,2)
+    let .Some(copy) = d.layers.layers[2].shape else { assert false }
+    assert copy.a.x == 5.0 && copy.a.y == 6.0
+    assert d.resize_canvas(40,30,1,3)
+    assert d.resize_image(80,60)
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" })
+    let .Some(data) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(again) = psd_decode_layers(data) else { assert false }
+    let .Some(original) = again.layers[1].shape else { assert false }
+    let .Some(moved) = again.layers[2].shape else { assert false }
+    assert original.a.x == 6.0 && original.a.y == 14.0 && original.radii[3] == 6.0
+    assert moved.a.x == 12.0 && moved.a.y == 18.0 && moved.kind == .Rect && again.layers[2].has_mask
+    let .Some(vm) = again.layers[2].vector else { assert false }
+    assert shape_matches(moved,vm,80,60)
+    moved.a.x += 1.0
+    assert !shape_matches(moved,vm,80,60)
+    let before = d.composite.checksum_fnv1a()
+    assert shape_command(mut d,ShapeCommand { op: "shape.rasterize" },0u32)
+    assert d.layers.layers[2].has_mask && d.layers.layers[2].shape.is_none() && d.layers.layers[2].vector.is_none()
+    assert d.composite.checksum_fnv1a() == before
+}
+
+test "Conversion consumes only a successful work path; lock and invalid shape edits leave pixels intact" {
+    let .Some(d) = Document.new(16,16,0u32) else { assert false }
+    assert paths_put(mut d.layers.paths,"Saved",vm_test_rect())
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    assert shape_command(mut d,ShapeCommand { op: "path.toShape", name: "Saved" },0x8aed51u32)
+    assert d.layers.paths.items.len() == 2u64
+    assert shape_command(mut d,ShapeCommand { op: "path.toShape" },0x110022u32)
+    assert d.layers.paths.items.len() == 1u64 && paths_find(d.layers.paths,"Saved") == 0
+    assert !shape_command(mut d,ShapeCommand { op: "path.toShape" },0u32)
+    let sum = d.composite.checksum_fnv1a()
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit", kind: "ellipse", rect: .Some([2.0,3.0,4.0]) },0u32)
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit", subpath: .Some(8u64), append: "exclude" },0u32)
+    assert d.layers.toggle_lock(2)
+    assert !shape_command(mut d,ShapeCommand { op: "shape.rasterize" },0u32)
+    assert d.composite.checksum_fnv1a() == sum && d.layer_count() == 3
+}
+
+test "Solid shape fast tiles agree with the general mask pass including partial alpha" {
+    let .Some(d) = Document.new(77,61,0xff3164b7u32) else { assert false }
+    for color in [0xffdc5813u32,0x87a1537au32] {
+        let sh = shape_free(color)
+        sh.a = PathPoint { x: 3.12,y: 9.75 }
+        sh.b = PathPoint { x: 57.55,y: 48.25 }
+        sh.kind = .Ellipse
+        let .Some(c) = shape_outline(sh) else { assert false }
+        let vm = VectorMask.new()
+        vm.contours.push(move c)
+        assert shape_commit(mut d,-1,"",sh,move vm)
+        assert d.refresh_composite()
+        let sum = d.composite.checksum_fnv1a()
+        assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" })
+        assert d.composite.checksum_fnv1a() == sum
+    }
+}
+
+test "Arrow edits preserve crossed heads, signed concavity and independent axis scale" {
+    let .Some(d) = Document.new(96,64,0u32) else { assert false }
+    assert shape_command(mut d,ShapeCommand { op: "shape.create",kind: "line",from: .Some([24.0,32.0]),
+        to: .Some([72.0,32.0]),weight: .Some(4.0),arrowStart: .Some(true),arrowEnd: .Some(true),
+        arrowWidth: .Some(20.0),arrowConcavity: .Some(-49.5) },0xff3355u32)
+    let .Some(vm) = d.layers.layers[1].vector else { assert false }
+    assert vm.contours.len() == 3u64
+    let before = d.composite.checksum_fnv1a()
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit",arrowWidth: .Some(0.09) },0u32)
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit",arrowLength: .Some(50001.0) },0u32)
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit",arrowConcavity: .Some(-51.0) },0u32)
+    assert !shape_command(mut d,ShapeCommand { op: "shape.edit",to: .Some([24.9,32.0]) },0u32)
+    assert before == d.composite.checksum_fnv1a()
+    assert d.resize_image(192,96)
+    let .Some(data) = psd_encode_layers(d.layers,d.background_color) else { assert false }
+    let .Some(again) = psd_decode_layers(data) else { assert false }
+    let .Some(sh) = again.layers[1].shape else { assert false }
+    assert sh.kind == .Line && sh.arrow_start && sh.arrow_end && sh.concavity == -50.0
+    assert sh.arrow_width == 30.0 && sh.arrow_length == 100.0 && sh.weight == 6.0
+    assert shape_command(mut d,ShapeCommand { op: "shape.edit",arrowStart: .Some(false),arrowEnd: .Some(false) },0u32)
+    let .Some(plain) = d.layers.layers[1].shape else { assert false }
+    assert !plain.arrow_start && !plain.arrow_end && plain.arrow_width == 30.0
+    assert shape_command(mut d,ShapeCommand { op: "shape.edit",arrowEnd: .Some(true),
+        transform: .Some([1.0,0.0,0.25,1.0,0.0,0.0]) },0u32)
+    let .Some(skew) = d.layers.layers[1].shape else { assert false }
+    assert skew.kind == .Free
+}

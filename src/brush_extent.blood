@@ -1,0 +1,91 @@
+namespace openshopblood
+
+// A displaced raster permits paint in the gap to the canvas. Transparent
+// padding (including nonzero hidden colours) does not extend the clip.
+priv fn brush_clip(p: SizePlane,w: i32,h: i32) -> [i32; 4] {
+    let b = size_canvas(w,h)
+    if !p.pixels.is_empty() && size_outside(p.box,w,h) {
+        for y in p.box.y..p.box.bottom {
+            if y >= b.y && y < b.bottom && b.x <= p.box.x && b.right >= p.box.right { continue }
+            let row = size_index(p.box,p.box.x,y)
+            for x in p.box.x..p.box.right {
+                if size_contains(b,x,y) { continue }
+                let k = row+(x-p.box.x).to_u64()
+                let a = if p.alpha.is_empty() { p.pixels[k]>>24 } else { p.alpha[k].to_u32() }
+                if a != 0u32 { spill_include(mut b,x,y) }
+            }
+        }
+    }
+    [std.num.max(-2000000i64,b.x).to_i32(),std.num.max(-2000000i64,b.y).to_i32(),
+        std.num.min(2000000i64,b.right).to_i32(),std.num.min(2000000i64,b.bottom).to_i32()]
+}
+
+// The clip is fixed at pen-down. Roll back only changed signed samples
+// between live previews unless the backing plane itself had to grow.
+priv struct BrushReplay {
+    frozen: Vec<Vec<u32>> = [],
+    clip: [i32; 4] = [0i32; 4],
+    previous: Vec<BrushChange> = [],
+}
+
+priv fn brush_reset(mut p: SizePlane,start: SizePlane,changes: [BrushChange]) {
+    if changes.len == 0u64 { return }
+    if p.pixels.len() != start.pixels.len() {
+        p = start.clone()
+        return
+    }
+    for c in changes {
+        let k = size_index(p.box,c.x.to_i64(),c.y.to_i64())
+        p.pixels[k] = start.pixels[k]
+        if !p.alpha.is_empty() { p.alpha[k] = start.alpha[k] }
+    }
+}
+
+priv struct BrushEdge {
+    tiles: Vec<u64> = [],
+    bounds: Vec<[i32; 4]> = [],
+    changes: Vec<BrushChange> = [],
+}
+
+priv struct BrushChange {
+    x: i32,
+    y: i32,
+    value: [u32; 2],
+}
+
+priv fn brush_strip(mut edge: BrushEdge,mut bins: Vec<Vec<u32>>,mut extra: Vec<Vec<u32>>,run: StrokeRun,pad: i32,profiles: [StrokeTip],dual: bool,second: i32,x: i32,y: i32,r: i32,b: i32) -> bool {
+    if r <= x || b <= y { return true }
+    let w = r-x
+    let h = b-y
+    let cols = (w+63)/64
+    let n = cols.to_u64()*((h+63)/64).to_u64()
+    if n > 250000u64 { return false }
+    let base = bins.len()
+    for j in 0u64..n {
+        bins.push([])
+        if dual { extra.push([]) }
+        let ox = x+(j.to_i32()%cols)*64
+        let oy = y+(j.to_i32()/cols)*64
+        edge.bounds.push([ox,oy,std.num.min(r,ox+64),std.num.min(b,oy+64)])
+    }
+    stroke_bin_at(mut bins,mut edge.tiles,run.centers,w,h,pad,profiles,x,y,base)
+    if dual {
+        let unused: Vec<u64> = []
+        let constant: Vec<StrokeTip> = []
+        stroke_bin_at(mut extra,mut unused,run.secondary,w,h,second,constant,x,y,base)
+    }
+    true
+}
+
+priv fn brush_apply_edge(mut s: LayerStack,j: u64,press: bool,changes: [BrushChange]) -> bool {
+    if changes.len == 0u64 { return true }
+    let b = s.layers[j].extent.box
+    for c in changes { spill_include(mut b,c.x.to_i64(),c.y.to_i64()) }
+    if !raster_grow(mut s,j,b,press) { return false }
+    for c in changes {
+        let k = size_index(b,c.x.to_i64(),c.y.to_i64())
+        s.layers[j].extent.pixels[k] = c.value[0]
+        if press { s.layers[j].extent.alpha[k] = c.value[1].to_u8() }
+    }
+    true
+}

@@ -1,0 +1,193 @@
+namespace openshopblood
+
+priv fn fx_edge_index(v: i32,lo: i32,hi: i32,wrap: bool) -> i32 {
+    if v >= lo && v <= hi { return v }
+    if !wrap { return std.num.min(hi,std.num.max(lo,v)) }
+    let n = hi-lo+1
+    let t = (v-lo)%n
+    lo+(if t < 0 { t+n } else { t })
+}
+
+priv fn fx_remap_add(mut out: [f32; 4],pixel: u32,weight: f32) {
+    let p = fx_rgba(pixel)
+    for k in 0u64..3u64 { out[k] += p[k]*p[3]*weight }
+    out[3] += p[3]*weight
+}
+
+priv fn fx_remap(src: [u32],w: i32,b: SelectionBounds,x: f32,y: f32,wrap: bool) -> u32 {
+    fx_remap_selected(src,w,b,x,y,wrap,[],0u64)
+}
+
+priv fn fx_remap_selected(src: [u32],w: i32,b: SelectionBounds,x: f32,y: f32,wrap: bool,mask: [u8],idx: u64) -> u32 {
+    let u = x-0.5f32
+    let v = y-0.5f32
+    let ix = std.f64.floor(u.to_f64()).to_i32()
+    let iy = std.f64.floor(v.to_f64()).to_i32()
+    let ax = u-ix.to_f32()
+    let ay = v-iy.to_f32()
+    let x0 = fx_edge_index(ix,b.x0,b.x1,wrap)
+    let y0 = fx_edge_index(iy,b.y0,b.y1,wrap)*w
+    if mask.is_empty() && ax == 0.0f32 && ay == 0.0f32 { return src[(x0+y0).to_u64()] }
+    let x1 = fx_edge_index(ix+1,b.x0,b.x1,wrap)
+    let out = [0.0f32; 4]
+    fx_remap_add(mut out,src[(x0+y0).to_u64()],(1.0f32-ax)*(1.0f32-ay))
+    if ax > 0.0f32 { fx_remap_add(mut out,src[(x1+y0).to_u64()],ax*(1.0f32-ay)) }
+    if ay > 0.0f32 {
+        let y1 = fx_edge_index(iy+1,b.y0,b.y1,wrap)*w
+        fx_remap_add(mut out,src[(x0+y1).to_u64()],(1.0f32-ax)*ay)
+        if ax > 0.0f32 { fx_remap_add(mut out,src[(x1+y1).to_u64()],ax*ay) }
+    }
+    fx_pack_selected(src[idx],out,mask,idx)
+}
+
+priv fn fx_shear_points(p: FxDistort) -> Vec<[f32; 2]> {
+    if p.points.is_empty() { return [[0.0f32,0.0f32],[0.5f32,p.amount.to_f32()/100.0f32],[1.0f32,0.0f32]] }
+    let pts: Vec<[f32; 2]> = []
+    for pt in p.points {
+        let u = std.num.min(1.0,std.num.max(0.0,pt[0])).to_f32()
+        let v = std.num.min(1.0,std.num.max(-1.0,pt[1])).to_f32()
+        let i = pts.len()
+        pts.push([u,v])
+        while i > 0u64 && pts[i-1u64][0] > u { pts.swap(i,i-1u64); i -= 1u64 }
+    }
+    let unique: Vec<[f32; 2]> = []
+    for pt in pts {
+        if unique.is_empty() || pt[0]-unique[unique.len()-1u64][0] >= 0.000001f32 { unique.push(pt) }
+    }
+    unique
+}
+
+priv fn fx_shear_at(pts: [[f32; 2]],t: f32) -> f32 {
+    let last = pts.len-1u64
+    if t <= pts[0][0] { return pts[0][1] }
+    if t >= pts[last][0] { return pts[last][1] }
+    let i = 0u64
+    let hi = last
+    while hi-i > 1u64 {
+        let mid = (hi+i)/2u64
+        if t <= pts[mid][0] { hi = mid } else { i = mid }
+    }
+    let p = pts[i]
+    let q = pts[hi]
+    let span = std.num.max(0.000001f32,q[0]-p[0])
+    let a = q[1]-p[1]
+    let z = a
+    if i > 0u64 {
+        let prev = pts[i-1u64]
+        a = (q[1]-prev[1])/std.num.max(0.000001f32,q[0]-prev[0])*span
+    }
+    if hi < last {
+        let next = pts[hi+1u64]
+        z = (next[1]-p[1])/std.num.max(0.000001f32,next[0]-p[0])*span
+    }
+    openshopblood.fx_distort_math.hermite((t-p[0])/span,p[1],q[1],a,z)
+}
+
+priv fn fx_map_sample(data: [u8],offset: u64,w: i32,h: i32,u: f32,v: f32) -> f32 {
+    let x = std.num.max(0.0f32,std.num.min((w-1).to_f32(),u-0.5f32))
+    let y = std.num.max(0.0f32,std.num.min((h-1).to_f32(),v-0.5f32))
+    let ix = x.to_i32()
+    let iy = y.to_i32()
+    let a = x-ix.to_f32()
+    let t = y-iy.to_f32()
+    let i = offset+(iy*w+ix).to_u64()
+    let j = offset+(std.num.min(iy+1,h-1)*w+ix).to_u64()
+    let k = if ix < w-1 { 1u64 } else { 0u64 }
+    let p = data[i].to_f32()/255.0f32
+    let q = data[j].to_f32()/255.0f32
+    let top = p+(data[i+k].to_f32()/255.0f32-p)*a
+    let bottom = q+(data[j+k].to_f32()/255.0f32-q)*a
+    top+(bottom-top)*t
+}
+
+// Unlike Shear, Displace never interpolates between opposite edges.
+priv fn fx_displace_coord(at: f32,delta: f32,start: i32,size: i32,wrap: bool) -> f32 {
+    if !wrap { return at+delta }
+    let p = at.to_f64()+delta.to_f64()
+    let n = std.f64.floor(p-0.5)
+    if (n.to_i32()-start+1)%size != 0 { return at+delta }
+    if n+1.5-p < 0.001 { (n+1.5).to_f32() } else { (n+0.5).to_f32() }
+}
+
+priv fn fx_distort_render(src: [u32],mut c: Canvas,item: SmartFilter,bounds: Option<SelectionBounds>) {
+    if item.kind == .Displace && item.distort.missing_map { return }
+    let b = bounds ?? SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let p = item.distort
+    if item.kind == .Wave { fx_wave_render(src,mut c,b,item.wave); return }
+    if fx_radial_distort(item.kind) {
+        fx_render_radial_distort(src,mut c,b,item.kind,p)
+        return
+    }
+    let pts = fx_shear_points(p)
+    let cx = b.x0.to_f32()+w.to_f32()/2.0f32
+    let cy = b.y0.to_f32()+h.to_f32()/2.0f32
+    let rr = std.num.min(w,h).to_f32()/2.0f32
+    let pi = std.f64.PI.to_f32()
+    let k = std.num.max(0.5f32,p.ridges.to_f32())
+    let a = p.amount.to_f32()/100.0f32
+    let m = item.map_data
+    if item.kind == .Displace && p.tile {
+        fx_displace_tile(src,mut c,b,p,m)
+        return
+    }
+    for y in b.y0..=b.y1 {
+        let fy = y.to_f32()+0.5f32
+        let shear = if item.kind == .Shear { fx_shear_at(pts,(fy-b.y0.to_f32())/h.to_f32())*w.to_f32()/2.0f32 } else { 0.0f32 }
+        for x in b.x0..=b.x1 {
+            let fx = x.to_f32()+0.5f32
+            let sx = fx-shear
+            let sy = fy
+            if item.kind == .ZigZag {
+                let dx = fx-cx
+                let dy = fy-cy
+                let r = std.f64.sqrt((dx*dx+dy*dy).to_f64()).to_f32()
+                if r >= rr || r <= 0.0f32 || a == 0.0f32 { continue }
+                let rn = r/rr
+                let wave = std.f64.sin((2.0f32*pi*k*rn).to_f64()).to_f32()*(1.0f32-rn)
+                let f = if p.style == 0 { 4.0f32*k } else { 2.0f32*k }
+                let radial = if p.style == 2 { 0.0f32 } else { openshopblood.fx_distort_math.ripple(a,wave,rr,2.0f32*f) }
+                let angular = if p.style == 1 { 0.0f32 } else { openshopblood.fx_distort_math.ripple(a,wave,pi,f) }
+                let th = (std.f64.atan2(dy.to_f64(),dx.to_f64()).to_f32()+angular).to_f64()
+                let rs = std.num.max(0.0f32,r+radial)
+                sx = cx+rs*std.f64.cos(th).to_f32()
+                sy = cy+rs*std.f64.sin(th).to_f32()
+            } else if item.kind == .Displace {
+                let u = (fx-b.x0.to_f32())/w.to_f32()*m.w.to_f32()
+                let v = (fy-b.y0.to_f32())/h.to_f32()*m.h.to_f32()
+                let dx = fx_map_sample(m.planes,0u64,m.w,m.h,u,v)
+                let dy = fx_map_sample(m.planes,m.planes.len()/2u64,m.w,m.h,u,v)
+                sx = fx_displace_coord(fx,openshopblood.fx_distort_math.shift(dx,p.horizontal.to_f32()),b.x0,w,p.wrap)
+                sy = fx_displace_coord(fy,openshopblood.fx_distort_math.shift(dy,p.vertical.to_f32()),b.y0,h,p.wrap)
+            }
+            c.pixels[(y*c.width+x).to_u64()] = fx_remap(src,c.width,b,sx,sy,p.wrap)
+        }
+    }
+}
+
+// Tile maps always hit sample centres. Tabulate the two signed shifts and
+// advance through the planes directly, without a pair of bilinear reads.
+priv fn fx_displace_tile(src: [u32],mut c: Canvas,b: SelectionBounds,p: FxDistort,m: FxMap) {
+    let dx = [0.0f32; 256]
+    let dy = [0.0f32; 256]
+    for j in 0u64..256u64 {
+        dx[j] = openshopblood.fx_distort_math.shift(j.to_f32()/255.0f32,p.horizontal.to_f32())
+        dy[j] = openshopblood.fx_distort_math.shift(j.to_f32()/255.0f32,p.vertical.to_f32())
+    }
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let n = m.planes.len()/2u64
+    for y in b.y0..=b.y1 {
+        let start = (((y-b.y0)%m.h)*m.w).to_u64()
+        let stop = start+m.w.to_u64()
+        let i = start
+        for x in b.x0..=b.x1 {
+            let sx = fx_displace_coord(x.to_f32()+0.5f32,dx[m.planes[i].to_u64()],b.x0,w,p.wrap)
+            let sy = fx_displace_coord(y.to_f32()+0.5f32,dy[m.planes[i+n].to_u64()],b.y0,h,p.wrap)
+            c.pixels[(y*c.width+x).to_u64()] = fx_remap(src,c.width,b,sx,sy,p.wrap)
+            i += 1u64
+            if i == stop { i = start }
+        }
+    }
+}

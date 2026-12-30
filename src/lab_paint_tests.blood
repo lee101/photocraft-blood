@@ -1,0 +1,45 @@
+namespace openshopblood
+
+test "Lab8 fills truncate high 15-bit levels; clipped composites retain gamma rounding" {
+    assert lab_stored(0.5f32,0) == 128u32
+    assert lab_stored(1.0f32,0) == 255u32
+    assert lab_stored(0.5f32,1) == 127u32
+    assert lab_merged(0xffb7843au32) == 0xffb27651u32
+    let .Some(d) = Document.new(32,12,0xff808080u32) else { assert false }
+    assert lab_finish(mut d)
+    let cmd = InkPaint { op: "edit.fill",contents: "foreground" }
+    assert ink_paint(mut d,cmd,0xff0000u32,0u32).is_some()
+    assert d.channels.lab[0] == 0xff8ad0c5u32 && lab_valid(d)
+    cmd.mode = "difference"
+    assert ink_paint(mut d,cmd,0u32,0u32).is_none()
+    assert d.channels.lab[0] == 0xff8ad0c5u32 && lab_valid(d)
+}
+
+test "Lab eyes and target names stay separate from RGB" {
+    let .Some(d) = Document.new(16,12,0xff637ac1u32) else { assert false }
+    assert lab_finish(mut d)
+    let plane: Option<std.json.Value> = .Some(.Str { value: "a" })
+    assert plane_index(d.channels,plane) == 1 && component_index(plane) < 0
+    assert plane_index(d.channels,.Some(.Str { value: "red" })) < 0
+    assert component_pick(mut d.channels,2u32)
+    let shown: Vec<u32> = []
+    component_screen(d,mut shown)
+    assert shown[0] == 0xff7a7a7au32 && lab_valid(d)
+    let cmd = InkPaint { op: "edit.fill",contents: "foreground" }
+    assert ink_paint(mut d,cmd,0xff0000u32,0u32).is_some()
+    assert d.channels.lab[0] == 0xff63d0c1u32 && lab_valid(d)
+}
+
+test "Lab blending cache keys include both coverage and native backdrop" {
+    let .Some(d) = Document.new(9,3,0xff958672u32) else { assert false }
+    assert lab_finish(mut d)
+    d.selection.active = true
+    for i in 0u64..27u64 { d.selection.mask[i] = if i%3u64 == 0u64 { 64u8 } else { 255u8 } }
+    let color = ramp_rgba(0xff2142ddu32)
+    lab_fill(mut d,7u32,color,0.63f32,.Screen)
+    assert lab_valid(d)
+    for i in 0u64..27u64 {
+        assert d.channels.lab[i] == d.channels.lab[i%3u64]
+    }
+    assert d.channels.lab[0] != d.channels.lab[1] && d.channels.lab[1] == d.channels.lab[2]
+}

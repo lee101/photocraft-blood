@@ -1,0 +1,9 @@
+namespace openshopblood.path_affine
+
+pub fn coord(v_a: f64, v_c: f64, v_e: f64, v_x: f64, v_y: f64) -> f64 {
+    (((v_a * v_x) + (v_c * v_y)) + v_e)
+}
+
+pub fn offset(v_a: f64, v_c: f64, v_x: f64, v_y: f64, v_dest: f64) -> f64 {
+    (v_dest - ((v_a * v_x) + (v_c * v_y)))
+}

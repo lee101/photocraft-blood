@@ -1,0 +1,31 @@
+namespace openshopblood.channel_math
+
+pub fn add(v_a: f32, v_b: f32) -> f32 {
+    ((v_a + v_b) - (v_a * v_b))
+}
+
+pub fn subtract(v_a: f32, v_b: f32) -> f32 {
+    (v_a * (1.0 - v_b))
+}
+
+pub fn intersect(v_a: f32, v_b: f32) -> f32 {
+    (v_a * v_b)
+}
+
+pub fn quick_gray(v_r: u32, v_g: u32, v_b: u32) -> u32 {
+    (((((30 * v_r) + (59 * v_g)) + (11 * v_b)) + 50) / 100)
+}
+
+pub fn stroke(v_old: f32, v_tone: f32, v_amount: f32, v_noise: f32) -> f32 {
+    let v_value = (v_old + ((v_tone - v_old) * v_amount))
+    (v_value + ((v_noise - 0.5) / 255.0))
+}
+
+pub fn merge(v_base: f32, v_ink: f32, v_solidity: f32, v_density: f32) -> f32 {
+    let v_over = ((v_solidity * v_ink) + (((1.0 - v_solidity) * v_base) * v_ink))
+    (v_base + ((v_over - v_base) * v_density))
+}
+
+pub fn gray_pixel(v_level: u32) -> u32 {
+    (4278190080 + (v_level * 65793))
+}

@@ -1,0 +1,64 @@
+namespace openshopblood
+
+test "Calculations rejects invalid operands without changing either tab" {
+    let .Some(d) = Document.new(15,12,0xff334499u32) else { assert false }
+    let .Some(next) = Document.new(18,10,0xff102030u32) else { assert false }
+    let tabs = BatchTabs {}
+    batch_append(mut tabs,mut d,move next)
+    let c = CalcCommand { op: "image.calculations",source2: CalcSpec { document: .Some(0) } }
+    assert calc_run(mut tabs,mut d,c).is_none()
+    assert tabs.slots[0].is_some() && tabs.active == 1
+    c.source2 = CalcSpec { channel: ch_index(2) }
+    assert calc_run(mut tabs,mut d,c).is_none()
+    c.source2 = CalcSpec {}
+    c.result = "unknown"
+    assert calc_run(mut tabs,mut d,c).is_none()
+    c.op = "image.applyImage"
+    c.target = .Some(.Str { value: "mask" })
+    assert calc_run(mut tabs,mut d,c).is_none()
+    assert !d.dirty && d.channels.count() == 0 && d.layers.layers[0].canvas.pixels[0] == 0xff102030u32
+    let bad = "{\"op\":\"image.applyImage\",\"opactiy\":50}"
+    let raw = std.json.decode<std.json.Value>(bad) catch { _ => { assert false } }
+    assert calc_parse(raw,bad).is_none()
+}
+
+test "Apply Image writes mask samples independently of layer colors and honors selection" {
+    let .Some(d) = Document.new(10,9,0xff357699u32) else { assert false }
+    assert d.add_layer_mask(0,255u8)
+    d.selection.active = true
+    d.selection.mask[7] = 255u8
+    let tabs = BatchTabs {}
+    let c = CalcCommand { op: "image.applyImage",target: .Some(.Str { value: "mask" }),
+        source: CalcSpec { channel: .Some(.Str { value: "green" }) },blending: "normal" }
+    assert calc_run(mut tabs,mut d,c).is_some()
+    assert d.layers.layers[0].mask.pixels[7] == mask_color(118u8)
+    assert d.layers.layers[0].mask.pixels[8] == mask_color(255u8)
+    assert d.layers.layers[0].canvas.pixels[7] == 0xff357699u32
+}
+
+test "Apply Image table matches direct byte arithmetic for every pair" {
+    let src = CalcPlane { rgb: Vec.filled(65536u64,0u32) }
+    let base = Vec.filled(65536u64,0u32)
+    for k in 0u64..base.len() {
+        base[k] = openshopblood.channel_math.gray_pixel((k>>8).to_u32())
+        src.rgb[k] = openshopblood.channel_math.gray_pixel((k&255u64).to_u32())
+    }
+    for name in ["add","subtract","softLight","colorBurn","divide","overlay","hardMix","linearLight"] {
+        let .Some(blend) = calc_blending(CalcCommand { op: "image.applyImage",blending: name.clone(),scale: 2.0 }) else { assert false }
+        let truncate = blend.arithmetic != 0
+        src.inverted = !truncate
+        let pixels = base.clone()
+        calc_table(mut pixels,src,blend,truncate)
+        for k in 0u64..pixels.len() {
+            assert pixels[k] == calc_pixel(base[k],7u32,calc_rgb(src,k),blend,1.0f32,true,truncate)
+        }
+    }
+}
+
+test "Apply Image preserves transparent pixels on request and uses source over otherwise" {
+    let blend = CalcBlend { mode: .Multiply }
+    let red = [1.0f32,0.0f32,0.0f32]
+    assert calc_pixel(0u32,7u32,red,blend,0.5f32,true,false) == 0u32
+    assert calc_pixel(0u32,7u32,red,blend,0.5f32,false,false) == 0x80ff0000u32
+    assert calc_pixel(0xff00ffffu32,1u32,red,blend,1.0f32,true,false) == 0xff00ffffu32
+}

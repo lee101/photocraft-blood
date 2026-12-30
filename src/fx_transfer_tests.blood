@@ -1,0 +1,56 @@
+namespace openshopblood
+
+test "Smart blur carries premultiplied channels across strip boundaries and feathered masks" {
+    let .Some(c) = Canvas.new(1026,512) else { assert false }
+    c.clear(0x0000ff00u32)
+    for y in 0i32..512i32 { c.set_pixel_raw(1024,y,0xffff0000u32) }
+    let src = c.pixels.clone()
+    fx_blur(src,mut c,1.0f32,false)
+    assert c.get_pixel(1023,256) == 0x55ff0000u32
+    assert c.get_pixel(1024,256) == 0x55ff0000u32
+    assert c.get_pixel(1025,256) == 0x55ff0000u32
+    assert fx_mask_pixel(0x0000ff00u32,c.get_pixel(1023,256),128u8,false) == 0x2bff0000u32
+}
+
+test "Smart filters move atomically; copying one leaves the source mask behind" {
+    let .Some(d) = Document.new(16,12,0xff3388ccu32) else { assert false }
+    assert d.smart_convert() && d.smart_copy(false)
+    d.selection.select_rect(1,2,8,8,.Replace)
+    assert d.apply_filter(.Invert,os_filter_default_params(.Invert))
+    assert d.apply_filter(.Solarize,os_filter_default_params(.Solarize))
+    let a = d.layers.layers[1].node.id
+    let b = d.layers.layers[0].node.id
+    let before = d.layers.layers[1].canvas.pixels.clone()
+    let cmd = FxTransfer { from:a,to:b }
+    d.dirty = false
+    assert !fx_transfer(mut d,FxTransfer { filter:.Some(2),..cmd })
+    d.layers.layers[0].locked = true
+    assert !fx_transfer(mut d,cmd)
+    d.layers.layers[0].locked = false
+    assert !d.dirty
+    assert fx_transfer(mut d,FxTransfer { filter:.Some(1),copy:true,..cmd })
+    let .Some(target) = d.layers.layers[0].smart else { assert false }
+    assert target.fx.mask.is_empty() && target.fx.items[0].kind == .Solarize
+    assert d.layers.layers[1].canvas.pixels == before
+    assert fx_transfer(mut d,cmd)
+    let .Some(src) = d.layers.layers[1].smart else { assert false }
+    let .Some(dst) = d.layers.layers[0].smart else { assert false }
+    assert src.fx.items.is_empty() && src.fx.mask.is_empty()
+    assert dst.fx.items.len() == 3u64 && dst.fx.items[1].kind == .Invert
+    assert dst.fx.mask == d.selection.mask && d.active_layer() == 1
+}
+
+test "A failed destination render does not remove the source filter" {
+    let .Some(d) = Document.new(12,12,0xff7788ccu32) else { assert false }
+    assert d.smart_convert() && d.smart_copy(true)
+    assert d.apply_filter(.Invert,os_filter_default_params(.Invert))
+    let .Some(bad) = std.mem.replace(mut d.layers.layers[0].smart,.None) else { assert false }
+    bad.data = []
+    d.layers.layers[0].smart = .Some(move bad)
+    let cmd = FxTransfer { from:d.layers.layers[1].node.id,to:d.layers.layers[0].node.id }
+    d.dirty = false
+    assert !fx_transfer(mut d,cmd)
+    let .Some(src) = d.layers.layers[1].smart else { assert false }
+    assert src.fx.items.len() == 1u64 && !d.dirty
+    assert d.layers.layers[1].canvas.pixels[0] == 0xff887733u32
+}

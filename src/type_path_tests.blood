@@ -1,0 +1,76 @@
+namespace openshopblood
+
+test "Type Work Path preserves locked type, replaces only work and clears selection" {
+    let .Some(d) = Document.new(300,172,0u32) else { assert false }
+    assert paths_put(mut d.layers.paths,"Saved",vm_test_rect())
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    let t = TypeSpec.new("BO",20.0,140.0,100.0,0xff284860u32)
+    assert d.set_type(-1,t)
+    let id = d.layers.layers[1].node.id
+    d.layers.layers[1].locked = true
+    let orig = d.layers.layers[1].canvas.checksum_fnv1a()
+    let _ = d.select_layer(0)
+    marquee_apply(mut d.selection,MarqueeCommand { x: 5,y: 10,width: 100,height: 80 })
+    assert type_convert(mut d,"type.createWorkPath",.None).is_none()
+    assert type_convert(mut d,"type.convertToShape",.Some(id)).is_none()
+    assert d.selection.active && d.layers.paths.items[1].geometry.contours.len() == 1u64
+    assert type_convert(mut d,"type.createWorkPath",.Some(id)).is_some()
+    assert !d.selection.active && d.layers.paths.items.len() == 2u64
+    assert d.layers.paths.items[0].geometry.contours.len() == 1u64
+    let contours = d.layers.paths.items[1].geometry.contours
+    assert contours.len() == 5u64
+    assert contours[0].op == 1 && contours[1].op == 2 && contours[2].op == 2
+    assert contours[3].op == 1 && contours[4].op == 2
+    for part in contours {
+        assert part.closed && part.knots.len() >= 2u64
+        assert part.knots[0].anchor != part.knots[part.knots.len()-1u64].anchor
+    }
+    assert d.active_layer() == 0 && d.layers.layers[1].type_data.is_some()
+    assert orig == d.layers.layers[1].canvas.checksum_fnv1a()
+}
+
+test "Convert Type preserves layer identity, work path, selection and editable TIFF geometry" {
+    let .Some(d) = Document.new(240,170,0u32) else { assert false }
+    let t = TypeSpec.new("B8O",20.25,130.0,66.0,0xff285890u32)
+    t.warp = text_warp(1,38.0,0.0,0.0,false)
+    assert d.set_type(-1,t)
+    let id = d.layers.layers[1].node.id
+    assert d.layers.rename(1,"Logo")
+    d.layers.layers[1].opacity_percent = 72
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    marquee_apply(mut d.selection,MarqueeCommand { x: 12,y: 21,width: 73,height: 60 })
+    let mask = d.selection.mask.clone()
+    assert type_convert(mut d,"type.convertToShape",.None).is_some()
+    assert d.selection.mask == mask && d.selection.active
+    assert d.layer_count() == 2 && d.active_layer() == 1
+    let l = d.layers.layers[1]
+    assert l.node.kind == .Shape && l.node.id == id && l.type_data.is_none()
+    assert l.name == "Logo" && l.opacity_percent == 72
+    let .Some(sh) = l.shape else { assert false }
+    assert sh.kind == .Free && sh.color == t.color
+    assert d.layers.paths.items[0].geometry.contours.len() == 1u64
+    assert d.refresh_composite()
+    let .Some(bytes) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: false,transparency: true }) else { assert false }
+    let .Some(decoded) = tiff_decode(bytes,true) else { assert false }
+    let .Some(vm) = decoded.layers[1].vector else { assert false }
+    assert decoded.layers[1].shape.is_some() && decoded.layers[1].type_data.is_none()
+    assert vm.contours.len() == 8u64
+}
+
+test "Boolean component tree agrees with ordered fold on mixed operations and parity" {
+    for parity in [false,true] {
+        let winding = Vec.filled(47u64,0i32)
+        let ops: Vec<i32> = []
+        let tree = Vec.filled(128u64,2u8)
+        for i in 0u64..47u64 {
+            let op = ((i+1u64)%4u64).to_i32()
+            ops.push(op)
+            let _ = vm_tree_update(mut tree,i,op,0,parity)
+        }
+        for k in 0u64..3000u64 {
+            let i = (k*37u64+k/13u64)%47u64
+            winding[i] += if k%3u64 == 0u64 { -1 } else { 1 }
+            assert vm_tree_update(mut tree,i,ops[i],winding[i],parity) == vm_inside(ops,winding,parity)
+        }
+    }
+}

@@ -1,0 +1,19 @@
+namespace openshopblood.tiff_press_math
+
+pub fn deposit(v_plate: u32, v_sample: u32, v_shift: u32) -> u32 {
+    ((v_plate & (4294967295 ^ (255 << v_shift))) | ((255 - v_sample) << v_shift))
+}
+
+pub fn straight(v_density: u32, v_alpha: u32) -> u32 {
+    if (v_alpha == 0) {
+        0
+    } else if (v_density >= v_alpha) {
+        255
+    } else {
+        (((v_density * 255) + (v_alpha / 2)) / v_alpha)
+    }
+}
+
+pub fn matte(v_density: u32, v_alpha: u32) -> u32 {
+    (((v_density * v_alpha) + 127) / 255)
+}

@@ -1,0 +1,140 @@
+namespace openshopblood
+
+// Fit the same five cosines as selection_blur.rs. Over the full period
+// 2*(r+1) the columns are orthogonal. The omitted endpoint has alternating
+// signs, so restoring its predicted value is a single rank-one correction.
+priv fn lasso_kernel(sigma: f64,reach: i32,width: i32) -> (Vec<f64>,Vec<f64>) {
+    let r = std.num.min(reach,width-1)
+    let total = 0.0
+    for j in 1..=reach {
+        let f = j.to_f64()
+        total += std.f64.exp(-f*f/(2.0*sigma*sigma))
+    }
+    total = 1.0+2.0*total
+    let taps: Vec<f64> = []
+    for j in 0..=r {
+        let f = j.to_f64()
+        taps.push(std.f64.exp(-f*f/(2.0*sigma*sigma))/total)
+    }
+    if r <= 12 { return (move taps,[]) }
+    let length = (r+1).to_f64()
+    let coeff: Vec<f64> = Vec.filled(6u64,0.0)
+    let missing = 0.0
+    for k in 0u64..6u64 {
+        let omega = 3.141592653589793*k.to_f64()/length
+        let dot = taps[0]
+        for j in 1..=r { dot += 2.0*taps[j.to_u64()]*std.f64.cos(omega*j.to_f64()) }
+        coeff[k] = dot/(if k == 0u64 { 2.0*length } else { length })
+        missing += if k%2u64 == 0u64 { coeff[k] } else { -coeff[k] }
+    }
+    missing /= length-5.5
+    coeff[0] += missing*0.5
+    for k in 1u64..6u64 { coeff[k] += if k%2u64 == 0u64 { missing } else { -missing } }
+    let fitted: Vec<f64> = []
+    let err = 0.0
+    for j in 0..=r {
+        let value = coeff[0]
+        for k in 1u64..6u64 { value += coeff[k]*std.f64.cos(3.141592653589793*k.to_f64()/length*j.to_f64()) }
+        err += std.f64.abs(value-taps[j.to_u64()])*(if j == 0 { 0.5 } else { 1.0 })
+        fitted.push(value)
+    }
+    if err > 0.3/255.0 { return (move taps,[]) }
+    let cdf: Vec<f64> = [0.0]
+    let sum = 0.0
+    for i in -r..=r {
+        sum += fitted[(if i < 0 { -i } else { i }).to_u64()]
+        cdf.push(sum)
+    }
+    (move cdf,move coeff)
+}
+
+// For soft rows, rotate the five windowed Fourier sums instead of visiting
+// every tap. At offset -(r+1) the departing sample has phase +/-1.
+priv fn lasso_slide(src: [f32],row: u64,mut line: Vec<f64>,w: i32,r: i32,c: [f64]) {
+    let sum = 0.0
+    for x in -r..w {
+        if x+r < w { sum += src[row+(x+r).to_u64()].to_f64() }
+        if x > r { sum -= src[row+(x-r-1).to_u64()].to_f64() }
+        if x >= 0 { line[x.to_u64()] = c[0]*sum }
+    }
+    for k in 1u64..6u64 {
+        let omega = 3.141592653589793*k.to_f64()/(r+1).to_f64()
+        let cos = std.f64.cos(omega)
+        let sin = std.f64.sin(omega)
+        let sign = if k%2u64 == 0u64 { 1.0 } else { -1.0 }
+        let re = 0.0
+        let im = 0.0
+        for x in -r..w {
+            if x+r < w { re += sign*src[row+(x+r).to_u64()].to_f64() }
+            let next = re*cos+im*sin
+            im = im*cos-re*sin
+            re = next
+            if x > r { re -= sign*src[row+(x-r-1).to_u64()].to_f64() }
+            if x >= 0 { line[x.to_u64()] += c[k]*re }
+        }
+    }
+}
+
+// Transpose on write so both passes read contiguous runs. Wide kernels
+// integrate solid spans in f64; small ones preserve the direct f32 tap order.
+priv fn lasso_axis(src: [f32],mut dst: Vec<f32>,w: i32,h: i32,sigma: f64,reach: i32) {
+    let kernel = lasso_kernel(sigma,reach,w)
+    let fitted = !kernel.1.is_empty()
+    let r = std.num.min(reach,w-1)
+    let line: Vec<f64> = Vec.filled(w.to_u64(),0.0)
+    for y in 0..h {
+        let row = (y*w).to_u64()
+        let i = 0i32
+        if fitted {
+            let runs = 0i32
+            for x in 1..w {
+                let j = row+x.to_u64()
+                if src[j] != src[j-1u64] { runs += 1 }
+                if runs.to_i64()*r.to_i64() > 20i64*w.to_i64() {
+                    lasso_slide(src,row,mut line,w,r,kernel.1)
+                    i = w
+                    break
+                }
+            }
+        }
+        while i < w {
+            let value = src[row+i.to_u64()]
+            let end = i+1
+            if fitted || value == 0.0f32 {
+                while end < w && src[row+end.to_u64()] == value { end += 1 }
+            }
+            if value != 0.0f32 {
+                for x in std.num.max(0,i-r)..std.num.min(w,end+r) {
+                    if fitted {
+                        let a = std.num.max(0,i-x+r)
+                        let b = std.num.min(2*r+1,end-x+r)
+                        line[x.to_u64()] += value.to_f64()*(kernel.0[b.to_u64()]-kernel.0[a.to_u64()])
+                    } else {
+                        let index = (if i < x { x-i } else { i-x }).to_u64()
+                        dst[(x*h+y).to_u64()] += value*kernel.0[index].to_f32()
+                    }
+                }
+            }
+            i = end
+        }
+        if fitted {
+            for x in 0..w {
+                dst[(x*h+y).to_u64()] = line[x.to_u64()].to_f32()
+                line[x.to_u64()] = 0.0
+            }
+        }
+    }
+}
+
+priv fn lasso_blur(mut pixels: Vec<f32>,w: i32,h: i32,sigma: f64,reach: i32) {
+    let tmp = Vec.filled(pixels.len(),0.0f32)
+    let out = Vec.filled(pixels.len(),0.0f32)
+    lasso_axis(pixels,mut tmp,w,h,sigma,reach)
+    lasso_axis(tmp,mut out,h,w,sigma,reach)
+    if sigma <= 20.0 {
+        for i in 0u64..pixels.len() {
+            if pixels[i] == 0.0f32 && out[i] < 0.96f32/255.0f32 { out[i] = 0.0f32 }
+        }
+    }
+    pixels = move out
+}

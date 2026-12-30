@@ -1,0 +1,107 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct TifPage {
+    pub start: u64,
+    pub entries: u64,
+    pub width: u64,
+    pub height: u64,
+    pub kind: u64,
+    pub child: bool,
+    pub depth: u64,
+    pub orientation: u64,
+    pub layered: bool,
+}
+
+pub struct TifIndex {
+    pub pages: Vec<TifPage> = [],
+    pub little: bool = false,
+    pub slot: u64 = 4u64,
+    pub selected: u64 = 0u64,
+    pub budget: u64 = 1000000u64,
+}
+
+priv fn tif_index(data: [u8]) -> Option<TifIndex> {
+    if data.len < 14u64 || data.len > TIFF_LIMIT { return .None }
+    let little = data[0] == 73u8
+    if (!little && data[0] != 77u8) || data[1] != data[0] { return .None }
+    let magic = tif_num(data,2u64,2u64,little)
+    let index = TifIndex { little }
+    if magic == 43u64 {
+        if data.len < 16u64 || tif_num(data,4u64,2u64,little) != 8u64 || tif_num(data,6u64,2u64,little) != 0u64 { return .None }
+        index.slot = 8u64
+    } else if magic != 42u64 { return .None }
+    let first = tif_num(data,index.slot,index.slot,little)
+    tif_chain(data,mut index,first,0u64)?
+    if index.pages.is_empty() { return .None }
+    for i in 0u64..index.pages.len() {
+        let p = index.pages[i]
+        if openshopblood.tiff_page_math.primary(p.child,p.kind,p.width,p.height) {
+            index.selected = i
+            break
+        }
+    }
+    .Some(move index)
+}
+
+priv fn tif_chain(data: [u8],mut index: TifIndex,first: u64,depth: u64) -> Option<()> {
+    let slot = index.slot
+    let little = index.little
+    let header = if slot == 8u64 { 8u64 } else { 2u64 }
+    let stride = 4u64+2u64*slot
+    let cursor = first
+    while cursor != 0u64 {
+        if cursor < slot*2u64 || cursor > data.len-header || index.pages.len() >= 10000u64 || depth > 4u64 { return .None }
+        let start = cursor+header
+        for p in index.pages { if p.start == start { return .None } }
+        let entries = tif_num(data,cursor,header,little)
+        if entries > 65535u64 || entries > index.budget { return .None }
+        index.budget -= entries
+        let end = start+entries*stride
+        if end+slot > data.len { return .None }
+        let width = 0u64
+        let height = 0u64
+        let bits = 1u64
+        let orientation = 0u64
+        let layered = false
+        let flags = 0u64
+        let legacy = 1u64
+        let children = TifField { pos:0u64,count:0u64,stride:0u64,little }
+        for i in 0u64..entries {
+            let entry = start+i*stride
+            match tif_num(data,entry,2u64,little) {
+                254u64 => flags = tif_value(tif_field(data,entry,little,slot)?,data,0u64)?,
+                255u64 => legacy = tif_value(tif_field(data,entry,little,slot)?,data,0u64)?,
+                256u64 => width = tif_value(tif_field(data,entry,little,slot)?,data,0u64)?,
+                257u64 => height = tif_value(tif_field(data,entry,little,slot)?,data,0u64)?,
+                258u64 => bits = tif_value(tif_field(data,entry,little,slot)?,data,0u64)?,
+                274u64 => {
+                    if orientation == 0u64 {
+                        orientation = 1u64
+                        let kind = tif_num(data,entry+2u64,2u64,little)
+                        if (kind == 3u64 || kind == 4u64) && tif_num(data,entry+4u64,slot,little) == 1u64 {
+                            let n = if kind == 3u64 { 2u64 } else { 4u64 }
+                            let value = tif_num(data,entry+4u64+slot,n,little)
+                            if value >= 1u64 && value <= 8u64 { orientation = value }
+                        }
+                    }
+                },
+                37724u64 => layered = tif_num(data,entry+4u64,slot,little) != 0u64,
+                330u64 => {
+                    if children.count != 0u64 { return .None }
+                    children = tif_field(data,entry,little,slot)?
+                    if children.count > 256u64 { return .None }
+                },
+                _ => {},
+            }
+        }
+        let kind = openshopblood.tiff_page_math.kind(flags,legacy)
+        index.pages.push(TifPage { start,entries,width,height,kind,layered,orientation:std.num.max(orientation,1u64),depth:bits,child:depth > 0u64 })
+        for k in 0u64..children.count {
+            let child = tif_value(children,data,k)?
+            tif_chain(data,mut index,child,depth+1u64)?
+        }
+        cursor = tif_num(data,end,slot,little)
+    }
+    .Some(())
+}

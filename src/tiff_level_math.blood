@@ -1,0 +1,13 @@
+namespace openshopblood.tiff_level_math
+
+pub fn average(v_total: u32, v_weight: u32) -> u32 {
+    if (v_weight == 0) {
+        0
+    } else {
+        ((v_total + (v_weight / 2)) / v_weight)
+    }
+}
+
+pub fn downsample(v_red: u32, v_green: u32, v_blue: u32, v_weight: u32, v_count: u32) -> u32 {
+    ((((average(v_weight, v_count) << 24) | (average(v_red, v_weight) << 16)) | (average(v_green, v_weight) << 8)) | average(v_blue, v_weight))
+}

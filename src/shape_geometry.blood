@@ -1,0 +1,163 @@
+namespace openshopblood
+
+@derive(Copy, Eq)
+pub enum ShapeKind { Free, Rect, Ellipse, Triangle, Polygon, Line }
+
+pub struct ShapeSpec {
+    pub masked_pattern: bool = false,
+    pub aligned: bool = false,
+    pub ramp: Option<Ramp> = .None,
+    pub texture: Option<PatternPlacement> = .None,
+    pub kind: ShapeKind,
+    pub color: u32,
+    pub stroke: Outline = Outline {},
+    pub fill_on: bool = true,
+    pub a: PathPoint,
+    pub b: PathPoint,
+    pub radii: [f64; 4],
+    pub sides: i32,
+    pub ratio: f64,
+    pub weight: f64,
+    pub radius: f64,
+    pub tight: bool,
+    pub arrow_start: bool = false,
+    pub arrow_end: bool = false,
+    pub arrow_width: f64 = 0.0,
+    pub arrow_length: f64 = 0.0,
+    pub concavity: f64 = 0.0,
+}
+
+priv fn shape_free(color: u32) -> ShapeSpec {
+    ShapeSpec { kind: .Free, color, a: pt_zero(), b: pt_zero(), radii: [0.0,0.0,0.0,0.0],
+        sides: 5, ratio: 1.0, weight: 1.0, radius: 0.0, tight: false }
+}
+
+priv fn shape_resize(spec: ShapeSpec, sx: f64, sy: f64, dx: i32, dy: i32) -> ShapeSpec {
+    shape_affine(spec,[sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64()])
+}
+
+priv fn shape_affine(spec: ShapeSpec, m: [f64]) -> ShapeSpec {
+    let sh = spec.clone()
+    sh.a = xform_pt(sh.a,m[0],m[1],m[2],m[3],m[4],m[5])
+    sh.b = xform_pt(sh.b,m[0],m[1],m[2],m[3],m[4],m[5])
+    if sh.kind == .Line {
+        // Only an orthogonal pair of transformed local axes can be
+        // represented by endpoints, shaft weight and head dimensions.
+        let u = tr_norm(tr_sub(spec.b,spec.a))
+        let axis = xform_pt(u,m[0],m[1],m[2],m[3],0.0,0.0)
+        let normal = xform_pt(PathPoint { x: -u.y,y: u.x },m[0],m[1],m[2],m[3],0.0,0.0)
+        let along = tr_len(axis)
+        let across = tr_len(normal)
+        if along <= 1e-12 || across <= 1e-12 || std.f64.abs(tr_dot(axis,normal)) > 1e-10*along*across { return outline_free(sh) }
+        sh.weight *= across
+        sh.arrow_width *= across
+        sh.arrow_length *= along
+        if (sh.arrow_start || sh.arrow_end) && (sh.arrow_width < 0.1*(1.0-1e-9) ||
+            sh.arrow_length < 0.1*(1.0-1e-9) || tr_len(tr_sub(sh.b,sh.a)) < 1.0-1e-9) { return outline_free(sh) }
+        return sh
+    }
+    let sx = m[0]
+    let sy = m[3]
+    if sx <= 0.0 || sy <= 0.0 || m[1] != 0.0 || m[2] != 0.0 || (sx != sy && sh.radius > 0.0) { return outline_free(sh) }
+    for i in 0u64..4u64 {
+        if sx != sy && sh.radii[i] > 0.0 { return outline_free(sh) }
+        sh.radii[i] *= sx
+    }
+    sh.radius *= sx
+    sh
+}
+
+priv fn shape_poly(sh: ShapeSpec, x: f64, y: f64, w: f64, h: f64) -> Vec<PathPoint> {
+    let pts: Vec<PathPoint> = []
+    let count = if sh.ratio < 1.0 { 2*sh.sides } else { sh.sides }
+    let pi = 3.141592653589793
+    let start = -pi/2.0+(if sh.tight && sh.sides%2 == 0 { pi/sh.sides.to_f64() } else { 0.0 })
+    let lo = PathPoint { x: 2.0, y: 2.0 }
+    let hi = PathPoint { x: -2.0, y: -2.0 }
+    for i in 0..count {
+        let angle = start+2.0*pi*i.to_f64()/count.to_f64()
+        let k = if i%2 == 1 { sh.ratio } else { 1.0 }
+        let ux = std.f64.cos(angle)
+        let uy = std.f64.sin(angle)
+        if !sh.tight {
+            pts.push(PathPoint { x: openshopblood.shape_math.vertex(x+w/2.0,w/2.0,k,ux),
+                y: openshopblood.shape_math.vertex(y+h/2.0,h/2.0,k,uy) })
+        } else {
+            let p = PathPoint { x: ux*k, y: uy*k }
+            lo.x = std.num.min(lo.x,p.x)
+            lo.y = std.num.min(lo.y,p.y)
+            hi.x = std.num.max(hi.x,p.x)
+            hi.y = std.num.max(hi.y,p.y)
+            pts.push(p)
+        }
+    }
+    if sh.tight {
+        for p in mut pts {
+            p.x = x+(p.x-lo.x)*(w/(hi.x-lo.x))
+            p.y = y+(p.y-lo.y)*(h/(hi.y-lo.y))
+        }
+    }
+    pts
+}
+
+priv fn shape_push(mut knots: Vec<VectorKnot>, k: VectorKnot, rect: bool) {
+    let n = knots.len()
+    if rect && n > 0u64 && tr_len(tr_sub(knots[n-1u64].anchor,k.anchor)) < 1e-12 {
+        knots[n-1u64].outgoing = k.outgoing
+    } else { knots.push(k) }
+}
+
+priv fn shape_outline(sh: ShapeSpec) -> Option<VectorContour> {
+    if !valid_pt(sh.a) || !valid_pt(sh.b) || sh.kind == .Free { return .None }
+    let x = std.num.min(sh.a.x,sh.b.x)
+    let y = std.num.min(sh.a.y,sh.b.y)
+    let w = std.f64.abs(sh.b.x-sh.a.x)
+    let h = std.f64.abs(sh.b.y-sh.a.y)
+    if sh.kind != .Line && (w <= 0.0 || h <= 0.0) { return .None }
+    if sh.kind == .Ellipse { return .Some(vm_shape(sh.a,sh.b,true)) }
+    let points: Vec<PathPoint> = []
+    let rect = sh.kind == .Rect
+    let scale = 1.0
+    if rect {
+        points = [PathPoint { x,y },PathPoint { x: x+w,y },PathPoint { x: x+w, y: y+h },PathPoint { x,y: y+h }]
+        for i in 0u64..4u64 {
+            let side = if i%2u64 == 0u64 { w } else { h }
+            scale = std.num.min(scale,openshopblood.shape_math.scale(side,sh.radii[i],sh.radii[(i+1u64)%4u64]))
+        }
+    } else if sh.kind == .Triangle {
+        points = [PathPoint { x: x+w/2.0,y },PathPoint { x: x+w,y: y+h },PathPoint { x,y: y+h }]
+    } else if sh.kind == .Polygon {
+        points = shape_poly(sh,x,y,w,h)
+    } else {
+        let d = tr_sub(sh.b,sh.a)
+        let len = tr_len(d)
+        if sh.weight < 0.0 { return .None }
+        let normal = if len == 0.0 { PathPoint { x: 0.0,y: sh.weight/2.0 } } else { PathPoint { x: openshopblood.shape_math.normal(-d.y,len,sh.weight), y: openshopblood.shape_math.normal(d.x,len,sh.weight) } }
+        points = [tr_add(sh.a,normal),tr_add(sh.b,normal),tr_sub(sh.b,normal),tr_sub(sh.a,normal)]
+    }
+    let n = points.len()
+    let knots: Vec<VectorKnot> = []
+    let last: Option<VectorKnot> = .None
+    for i in 0u64..n {
+        let v = points[i]
+        let r = if rect { sh.radii[i]*scale } else if sh.kind == .Line || (sh.ratio < 1.0 && i%2u64 == 1u64) { 0.0 } else { sh.radius }
+        let prev = tr_sub(points[(i+n-1u64)%n],v)
+        let next = tr_sub(points[(i+1u64)%n],v)
+        let a = tr_norm(prev)
+        let b = tr_norm(next)
+        let half = tr_angle(tr_dot(a,b))/2.0
+        if r <= 0.0 || half < 1e-6 || half > 1.5707963267948966-1e-6 {
+            shape_push(mut knots,vm_knot(v.x,v.y,0.0,0.0),rect)
+            continue
+        }
+        let distance = if rect { r } else { std.num.min(r/std.f64.tan(half),std.num.min(tr_len(prev),tr_len(next))/2.0) }
+        let handle = if rect { r*0.5522847498307936 } else { 4.0/3.0*std.f64.tan((3.141592653589793-2.0*half)/4.0)*distance*std.f64.tan(half) }
+        let p = tr_add(v,tr_mul(a,distance))
+        let q = tr_add(v,tr_mul(b,distance))
+        let first = VectorKnot { anchor: p, incoming: p, outgoing: tr_sub(p,tr_mul(a,handle)), smooth: false }
+        if rect && i == 0u64 { last = .Some(first) } else { shape_push(mut knots,first,rect) }
+        shape_push(mut knots,VectorKnot { anchor: q, incoming: tr_sub(q,tr_mul(b,handle)), outgoing: q, smooth: false },rect)
+    }
+    if last is .Some(k) { shape_push(mut knots,k,true) }
+    .Some(VectorContour { knots, closed: true, op: 1 })
+}

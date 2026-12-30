@@ -1,0 +1,91 @@
+namespace openshopblood
+
+priv fn test_clone_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(d) = Document.new(240,160,0u32) else { return false }
+    for y in 0i32..160 {
+        for x in 0i32..240 {
+            let color = ((80+(x+y)%176).to_u32()<<24) | (x.to_u32()<<16) | (y.to_u32()<<8) | ((x*5+y*3)%256).to_u32()
+            d.layers.layers[0].canvas.set_pixel_raw(x,y,color)
+        }
+    }
+    if !d.refresh_composite() || !add_tab(mut s,move d,"") { return false }
+    let pen = std.mem.replace(mut s.pen,PenInput {})
+    let radius = s.brush_radius
+    let opacity = s.brush_opacity
+    let hardness = s.brush_hardness
+    s.brush_radius = 10
+    s.brush_opacity = 79
+    s.brush_hardness = 68
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let .Ok(_) = s.doc.save("test-artifacts/clone-base.psd") else { return false }
+    let a = app_layout_canvas_to_screen(s.layout,46,58)
+    let b = app_layout_canvas_to_screen(s.layout,59,64)
+    let c = app_layout_canvas_to_screen(s.layout,119,69)
+    let e = app_layout_canvas_to_screen(s.layout,157,74)
+    let t = app_layout_toolbar_button(s.layout,26)
+    handle_mouse_down(mut s,t.x+4,t.y+4,0u16)
+    if s.tool != .CloneStamp { return false }
+    handle_mouse_down(mut s,b.0,b.1,0u16)
+    if s.ink_drag.is_some() { return false }
+    handle_mouse_down(mut s,a.0,a.1,KMOD_ALT)
+    if s.stamp.tab != s.tab_id || s.ink_drag.is_some() { return false }
+    handle_mouse_down(mut s,c.0,c.1,0u16)
+    if s.ink_drag.is_none() { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.stamp.paired || s.doc.layers.layers[0].canvas.pixels != before { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    handle_key(mut s,SDLK_s,0u16)
+    if s.tool != .CloneStamp { return false }
+    for pass in 0i32..3 {
+        if pass == 2 {
+            for col in [1i32,4,5,6] { handle_mouse_down(mut s,108+138*col,34,0u16) }
+            if s.stamp.aligned || !s.stamp.flip || s.stamp.angle != 15 || s.stamp.scale != 110 { return false }
+        }
+        if pass == 0 {
+            handle_mouse_down(mut s,b.0,b.1,0u16)
+            handle_mouse_move(mut s,c.0,c.1)
+            handle_mouse_move(mut s,e.0,e.1)
+        } else { handle_mouse_down(mut s,e.0,e.1,0u16) }
+        if s.ink_drag.is_none() { return false }
+        let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if preview == before { return false }
+        if pass == 2 {
+            render_frame(mut s)
+            if !capture_renderer_bmp(s,"test-artifacts/editor-ui-clone.bmp") { return false }
+        }
+        handle_mouse_up(mut s,e.0,e.1)
+        if s.stamp.paired != (pass < 2) || preview != s.doc.layers.layers[0].canvas.pixels { return false }
+        let .Ok(_) = s.doc.save("test-artifacts/clone-$pass.psd") else { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if before != s.doc.layers.layers[0].canvas.pixels { return false }
+        handle_key(mut s,SDLK_y,KMOD_CTRL)
+        if preview != s.doc.layers.layers[0].canvas.pixels { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+    }
+    handle_mouse_down(mut s,60,34,0u16)
+    if s.stamp_index != 1 || s.stamp.tab != 0u64 { return false }
+    handle_mouse_down(mut s,a.0,a.1,KMOD_ALT)
+    let .Some(other) = Document.new(190,125,0u32) else { return false }
+    if !add_tab(mut s,move other,"") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/clone-target.psd") else { return false }
+    let dest = app_layout_canvas_to_screen(s.layout,110,68)
+    handle_mouse_down(mut s,dest.0,dest.1,0u16)
+    if s.ink_drag.is_none() { return false }
+    handle_mouse_up(mut s,dest.0,dest.1)
+    if s.doc.layers.layers[0].canvas.get_pixel(110,68) == 0u32 { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/clone-3.psd") else { return false }
+    close_tab(mut s,true)
+    if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    handle_mouse_down(mut s,60,34,KMOD_SHIFT)
+    if s.stamp_index != 0 || s.stamp.angle != 15 { return false }
+    s.stamp_slots = [StampPanel {}; 5]
+    s.stamp = StampPanel {}
+    if !test_healing_ui(mut s) { return false }
+    s.pen = move pen
+    s.brush_radius = radius
+    s.brush_opacity = opacity
+    s.brush_hardness = hardness
+    close_tab(mut s,true)
+    handle_key(mut s,SDLK_b,0u16)
+    true
+}

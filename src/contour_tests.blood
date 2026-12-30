@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "SHC checks every truncated prefix and preserves corner flags and distinct names" {
+    let lib: Vec<FxCurve> = []
+    assert shc_add(mut lib,fx_preset(1))
+    assert shc_add(mut lib,fx_preset(1))
+    assert lib[0].name == "Cone 2" && lib[1].name == "Cone 3"
+    let .Some(bytes) = shc_write(lib) else { assert false }
+    for end in 0u64..bytes.len() { assert shc_read(bytes[0u64..end]).is_none() }
+    let .Some(restored) = shc_read(bytes) else { assert false }
+    assert restored.len() == 2u64 && restored[1].points[1].corner
+    assert restored[0].points.len() > fx_curve_subset(restored[0]).len()
+    bytes[13] = 3u8
+    assert shc_read(bytes).is_none()
+}
+
+test "Contour corners split the spline and input coordinates are kept in increasing order" {
+    let curve = FxCurve { name: "Peak" }
+    assert fx_curve_add(mut curve,FxPoint { x: 1.0f32,y: 0.0f32 })
+    assert fx_curve_add(mut curve,FxPoint { x: 0.0f32,y: 0.0f32 })
+    assert fx_curve_add(mut curve,FxPoint { x: 0.5f32,y: 1.0f32 })
+    let smooth = fx_curve_lut(curve)
+    curve.points[1].corner = true
+    let sharp = fx_curve_lut(curve)
+    assert fx_curve_at(smooth,0.25f32) > 0.68f32
+    assert fx_curve_at(sharp,0.25f32) == 0.5f32
+    assert fx_curve_at(sharp,1.0f32) == 0.0f32
+}
+
+test "Satin evaluates both offsets from a single blur and refuses lossy multi-Satin PSD output" {
+    let .Some(d) = Document.new(64,64,0xffffffffu32) else { assert false }
+    let op = "layer.layerStyle.satin"
+    let cmd = OverlayCommand { op: op.clone(),add: true,distance: .Some(0.0f32),size: .Some(5.0f32),
+        contour: .Some(.Str { value: "Ring" }) }
+    assert overlay_command(mut d,cmd)
+    let plan = overlay_prepare(d.layers.layers[0],[],d.layers.light)
+    assert plan.planes.len() == 1u64 && plan.shadows[0].aa
+    let e = d.layers.layers[0].style.items[0]
+    assert e.invert && e.distance == 1.0f32 && e.angle == 90.0f32
+    assert overlay_command(mut d,cmd)
+    let shared = overlay_prepare(d.layers.layers[0],[],d.layers.light)
+    assert shared.planes.len() == 1u64 && shared.shadows.len() == 2u64
+    assert psd_encode_layers(d.layers,d.background_color).is_none()
+}

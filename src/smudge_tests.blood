@@ -1,0 +1,41 @@
+namespace openshopblood
+
+test "Smudge keeps the pickup square in sync with rewound pixels" {
+    for all in [false,true] {
+        let .Some(d) = Document.new(176,95,0x80ba3120u32) else { assert false }
+        d.layers.layers[0].canvas.draw_rect_filled(64,0,108,94,0xff24a9d2u32)
+        if all {
+            assert d.add_layer("Smudge") == 1
+            assert d.select_layer(1)
+        }
+        let j = d.active_layer().to_u64()
+        let base = d.clone()
+        let c = InkPaint { op: "paint.smudge",size: 22.0,hardness: 0.71,mode: "hue",
+            fingerPainting: !all,strength: 65.0f32,sampleAllLayers: all }
+        let cache: Option<MixWork> = .None
+        for point in [[60.5f64,31.5f64],[72.5,41.5],[117.5,76.5],[129.5,39.5],[94.5,28.5],[31.5,38.5]] {
+            c.points.push([point[0],point[1]])
+            let .Some(run) = ink_centers(c) else { assert false }
+            let .Some(grain) = grain_prepare(c) else { assert false }
+            let full = base.clone()
+            assert sample_stroke(mut full,c,BgSettings {},0x00a000u32,0u32).is_some()
+            assert sample_replay(mut d,c,BgSettings {},0x00a000u32,0u32,grain,run,mut cache,true).is_some()
+            assert d.layers.layers[j].canvas.pixels == full.layers.layers[j].canvas.pixels
+            assert d.layers.layers[j].canvas.pixels != base.layers.layers[j].canvas.pixels
+            if all { assert d.layers.layers[0].canvas.pixels == base.layers.layers[0].canvas.pixels }
+        }
+    }
+}
+
+test "Smudge at full strength carries the first sample or foreground across the stroke" {
+    for finger in [false,true] {
+        let .Some(d) = Document.new(150,65,0xffd23752u32) else { assert false }
+        d.layers.layers[0].canvas.draw_rect_filled(65,0,149,64,0xff15a8bau32)
+        let c = InkPaint { op: "paint.smudge",size: 20.0,fingerPainting: finger,strength: 100.0f32,
+            points: [[25.5,32.5],[134.5,32.5]] }
+        assert sample_stroke(mut d,c,BgSettings {},0x00a000u32,0u32).is_some()
+        let carried = if finger { 0xff00a000u32 } else { 0xffd23752u32 }
+        assert d.layers.layers[0].canvas.pixels[4900u64] == carried
+        assert d.layers.layers[0].canvas.pixels[100u64] == 0xff15a8bau32
+    }
+}

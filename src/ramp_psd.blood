@@ -1,0 +1,197 @@
+namespace openshopblood
+
+// PSD stop locations are in 4096ths. Resolve rounding collisions without
+// splitting a hard edge or moving a stop more than one file unit.
+priv fn ramp_locations(t: [f32]) -> Vec<i32> {
+    let pos: Vec<i32> = []
+    let top: Vec<i32> = []
+    for i in 0u64..t.len {
+        let k = round_to_i32(t[i].to_f64()*4096.0)
+        let pair = (i > 0u64 && t[i] == t[i-1u64]) || (i+1u64 < t.len && t[i] == t[i+1u64])
+        let limit = if pair && t[i] < 1.0f32 { 4095i32 } else { 4096i32 }
+        pos.push(std.num.min(k,limit))
+        top.push(std.num.min(k+1,limit))
+    }
+    let n = t.len
+    while n > 1u64 {
+        n -= 1u64
+        let a = n-1u64
+        top[a] = std.num.min(top[a],top[n])
+        if t[a] == t[n] { pos[a] = pos[n] }
+        else if pos[a] >= pos[n] { pos[a] = std.num.max(0,std.num.max(pos[n]-1,pos[a]-1)) }
+    }
+    for i in 1u64..t.len {
+        if t[i] == t[i-1u64] { pos[i] = pos[i-1u64] }
+        else if pos[i] <= pos[i-1u64] { pos[i] = std.num.min(pos[i-1u64]+1,top[i]) }
+    }
+    pos
+}
+
+priv fn ramp_write(mut out: std.bytes.Bytes, g: Ramp, class: str) {
+    // PSD has no Stripes method. Store the rendered holds as Classic stops.
+    if g.method == 4 {
+        let stripes = ramp_prepare(g)
+        stripes.method = 0
+        stripes.smooth = 0.0f32
+        ramp_write_stops(mut out,stripes,class)
+    } else { ramp_write_stops(mut out,g,class) }
+}
+
+priv fn ramp_write_stops(mut out: std.bytes.Bytes, g: Ramp, class: str) {
+    smart_desc(mut out,class,if g.method == 0 { 9u32 } else { 10u32 })
+    ramp_fields(mut out,g,false)
+}
+
+priv fn ramp_fields(mut out: std.bytes.Bytes,g: Ramp,overlay: bool) {
+    if g.method != 0 {
+        let methods = ["Gcls","Lnr ","Perc","Smoo"]
+        fx_enum(mut out,if overlay { "gs99" } else { "gradientsInterpolationMethod" },"gradientInterpolationMethodType",methods[g.method.to_u64()])
+    }
+    ol_unit(mut out,"Angl","#Ang",g.angle.to_f64())
+    let types = ["Lnr ","Rdl ","Angl","Rflc","Dmnd","shapeburst"]
+    fx_enum(mut out,"Type","GrdT",types[g.style.to_u64()])
+    ol_unit(mut out,"Scl ","#Prc",(g.scale*100.0f32).to_f64())
+    shape_num(mut out,"gradientAspectRatio",g.ratio.to_f64(),false)
+    fx_bool(mut out,"Rvrs",g.reverse)
+    fx_bool(mut out,"Dthr",g.dither)
+    fx_bool(mut out,"Algn",g.align)
+    shape_obj(mut out,"Ofst","Pnt ",2u32)
+    ol_unit(mut out,"Hrzn","#Prc",(g.dx*100.0f32).to_f64())
+    ol_unit(mut out,"Vrtc","#Prc",(g.dy*100.0f32).to_f64())
+    shape_obj(mut out,"Grad","Grdn",5u32)
+    ty_id(mut out,"Nm  ")
+    out.push_str("TEXT")
+    smart_unicode(mut out,"Custom")
+    fx_enum(mut out,"GrdF","GrdF","CstS")
+    shape_num(mut out,"Intr",std.f64.floor(g.smooth.to_f64()*4096.0+0.5),false)
+    let times: Vec<f32> = []
+    let opacity = g.opacity.clone()
+    for stop in g.stops {
+        times.push(stop.t)
+        if g.opacity.is_empty() { opacity.push(RampOpacity { t: stop.t,alpha: (stop.color >> 24).to_f32()/255.0f32 }) }
+    }
+    let pos = ramp_locations(times)
+    ty_id(mut out,"Clrs")
+    out.push_str("VlLs")
+    out.push_u32_be(g.stops.len().to_u32())
+    for i in 0u64..g.stops.len() {
+        let stop = g.stops[i]
+        out.push_str("Objc")
+        smart_desc(mut out,"Clrt",4u32)
+        shape_rgb(mut out,stop.color | 0xff000000u32)
+        fx_enum(mut out,"Type","Clry","UsrS")
+        shape_int(mut out,"Lctn",pos[i].to_u32())
+        shape_int(mut out,"Mdpn",std.num.max(5,std.num.min(95,round_to_i32((stop.mid*100.0f32).to_f64()))).to_u32())
+    }
+    times.clear()
+    for o in opacity { times.push(o.t) }
+    let loc = ramp_locations(times)
+    ty_id(mut out,"Trns")
+    out.push_str("VlLs")
+    out.push_u32_be(opacity.len().to_u32())
+    for i in 0u64..opacity.len() {
+        out.push_str("Objc")
+        smart_desc(mut out,"TrnS",3u32)
+        ol_unit(mut out,"Opct","#Prc",(opacity[i].alpha*100.0f32).to_f64())
+        shape_int(mut out,"Lctn",loc[i].to_u32())
+        shape_int(mut out,"Mdpn",std.num.max(5,std.num.min(95,round_to_i32((opacity[i].mid*100.0f32).to_f64()))).to_u32())
+    }
+}
+
+priv fn ramp_header(d: [u8],mut r: TyReader) -> Option<u64> {
+    let _ = r.text(d)?
+    let _ = r.id(d,false)?
+    let n = r.num(d,4u64)?
+    if n > 48u64 { return .None }
+    .Some(n)
+}
+
+priv fn ramp_list(d: [u8],mut r: TyReader,mut g: Ramp,colors: bool) -> Option<()> {
+    let n = r.num(d,4u64)?
+    if n > 2048u64 { return .None }
+    if colors && !g.stops.is_empty() || !colors && !g.opacity.is_empty() { return .None }
+    for _ in 0u64..n {
+        if r.id(d,true)? != "Objc" { return .None }
+        let count = ramp_header(d,mut r)?
+        let t = 0.0f32
+        let mid = 0.5f32
+        let alpha = 1.0f32
+        let color: Option<u32> = .None
+        for _ in 0u64..count {
+            let key = r.id(d,false)?
+            let tag = r.id(d,true)?
+            if key == "Clr " && tag == "Objc" {
+                let sh = shape_free(0xff000000u32)
+                let fields = 0u32
+                shape_desc(d,mut r,mut sh,key,0,mut fields)?
+                if (fields & 7u32) != 7u32 { return .None }
+                color = .Some(sh.color)
+            } else if tag == "enum" {
+                let _ = r.id(d,false)?
+                let _ = r.id(d,false)?
+            } else {
+                let v = ol_number(d,mut r,tag)?.to_f32()
+                if key == "Lctn" { t = ramp_unit(v/4096.0f32) }
+                if key == "Mdpn" { mid = ramp_unit(v/100.0f32) }
+                if key == "Opct" { alpha = ramp_unit(v/100.0f32) }
+            }
+        }
+        if colors { g.stops.push(RampStop { t,color: color?,mid }) }
+        else {
+            g.opacity.push(RampOpacity { t,alpha,mid })
+        }
+    }
+    .Some(())
+}
+
+priv fn ramp_desc(d: [u8],mut r: TyReader,mut g: Ramp,scope: str) -> Option<()> {
+    let count = ramp_header(d,mut r)?
+    for _ in 0u64..count {
+        let key = r.id(d,false)?
+        let tag = r.id(d,true)?
+        ramp_field(d,mut r,mut g,scope,key,tag)?
+    }
+    .Some(())
+}
+
+priv fn ramp_field(d: [u8],mut r: TyReader,mut g: Ramp,scope: str,key: str,tag: str) -> Option<()> {
+    if tag == "Objc" && scope.is_empty() && (key == "Grad" || key == "Ofst") {
+        ramp_desc(d,mut r,mut g,key)?
+    } else if tag == "VlLs" && scope == "Grad" && (key == "Clrs" || key == "Trns") {
+        ramp_list(d,mut r,mut g,key == "Clrs")?
+    } else if tag == "TEXT" {
+        let _ = r.text(d)?
+    } else if tag == "enum" {
+        let _ = r.id(d,false)?
+        let value = r.id(d,false)?
+        if key == "Type" {
+            g.style = match value { "Lnr " => 0,"Rdl " => 1,"Angl" => 2,"Rflc" => 3,"Dmnd" => 4,_ => return .None }
+        } else if key == "GrdF" && value != "CstS" { return .None }
+        else if key == "gradientsInterpolationMethod" || key == "gs99" {
+            g.method = match value { "Gcls" => 0,"Lnr " => 1,"Perc" => 2,"Smoo" => 3,_ => return .None }
+        }
+    } else {
+        let v = ol_number(d,mut r,tag)?.to_f32()
+        match key {
+            "Angl" => g.angle = v,
+            "Scl " => g.scale = v/100.0f32,
+            "gradientAspectRatio" => if v >= 1.0f32 && v <= 20.0f32 { g.ratio = v },
+            "Hrzn" => g.dx = v/100.0f32,
+            "Vrtc" => g.dy = v/100.0f32,
+            "Algn" => g.align = v != 0.0f32,
+            "Rvrs" => g.reverse = v != 0.0f32,
+            "Dthr" => g.dither = v != 0.0f32,
+            "Intr" => g.smooth = ramp_unit(v/4096.0f32),
+            _ => {},
+        }
+    }
+    .Some(())
+}
+
+priv fn ramp_read(d: [u8],mut r: TyReader) -> Option<Ramp> {
+    let g = Ramp {}
+    ramp_desc(d,mut r,mut g,"")?
+    if g.stops.is_empty() { return .None }
+    ramp_sort(mut g)
+    .Some(move g)
+}

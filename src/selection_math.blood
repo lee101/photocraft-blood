@@ -1,0 +1,19 @@
+namespace openshopblood.selection_math
+
+pub fn measured(v_distance: f64, v_width: f64, v_step: f64, v_single: bool) -> f64 {
+    let v_offset = (v_distance - 1.0)
+    if v_single {
+        if (v_distance >= v_width) {
+            return 0.0
+        }
+        return (255.0 - (v_distance * v_step))
+    }
+    if (v_offset >= v_width) {
+        return 0.0
+    }
+    (255.0 - (v_offset * v_step))
+}
+
+pub fn border(v_distance: f64, v_radius: f64) -> f64 {
+    (255.0 * (1.0 - ((v_distance - 1.0) / v_radius)))
+}

@@ -1,0 +1,58 @@
+namespace openshopblood
+
+priv fn test_pencil_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(seed) = Document.new(240,160,0u32) else { return false }
+    if !add_tab(mut s,move seed,"") { return false }
+    let old = std.mem.replace(mut s.pen,PenInput {})
+    let fg = s.fg_rgb
+    let bg = s.bg_rgb
+    let alpha = s.brush_opacity
+    s.fg_rgb = 0x2457bcu32
+    s.bg_rgb = 0xfab041u32
+    s.brush_opacity = 100
+    handle_key(mut s,SDLK_b,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RIGHTBRACKET,0u16)
+    if !pencil_active(s) || s.pencil_size != 2 { return false }
+    handle_key(mut s,SDLK_LEFTBRACKET,0u16)
+    handle_key(mut s,SDLK_a,KMOD_ALT)
+    if !s.pencil_auto || s.pencil_size != 1 { return false }
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,30,45)
+    let b = app_layout_canvas_to_screen(s.layout,119,81)
+    let c = app_layout_canvas_to_screen(s.layout,169,46)
+    let empty = s.doc.layers.layers[0].canvas.pixels.clone()
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        handle_mouse_move(mut s,c.0,c.1)
+        if s.ink_drag.is_none() || s.doc.layers.layers[0].canvas.pixels == empty { return false }
+        for p in s.doc.layers.layers[0].canvas.pixels {
+            if p != 0u32 && p != 0xff2457bcu32 { return false }
+        }
+        if pass == 0 {
+            handle_key(mut s,SDLK_ESCAPE,0u16)
+            if s.doc.layers.layers[0].canvas.pixels != empty { return false }
+        } else { handle_mouse_up(mut s,c.0,c.1) }
+    }
+    let first = s.doc.layers.layers[0].canvas.pixels.clone()
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,b.0,b.1)
+    handle_mouse_up(mut s,b.0,b.1)
+    let second = s.doc.layers.layers[0].canvas.pixels.clone()
+    let found = false
+    for p in second { if p == 0xfffab041u32 { found = true } }
+    if !found { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels != first { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels != second { return false }
+    handle_key(mut s,SDLK_a,KMOD_ALT)
+    handle_key(mut s,SDLK_b,0u16)
+    if pencil_active(s) { return false }
+    close_tab(mut s,true)
+    s.pen = move old
+    s.fg_rgb = fg
+    s.bg_rgb = bg
+    s.brush_opacity = alpha
+    true
+}

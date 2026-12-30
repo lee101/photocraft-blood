@@ -1,0 +1,27 @@
+namespace openshopblood
+
+priv fn fx_wave_label(v: FxWave,slot: i32,key: i32) -> str {
+    if slot == 1 { return "Waves ${v.count}" }
+    if slot == 2 { return fx_wave_name(v) }
+    if slot == 5 {
+        return match key { 0 => "Edge", 1 => "Length min", 2 => "Length max", 3 => "Height min", 4 => "Height max", _ => "Seed" }
+    }
+    if key == 0 { return if v.wrap { "Wrap" } else { "Repeat" } }
+    if key == 5 { return std.json.encode(v.seed) }
+    std.json.encode(match key { 1 => v.lo, 2 => v.hi, 3 => v.min_amp, _ => v.max_amp })
+}
+
+priv fn fx_wave_step(mut v: FxWave,slot: i32,key: i32,step: i32,fine: bool) -> bool {
+    v = fx_wave_effective(v)
+    let d = step.to_f64()*(if fine { 0.1 } else { 1.0 })
+    if slot == 1 { v.count += step }
+    else if slot == 2 { v.style = (v.style+step+3)%3 }
+    else if key == 0 { v.wrap = !v.wrap }
+    else if key == 1 { v.lo = std.f64.round((v.lo+d)*10.0)/10.0 }
+    else if key == 2 { v.hi = std.f64.round((v.hi+d)*10.0)/10.0 }
+    else if key == 3 { v.min_amp = std.f64.round((v.min_amp+d)*10.0)/10.0 }
+    else if key == 4 { v.max_amp = std.f64.round((v.max_amp+d)*10.0)/10.0 }
+    else { v.seed = ((v.seed.to_i64()+step.to_i64()+4294967296i64)%4294967296i64).to_u32() }
+    v = fx_wave_effective(v)
+    fx_wave_valid(v)
+}

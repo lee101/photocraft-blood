@@ -1,0 +1,50 @@
+namespace openshopblood
+
+test "Clone Stamp keeps a frozen source across tile boundaries" {
+    let .Some(d) = Document.new(192,48,0u32) else { assert false }
+    for x in 0i32..192 { d.layers.layers[0].canvas.set_pixel_raw(x,25,0xff001100u32|x.to_u32()) }
+    let c = InkPaint { op: "paint.cloneStamp",points: [[10.5,25.5],[162.5,25.5]],
+        stamp: StampParams { offset: .Some([-4.0,0.0]) },size: 7.0 }
+    let book = CloneBook {}
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_some()
+    for x in 10i32..162 {
+        assert d.layers.layers[0].canvas.get_pixel(x,25) == (0xff001100u32|(x-4).to_u32())
+    }
+}
+
+test "Clone Stamp sampling rejects malformed pairs and unavailable targets" {
+    let .Some(d) = Document.new(30,22,0x80ffaaffu32) else { assert false }
+    let book = CloneBook {}
+    let c = InkPaint { op: "paint.cloneStamp",points: [[13.0,12.0]] }
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    c.stamp.source = .Some([1.0])
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    c.stamp.source = .Some([3.0,4.0])
+    c.stamp.sourceLayer = .Some(99999)
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    c.stamp.sourceLayer = .None
+    c.stamp.sampleLayer = "invalid"
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    c.stamp.sampleLayer = "all"
+    c.stamp.offset = .Some([2147483647.0,0.0])
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    assert !d.dirty
+}
+
+test "Clone Source validates edits before replacing an established pairing" {
+    let .Some(d) = Document.new(80,40,0u32) else { assert false }
+    let book = CloneBook {}
+    let pick = CloneEdit { op: "cloneSource.set",index: .Some(3u64),source: .Some([3.0,8.0]) }
+    assert slot_edit(mut book,pick,BatchTabs {},d).is_some()
+    slot_pair(mut book.sources[3],5.0,6.0,true)
+    let first = std.json.encode(book)
+    for edit in [
+        CloneEdit { op: "cloneSource.set",offset: .Some([999999.0,0.0]) },
+        CloneEdit { op: "cloneSource.set",anchor: .Some([10.0,3.0]) },
+        CloneEdit { op: "cloneSource.select",index: .Some(5u64) },
+        CloneEdit { op: "cloneSource.overlay",opacity: .Some(0.0f32),blend: .Some("bad") }
+    ] {
+        assert slot_edit(mut book,edit,BatchTabs {},d).is_none()
+        assert std.json.encode(book) == first
+    }
+}

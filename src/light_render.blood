@@ -1,0 +1,58 @@
+namespace openshopblood
+
+priv fn measure_path(s: LayerStack,mut tree: PressTree,j: u64) -> bool {
+    let n = s.layers.len()
+    let l = s.layers[j]
+    tree.light_path = Vec.filled(n,false)
+    let id = l.node.parent_id
+    while id != 0 {
+        let i = mask_index(s,id)
+        if i < 0 || tree.light_path[i.to_u64()] || !s.layers[i.to_u64()].visible { break }
+        tree.light_path[i.to_u64()] = true
+        id = s.layers[i.to_u64()].node.parent_id
+    }
+    id == 0
+}
+
+// Resolve each Light layer from its own unmasked input. Earlier Light
+// layers are already resolved when the prepass reaches a later one.
+priv fn lt_prepare(s: LayerStack,mut tree: PressTree,initial: [f32; 5]) {
+    let n = s.layers.len()
+    for j in 0u64..n {
+        let l = s.layers[j]
+        if !l.visible || l.node.kind != .Adjustment || !l.node.rgb_adjust || l.node.adjustment.kind != .Light { continue }
+        if tree.lights.is_empty() {
+            for _ in 0u64..n { tree.lights.push(.None) }
+        }
+        if !measure_path(s,mut tree,j) { continue }
+        let p = l.node.adjustment.light
+        if p.values == [0.0f32; 6] { continue }
+        if p.values[2] != 0.0f32 || p.values[3] != 0.0f32 { tree.spatial = true }
+        tree.measuring = j.to_i32()
+        let blank: Vec<u32> = []
+        let tone = lt_measure(s,tree,initial,blank,p)
+        tree.lights[j] = .Some(move tone)
+        tree.measuring = -1
+    }
+}
+
+priv fn lt_adjust(base: [f32; 5],l: Layer,t: PressTree,index: u64,k: u64,display: [f32],separate: [f32]) -> [f32; 5] {
+    if l.node.adjustment.kind == .GradientMap { return gm_content(base,l.gradient_map,k,l.canvas.width.to_u64()) }
+    if l.node.adjustment.kind == .Light {
+        if index < t.lights.len() && t.lights[index] is .Some(tone) { return lt_pixel(base,tone,k,t.photo_decode) }
+        return base
+    }
+    press_adjust_content(base,l,t,index,display,separate)
+}
+
+priv fn lt_pixels(s: LayerStack,mut pixels: Vec<u32>,p: LightSettings) {
+    if p.values == [0.0f32; 6] { return }
+    let table = photo_table()
+    let tone = lt_measure(s,PressTree {},[0.0f32; 5],pixels,p)
+    for k in 0u64..pixels.len() {
+        let a = ramp_rgba(pixels[k])
+        let v = lt_pixel([a[0],a[1],a[2],0.0f32,a[3]],tone,k,table)
+        pixels[k] = (pixels[k]&0xff000000u32) | (ink_byte8(v[0]).to_u32()<<16)
+            | (ink_byte8(v[1]).to_u32()<<8) | ink_byte8(v[2]).to_u32()
+    }
+}

@@ -1,0 +1,224 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct TraceCurve {
+    a: PathPoint,
+    b: PathPoint,
+    c: PathPoint,
+    d: PathPoint,
+}
+
+priv fn tr_add(a: PathPoint, b: PathPoint) -> PathPoint { PathPoint { x: a.x+b.x, y: a.y+b.y } }
+priv fn tr_sub(a: PathPoint, b: PathPoint) -> PathPoint { PathPoint { x: a.x-b.x, y: a.y-b.y } }
+priv fn tr_mul(a: PathPoint, k: f64) -> PathPoint { PathPoint { x: a.x*k, y: a.y*k } }
+priv fn tr_dot(a: PathPoint, b: PathPoint) -> f64 { a.x*b.x+a.y*b.y }
+priv fn tr_len(a: PathPoint) -> f64 { std.f64.hypot(a.x,a.y) }
+priv fn tr_norm(a: PathPoint) -> PathPoint {
+    let length = tr_len(a)
+    if length > 1e-12 { PathPoint { x: a.x/length, y: a.y/length } } else { pt_zero() }
+}
+
+priv fn tr_eval(seg: TraceCurve, t: f64) -> PathPoint {
+    PathPoint {
+        x: openshopblood.vector_curve.axis(seg.a.x,seg.b.x,seg.c.x,seg.d.x,t),
+        y: openshopblood.vector_curve.axis(seg.a.y,seg.b.y,seg.c.y,seg.d.y,t),
+    }
+}
+
+priv fn tr_d1(seg: TraceCurve, t: f64) -> PathPoint {
+    PathPoint {
+        x: openshopblood.trace_math.d1(seg.a.x,seg.b.x,seg.c.x,seg.d.x,t),
+        y: openshopblood.trace_math.d1(seg.a.y,seg.b.y,seg.c.y,seg.d.y,t),
+    }
+}
+
+priv fn tr_refine(p: PathPoint, seg: TraceCurve, t: f64) -> f64 {
+    let delta = tr_sub(tr_eval(seg,t),p)
+    let first = tr_d1(seg,t)
+    let second = PathPoint {
+        x: openshopblood.trace_math.d2(seg.a.x,seg.b.x,seg.c.x,seg.d.x,t),
+        y: openshopblood.trace_math.d2(seg.a.y,seg.b.y,seg.c.y,seg.d.y,t),
+    }
+    let den = tr_dot(first,first)+tr_dot(delta,second)
+    if std.f64.abs(den) < 1e-12 { return t }
+    std.num.max(0.0,std.num.min(1.0,t-tr_dot(delta,first)/den))
+}
+
+priv fn tr_turn(seg: TraceCurve) -> f64 {
+    let sum = 0.0
+    let prev = pt_zero()
+    for i in 0i32..=32i32 {
+        let d = tr_d1(seg,i.to_f64()/32.0)
+        if tr_len(d) < 1e-9 { continue }
+        if prev.x != 0.0 || prev.y != 0.0 {
+            sum += std.f64.abs(std.f64.atan2(prev.x*d.y-prev.y*d.x,tr_dot(prev,d)))
+        }
+        prev = d
+    }
+    sum*57.29577951308232
+}
+
+priv fn tr_thirds(a: PathPoint, d: PathPoint, t1: Option<PathPoint>) -> TraceCurve {
+    let chord = tr_sub(d,a)
+    let length = tr_len(chord)/3.0
+    let dir = tr_norm(chord)
+    TraceCurve { a, b: tr_add(a,tr_mul(t1 ?? dir,length)), c: tr_sub(d,tr_mul(dir,length)), d }
+}
+
+// Fit free handles until a prior piece fixes the starting tangent. The
+// constrained case solves for one handle length and one free control point.
+priv fn tr_generate(pts: [PathPoint], u: [f64], tangent: Option<PathPoint>) -> Option<TraceCurve> {
+    let a = pts[0]
+    let d = pts[pts.len-1u64]
+    if pts.len == 3u64 && tangent.is_none() {
+        let t = u[1]
+        let mt = 1.0-t
+        let k = 2.0*t*mt
+        if k <= 1e-9 { return .None }
+        let mid = tr_mul(tr_sub(pts[1],tr_add(tr_mul(a,mt*mt),tr_mul(d,t*t))),1.0/k)
+        return .Some(TraceCurve { a, b: tr_add(a,tr_mul(tr_sub(mid,a),2.0/3.0)),
+            c: tr_add(d,tr_mul(tr_sub(mid,d),2.0/3.0)), d })
+    }
+    let a11 = 0.0
+    let a12 = 0.0
+    let a22 = 0.0
+    let r1 = pt_zero()
+    let r2 = pt_zero()
+    for i in 0u64..pts.len {
+        let t = u[i]
+        let mt = 1.0-t
+        let b1 = 3.0*mt*mt*t
+        let b2 = 3.0*mt*t*t
+        let residual = tr_sub(pts[i],tr_add(tr_mul(a,mt*mt*mt),tr_mul(d,t*t*t)))
+        a11 += b1*b1
+        a12 += b1*b2
+        a22 += b2*b2
+        r1 = tr_add(r1,tr_mul(residual,b1))
+        r2 = tr_add(r2,tr_mul(residual,b2))
+    }
+    let det = a11*a22-a12*a12
+    if det <= 1e-12*a11*a22 { return .None }
+    if tangent is .Some(t) {
+        r1 = tr_sub(r1,tr_mul(a,a11))
+        r2 = tr_sub(r2,tr_mul(a,a12))
+        let alpha = std.num.max(1e-3*tr_len(tr_sub(d,a)),(tr_dot(t,r1)*a22-a12*tr_dot(t,r2))/det)
+        let c = tr_mul(tr_sub(r2,tr_mul(t,a12*alpha)),1.0/a22)
+        return .Some(TraceCurve { a, b: tr_add(a,tr_mul(t,alpha)), c, d })
+    }
+    let b = PathPoint { x: openshopblood.trace_math.solve(r1.x,r2.x,a22,a12,det),
+        y: openshopblood.trace_math.solve(r1.y,r2.y,a22,a12,det) }
+    let c = PathPoint { x: openshopblood.trace_math.solve(r2.x,r1.x,a11,a12,det),
+        y: openshopblood.trace_math.solve(r2.y,r1.y,a11,a12,det) }
+    .Some(TraceCurve { a,b,c,d })
+}
+
+priv fn tr_piece(pts: [PathPoint], tangent: Option<PathPoint>, tol: f64, mut u: Vec<f64>) -> Option<TraceCurve> {
+    let a = pts[0]
+    let d = pts[pts.len-1u64]
+    if pts.len == 2u64 { return .Some(tr_thirds(a,d,tangent)) }
+    let length = tr_len(tr_sub(d,a))
+    u.clear()
+    let total = 0.0
+    u.push(0.0)
+    for i in 1u64..pts.len {
+        total += tr_len(tr_sub(pts[i],pts[i-1u64]))
+        u.push(total)
+    }
+    if total > 0.0 { for t in mut u { t /= total } }
+    for pass in 0..7 {
+        let seg = match tr_generate(pts,u,tangent) {
+            .Some(b) => if tr_len(tr_sub(b.b,b.a)) <= length && tr_len(tr_sub(b.c,b.d)) <= length { b } else { tr_thirds(a,d,tangent) },
+            .None => tr_thirds(a,d,tangent),
+        }
+        let ok = true
+        for i in 1u64..(pts.len-1u64) {
+            let dif = tr_sub(tr_eval(seg,u[i]),pts[i])
+            if tr_dot(dif,dif) > tol*tol { ok = false; break }
+        }
+        if ok { return if tr_turn(seg) <= 100.0 { .Some(seg) } else { .None } }
+        if pass < 6 {
+            for i in 1u64..(pts.len-1u64) { u[i] = tr_refine(pts[i],seg,u[i]) }
+        }
+    }
+    .None
+}
+
+priv fn tr_turns(pts: [PathPoint], tol: f64) -> Vec<u64> {
+    let flags = Vec.filled(pts.len,false)
+    for hor in [true,false] {
+        let dir = 0i32
+        let hi = 0u64
+        let lo = 0u64
+        for i in 1u64..pts.len {
+            let v = if hor { pts[i].x } else { pts[i].y }
+            let upper = if hor { pts[hi].x } else { pts[hi].y }
+            let lower = if hor { pts[lo].x } else { pts[lo].y }
+            if v >= upper { hi = i }
+            if v <= lower { lo = i }
+            if dir >= 0 && v < upper-tol {
+                if dir > 0 { flags[hi] = true }
+                dir = -1
+                lo = i
+            } else if dir <= 0 && v > lower+tol {
+                if dir < 0 { flags[lo] = true }
+                dir = 1
+                hi = i
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0u64..pts.len { if flags[i] { out.push(i) } }
+    out
+}
+
+priv fn tr_run(pts: [PathPoint], tol: f64, mut out: Vec<TraceCurve>) {
+    let m = pts.len
+    let turns = tr_turns(pts,tol)
+    let arc: Vec<f64> = Vec.filled(m,0.0)
+    for i in 1u64..m { arc[i] = arc[i-1u64]+tr_len(tr_sub(pts[i],pts[i-1u64])) }
+    let t1: Option<PathPoint> = .None
+    let a = 0u64
+    let turn = 0u64
+    let u: Vec<f64> = []
+    while a+1u64 < m {
+        let good = a+1u64
+        let bad = m
+        let step = 2u64
+        while bad == m && good < m-1u64 {
+            let b = std.num.min(a+step,m-1u64)
+            let ahead = std.num.min(a+2u64*step,m-1u64)
+            if !tr_piece(pts[a..(b+1u64)],t1,tol,mut u).is_none() { good = b }
+            else if ahead > b && !tr_piece(pts[a..(ahead+1u64)],t1,tol,mut u).is_none() {
+                good = ahead
+                step *= 2u64
+            } else { bad = b }
+            step *= 2u64
+        }
+        while bad < m && bad-good > 1u64 {
+            let mid = good+(bad-good)/2u64
+            if !tr_piece(pts[a..(mid+1u64)],t1,tol,mut u).is_none() { good = mid } else { bad = mid }
+        }
+        let end = good
+        if good+1u64 < m {
+            while turn < turns.len() && (turns[turn] <= a || arc[turns[turn]]-arc[a] < 4.5) { turn += 1u64 }
+            for j in turn..turns.len() {
+                let t = turns[j]
+                if t <= good {
+                    if j-turn < 4u64 && !tr_piece(pts[a..(t+1u64)],t1,tol,mut u).is_none() { end = t; break }
+                } else {
+                    if arc[t]-arc[a] <= 2.0*(arc[good]-arc[a]) {
+                        let mid = a+1u64
+                        while mid < good && arc[mid] < (arc[a]+arc[t])*0.5 { mid += 1u64 }
+                        if !tr_piece(pts[a..(mid+1u64)],t1,tol,mut u).is_none() { end = mid }
+                    }
+                    break
+                }
+            }
+        }
+        let seg = tr_piece(pts[a..(end+1u64)],t1,tol,mut u) ?? tr_thirds(pts[a],pts[end],t1)
+        let into = tr_sub(seg.d,seg.c)
+        t1 = .Some(tr_norm(if tr_len(into) > 1e-12 { into } else { tr_sub(seg.d,seg.a) }))
+        out.push(seg)
+        a = end
+    }
+}

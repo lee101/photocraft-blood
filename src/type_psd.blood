@@ -1,0 +1,466 @@
+namespace openshopblood
+
+priv fn ty_id(mut b: std.bytes.Bytes, key: str) {
+    b.push_u32_be(if key.len() == 4u64 { 0u32 } else { key.len().to_u32() })
+    b.push_str(key)
+}
+
+priv fn ty_string(mut b: std.bytes.Bytes, units: [u16]) {
+    b.push_byte(40u8)
+    b.push_u16_be(0xFEFFu16)
+    for u in units {
+        for i in 0..2 {
+            let byte = if i == 0 { (u >> 8).to_u8() } else { (u & 255u16).to_u8() }
+            if byte == 40u8 || byte == 41u8 || byte == 92u8 { b.push_byte(92u8) }
+            b.push_byte(byte)
+        }
+    }
+    b.push_byte(41u8)
+}
+
+priv fn ty_engine(t: TypeSpec, units: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    let n = units.len()
+    let align: i32 = if t.align == 1 { 2 } else if t.align == 2 { 1 } else { 0 }
+    let shape: i32 = if t.width > 0.0 { 1 } else { 0 }
+    let direction: i32 = if t.vertical { 2 } else { 0 }
+    let order: i32 = if t.vertical { 1 } else { 0 }
+    let aa = openshopblood.type_aa_math.engine_mode(t.antialias,t.platform_aa)
+    b.push_str("<< /EngineDict << /AntiAlias $aa /Editor << /Text ")
+    ty_string(mut b, units)
+    b.push_str(" >> /ParagraphRun << /RunArray [")
+    let lens: Vec<u64> = []
+    let start = 0u64
+    for i in 0u64..n {
+        if units[i] == 13u16 {
+            b.push_str(" << /ParagraphSheet << /DefaultStyleSheet 0 /Properties << /Justification $align >> >> >>")
+            lens.push(i + 1u64 - start)
+            start = i + 1u64
+        }
+    }
+    b.push_str(" ] /RunLengthArray [")
+    for len in lens { b.push_str(" $len") }
+    b.push_str(" ] >> /StyleRun << /RunArray [")
+    let lengths: Vec<u64> = []
+    let faces: Vec<i32> = []
+    let last = mark_base(t)
+    let index = 0u64
+    let last_auto = true
+    let last_kern = 0i32
+    let text = t.text.clone()
+    text.push("\r")
+    for ch in text.chars() {
+        let style = style_at(t,index)
+        // EngineData stores the adjustment on the next character, and
+        // the no-auto flag two characters after the manual pair's start.
+        let kern = if index == 0u64 { 0 } else { kern_round(style_at(t,index-1u64).kern) }
+        let off = kern != 0
+        if index >= 2u64 {
+            let prior = style_at(t,index-2u64)
+            off = prior.kern_mode == 0u8 && (kern_round(prior.kern) == 0 || kern != 0)
+        }
+        if index == 0u64 || style != last || kern != last_kern || last_auto == off {
+            last_auto = !off
+            last_kern = kern
+            let a = (style.color >> 24).to_f64() / 255.0
+            let r = ((style.color >> 16) & 255u32).to_f64() / 255.0
+            let g = ((style.color >> 8) & 255u32).to_f64() / 255.0
+            let blue = (style.color & 255u32).to_f64() / 255.0
+            let m = style.flags
+            let face = mark_face(m)
+            let slot = 0u64
+            while slot < faces.len() && faces[slot] != face { slot += 1u64 }
+            if slot == faces.len() { faces.push(face) }
+            let italic = (m & 4u8) != 0u8
+            let under = (m & 1u8) != 0u8
+            let strike = (m & 2u8) != 0u8
+            b.push_str(" << /StyleSheet << /StyleSheetData << /Font $slot /FontSize ${style.size}")
+            b.push_str(" /Underline $under /Strikethrough $strike")
+            let auto = style.leading == 0.0
+            b.push_str(" /AutoKerning $last_auto /Kerning $kern")
+            let direction = if style.rotate { 2i32 } else { 1i32 }
+            b.push_str(" /BaselineDirection $direction")
+            b.push_str(" /FauxBold ${style.bold} /FauxItalic $italic /Tracking ${style.tracking} /HorizontalScale ${style.hs.to_f64()} /AutoLeading $auto /Leading ${style.leading}")
+            b.push_str(" /VerticalScale ${style.vs.to_f64()} /BaselineShift ${style.shift.to_f64()} /FontBaseline ${style.baseline} /FontCaps ${style.caps}")
+            b.push_str(" /FillColor << /Type 1 /Values [ $a $r $g $blue ] >> >> >> >>")
+            lengths.push(0u64)
+            last = style
+        }
+        lengths[lengths.len()-1u64] += openshopblood.type_mark_math.units(ch)
+        index += 1u64
+    }
+    b.push_str(" ] /RunLengthArray [")
+    for len in lengths { b.push_str(" $len") }
+    b.push_str(" ] >>")
+    b.push_str(" /Rendered << /Version 1 /Shapes << /WritingDirection $direction /Children [ << /ShapeType $shape /Procession $order")
+    b.push_str(" /Lines << /WritingDirection $direction /Children [ ] >> /Cookie << /Photoshop << /ShapeType $shape")
+    if shape == 1 { b.push_str(" /BoxBounds [ 0 0 ${t.width} ${t.height} ]") }
+    else { b.push_str(" /PointBase [ 0 0 ]") }
+    b.push_str(" >> >> >> ] >> >> >> /ResourceDict << /FontSet [")
+    for face in faces {
+        b.push_str(" << /Name ")
+        ty_string(mut b, std.utf16.utf8_to_utf16(type_face_name(face)))
+        b.push_str(" /Script 0 /FontType 0 /Synthetic 0 >>")
+    }
+    b.push_str(" ] >> >>")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn type_psd_encode(t: TypeSpec) -> Option<Vec<u8>> {
+    type_psd_numbered(t,-1)
+}
+
+priv fn type_psd_numbered(t: TypeSpec,index: i32) -> Option<Vec<u8>> {
+    if !t.valid() { return .None }
+    let units = std.utf16.utf8_to_utf16(t.text)
+    for u in mut units { if u == 10u16 { u = 13u16 } }
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_u16_be(1u16)
+    for v in [t.scale_x, 0.0, 0.0, t.scale_y, t.x, t.y] { b.push_u64_be(v.to_bits()) }
+    b.push_u16_be(50u16)
+    b.push_u32_be(16u32)
+    b.push_u32_be(0u32)
+    ty_id(mut b, "TxLr")
+    b.push_u32_be(if index >= 0 { 5u32 } else { 4u32 })
+    if index >= 0 {
+        ty_id(mut b,"TextIndex")
+        b.push_str("long")
+        b.push_u32_be(index.to_u32())
+    }
+    ty_id(mut b, "Txt ")
+    b.push_str("TEXT")
+    b.push_u32_be((units.len() + 1u64).to_u32())
+    for u in units { b.push_u16_be(u) }
+    b.push_u16_be(0u16)
+    ty_id(mut b, "Ornt")
+    b.push_str("enum")
+    ty_id(mut b, "Ornt")
+    ty_id(mut b, if t.vertical { "Vrtc" } else { "Hrzn" })
+    ty_id(mut b, "AntA")
+    b.push_str("enum")
+    ty_id(mut b, "Annt")
+    ty_id(mut b, type_aa_tag(t.antialias))
+    ty_id(mut b, "EngineData")
+    b.push_str("tdta")
+    units.push(13u16)
+    let engine = ty_engine(t, units)
+    b.push_u32_be(engine.len().to_u32())
+    b.push_bytes(engine)
+    b.push_u16_be(1u16)
+    b.push_u32_be(16u32)
+    if t.warp is .Some(w) {
+        smart_desc(mut b,"warp",5u32)
+        fx_enum(mut b,"warpStyle","warpStyle",w.style)
+        shape_num(mut b,"warpValue",w.value.to_f64(),false)
+        shape_num(mut b,"warpPerspective",w.horizontal_distortion.to_f64(),false)
+        shape_num(mut b,"warpPerspectiveOther",w.vertical_distortion.to_f64(),false)
+        fx_enum(mut b,"warpRotate","Ornt",if w.horizontal { "Hrzn" } else { "Vrtc" })
+    } else { smart_warp(mut b) }
+    for _i in 0..4 { b.push_u32_be(0u32) }
+    while b.len() % 4u64 != 0u64 { b.push_byte(0u8) }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+pub struct TyReader {
+    pos: u64,
+    little: bool,
+}
+
+pub fn TyReader.take(mut r: TyReader, d: [u8], len: u64) -> Option<u64> {
+    if len > d.len() - r.pos { return .None }
+    let start = r.pos
+    r.pos += len
+    .Some(start)
+}
+
+pub fn TyReader.num(mut r: TyReader, d: [u8], n: u64) -> Option<u64> {
+    let start = r.take(d, n)?
+    let result = 0u64
+    for i in 0u64..n {
+        let offset = if r.little { n - 1u64 - i } else { i }
+        result = (result << 8) | d[start + offset].to_u64()
+    }
+    .Some(result)
+}
+
+pub fn TyReader.id(mut r: TyReader, d: [u8], tag: bool) -> Option<str> {
+    let n = if tag { 0u64 } else { r.num(d, 4u64)? }
+    if n > 256u64 { return .None }
+    let len = if n == 0u64 { 4u64 } else { n }
+    let pos = r.take(d, len)?
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let offset = if n == 0u64 && r.little { len - 1u64 - i } else { i }
+        bytes.push_byte(d[pos + offset])
+    }
+    .Some(bytes.to_str() catch { std.Malformed { .. } => return .None })
+}
+
+pub fn TyReader.text(mut r: TyReader, d: [u8]) -> Option<str> {
+    let n = r.num(d, 4u64)?
+    if n > TYPE_MAX_BYTES + 1u64 { return .None }
+    let units: Vec<u16> = []
+    for i in 0u64..n {
+        let u = r.num(d, 2u64)?.to_u16()
+        if u == 0u16 && i + 1u64 == n { break }
+        if u == 0u16 { return .None }
+        units.push(if u == 13u16 { 10u16 } else { u })
+    }
+    .Some(std.utf16.utf16_to_utf8_strict(units) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn ty_skip_space(d: [u8], start: u64) -> u64 {
+    let i = start
+    while i < d.len() && (d[i] <= 32u8 || d[i] == 91u8) { i += 1u64 }
+    i
+}
+
+// EngineData values are ASCII tokens except for escaped UTF-16 strings.
+priv fn ty_key(d: [u8], start: u64, key: str) -> Option<u64> {
+    let i = start
+    while i + key.len() < d.len() {
+        if d[i] == 40u8 {
+            i += 1u64
+            while i < d.len() && d[i] != 41u8 {
+                if d[i] == 92u8 { i += 1u64 }
+                i += 1u64
+            }
+        } else if d[i] == 47u8 {
+            let k = 0u64
+            while k < key.len() && d[i + k] == key.byte(k) { k += 1u64 }
+            if k == key.len() && d[i + k] <= 32u8 { return .Some(ty_skip_space(d, i + k)) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ty_number(d: [u8], mut r: TyReader) -> Option<f64> {
+    let start = ty_skip_space(d, r.pos)
+    r.pos = start
+    while r.pos < d.len() && d[r.pos] > 32u8 && d[r.pos] != 93u8 { r.pos += 1u64 }
+    if r.pos == start || r.pos - start > 50u64 { return .None }
+    let v = std.num.parse_f64_bytes(d[start..r.pos]) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn ty_value(d: [u8], from: u64, key: str) -> Option<f64> {
+    let r = TyReader { pos: ty_key(d, from, key)?, little: false }
+    ty_number(d, mut r)
+}
+
+priv fn ty_font_name(d: [u8], start: u64) -> Option<str> {
+    let i = start
+    if i + 3u64 > d.len() || d[i] != 40u8 || d[i + 1u64] != 254u8 || d[i + 2u64] != 255u8 { return .None }
+    i += 3u64
+    let raw: Vec<u8> = []
+    while i < d.len() && d[i] != 41u8 {
+        if d[i] == 92u8 { i += 1u64 }
+        if i >= d.len() || raw.len() > 2u64*(TYPE_MAX_BYTES+1u64) { return .None }
+        raw.push(d[i])
+        i += 1u64
+    }
+    if i >= d.len() || raw.len() % 2u64 != 0u64 { return .None }
+    let name: Vec<u16> = []
+    for k in 0u64..(raw.len() / 2u64) {
+        let u = (raw[2u64 * k].to_u16() << 8) | raw[2u64 * k + 1u64].to_u16()
+        if u == 0u16 { break }
+        name.push(u)
+    }
+    .Some(std.utf16.utf16_to_utf8_strict(name) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn ty_fields(d: [u8],mut t: TypeSpec) -> Option<f64> {
+    let style = 0u64
+    t.size = ty_value(d, style, "/FontSize")?
+    if t.size <= 0.0 { return .None }
+    let font = ty_value(d, style, "/Font") ?? 0.0
+    if font < 0.0 || font > 256.0 || font != std.f64.floor(font) { return .None }
+    if ty_value(d, style, "/Tracking") is .Some(v) {
+        if v < -1000.0 || v > 10000.0 { return .None }
+        t.tracking = v.to_i32()
+    }
+    t.leading = if ty_flag(d,"/AutoLeading") { 0.0 } else { ty_value(d, style, "/Leading") ?? 0.0 }
+    t.stretch = ty_value(d, style, "/HorizontalScale") ?? 1.0
+    if ty_key(d, style, "/FauxItalic") is .Some(i) && i < d.len() { t.italic = d[i] == 116u8 }
+    if ty_key(d, style, "/FillColor") is .Some(fill) {
+        let r = TyReader { pos: ty_key(d, fill, "/Values")?, little: false }
+        let color = 0u32
+        for _k in 0..4 {
+            let v = ty_number(d, mut r)?
+            if v < 0.0 || v > 1.0 { return .None }
+            color = (color << 8) | (v * 255.0 + 0.5).to_u32()
+        }
+        t.color = color
+    }
+    .Some(font)
+}
+
+priv fn ty_flag(d: [u8],name: str) -> bool {
+    if ty_key(d,0u64,name) is .Some(i) && i < d.len() { return d[i] == 116u8 }
+    false
+}
+
+priv fn ty_style(d: [u8], mut t: TypeSpec) -> Option<()> {
+    let run = ty_key(d,0u64,"/StyleRun")?
+    let reader = TyReader { pos: ty_key(d,run,"/RunLengthArray")?,little: false }
+    let lengths: Vec<u64> = []
+    let total = 0u64
+    loop {
+        let pos = ty_skip_space(d,reader.pos)
+        if pos >= d.len() { return .None }
+        if d[pos] == 93u8 { break }
+        let len = ty_number(d,mut reader)?
+        if len < 1.0 || len > 16385.0 || len != std.f64.floor(len) || lengths.len() >= TYPE_MAX_BYTES+1u64 { return .None }
+        total += len.to_u64()
+        if total > TYPE_MAX_BYTES+1u64 { return .None }
+        lengths.push(len.to_u64())
+    }
+    if lengths.is_empty() { return .None }
+    // EngineData counts UTF-16 units, and Txt may follow it in the descriptor.
+    let start = ty_key(d,ty_key(d,run,"/RunArray")?,"/StyleSheetData")?
+    let name_pos = ty_key(d,0u64,"/FontSet")?
+    let faces: Vec<i32> = []
+    t.marks = []
+    for j in 0u64..lengths.len() {
+        let end = if j+1u64 < lengths.len() { ty_key(d,start,"/StyleSheetData")? } else { d.len() }
+        let data = d[start..end]
+        let font = 0.0f64
+        let style = mark_base(t)
+        if j == 0u64 {
+            font = ty_fields(data,mut t)?
+            style = mark_base(t)
+        } else {
+            let other = TypeSpec.new("",0.0,0.0,24.0,0xff000000u32)
+            font = ty_fields(data,mut other)?
+            style = mark_base(other)
+        }
+        if ty_key(data,0u64,"/AutoKerning").is_some() && !ty_flag(data,"/AutoKerning") { style.kern_mode = 0u8 }
+        style.kern = (ty_value(data,0u64,"/Kerning") ?? 0.0).to_f32()
+        style.rotate = (ty_value(data,0u64,"/BaselineDirection") ?? 1.0) == 2.0
+        style.bold = ty_flag(data,"/FauxBold")
+        let baseline = ty_value(data,0u64,"/FontBaseline") ?? 0.0
+        if baseline != 0.0 && baseline != 1.0 && baseline != 2.0 { return .None }
+        style.baseline = baseline.to_u8()
+        let caps = ty_value(data,0u64,"/FontCaps") ?? 0.0
+        if caps == 1.0 || caps == 2.0 { style.caps = caps.to_u8() }
+        style.shift = (ty_value(data,0u64,"/BaselineShift") ?? 0.0).to_f32()
+        style.vs = (ty_value(data,0u64,"/VerticalScale") ?? 1.0).to_f32()
+        let m = if ty_flag(data,"/Underline") { 1u8 } else { 0u8 }
+        if ty_flag(data,"/Strikethrough") { m += 2u8 }
+        while faces.len() <= font.to_u64() {
+            name_pos = ty_key(d,name_pos,"/Name")?
+            faces.push(type_face_index(ty_font_name(d,name_pos)?))
+        }
+        let face = faces[font.to_u64()]
+        if face < 0 { return .None }
+        style.flags = openshopblood.type_mark_math.with_face(m | (style.flags & 4u8),face.to_u8())
+        for _i in 0u64..lengths[j] { t.marks.push(style) }
+        start = end
+    }
+    let align = ty_value(d, 0u64, "/Justification") ?? 0.0
+    t.align = if align == 2.0 { 1 } else if align == 1.0 { 2 } else { 0 }
+    if ty_key(d, 0u64, "/BoxBounds") is .Some(pos) {
+        let r = TyReader { pos, little: false }
+        let x = ty_number(d, mut r)?
+        let y = ty_number(d, mut r)?
+        t.width = ty_number(d, mut r)? - x
+        t.height = ty_number(d, mut r)? - y
+        t.x += x*t.scale_x
+        t.y += y*t.scale_y
+    }
+    .Some(())
+}
+
+priv fn ty_descriptor(d: [u8], mut r: TyReader, mut t: TypeSpec, depth: i32) -> Option<()> {
+    if depth > 4 { return .None }
+    let _ = r.text(d)?
+    let _ = r.id(d, false)?
+    let count = r.num(d, 4u64)?
+    let mode: Option<i32> = .None
+    if count > 256u64 { return .None }
+    for _i in 0u64..count {
+        let key = r.id(d, false)?
+        let kind = r.id(d, true)?
+        if kind == "TEXT" {
+            let value = r.text(d)?
+            if key == "Txt " { t.text = value }
+        } else if kind == "enum" {
+            let _ = r.id(d, false)?
+            let v = r.id(d, false)?
+            if key == "AntA" { mode = .Some(type_aa_read(v)) }
+            if key == "Ornt" { t.vertical = v == "Vrtc" }
+            if key == "warpStyle" && v != "warpNone" { return .None }
+        } else if key == "TextIndex" && kind == "long" {
+            t.text_index = r.num(d,4u64)?.to_i32()
+        } else if kind == "tdta" {
+            let n = r.num(d, 4u64)?
+            let pos = r.take(d, n)?
+            if key == "EngineData" {
+                let data = d[pos..(pos+n)]
+                ty_style(data,mut t)?
+                let aa = ty_value(data,0u64,"/AntiAlias") ?? 3.0
+                if aa >= 0.0 && aa <= 255.0 && aa == std.f64.floor(aa) {
+                    t.platform_aa = aa.to_i32()
+                    if aa <= 4.0 { t.antialias = aa.to_i32() }
+                }
+            }
+        } else if kind == "Objc" {
+            ty_descriptor(d, mut r, mut t, depth + 1)?
+        } else {
+            let n = if kind == "UntF" { 12u64 } else if kind == "doub" { 8u64 }
+                else if kind == "long" { 4u64 } else if kind == "bool" { 1u64 } else { return .None }
+            let _ = r.take(d, n)?
+        }
+    }
+    if mode is .Some(k) { t.antialias = k }
+    .Some(())
+}
+
+pub fn type_psd_decode(d: [u8], little: bool) -> Option<TypeSpec> {
+    if d.len() > 4194304u64 { return .None }
+    let r = TyReader { pos: 0u64, little }
+    if r.num(d, 2u64)? != 1u64 { return .None }
+    let sx = std.f64.from_bits(r.num(d, 8u64)?)
+    for _i in 0..2 {
+        if std.f64.from_bits(r.num(d, 8u64)?) != 0.0 { return .None }
+    }
+    let sy = std.f64.from_bits(r.num(d, 8u64)?)
+    let x = std.f64.from_bits(r.num(d, 8u64)?)
+    let y = std.f64.from_bits(r.num(d, 8u64)?)
+    let t = TypeSpec.new("", x, y, 24.0, 0xFF000000u32)
+    t.scale_x = sx
+    t.scale_y = sy
+    if r.num(d, 2u64)? != 50u64 || r.num(d, 4u64)? != 16u64 { return .None }
+    ty_descriptor(d, mut r, mut t, 0)?
+    if r.num(d, 2u64)? != 1u64 || r.num(d, 4u64)? != 16u64 { return .None }
+    let a = PlacedWarp {}
+    smart_read_fields(d,mut r,mut a,0)?
+    let k = warp_kind(a.w.style)?
+    if k > 15 { return .None }
+    t.warp = text_warp(k,a.w.bend,a.w.hDistort,a.w.vDistort,a.w.vertical)
+    if !t.marks.is_empty() {
+        let flags: Vec<TypeStyle> = []
+        let pos = 0u64
+        for ch in t.text.chars() {
+            let end = pos+openshopblood.type_mark_math.units(ch)
+            if end > t.marks.len() || t.marks[pos] != t.marks[end-1u64] { return .None }
+            flags.push(t.marks[pos])
+            pos = end
+        }
+        if t.marks.len() > pos+1u64 { return .None }
+        let n = flags.len()
+        if t.marks.len() > pos { flags.push(t.marks[pos]) }
+        for j in 0u64..n {
+            let k = if j+1u64 < flags.len() { flags[j+1u64].kern } else { 0.0f32 }
+            let off = k != 0.0f32 || (j+2u64 < flags.len() && flags[j+2u64].kern_mode == 0u8)
+            flags[j].kern_mode = if off { 0u8 } else { 1u8 }
+            flags[j].kern = k
+        }
+        if flags.len() > n { let _ = flags.pop() catch { _ => return .None } }
+        marks_store(mut t,move flags)
+    }
+    if !t.valid() || t.text.is_empty() || r.pos + 16u64 > d.len() { return .None }
+    .Some(t)
+}

@@ -1,0 +1,21 @@
+namespace openshopblood.fill_math
+
+pub fn centre(v_start: f64, v_size: f64, v_offset: f64) -> f64 {
+    ((v_start + (v_size / 2.0)) + (v_offset * v_size))
+}
+
+pub fn offset(v_start: f64, v_size: f64, v_centre: f64) -> f64 {
+    (((v_centre - v_start) - (v_size / 2.0)) / v_size)
+}
+
+pub fn handle(v_centre: f64, v_direction: f64, v_reach: f64) -> f64 {
+    (v_centre + (v_direction * v_reach))
+}
+
+pub fn spline(v_a: f64, v_b: f64, v_left: f64, v_right: f64, v_u: f64, v_smooth: f64) -> f64 {
+    let v_square = (v_u * v_u)
+    let v_cube = (v_square * v_u)
+    let v_linear = (v_a + ((v_b - v_a) * v_u))
+    let v_curve = (((((((2.0 * v_cube) - (3.0 * v_square)) + 1.0) * v_a) + (((v_cube - (2.0 * v_square)) + v_u) * v_left)) + (((3.0 * v_square) - (2.0 * v_cube)) * v_b)) + ((v_cube - v_square) * v_right))
+    (v_linear + ((v_curve - v_linear) * v_smooth))
+}

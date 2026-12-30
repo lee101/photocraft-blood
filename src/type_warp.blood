@@ -1,0 +1,116 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct TextWarp {
+    pub style: str,
+    pub value: f32,
+    pub horizontal_distortion: f32,
+    pub vertical_distortion: f32,
+    pub horizontal: bool,
+}
+
+@derive(std.Json)
+priv struct TypeFormatCommand {
+    op: str = "type.warpText",
+    layer: Option<i32> = .None,
+    layers: Option<Vec<i32>> = .None,
+    style: str = "arc",
+    bend: f64 = 50.0,
+    horizontalDistortion: f64 = 0.0,
+    verticalDistortion: f64 = 0.0,
+    orientation: str = "horizontal",
+}
+
+pub fn TextWarp.flat(w: TextWarp) -> bool {
+    w.value == 0.0f32 && w.horizontal_distortion == 0.0f32 && w.vertical_distortion == 0.0f32
+}
+
+priv fn tw_percent(v: f64) -> f32 {
+    std.num.min(100.0,std.num.max(-100.0,v)).to_f32()
+}
+
+priv fn text_warp(k: i32,b: f64,h: f64,v: f64,vertical: bool) -> Option<TextWarp> {
+    if k == 0 { return .None }
+    .Some(TextWarp { style: smart_style(k),value: tw_percent(b),horizontal_distortion: tw_percent(h),
+        vertical_distortion: tw_percent(v),horizontal: !vertical })
+}
+
+priv fn type_warp_edit(doc: Document,i: u64,w: Option<TextWarp>,dx: f64,dy: f64) -> Option<WarpEdit> {
+    let t = doc.layers.layers[i].type_data?.clone()
+    t.warp = w.clone()
+    t.x += dx
+    t.y += dy
+    let canvas = type_canvas(t,doc.width(),doc.height())?
+    .Some(WarpEdit { index: i,canvas: move canvas,type_preview: .Some(move t) })
+}
+
+priv fn type_format_run(mut doc: Document,c: TypeFormatCommand) -> Option<str> {
+    if c.op == "type.createWorkPath" || c.op == "type.convertToShape" || c.op == "type.rasterizeTypeLayer" {
+        return type_convert(mut doc,c.op,c.layer)
+    }
+    let aa = c.op.starts_with("type.antiAlias.")
+    let orientation = c.op == "type.orientation.vertical" || c.op == "type.orientation.horizontal"
+    if !aa && !orientation && c.op != "type.warpText" { return .None }
+    let mode = if aa { type_aa_command(c.op)? } else { 3 }
+    let k = if aa || orientation { 0 } else { warp_kind(c.style)? }
+    if k > 15 { return .None }
+    let w = text_warp(k,c.bend,c.horizontalDistortion,c.verticalDistortion,c.orientation == "vertical")
+    let ids: Vec<i32> = []
+    if c.layer.is_some() || c.layers.is_none() {
+        let i = warp_target(doc,OutlineCommand { layer: c.layer })?
+        ids.push(doc.layers.layers[i].node.id)
+    } else if c.layers is .Some(list) { ids = list.clone() }
+    let edits: Vec<WarpEdit> = []
+    for id in ids {
+        let index = mask_index(doc.layers,id)
+        if index < 0 || index >= doc.layer_count() { return .None }
+        if doc.layers.layers[index.to_u64()].node.kind != .Type { continue }
+        let i = warp_target(doc,OutlineCommand { layer: .Some(id) })?
+        let seen = false
+        for edit in edits { if edit.index == i { seen = true; break } }
+        if seen { continue }
+        let t = doc.layers.layers[i].type_data?.clone()
+        if aa { t.antialias = mode }
+        else if orientation { t.vertical = c.op == "type.orientation.vertical" }
+        else { t.warp = w.clone() }
+        let canvas = type_canvas(t,doc.width(),doc.height())?
+        edits.push(WarpEdit { index: i,canvas: move canvas,type_preview: .Some(move t) })
+    }
+    if edits.is_empty() { return .None }
+    for j in 0u64..edits.len() { warp_swap(mut doc,mut edits[j]) }
+    doc.dirty = true
+    if aa {
+        let name = type_aa_name(mode)
+        return .Some("{\"antialias\":\"$name\"}")
+    }
+    if orientation {
+        let name = if c.op == "type.orientation.vertical" { "vertical" } else { "horizontal" }
+        return .Some("{\"orientation\":\"$name\"}")
+    }
+    let encoded = std.json.encode(w)
+    .Some("{\"warp\":$encoded}")
+}
+
+priv fn type_transform_warp(mut doc: Document,c: OutlineCommand,i: u64) -> Option<str> {
+    let spec = warp_parameters(c,SelectionBounds { x0: 0,y0: 0,x1: doc.width()-1,y1: doc.height()-1 })?
+    let k = warp_kind(spec.style)?
+    let g = warp_spec_grid(spec)?
+    if !g.points.is_empty() && k > 15 { return .None }
+    let w = text_warp(if g.points.is_empty() { 0 } else { k },spec.bend,spec.hDistort,spec.vDistort,spec.vertical)
+    for v in c.offsets {
+        if v < -2147483648.0 || v > 2147483647.0 || v != std.f64.floor(v) { return .None }
+    }
+    let dx = if c.offsets.is_empty() { 0.0 } else { c.offsets[0] }
+    let dy = if c.offsets.is_empty() { 0.0 } else { c.offsets[1] }
+    let id = doc.layers.layers[i].node.id
+    let encoded = std.json.encode(w)
+    if dx != 0.0 || dy != 0.0 {
+        if !node_visible(doc.layers,i.to_i32()) { return .None }
+    } else if encoded == std.json.encode(doc.layers.layers[i].type_data?.warp) {
+        return .Some("{\"layer\":$id,\"changed\":false}")
+    }
+    let edit = type_warp_edit(doc,i,w,dx,dy)?
+    warp_swap(mut doc,mut edit)
+    doc.dirty = true
+    .Some("{\"layer\":$id,\"changed\":true,\"warp\":$encoded}")
+}

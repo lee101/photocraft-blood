@@ -1,0 +1,229 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct FillCommand {
+    op: str,
+    layer: Option<i32> = .None,
+    path: Option<std.json.Value> = .None,
+    color: Option<std.json.Value> = .None,
+    from: Option<std.json.Value> = .None,
+    to: Option<std.json.Value> = .None,
+    stops: Option<Vec<Vec<std.json.Value>>> = .None,
+    transparency: Option<Vec<Vec<f32>>> = .None,
+    midpoints: Option<Vec<f32>> = .None,
+    offset: Option<Vec<f32>> = .None,
+    pattern: str = "",
+    phase: Option<Vec<f32>> = .None,
+    link: Option<bool> = .None,
+    angle: Option<f32> = .None,
+    scale: Option<f32> = .None,
+    aspectRatio: Option<f32> = .None,
+    style: str = "",
+    reverse: Option<bool> = .None,
+    dither: Option<bool> = .None,
+    align: Option<bool> = .None,
+    method: str = "",
+    smoothness: Option<f32> = .None,
+    mode: str = "normal",
+    opacity: f32 = 100.0f32,
+}
+
+priv fn fill_color(v: Option<std.json.Value>,default_color: u32) -> Option<u32> {
+    let .Some(value) = v else { return .Some(default_color) }
+    let preserve = false
+    if value is .Str { value: text } {
+        if text == "foreground" { return .Some(0xff000000u32) }
+        if text == "background" { return .Some(0xffffffffu32) }
+        preserve = text.len() == 6u64 || text.len() == 7u64
+    } else {
+        let channels = std.json.decode<Vec<f64>>(std.json.encode(value)) catch { std.json.Bad { .. } => return .None }
+        for c in channels { if c < 0.0 || c > 1.0 { return .None } }
+        preserve = channels.len() == 3u64
+    }
+    let color = paths_color(PathCommand { op: "path.fill",color: v.clone() },0u32,0xffffffu32)?
+    .Some(if preserve { (color & 0xffffffu32) | (default_color & 0xff000000u32) } else { color })
+}
+
+priv fn fill_reach(style: i32,a: f64,w: f64,h: f64) -> f64 {
+    if style == 0 { return ramp_chord(a,w,h) }
+    if style == 3 { return ramp_chord(a,w,h)/2.0 }
+    std.num.max(1.0,std.f64.hypot(std.f64.cos(a)*w,std.f64.sin(a)*h))/2.0
+}
+
+priv fn fill_handles(g: Ramp,b: [i32; 4]) -> [f64; 4] {
+    let w = (b[2]-b[0]).to_f64()
+    let h = (b[3]-b[1]).to_f64()
+    let x = openshopblood.fill_math.centre(b[0].to_f64(),w,g.dx.to_f64())
+    let y = openshopblood.fill_math.centre(b[1].to_f64(),h,g.dy.to_f64())
+    let a = g.angle.to_f64()*0.017453292519943295
+    let r = fill_reach(g.style,a,w,h)*g.scale.to_f64()*(if g.style == 0 { 0.5 } else { 1.0 })
+    let start = if g.style == 0 { -r } else { 0.0 }
+    [openshopblood.fill_math.handle(x,std.f64.cos(a),start),openshopblood.fill_math.handle(y,-std.f64.sin(a),start),
+     openshopblood.fill_math.handle(x,std.f64.cos(a),r),openshopblood.fill_math.handle(y,-std.f64.sin(a),r)]
+}
+
+priv fn fill_place(mut g: Ramp,b: [i32; 4],pts: [f64; 4]) {
+    let dx = pts[2]-pts[0]
+    let dy = pts[3]-pts[1]
+    let len = std.f64.hypot(dx,dy)
+    if len > 1e-4 { g.angle = (std.f64.atan2(-dy,dx)/0.017453292519943295).to_f32() }
+    let w = (b[2]-b[0]).to_f64()
+    let h = (b[3]-b[1]).to_f64()
+    let reach = fill_reach(g.style,g.angle.to_f64()*0.017453292519943295,w,h)
+    g.scale = std.num.max(0.01f32,std.num.min(10.0f32,(std.num.max(len,0.5)/reach).to_f32()))
+    let x = if g.style == 0 { (pts[0]+pts[2])/2.0 } else { pts[0] }
+    let y = if g.style == 0 { (pts[1]+pts[3])/2.0 } else { pts[1] }
+    g.dx = openshopblood.fill_math.offset(b[0].to_f64(),w,x).to_f32()
+    g.dy = openshopblood.fill_math.offset(b[1].to_f64(),h,y).to_f32()
+}
+
+priv fn fill_gradient(cmd: FillCommand,old: Option<Ramp>,bounds: [i32; 4],canvas: [i32; 4]) -> Option<Ramp> {
+    let drag = cmd.op == "gradient.fill.create"
+    let edit = cmd.op == "gradient.fill.set"
+    let g = old.clone() ?? Ramp { dither: drag,align: !drag,angle: if drag { 0.0f32 } else { 90.0f32 } }
+    let before = fill_handles(g,if g.align { bounds } else { canvas })
+    g.method = match cmd.method {
+        "" => if edit { g.method } else if cmd.smoothness.is_none() { 3 } else { 0 },
+        "classic" => 0,"linear" => 1,"perceptual" => 2,"smooth" => 3,"stripes" => 4,_ => return .None,
+    }
+    if cmd.smoothness is .Some(v) {
+        if v < 0.0f32 || v > 100.0f32 { return .None }
+        g.smooth = v/100.0f32
+    }
+    if drag && g.method != 3 { g.smooth = 1.0f32 }
+    let prior = g.style
+    g.style = match cmd.style { "" => prior,"linear" => 0,"radial" => 1,"angle" => 2,"reflected" => 3,"diamond" => 4,_ => return .None }
+    g.reverse = cmd.reverse ?? g.reverse
+    g.dither = cmd.dither ?? g.dither
+    g.align = cmd.align ?? g.align
+    g.ratio = cmd.aspectRatio ?? g.ratio
+    if g.ratio < 1.0f32 || g.ratio > 20.0f32 { return .None }
+    if cmd.angle is .Some(angle) {
+        let a = angle.to_f64()
+        g.angle = (a-360.0*std.f64.ceil((a-180.0)/360.0)).to_f32()
+    }
+    if cmd.scale is .Some(scale) {
+        if scale <= 0.0f32 { return .None }
+        g.scale = std.num.min(10.0f32,std.num.max(0.01f32,scale/100.0f32))
+    }
+    if cmd.offset is .Some(o) {
+        if o.len() != 2u64 || std.f64.abs(o[0].to_f64()) > 1e5 || std.f64.abs(o[1].to_f64()) > 1e5 { return .None }
+        g.dx = o[0]/100.0f32
+        g.dy = o[1]/100.0f32
+    }
+    if !edit && !drag {
+        let a = fill_color(cmd.from,0xff000000u32)?
+        let fade = cmd.to.is_none() && cmd.stops.is_none() && cmd.transparency.is_none()
+        let b = if fade { a } else { fill_color(cmd.to,0xffffffffu32)? }
+        g.stops = [RampStop { t: 0.0f32,color: a },RampStop { t: 1.0f32,color: b }]
+        if fade { g.opacity = [RampOpacity { t: 0.0f32,alpha: 1.0f32 },RampOpacity { t: 1.0f32,alpha: 0.0f32 }] }
+    } else {
+        let frame = if g.align { bounds } else { canvas }
+        if drag && (cmd.from.is_none() || cmd.to.is_none()) { return .None }
+        if !cmd.from.is_none() || !cmd.to.is_none() {
+            let pts = fill_handles(g,frame)
+            for k in [0u64,2u64] {
+                let point = if k == 0u64 { cmd.from } else { cmd.to }
+                if point is .Some(v) {
+                    let pair = std.json.decode<Vec<f64>>(std.json.encode(v)) catch { std.json.Bad { .. } => return .None }
+                    if pair.len() != 2u64 { return .None }
+                    for j in 0u64..2u64 {
+                        if std.f64.abs(pair[j]) > 1e7 { return .None }
+                        pts[k+j] = if drag && g.style == 2 { std.f64.floor(pair[j])+0.5 } else { pair[j] }
+                    }
+                }
+            }
+            fill_place(mut g,frame,pts)
+        } else if prior != g.style && cmd.angle.is_none() && cmd.offset.is_none() && cmd.scale.is_none() {
+            fill_place(mut g,frame,before)
+        }
+        if drag { g.stops = [RampStop { t: 0.0f32,color: 0xff000000u32 },RampStop { t: 1.0f32,color: 0xffffffffu32 }] }
+    }
+    if cmd.stops is .Some(stops) {
+        if stops.len() < 2u64 || stops.len() > 1024u64 { return .None }
+        let list: Vec<RampStop> = []
+        for pair in stops {
+            if pair.len() != 2u64 { return .None }
+            let color = fill_color(.Some(pair[1].clone()),0xff000000u32)?
+            list.push(RampStop { t: ramp_unit(pair[0].as_f64()?.to_f32()),color })
+        }
+        let prev = std.mem.replace(mut g.stops,move list)
+        ramp_sort(mut g)
+        if prev.len() == g.stops.len() { for i in 1u64..prev.len() { g.stops[i].mid = prev[i].mid } }
+    }
+    if cmd.transparency is .Some(stops) {
+        if stops.len() > 1024u64 { return .None }
+        g.opacity.clear()
+        for pair in stops {
+            if pair.len() != 2u64 { return .None }
+            g.opacity.push(RampOpacity { t: ramp_unit(pair[0]),alpha: ramp_unit(pair[1]/100.0f32) })
+        }
+        ramp_sort(mut g)
+    }
+    if cmd.midpoints is .Some(mids) {
+        if mids.len() >= g.stops.len() { return .None }
+        for i in 1u64..g.stops.len() {
+            g.stops[i].mid = if i <= mids.len() { std.num.min(0.95f32,std.num.max(0.05f32,mids[i-1u64])) } else { 0.5f32 }
+        }
+    }
+    if g.method == 4 && g.stops.len() > 1024u64 { return .None }
+    .Some(move g)
+}
+
+priv fn fill_command(mut d: Document,cmd: FillCommand) -> bool {
+    let id = match cmd.layer { .Some(n) => mask_index(d.layers,n),.None => d.active_layer() }
+    if id < 0 || id >= d.layer_count() { return false }
+    let canvas = [0i32,0,d.width(),d.height()]
+    if cmd.op == "layer.newFillLayer.pattern" || cmd.op == "layer.fill.pattern.set" {
+        return pat_command(mut d,id,cmd)
+    }
+    if cmd.op == "layer.rasterize.fill" { return fill_change(mut d,id,LiveFill {},true) }
+    if cmd.op == "layer.fill.solidColor.set" || cmd.op == "gradient.fill.set" {
+        let .Some(p) = d.layers.layers[id.to_u64()].paint else { return false }
+        let next = p.clone()
+        if cmd.op == "layer.fill.solidColor.set" {
+            if cmd.color.is_none() || !next.pattern.is_none() || !next.ramp.is_none() { return false }
+            let .Some(c) = fill_color(cmd.color,p.color) else { return false }
+            next.color = c
+        } else {
+            if next.ramp.is_none() { return false }
+            let b = fill_frame(d.layers.layers[id.to_u64()],true)
+            let .Some(g) = fill_gradient(cmd,next.ramp,b,canvas) else { return false }
+            next.ramp = .Some(move g)
+        }
+        return fill_change(mut d,id,next,false)
+    }
+    let behind = cmd.op == "layer.fillBehind"
+    let p = LiveFill {}
+    if cmd.op == "layer.newFillLayer.solidColor" || behind {
+        let .Some(c) = fill_color(cmd.color,p.color) else { return false }
+        p.color = c
+    } else if cmd.op == "layer.newFillLayer.gradient" || cmd.op == "gradient.fill.create" {
+        let .Some(g) = fill_gradient(cmd,.None,canvas,canvas) else { return false }
+        p.ramp = .Some(move g)
+    } else { return false }
+    if cmd.path is .Some(raw) && !behind {
+        let path = match raw {
+            .Str { value: name } => path_resolve(d.layers,name,true,false),
+            _ => vm_parse(raw),
+        }
+        let .Some(vm) = path else { return false }
+        let sh = shape_free(p.color)
+        sh.ramp = p.ramp.clone()
+        let label = fill_number(d.layers,if p.ramp.is_none() { "Color Fill" } else { "Gradient Fill" })
+        return shape_commit(mut d,-1,label,sh,move vm)
+    }
+    let mode: BlendMode = .Normal
+    if cmd.op == "gradient.fill.create" {
+        let .Some(bm) = paths_mode(cmd.mode) else { return false }
+        mode = bm
+    }
+    let convert = cmd.op == "gradient.fill.create" && fill_blank(d.layers,id)
+    if !fill_insert(mut d,p,id,behind,convert,false) { return false }
+    if cmd.op == "gradient.fill.create" {
+        let i = d.active_layer().to_u64()
+        d.layers.layers[i].blend_mode = mode
+        d.layers.layers[i].opacity_percent = std.num.min(100,std.num.max(0,(cmd.opacity+0.5f32).to_i32()))
+    }
+    true
+}

@@ -1,0 +1,300 @@
+namespace openshopblood
+
+priv fn calc_ui_valid(d: Document) -> bool {
+    if press_stack(d.layers) { press_valid(d) } else { cmyk_valid(d) }
+}
+
+priv struct CalcRow {
+    tab: i32 = 0,
+    layer: i32 = -1,
+    plane: i32 = 0,
+    invert: bool = false,
+}
+
+priv struct CalcPanel {
+    apply: bool = false,
+    rows: Vec<CalcRow> = [],
+    mode: i32 = 2,
+    menu: bool = false,
+    opacity: i32 = 100,
+    scale: i32 = 10,
+    offset: i32 = 0,
+    output: i32 = 0,
+    keep: bool = false,
+    preview: bool = true,
+    pending: bool = true,
+}
+
+priv fn calc_begin(mut s: AppState,apply: bool) {
+    if s.doc.palette.is_some() || s.doc.channels.inks || quick_on(s.doc.channels) {
+        s.status = "Choose an RGB, CMYK, Lab or Gray document outside Quick Mask"
+        return
+    }
+    if !s.doc.channels.cmyk.is_empty() && !calc_ui_valid(s.doc) {
+        s.status = "Cannot calculate from a modified CMYK preview"
+        return
+    }
+    if !s.doc.channels.lab.is_empty() && !lab_valid(s.doc) {
+        s.status = "Cannot calculate from a modified Lab preview"
+        return
+    }
+    let tab = s.active_tab
+    s.calc_panel = CalcPanel { apply,rows: [CalcRow { tab },CalcRow { tab },CalcRow { tab,plane: -1 }] }
+    s.calc_planes = [CalcPlane {},CalcPlane {},CalcPlane {}]
+    s.file_mode = .Calculations
+    s.status = "Click to cycle, Shift-click to reverse. Enter applies; Esc cancels."
+}
+
+priv fn calc_label(d: Document,plane: i32) -> str {
+    if plane < 0 { return "None" }
+    if plane == 0 { return if d.channels.gray { "Gray" } else if !d.channels.cmyk.is_empty() { "CMYK" } else if !d.channels.lab.is_empty() { "Lab" } else { "RGB" } }
+    if plane <= 4 { return plane_name(d.channels,plane-1) }
+    if plane == 5 { return "Selection" }
+    if plane == 6 { return "Alpha" }
+    if plane == 7 { return "Mask" }
+    if plane == 8 { return "Vector" }
+    let name = d.channels.items[(plane-9).to_u64()].name
+    name[0u64..name.floor_char_boundary(std.num.min(name.len(),8u64))].clone()
+}
+
+priv fn calc_row_spec(row: CalcRow,d: Document) -> CalcSpec {
+    let plane = row.plane
+    let name = if plane == 0 { "composite" } else if plane <= 4 { plane_name(d.channels,plane-1) }
+        else if plane == 5 { "selection" } else if plane == 6 { "transparency" } else if plane == 8 { "vectorMask" } else { "mask" }
+    let channel: Option<std.json.Value> = if plane >= 9 { ch_index(plane-9) } else { .Some(.Str { value: name }) }
+    let spec = CalcSpec { channel,invert: row.invert }
+    if row.layer < 0 && plane == 6 { spec.layer = .Some(.Str { value: "merged" }) }
+    if row.layer >= 0 && row.layer < d.layer_count() { spec.layer = ch_index(d.layers.layers[row.layer.to_u64()].node.id) }
+    spec
+}
+
+priv fn calc_row_read(mut s: AppState,row: CalcRow,mono: bool) -> Option<CalcPlane> {
+    if row.plane < 0 { return .Some(CalcPlane {}) }
+    let channel = s.doc.channels.target >= 0
+    if row.tab == s.active_tab {
+        let spec = calc_row_spec(row,s.doc)
+        return calc_read(mut s.doc,spec,mono || (channel && !s.doc.channels.cmyk.is_empty()),!mono)
+    }
+    let i = row.tab.to_u64()
+    if i >= s.tabs.len() { return .None }
+    let tab = std.mem.replace(mut s.tabs[i],.None)?
+    let spec = calc_row_spec(row,tab.doc)
+    let plane = calc_read(mut tab.doc,spec,mono || (channel && !tab.doc.channels.cmyk.is_empty()),!mono)
+    s.tabs[i] = .Some(move tab)
+    plane
+}
+
+priv fn calc_ui_run(mut s: AppState,preview: bool) -> bool needs { Sdl } {
+    if s.doc.composite.pixels.len() > 33554432u64 { return false }
+    let p = s.calc_panel.clone()
+    let result = if p.output == 0 { "newChannel" } else if p.output == 1 { "selection" } else { "newDocument" }
+    let c = CalcCommand { op: if p.apply { "image.applyImage" } else { "image.calculations" },
+        blending: calc_mode_label(p.mode),opacity: p.opacity.to_f64(),scale: p.scale.to_f64()/10.0,
+        offset: p.offset.to_f64(),preserveTransparency: p.keep,result }
+    let .Some(blend) = calc_blending(c) else { return false }
+    // While the modal dialog owns input, changing the blend does not
+    // change any source. Rebuild only the row whose selector changed.
+    if s.calc_planes.len() != 3u64 { return false }
+    let shared = !p.apply && p.rows[0].tab == p.rows[1].tab && p.rows[0].layer == p.rows[1].layer
+        && p.rows[0].plane == p.rows[1].plane && p.rows[0].invert == p.rows[1].invert
+    let second = if shared { 0u64 } else { 1u64 }
+    if shared { s.calc_planes[1] = CalcPlane {} }
+    for i in 0u64..3u64 {
+        if (i == 1u64 && (p.apply || shared)) || p.rows[i].plane < 0 { continue }
+        if !s.calc_planes[i].plates.is_empty() || !s.calc_planes[i].tones.is_empty() || !s.calc_planes[i].samples.is_empty() || !s.calc_planes[i].mono.is_empty() || !s.calc_planes[i].rgb.is_empty() { continue }
+        let .Some(plane) = calc_row_read(mut s,p.rows[i],i != 0u64 || !p.apply) else { return false }
+        s.calc_planes[i] = move plane
+    }
+    if !p.apply && blend.whole && (s.calc_planes[0].lab || s.calc_planes[second].lab || s.calc_planes[0].press || s.calc_planes[second].press) { return false }
+    if preview {
+        if p.apply {
+            let .Some(pixels) = calc_apply_picture(mut s.doc,c,blend,s.calc_planes[0],s.calc_planes[2].mono,s.channel_panel.open) else { return false }
+            s.calc_picture = move pixels
+        } else {
+            s.calc_picture = calc_gray_picture(blend,s.calc_planes[0],s.calc_planes[second],s.calc_planes[2])
+        }
+        return true
+    }
+    let tabs = BatchTabs {}
+    if !p.apply && p.output == 2 {
+        if calc_result(mut tabs,mut s.doc,c,blend,s.calc_planes[0],s.calc_planes[second],s.calc_planes[2]).is_none() { return false }
+        let .Some(original) = std.mem.replace(mut tabs.slots[0],.None) else { return false }
+        let doc = std.mem.replace(mut s.doc,move original)
+        let path = "Calculation${s.next_tab_id}.psd"
+        if !add_tab(mut s,move doc,path) { return false }
+    } else {
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return false }
+        if !p.apply && p.output == 1 { before.selection = .Some(s.doc.selection.clone()) }
+        else if !p.apply || !s.doc.channels.cmyk.is_empty() || !s.doc.channels.lab.is_empty() || s.doc.channels.target >= 0 { before.channels_change = .Some(s.doc.channels.clone()) }
+        if p.apply {
+            if !apply_image(mut s.doc,c,blend,s.calc_planes[0],s.calc_planes[2].mono) { return false }
+            s.doc.dirty = true
+        } else if calc_result(mut tabs,mut s.doc,c,blend,s.calc_planes[0],s.calc_planes[second],s.calc_planes[2]).is_none() { return false }
+        s.history.record(move before)
+    }
+    if !p.apply && p.output != 1 { s.channel_panel = ChannelPanel { open: true } }
+    s.needs_composite = true
+    true
+}
+
+priv fn calc_key(mut s: AppState,key: i32) needs { Sdl } {
+    if key == SDLK_ESCAPE && s.calc_panel.menu { s.calc_panel.menu = false; return }
+    if key == SDLK_ESCAPE { calc_close(mut s); s.status = "Cancelled" }
+    else if key == SDLK_RETURN {
+        if !calc_ui_run(mut s,false) { s.status = "Check source, mask, target and channel limits"; return }
+        calc_close(mut s)
+        s.status = if s.calc_panel.apply { "Applied image" } else { "Calculated channel result" }
+    }
+}
+
+priv fn calc_mode_label(i: i32) -> str {
+    let names = ["Normal","Darken","Multiply","Color Burn","Linear Burn","Darker Color",
+        "Lighten","Screen","Color Dodge","Linear Dodge (Add)","Lighter Color",
+        "Overlay","Soft Light","Hard Light","Vivid Light","Linear Light","Pin Light","Hard Mix",
+        "Add","Subtract","Difference","Exclusion","Divide"]
+    names[i.to_u64()].clone()
+}
+
+priv fn calc_next_layer(d: Document,layer: i32,step: i32) -> i32 {
+    let n = d.layer_count()+1
+    let i = layer
+    for _k in 0..n {
+        i = (i+1-step+n)%n-1
+        if i < 0 || d.layers.layers[i.to_u64()].node.kind == .Raster { return i }
+    }
+    -1
+}
+
+priv fn calc_next_plane(d: Document,row: CalcRow,step: i32,mask: bool) -> i32 {
+    let layer = if row.layer < 0 { d.active_layer() } else { row.layer }
+    let lo = if mask { -1 } else { 0 }
+    let n = d.channels.count()+9-lo
+    let i = row.plane
+    for _k in 0..n {
+        i = lo+(i-lo+step+n)%n
+        if i == 4 && d.channels.cmyk.is_empty() { continue }
+        if d.channels.gray && i >= 1 && i <= 3 { continue }
+        if i == 7 && (layer < 0 || !d.layers.layers[layer.to_u64()].has_mask) { continue }
+        if i == 8 && (layer < 0 || d.layers.layers[layer.to_u64()].vector.is_none()) { continue }
+        break
+    }
+    i
+}
+
+priv fn calc_click(mut s: AppState,mx: i32,y: i32,mods: u16) needs { Sdl } {
+    let x = mx-paths_panel_x(s)
+    if s.calc_panel.menu {
+        s.calc_panel.menu = false
+        if x >= 12 && x < 290 && y >= 44 && y < 435 {
+            s.calc_panel.mode = (y-44)/17
+            if s.calc_panel.mode != 18 && s.calc_panel.mode != 19 { s.calc_panel.scale = 10; s.calc_panel.offset = 0 }
+            s.calc_panel.pending = true
+        }
+        return
+    }
+    if x < 12 || x >= 290 { return }
+    if y >= 39 && y < 65 && x >= 163 { calc_preview_toggle(mut s); return }
+    if y < 86 { return }
+    if y >= 251 && y < 282 { s.calc_panel.menu = true; return }
+    let pending = s.calc_panel.pending
+    s.calc_panel.pending = true
+    let step = if (mods&KMOD_SHIFT) != 0u16 { -1 } else { 1 }
+    if y < 251 {
+        let k = ((y-86)/55).to_u64()
+        if (y-86)%55 >= 31 || (s.calc_panel.apply && k == 1u64) { return }
+        let row = s.calc_panel.rows[k].clone()
+        if x < 70 {
+            let n = s.tabs.len().to_i32()
+            for _i in 0..n {
+                row.tab = (row.tab+n+step)%n
+                if row.tab == s.active_tab { break }
+                if s.tabs[row.tab.to_u64()] is .Some(t) && t.doc.width() == s.doc.width() && t.doc.height() == s.doc.height()
+                    && !t.doc.channels.inks && t.doc.palette.is_none() { break }
+            }
+            row.plane = 0
+            row.layer = -1
+        } else if x < 145 {
+            row.layer = if s.tabs[row.tab.to_u64()] is .Some(t) { calc_next_layer(t.doc,row.layer,step) }
+                else { calc_next_layer(s.doc,row.layer,step) }
+            if row.plane == 7 || row.plane == 8 { row.plane = 0 }
+        } else if x < 232 {
+            row.plane = if s.tabs[row.tab.to_u64()] is .Some(t) { calc_next_plane(t.doc,row,step,k == 2u64) }
+                else { calc_next_plane(s.doc,row,step,k == 2u64) }
+        } else { row.invert = !row.invert }
+        s.calc_planes[k] = CalcPlane {}
+        s.calc_panel.rows[k] = move row
+    } else if y >= 288 && y < 319 { s.calc_panel.opacity = std.num.min(100,std.num.max(0,((x-12)*100+138)/277)) }
+    else if y >= 325 && y < 356 && (s.calc_panel.mode == 18 || s.calc_panel.mode == 19) {
+        if x < 151 { s.calc_panel.scale = 10+(s.calc_panel.scale-10+11+step)%11 }
+        else { s.calc_panel.offset = std.num.min(255,std.num.max(-255,s.calc_panel.offset+step*(if (mods&KMOD_ALT) != 0u16 { 1 } else { 10 }))) }
+    } else if y >= 362 && y < 393 {
+        if s.calc_panel.apply { s.calc_panel.keep = !s.calc_panel.keep }
+        else {
+            s.calc_panel.output = (s.calc_panel.output+3+step)%3
+            // All destinations show the same result channel.
+            s.calc_panel.pending = pending
+        }
+    } else if y >= 407 && y < 438 { calc_key(mut s,if x < 151 { SDLK_ESCAPE } else { SDLK_RETURN }) }
+}
+
+priv fn calc_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = paths_panel_x(s)
+    let p = s.calc_panel
+    let title = if p.apply { "Apply Image" } else { "Calculations" }
+    sdl_fill_rect(s.renderer,x+4,42,302,414,0xff17181cu32)
+    sdl_fill_rect(s.renderer,x,38,302,414,0xff30313au32)
+    sdl_draw_text(s.renderer,s.font,title,x+12,44,0xffeeeeeeu32)
+    sdl_draw_rect(s.renderer,x+174,46,13,13,0xffbac4d2u32)
+    if p.preview { sdl_fill_rect(s.renderer,x+177,49,7,7,0xff80c8ffu32) }
+    sdl_draw_text(s.renderer,s.font,"Preview",x+195,44,0xffeeeeeeu32)
+    for k in 0u64..3u64 {
+        let y = 86+k.to_i32()*55
+        let row = p.rows[k]
+        let number = row.tab+1
+        let target = p.apply && k == 1u64
+        let label = if k == 0u64 { "Source 1" } else if target { "Target" } else if k == 1u64 { "Source 2" } else { "Mask" }
+        let name = if s.tabs[row.tab.to_u64()] is .Some(t) { tab_title(t.path,false) } else { tab_title(s.path,false) }
+        sdl_draw_text(s.renderer,s.font,"$label   $name",x+12,y-20,0xffbac4d2u32)
+        if target { shape_button(s,x+12,y,277,ink_label(s.doc.channels),false); continue }
+        let ch = if s.tabs[row.tab.to_u64()] is .Some(t) { calc_label(t.doc,row.plane) } else { calc_label(s.doc,row.plane) }
+        let layer = if row.layer < 0 { if row.plane == 7 || row.plane == 8 { "Active" } else { "Merged" } } else if s.tabs[row.tab.to_u64()] is .Some(t) {
+            calc_layer_label(t.doc,row.layer)
+        } else { calc_layer_label(s.doc,row.layer) }
+        shape_button(s,x+12,y,55,"Tab $number",false)
+        shape_button(s,x+70,y,72,layer,row.layer >= 0)
+        shape_button(s,x+145,y,84,ch,false)
+        shape_button(s,x+232,y,57,"Invert",row.invert)
+    }
+    shape_button(s,x+12,251,277,"Blend: ${calc_mode_label(p.mode)}",false)
+    shape_button(s,x+12,288,277,"Opacity: ${p.opacity}%",false)
+    sdl_fill_rect(s.renderer,x+12,316,277*p.opacity/100,3,0xff80c8ffu32)
+    if p.mode == 18 || p.mode == 19 {
+        shape_button(s,x+12,325,136,"Scale: ${p.scale/10}.${p.scale%10}",true)
+        shape_button(s,x+151,325,138,"Offset: ${p.offset}",true)
+    } else {
+        sdl_draw_text(s.renderer,s.font,"Alt+P   Toggle preview",x+15,332,0xffbac4d2u32)
+    }
+    let output = if p.output == 0 { "New channel" } else if p.output == 1 { "Selection" } else { "New document" }
+    shape_button(s,x+12,362,277,if p.apply { "Preserve transparency" } else { "Result: $output" },p.apply && p.keep)
+    shape_button(s,x+12,407,136,"Cancel",false)
+    shape_button(s,x+151,407,138,"Apply",true)
+    if p.menu {
+        sdl_fill_rect(s.renderer,x+8,40,286,400,0xff21232bu32)
+        for i in 0i32..23i32 {
+            let y = 44+i*17
+            if p.mode == i { sdl_fill_rect(s.renderer,x+12,y,278,17,0xff276babu32) }
+            if i == 1 || i == 6 || i == 11 || i == 18 || i == 20 {
+                sdl_fill_rect(s.renderer,x+12,y,278,1,0xff60636eu32)
+            }
+            sdl_draw_text(s.renderer,s.font,calc_mode_label(i),x+20,y,0xffeeeeeeu32)
+        }
+    }
+}
+
+priv fn calc_layer_label(d: Document,i: i32) -> str {
+    let name = d.layers.layers[i.to_u64()].name
+    if name == "Background" { return "BG" }
+    if name.len() <= 7u64 { return name.clone() }
+    let short = name[0u64..name.floor_char_boundary(5u64)]
+    "$short..."
+}

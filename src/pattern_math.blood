@@ -1,0 +1,17 @@
+namespace openshopblood.pattern_math
+
+pub fn tap(v_pos: f64, v_index: f64, v_count: f64, v_origin: f64) -> f64 {
+    ((v_pos + ((v_index + 0.5) / v_count)) - v_origin)
+}
+
+pub fn tile_u(v_x: f64, v_y: f64, v_cs: f64, v_sn: f64, v_inv: f64) -> f64 {
+    ((((v_x * v_cs) - (v_y * v_sn)) * v_inv) - 0.5)
+}
+
+pub fn tile_v(v_x: f64, v_y: f64, v_cs: f64, v_sn: f64, v_inv: f64) -> f64 {
+    ((((v_x * v_sn) + (v_y * v_cs)) * v_inv) - 0.5)
+}
+
+pub fn overlay_origin(v_rounded: f64, v_inv: f64) -> f64 {
+    (v_rounded - (0.5 * ((1.0 / v_inv) - 1.0)))
+}

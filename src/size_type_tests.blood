@@ -1,0 +1,27 @@
+namespace openshopblood
+
+test "Canvas Size retains cropped type ink through PSD exchange, but not after replacement" {
+    let .Some(d) = Document.new(300,172,0u32) else { assert false }
+    let t = TypeSpec.new("BO",21.25,124.5,84.0,0xff284860u32)
+    assert d.set_type(-1,t)
+    d.layers.layers[1].canvas.pixels[0] = 0xff223344u32
+    let original = d.layers.layers[1].canvas.pixels.clone()
+    let crop = SizeCommand { op: "image.canvasSize",width: .Some(80.0),anchor: "right" }
+    let grow = SizeCommand { op: "image.canvasSize",width: .Some(300.0),anchor: "right" }
+    assert size_command(mut d,crop).is_some()
+    let n = d.layers.layers[1].extent.pixels.len()
+    assert n > 0u64 && n < 300u64*172u64
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(layers) = psd_decode_layers(bytes) else { assert false }
+    d.layers = move layers
+    assert size_command(mut d,grow).is_some()
+    assert d.layers.layers[1].canvas.pixels == original
+    let .Some(copy) = d.layers.layers[1].type_data else { assert false }
+    assert copy.x == t.x && copy.y == t.y && copy.text == t.text
+    assert size_command(mut d,crop).is_some()
+    assert d.set_type(1,TypeSpec.new("N",4.0,111.0,52.0,t.color))
+    assert size_command(mut d,grow).is_some()
+    for y in 0u64..172u64 {
+        for x in 0u64..220u64 { assert d.layers.layers[1].canvas.pixels[y*300u64+x] == 0u32 }
+    }
+}

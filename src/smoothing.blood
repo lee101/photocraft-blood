@@ -1,0 +1,178 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct StrokeSmoothing {
+    enabled: bool = true,
+    amount: f64 = 0.1,
+    pulledString: bool = false,
+    catchUp: bool = true,
+    catchUpOnEnd: bool = false,
+    adjustForZoom: bool = true,
+}
+
+priv fn smoothing_amount(c: InkPaint) -> Option<f64> {
+    if c.smoothing is .Some(raw) {
+        if raw is .Bool { value: enabled } {
+            if !enabled { return .Some(-1.0) }
+        } else {
+            let value = std.json.decode<f32>(std.json.encode(raw)) catch { _ => return .None }
+            return .Some(ramp_unit(if retouch_op(c.op) { value/100.0f32 } else { value }).to_f64())
+        }
+    }
+    .Some(if c.brush.smoothing.enabled { ramp_unit(c.brush.smoothing.amount.to_f32()).to_f64() } else { -1.0 })
+}
+
+priv fn smooth_pull(amount: f64) -> f64 {
+    let levels = [0.01f64,0.03,0.05,0.10,0.25,0.50,0.75,1.0]
+    let pulls = [0.47f64,0.43,0.40,0.31,0.158,0.066,0.05,0.05]
+    if amount <= levels[0] { return pulls[0] }
+    for i in 1u64..8u64 {
+        if amount > levels[i] { continue }
+        let j = i-1u64
+        let f = (amount-levels[j])/(levels[i]-levels[j])
+        return std.f64.exp(openshopblood.smoothing_math.advance(std.f64.ln(pulls[j]),std.f64.ln(pulls[i]),f))
+    }
+    0.05
+}
+
+@derive(Copy)
+priv struct MotionPoint {
+    at: PathPoint,
+    pen: Stylus,
+}
+
+priv struct MotionPath {
+    gap: f64 = 0.0,
+    sent: u64 = 0u64,
+    holds: Vec<AirHold> = [],
+    lagging: bool = false,
+    points: Vec<PathPoint> = [],
+    axes: Vec<Stylus> = [],
+    ends: Vec<bool> = [],
+    dynamic: bool,
+}
+
+priv fn motion_add(mut path: MotionPath,p: MotionPoint) -> bool {
+    if path.points.len() >= 500000u64 { return false }
+    if path.gap > 0.0 {
+        let n = path.points.len()
+        path.sent = n+1u64
+        if n > 0u64 {
+            let a = path.points[n-1u64]
+            if p.pen.time-path.axes[n-1u64].time > path.gap {
+                path.ends[n-1u64] = true
+            } else if vm_norm(p.at.x-a.x,p.at.y-a.y) > 1e-9 {
+                // Corner rounding queues the newest chord until the next sample.
+                path.sent = n
+            }
+        }
+    }
+    path.points.push(p.at)
+    if path.dynamic { path.axes.push(p.pen) }
+    path.ends.push(false)
+    true
+}
+
+priv fn motion_pull(a: MotionPoint,b: MotionPoint,f: f64,time: f64) -> MotionPoint {
+    let p = stylus_lerp(a.pen,b.pen,f.to_f32(),true)
+    p.time = time
+    MotionPoint { at: PathPoint { x: openshopblood.smoothing_math.advance(a.at.x,b.at.x,f),
+        y: openshopblood.smoothing_math.advance(a.at.y,b.at.y,f) },pen: p }
+}
+
+priv fn motion_path(c: InkPaint,amount: f64,dynamic: bool) -> Option<MotionPath> {
+    let cfg = c.brush.smoothing
+    let path = MotionPath { dynamic }
+    if c.brush.buildUp && amount >= 0.0 && !(amount > 0.0 && cfg.pulledString) { path.gap = 512.0*air_interval(c.brush) }
+    let pos = MotionPoint { at: PathPoint { x: 0.0,y: 0.0 },pen: Stylus {} }
+    let last = pos
+    let target = pos
+    let timed = false
+    let moved = 0.0f64
+    let stepped = 0.0f64
+    let caught = 0.0f64
+    let pull = 0.0f64
+    let zoom = if cfg.adjustForZoom { std.num.max(0.01f32,c.zoom.to_f32()).to_f64() } else { 1.0f64 }
+    let string = amount*300.0/zoom
+    for point in c.points {
+        if point.len() < 2u64 || point.len() > 10u64 || std.f64.abs(point[0]) > 1000000.0 || std.f64.abs(point[1]) > 1000000.0 { return .None }
+        let p = MotionPoint { at: PathPoint { x: point[0],y: point[1] },pen: stylus_read(point,c.brush.pose)? }
+        let time = p.pen.time
+        if amount <= 0.0 || path.points.is_empty() {
+            if !motion_add(mut path,p) { return .None }
+            pos = p
+            target = p
+            last = p
+            moved = time
+            stepped = time
+            continue
+        }
+        let prior = path.sent
+        let prev = last
+        last = p
+        if cfg.pulledString {
+            let dx = p.at.x-pos.at.x
+            let dy = p.at.y-pos.at.y
+            let length = std.f64.sqrt(dx*dx+dy*dy)
+            if length > string {
+                pos = motion_pull(pos,p,openshopblood.smoothing_math.string_pull(length,string),time)
+                if !motion_add(mut path,pos) { return .None }
+            } else if c.brush.buildUp {
+                let parked = pos
+                parked.pen.time = time
+                if !motion_add(mut path,parked) { return .None }
+            }
+            continue
+        }
+        let held = prev.at.x == p.at.x && prev.at.y == p.at.y
+        let elapsed = time > prev.pen.time
+        if !held || cfg.catchUp {
+            if elapsed && !timed {
+                timed = true
+                pull = smooth_pull(amount)
+            }
+            if !timed {
+                pos = motion_pull(pos,p,1.0-std.num.min(0.95,amount),time)
+                if !motion_add(mut path,pos) { return .None }
+                target = p
+                moved = time
+                stepped = time
+            } else {
+                // Pose can supply a mouse pressure, but not a pen's sample rate.
+                let pen = if point.len() >= 9u64 { point[8] == 1.0 } else { point.len() >= 3u64 }
+                if (held && elapsed) || (!held && (pen || time > moved)) {
+                    let due = if cfg.catchUp { std.num.max(0.0,std.f64.floor((time-moved)/50.0)) } else { 0.0f64 }
+                    let count = std.num.min(400.0,std.num.max(0.0,due-caught)).to_i32()
+                    for _ in 0..count {
+                        pos = motion_pull(pos,target,pull,time)
+                        if !motion_add(mut path,pos) { return .None }
+                    }
+                    caught = std.num.max(caught,due)
+                    if !held {
+                        if pen || time-stepped >= 16.0 {
+                            pos = motion_pull(pos,target,pull,target.pen.time)
+                            if !motion_add(mut path,pos) { return .None }
+                            stepped = time
+                        }
+                        moved = time
+                        caught = 0.0
+                    }
+                    target = p
+                } else if !held { target = p }
+            }
+        }
+        if held {
+            path.ends[path.points.len()-1u64] = true
+            path.sent = path.points.len()
+        }
+        if c.brush.buildUp { air_held(mut path,prior,pos,time) }
+    }
+    if cfg.catchUp && amount > 0.0 && !cfg.pulledString && !cfg.catchUpOnEnd {
+        path.lagging = std.f64.abs(pos.at.x-last.at.x)+std.f64.abs(pos.at.y-last.at.y) > 0.01
+            || std.f64.abs((pos.pen.force-last.pen.force).to_f64()) > 0.001
+    }
+    if cfg.catchUpOnEnd && !cfg.pulledString && amount > 0.0 && (pos.at.x != last.at.x || pos.at.y != last.at.y || !stylus_same(pos.pen,last.pen)) {
+        if !motion_add(mut path,last) { return .None }
+    }
+    .Some(move path)
+}

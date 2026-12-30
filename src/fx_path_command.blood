@@ -1,0 +1,60 @@
+namespace openshopblood
+
+@derive(std.Json)
+pub struct FxPath {
+    pub points: Vec<Vec<f64>> = [[0.2,0.5],[0.8,0.5]],
+    pub speed: f64 = 50.0,
+    pub taper: f64 = 0.0,
+}
+
+priv fn fx_paths_valid(g: FxGallery) -> bool {
+    if !g.pins.is_empty() || g.paths.len() > 512u64 { return false }
+    let count = 0u64
+    for path in g.paths {
+        count += path.points.len()
+        if count > 2048u64 || !(path.speed >= 0.0 && path.speed <= 500.0) || !std.f64.is_finite(path.taper) { return false }
+        for pt in path.points {
+            if pt.len() != 2u64 || !(std.f64.abs(pt[0]) <= 4096.0 && std.f64.abs(pt[1]) <= 4096.0) { return false }
+        }
+    }
+    true
+}
+
+priv fn fx_paths_update(mut item: SmartFilter,p: FxDetailArgs) -> bool {
+    if p.paths is .Some(paths) {
+        item.gallery.explicit = true
+        item.gallery.paths = paths.clone()
+        for path in mut item.gallery.paths { path.speed = std.num.min(500.0,std.num.max(0.0,path.speed)) }
+    }
+    if !item.gallery.explicit {
+        let path = if item.gallery.paths.is_empty() { FxPath {} } else { item.gallery.paths[0].clone() }
+        if path.points.len() != 2u64 { return false }
+        path.points[0][0] = p.startX ?? path.points[0][0]
+        path.points[0][1] = p.startY ?? path.points[0][1]
+        path.points[1][0] = p.endX ?? path.points[1][0]
+        path.points[1][1] = p.endY ?? path.points[1][1]
+        for pt in path.points {
+            if pt[0] < 0.0 || pt[0] > 1.0 || pt[1] < 0.0 || pt[1] > 1.0 { return false }
+        }
+        path.speed = p.speed ?? path.speed
+        path.taper = p.taper ?? path.taper
+        if path.taper < 0.0 || path.taper > 100.0 { return false }
+        item.gallery.paths.clear()
+        item.gallery.paths.push(move path)
+    }
+    if !fx_paths_valid(item.gallery) { return false }
+    item.params.radius = if item.gallery.paths.is_empty() { 0 } else { type_round(item.gallery.paths[0].speed) }
+    true
+}
+
+priv fn fx_paths_reply(g: FxGallery) -> str {
+    let paths = g.paths.clone()
+    for path in mut paths {
+        path.speed = path.speed.to_f32().to_f64()
+        path.taper = path.taper.to_f32().to_f64()
+        for pt in mut path.points {
+            for x in mut pt { x = x.to_f32().to_f64() }
+        }
+    }
+    "{\"filter\":\"pathBlur\",\"paths\":${std.json.encode(paths)}}"
+}

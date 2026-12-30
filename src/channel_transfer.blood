@@ -1,0 +1,229 @@
+namespace openshopblood
+
+priv fn transfer_operation(op: str) -> bool {
+    op == "new" || op == "replace" || op == "add" || op == "subtract" || op == "intersect"
+}
+
+priv fn transfer_number(s: ChannelSet,c: ChannelCommand) -> Option<i32> {
+    let v = c.channel?
+    if v is .Str { value: _ } { return .None }
+    channel_lookup(s,c.channel)
+}
+
+priv fn transfer_index(c: ChannelCommand,active: i32) -> Option<i32> {
+    let .Some(v) = c.document else { return .Some(active) }
+    if v is .Str { value: name } {
+        if name == "new" && c.op == "channel.duplicate" { return .Some(-1) }
+        return .None
+    }
+    let i = std.json.decode<i32>(std.json.encode(v)) catch { _ => return .None }
+    if i < 0 { return .None }
+    .Some(i)
+}
+
+// Duplicate Channel uses Gray Gamma 2.2. Load Selection instead uses the
+// working gray (Dot Gain 20% compatible). Decode each input byte only once.
+priv fn transfer_luma(pixels: [u32],mut values: Vec<u8>,load: bool) {
+    let linear: Vec<f64> = []
+    for i in 0..256 { linear.push(range_decode(i.to_f32()/255.0f32)) }
+    let power = if load { 1.0/1.732 } else { 1.0/2.2 }
+    // Gamma is monotone. Only bins crossing a rounding boundary need
+    // the full inverse curve, so the table introduces no approximation.
+    let table: Vec<u8> = []
+    if values.len() >= 16384u64 {
+        for i in 0..4097 { table.push(ink_byte8(std.f64.pow(i.to_f64()/4096.0,power).to_f32())) }
+        table.push(255u8)
+    }
+    let last = 0u32
+    let level = 0u8
+    for k in 0u64..values.len() {
+        let p = pixels[k]&0xffffffu32
+        if p != last {
+            let y = openshopblood.range_math.y(linear[(p>>16).to_u64()],linear[((p>>8)&255u32).to_u64()],linear[(p&255u32).to_u64()])
+            let sample = y.to_f32()
+            let bin = (sample*4096.0f32).to_u64()
+            level = if !table.is_empty() && table[bin] == table[bin+1u64] { table[bin] }
+                else { ink_byte8(std.f64.pow(sample.to_f64(),power).to_f32()) }
+            last = p
+        }
+        values[k] = level
+    }
+}
+
+priv fn transfer_plane(mut d: Document,c: ChannelCommand,same: bool) -> Option<AlphaChannel> {
+    if d.palette.is_some() { return .None }
+    let v = c.channel?
+    let text = if v is .Str { value: name } { name.clone() } else { "" }
+    let part = plane_index(d.channels,c.channel)
+    let alpha = -1i32
+    if v is .Object { keys,values } {
+        if keys.len() != 1u64 { return .None }
+        if keys[0] == "color" {
+            part = plane_index(d.channels,.Some(values[0].clone()))
+            if part < 0 { part = std.json.decode<i32>(std.json.encode(values[0])) catch { _ => return .None } }
+            if part < 0 || part > 3 || (part == 3 && d.channels.cmyk.is_empty()) { return .None }
+        } else if keys[0] == "alpha" { alpha = channel_lookup(d.channels,.Some(values[0].clone()))? }
+        else { return .None }
+    }
+    let load = c.op == "select.loadSelection"
+    if load && text == "targeted" && component_single(d.channels.components) { part = component_first(d.channels.components) }
+    let quick = text == "quickMask" || text == "quick mask"
+    let gray = d.channels.gray
+    let lab = !d.channels.lab.is_empty()
+    let press = !d.channels.cmyk.is_empty()
+    let composite = text == "composite" || text == "merged" || (gray && (text == "Gray" || text == "gray"))
+        || (press && (text == "CMYK" || text == "cmyk")) || (!press && !lab && !gray && (text == "RGB" || text == "rgb")) || (lab && (text == "Lab" || text == "lab"))
+    let vector = vector_reference(c.channel)
+    let mask = text == "mask" || text == "layerMask"
+    let transparency = text == "transparency"
+    let selection = text == "selection"
+    if alpha < 0 && part < 0 && !composite && !quick && !mask && !vector && !transparency && !selection {
+        alpha = channel_lookup(d.channels,c.channel)?
+    }
+    let n = d.composite.pixels.len()
+    let copy = if alpha >= 0 {
+        d.channels.items[alpha.to_u64()].clone()
+    } else {
+        let coverage = Selection.new(d.width(),d.height())?
+        let base = if press { "CMYK" } else if gray { "Gray" } else if lab { "Lab" } else { "RGB" }
+        let plane = AlphaChannel { name: base,kind: 1u8,display: [1.0f32,0.0f32,0.0f32],solidity: 0.5f32,coverage }
+        if quick {
+            let q = d.channels.quick
+            if q.mask.len() != n { return .None }
+            plane.name = "Quick Mask"
+            plane.kind = q.kind
+            plane.display = q.color
+            plane.solidity = q.opacity
+            let flip = if q.kind == 0u8 { 255u8 } else { 0u8 }
+            for k in 0u64..n { plane.coverage.mask[k] = q.mask[k]^flip }
+        } else if selection {
+            if d.selection.active {
+                for k in 0u64..n { plane.coverage.mask[k] = d.selection.mask[k] }
+            }
+        } else if vector {
+            let i = d.active_layer()
+            if i < 0 || i >= d.layer_count() { return .None }
+            let values = vector_source(d.layers.layers[i.to_u64()],d.width(),d.height(),false)?
+            for k in 0u64..n { plane.coverage.mask[k] = ink_byte8(values[k]) }
+        } else if mask || transparency {
+            let i = d.active_layer()
+            if i < 0 || i >= d.layer_count() { return .None }
+            let l = d.layers.layers[i.to_u64()]
+            if mask {
+                if !l.has_mask || l.mask.pixels.len() != n { return .None }
+                if same { plane.name = "${l.name} Mask" }
+                for k in 0u64..n { plane.coverage.mask[k] = (l.mask.pixels[k]>>24).to_u8() }
+            } else {
+                if l.node.kind != .Raster || l.canvas.pixels.len() != n { return .None }
+                for k in 0u64..n { plane.coverage.mask[k] = (l.canvas.pixels[k]>>24).to_u8() }
+            }
+        } else if press {
+            if part >= 0 { plane.name = cmyk_name(part) }
+            cmyk_channel(d,part,mut plane.coverage.mask)?
+        } else if lab && part < 0 {
+            let source = CalcPlane { lab: true }
+            if !calc_lab_read(d,mut source,-1,true,true) { return .None }
+            for k in 0u64..n { plane.coverage.mask[k] = ink_byte8(source.mono[k]) }
+        } else {
+            if d.channels.inks || (gray && part >= 0) || !d.refresh_composite() { return .None }
+            if lab && !lab_valid(d) { return .None }
+            if part < 0 && !gray { transfer_luma(d.composite.pixels,mut plane.coverage.mask,load) }
+            else {
+                if !gray { plane.name = plane_name(d.channels,part) }
+                let shift = if gray { 0u32 } else { (16-part*8).to_u32() }
+                for k in 0u64..n {
+                    let p = if !d.channels.lab.is_empty() { lab_merged(d.channels.lab[k]) } else { d.composite.pixels[k] }
+                    plane.coverage.mask[k] = ((p>>shift)&255u32).to_u8()
+                }
+            }
+        }
+        move plane
+    }
+    if copy.coverage.mask.len() != n { return .None }
+    if !load {
+        let name = c.name.clone() ?? ""
+        if name.is_empty() { name = if same { ch_copy_name(d.channels,copy.name) } else { "${copy.name} copy" } }
+        if name.len() > 255u64 { return .None }
+        copy.name = move name
+        if c.invert { for b in mut copy.coverage.mask { b = 255u8-b } }
+    }
+    copy.shown = false
+    .Some(move copy)
+}
+
+priv fn transfer_room(d: Document) -> bool {
+    let count = d.channels.items.len()
+    let planes = count + if quick_on(d.channels) { 2u64 } else { 1u64 }
+    !d.palette.is_some() && count < CHANNELS_MAX && planes*d.composite.pixels.len() <= 134217728u64
+        && (!d.channels.inks || ink_valid(d))
+}
+
+priv fn transfer_store(mut d: Document,move copy: AlphaChannel,index: i32) -> Option<str> {
+    if !transfer_room(d) || copy.coverage.width != d.width() || copy.coverage.height != d.height() { return .None }
+    let n = d.channels.count()
+    d.channels.items.push(move copy)
+    if d.channels.inks && !ink_preview(d.channels,mut d.layers.layers[0].canvas) {
+        let _ = d.channels.items.pop() catch { _ => return .None }
+        return .None
+    }
+    d.dirty = true
+    .Some("{\"channel\":$n,\"document\":$index}")
+}
+
+priv fn transfer_gray(move copy: AlphaChannel) -> Option<Document> {
+    let doc = Document.new(copy.coverage.width,copy.coverage.height,0u32)?
+    doc.channels.gray = true
+    doc.layers.layers[0].locked = true
+    doc.layers.layers[0].protection = 5u32
+    for k in 0u64..copy.coverage.mask.len() {
+        doc.layers.layers[0].canvas.pixels[k] = openshopblood.channel_math.gray_pixel(copy.coverage.mask[k].to_u32())
+    }
+    doc.composite.copy_from(doc.layers.layers[0].canvas)
+    doc.dirty = true
+    .Some(move doc)
+}
+
+priv fn transfer_between(mut active: Document,mut other: Document,c: ChannelCommand,index: i32) -> Option<str> {
+    if active.width() != other.width() || active.height() != other.height()
+        || active.palette.is_some() || other.palette.is_some() { return .None }
+    if c.op == "channel.duplicate" {
+        let copy = transfer_plane(mut active,c,false)?
+        return transfer_store(mut other,move copy,index)
+    }
+    if !transfer_operation(c.operation) { return .None }
+    if c.op == "select.loadSelection" {
+        if vector_reference(c.channel) {
+            let plane = vector_load_plane(other,c,active.selection.active)?
+            return .Some(vector_load(mut active.selection,plane,c))
+        }
+        if transfer_number(other.channels,c) is .Some(i) {
+            return .Some(channel_load(mut active.selection,other.channels.items[i.to_u64()],c.operation,c.invert))
+        }
+        let plane = transfer_plane(mut other,c,false)?
+        return .Some(channel_load(mut active.selection,plane,c.operation,c.invert))
+    }
+    if c.op != "select.saveSelection" || !active.selection.active || quick_on(other.channels)
+        || (other.channels.inks && !ink_valid(other)) { return .None }
+    let i = -1i32
+    if c.channel is .Some(v) && std.json.encode(v) != "\"new\"" { i = channel_lookup(other.channels,c.channel)? }
+    let reply = channel_change(mut other.channels,active.selection,c,i,true,index)?
+    other.dirty = true
+    if other.channels.inks && !ink_preview(other.channels,mut other.layers.layers[0].canvas) { return .None }
+    .Some(reply)
+}
+
+priv fn batch_channel(mut tabs: BatchTabs,mut d: Document,c: ChannelCommand) -> Option<str> {
+    let index = transfer_index(c,tabs.active)?
+    if index == tabs.active { return channel_local(mut d,c,index) }
+    if index < 0 {
+        let copy = transfer_plane(mut d,c,false)?
+        let doc = transfer_gray(move copy)?
+        batch_append(mut tabs,mut d,move doc)
+        return .Some("{\"document\":${tabs.active}}")
+    }
+    if index.to_u64() >= tabs.slots.len() { return .None }
+    let other = std.mem.replace(mut tabs.slots[index.to_u64()],.None)?
+    let reply = transfer_between(mut d,mut other,c,index)
+    tabs.slots[index.to_u64()] = .Some(move other)
+    reply
+}

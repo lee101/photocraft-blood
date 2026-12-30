@@ -1,0 +1,11 @@
+namespace openshopblood.clone_math
+
+pub fn bilinear(v_a: f32, v_b: f32, v_c: f32, v_d: f32, v_x: f32, v_y: f32) -> f32 {
+    let v_top = (v_a + ((v_b - v_a) * v_x))
+    let v_bottom = (v_c + ((v_d - v_c) * v_x))
+    (v_top + ((v_bottom - v_top) * v_y))
+}
+
+pub fn over(v_dst: f32, v_src: f32, v_da: f32, v_sa: f32, v_oa: f32) -> f32 {
+    (((v_src * v_sa) + ((v_dst * v_da) * (1.0 - v_sa))) / v_oa)
+}

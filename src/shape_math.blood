@@ -1,0 +1,23 @@
+namespace openshopblood.shape_math
+
+pub fn scale(v_side: f64, v_a: f64, v_b: f64) -> f64 {
+    if (((v_a + v_b) > v_side) && ((v_a + v_b) > 0.0)) {
+        return (v_side / (v_a + v_b))
+    }
+    1.0
+}
+
+pub fn normal(v_delta: f64, v_length: f64, v_weight: f64) -> f64 {
+    ((v_delta / v_length) * (v_weight / 2.0))
+}
+
+pub fn vertex(v_center: f64, v_radius: f64, v_ratio: f64, v_axis: f64) -> f64 {
+    (v_center + ((v_radius * v_ratio) * v_axis))
+}
+
+pub fn reach(v_size: f64, v_notch: f64, v_weight: f64, v_width: f64) -> f64 {
+    if (v_weight >= v_width) {
+        return v_size
+    }
+    (v_size * (1.0 - (v_notch * (1.0 - (v_weight / v_width)))))
+}

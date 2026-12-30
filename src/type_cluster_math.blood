@@ -1,0 +1,9 @@
+namespace openshopblood.type_cluster_math
+
+pub fn diacritic(v_code: u32) -> bool {
+    ((v_code >= 768) && (v_code <= 879))
+}
+
+pub fn anchor(v_base: f32, v_mark: f32, v_size: f32, v_units: f32) -> f32 {
+    ((v_base - v_mark) * (v_size / v_units))
+}

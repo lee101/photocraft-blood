@@ -1,0 +1,17 @@
+namespace openshopblood.fx_custom_math
+
+pub fn divided(v_sum: i64, v_scale: i64, v_factor: i64, v_bits: i64, v_offset: i64) -> i64 {
+    ((((v_sum + (v_scale / 2)) * v_factor) >> v_bits) + v_offset)
+}
+
+pub fn channel(v_sum: f32, v_scale: f32, v_offset: f32) -> f32 {
+    ((v_sum / v_scale) + (v_offset / 255.0))
+}
+
+pub fn lightness(v_high: f32, v_low: f32) -> f32 {
+    ((v_high + v_low) / 2.0)
+}
+
+pub fn secondary(v_chroma: f32, v_distance: f32) -> f32 {
+    (v_chroma * (1.0 - v_distance))
+}

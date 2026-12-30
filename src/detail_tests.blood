@@ -1,0 +1,36 @@
+namespace openshopblood
+
+test "Preserve Details can tile sharpening through a one-column workspace" {
+    let .Some(p) = size_blank(size_canvas(17,12),0u32) else { assert false }
+    for i in 0u64..p.pixels.len() { p.pixels[i] = ((i*2654435761u64)&0xffffffffu64).to_u32() }
+    for sigma in [0.65f32,1.2f32,3.75f32,8.0f32] {
+        let expected = p.clone()
+        detail_sharpen(mut expected,sigma,0.3f32,1048576u64)
+        assert expected.pixels != p.pixels
+        for budget in [1u64,43u64] {
+            let actual = p.clone()
+            detail_sharpen(mut actual,sigma,0.3f32,budget)
+            assert actual.pixels == expected.pixels
+        }
+    }
+}
+
+test "2x anti-ringing ignores transparent color but includes transparent alpha" {
+    let .Some(src) = size_blank(size_canvas(2,1),0x00ff00ffu32) else { assert false }
+    src.pixels[0] = 0x80804422u32
+    let .Some(p) = size_blank(size_canvas(4,2),0xffff0101u32) else { assert false }
+    detail_dering(mut p,src,src.box)
+    assert p.pixels[1] == 0x80804422u32
+    assert p.pixels[3] == 0x00ff0101u32
+}
+
+test "Noise reduction copies hidden RGB and alpha, excluding zero coverage from color" {
+    let .Some(p) = size_blank(size_canvas(3,1),0xff800000u32) else { assert false }
+    p.pixels[0] = 0x0000ffffu32
+    p.pixels[2] = 0x80000000u32
+    let area = p.box
+    detail_noise(mut p,area,100)
+    assert p.pixels[0] == 0x0000ffffu32
+    assert p.pixels[1] == 0xff660000u32
+    assert p.pixels[2] == 0x80330000u32
+}

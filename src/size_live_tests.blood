@@ -1,0 +1,39 @@
+namespace openshopblood
+
+test "Image Size preserves exact path and independently scales editable shape paint" {
+    let sh = shape_free(0xffdd5533u32)
+    sh.kind = .Rect
+    sh.a = PathPoint { x: 4.0,y: 6.0 }
+    sh.b = PathPoint { x: 24.0,y: 18.0 }
+    sh.radii = [2.0f64,1.0,3.0,4.0]
+    sh.texture = .Some(PatternPlacement { id: "Dots",scale: 9.5f32,dx: -2.25f32,dy: 2.5f32 })
+    sh.stroke.enabled = true
+    sh.stroke.width = 3.0f32
+    sh.stroke.texture = .Some(PatternPlacement { id: "Grid",scale: 0.5f32,dx: 3.25f32,dy: -0.5f32 })
+    let scaled = size_shape(sh,2.0,0.5,1.25f32)
+    assert scaled.kind == .Rect && scaled.radii[2] == 1.5 && scaled.b.x == 48.0 && scaled.b.y == 9.0
+    assert scaled.stroke.width == 3.75f32
+    let .Some(face) = scaled.texture else { assert false }
+    let .Some(edge) = scaled.stroke.texture else { assert false }
+    assert face.scale == 10.0f32 && face.dx == -4.5f32 && face.dy == 1.25f32
+    assert edge.scale == 0.625f32 && edge.dx == 6.5f32 && edge.dy == -0.25f32
+}
+
+test "Authored pattern pixels survive proportional resampling but not clamping or a canvas extension" {
+    let p = LiveFill { authored: true,pattern: .Some(PatternPlacement { id: "Dots",scale: 6.0f32 }) }
+    assert size_keep_fill(p,128,96,1.5,1.5,1.5f32,true)
+    assert !size_keep_fill(p,128,96,2.0,2.0,2.0f32,true)
+    assert !size_keep_fill(p,128,96,1.25,1.0,1.125f32,true)
+    assert size_keep_fill(p,128,96,0.5,0.5,1.0f32,false)
+    assert !size_keep_fill(p,128,96,1.01,0.5,1.0f32,false)
+}
+
+test "Image Size changes live diagonal line weight along its normal, not the average axis" {
+    let sh = shape_free(0xff234566u32)
+    sh.kind = .Line
+    sh.b = PathPoint { x: 3.0,y: 4.0 }
+    sh.weight = 5.0
+    let result = size_shape(sh,2.0,1.0,1.5f32)
+    assert result.kind == .Line && result.b.x == 6.0 && result.b.y == 4.0
+    assert std.f64.abs(result.weight-50.0/std.f64.sqrt(52.0)) < 1e-10
+}

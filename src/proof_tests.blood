@@ -1,0 +1,38 @@
+namespace openshopblood
+
+test "Proof texture respects half-level rounding and alpha across the color cache" {
+    let v = ProofView { enabled: true,flags: 5 }
+    let cache = ProofCache {}
+    let samples = [0x3d746ebau32,0xff746ebau32,0x00746ebau32,0xff000000u32,0xffffffffu32]
+    let pixels: Vec<u32> = []
+    for p in samples { pixels.push(p) }
+    assert proof_apply(mut cache,v,false,4.0f32,mut pixels)
+    assert pixels[0] == 0x3d7973b0u32 && pixels[1] == 0xff7973b0u32 && pixels[2] == 0x007973b0u32
+    assert openshopblood.proof_math.level(255u32*255u32*255u32*255u32) == 255u32
+}
+
+test "Proof cache invalidates when warning threshold, plate or proof state changes" {
+    let cache = ProofCache {}
+    let v = ProofView { enabled: true,kind: 1,flags: 4 }
+    assert proof_prepare(mut cache,v,false,4.0f32)
+    assert proof_pixel(cache.grid,0x80d1dcaau32,false) == 0x80d2d2d2u32
+    v.kind = 3
+    assert proof_prepare(mut cache,v,false,4.0f32)
+    assert proof_pixel(cache.grid,0xff0d7f87u32,false) == 0xffaaaaaau32
+    v.enabled = false
+    assert proof_prepare(mut cache,v,true,4.0f32)
+    assert proof_pixel(cache.grid,0xff0000ffu32,true) == 0xff999999u32
+    assert proof_prepare(mut cache,v,true,100.0f32)
+    assert proof_pixel(cache.grid,0xff0000ffu32,true) == 0xff0000ffu32
+}
+
+test "Invalid proof choices preserve the current view and plate setup returns to working CMYK" {
+    let v = ProofView { enabled: true,profile: 2 }
+    assert proof_command(mut v,ProofCommand { op: "view.proofSetup",profile: "missing.icc" }).is_none()
+    assert proof_command(mut v,ProofCommand { op: "view.proofSetup",intent: "unknown" }).is_none()
+    assert v.profile == 2 && v.enabled
+    assert !proof_command(mut v,ProofCommand { op: "view.proofSetup.workingBlackPlate" }).is_none()
+    assert v.profile == 0 && v.kind == 4
+    assert !proof_command(mut v,ProofCommand { op: "view.proofColors" }).is_none()
+    assert !v.enabled && v.kind == 4
+}

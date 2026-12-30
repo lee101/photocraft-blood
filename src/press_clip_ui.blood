@@ -1,0 +1,34 @@
+namespace openshopblood
+
+priv fn test_ui_press_clip(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let before = s.doc.composite.pixels.clone()
+    let base = s.doc.layers.layers[1].process.clone()
+    let total = s.history.undo.len()
+    handle_key(mut s,SDLK_n,KMOD_CTRL)
+    s.fg_rgb = 0x42c69du32
+    handle_key(mut s,SDLK_BACKSPACE,KMOD_ALT)
+    render_frame(mut s)
+    if s.doc.active_layer() != 2 || s.doc.composite.pixels[0] == before[0] { return false }
+    let filled = s.doc.composite.pixels.clone()
+    let raw = s.doc.layers.layers[2].process.clone()
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,90,395,0u16)
+    render_frame(mut s)
+    let clipped = s.doc.composite.pixels.clone()
+    if !s.doc.layers.layers[2].node.clipped || clipped == before || clipped[0] != before[0]
+        || s.doc.layers.layers[2].process != raw || s.doc.layers.layers[1].process != base { return false }
+    if !capture_renderer_bmp(s,"test-artifacts/press-clip.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-clip.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/press-clip.psd") else { return false }
+    if copy.composite.pixels != clipped || !copy.layers.layers[2].node.clipped
+        || copy.layers.layers[1].process != base || copy.layers.layers[2].process != raw { return false }
+    handle_key(mut s,SDLK_g,KMOD_CTRL|KMOD_ALT)
+    render_frame(mut s)
+    if s.doc.composite.pixels != filled || s.doc.layers.layers[2].node.clipped { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.pixels != clipped || !s.doc.layers.layers[2].node.clipped { return false }
+    for _ in 0..3 { handle_key(mut s,SDLK_z,KMOD_CTRL) }
+    render_frame(mut s)
+    s.doc.layer_count() == 2 && s.doc.composite.pixels == before && s.history.undo.len() == total
+}

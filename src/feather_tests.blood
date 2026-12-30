@@ -1,0 +1,84 @@
+namespace openshopblood
+
+test "PSD mask parameters preserve fractional feather and reject invalid numbers or vector flags" {
+    let .Some(d) = Document.new(3, 2, 0xffac7342u32) else { assert false }
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideAll" })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", density: .Some(40.0), feather: .Some(9.25) })
+    let .Some(data) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(again) = psd_decode_layers(data) else { assert false }
+    assert again.layers[0].properties.feather == 9.25f32 && again.layers[0].properties.density == 0.4f32
+    let found = false
+    for p in 0u64..(data.len()-11u64) {
+        if data[p] != 16u8 || data[p+1] != 3u8 || data[p+2] != 102u8 || data[p+3] != 64u8 || data[p+4] != 34u8 { continue }
+        data[p+1] = 7u8
+        assert psd_decode_layers(data).is_none()
+        data[p+1] = 3u8
+        data[p+3] = 127u8
+        data[p+4] = 248u8
+        assert psd_decode_layers(data).is_none()
+        found = true
+        break
+    }
+    assert found
+}
+
+test "Mask properties validate atomically and reset keeps settings, link and enable state" {
+    let .Some(d) = Document.new(14, 1, 0xffffffffu32) else { assert false }
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", density: .Some(80.0) })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideAll" })
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit" })
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", density: .Some(50.0), feather: .Some(1000.1) })
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", density: .Some(-0.1) })
+    assert d.layers.layers[0].properties.density == 1.0f32
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", density: .Some(40.0), feather: .Some(1000.0) })
+    assert d.composite.pixels[0] >> 24 == 153u32 && d.layers.layers[0].mask.pixels[0] == 0u32
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.enabled" })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.linked" })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.reset" })
+    assert !d.layers.layers[0].mask_enabled && !d.layers.layers[0].mask_linked
+    assert d.layers.layers[0].properties.feather == 1000.0f32 && d.layers.layers[0].properties.density == 0.4f32
+    assert d.layers.layers[0].mask_default == 255u8 && d.layers.layers[0].mask.pixels[4] == 0xffffffffu32
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.apply" })
+    assert d.layers.layers[0].soft_mask.is_empty() && d.composite.pixels[0] == 0xffffffffu32
+}
+
+test "Feather dirty rectangles match full recomputation after corner strokes and point edits" {
+    let .Some(d) = Document.new(343, 201, 0xffabcdefu32) else { assert false }
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" })
+    for p in 0u64..d.layers.layers[0].mask.pixels.len() {
+        d.layers.layers[0].mask.pixels[p] = mask_color(((p*97u64+p/8u64)%256u64).to_u8())
+    }
+    for f in [0.3f64, 1.0, 4.25, 10.5, 55.0] {
+        assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", density: .Some(74.5), feather: .Some(f) })
+        for x in [0i32, 147, 320] {
+            assert d.mask_paint(ScriptCommand { op: "brush", x0: x, y0: 0, x1: x+22, y1: 22, radius: 6, color: 0xff000000u32 })
+            assert d.layers.set_mask_pixel(0, x, 200, 0u8)
+            assert d.layers.set_mask_pixel(0, x+10, 107, 255u8)
+            let local = d.layers.layers[0].soft_mask.clone()
+            mask_rebuild(mut d.layers.layers[0])
+            for p in 0u64..local.len() { assert local[p] == d.layers.layers[0].soft_mask[p] }
+            assert d.mask_paint(ScriptCommand { op: "invert_rgb" })
+        }
+    }
+}
+
+test "Feather cache follows duplication, mask transfers, snapshots and resize" {
+    let .Some(d) = Document.new(32, 12, 0xff334455u32) else { assert false }
+    assert d.layers.add("First", 0xff334499u32) == 1
+    d.selection.select_rect(0, 0, 15, 11, .Replace)
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealSelection" })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.edit", feather: .Some(2.0) })
+    let edge = layer_mask_alpha_at(d.layers.layers[1], 15u64)
+    assert edge > 127u32 && edge < 200u32
+    assert d.layers.duplicate(1, "Second") == 2
+    assert layer_mask_alpha_at(d.layers.layers[2], 15u64) == edge
+    assert d.layers.fill_mask(1, 0u8) && layer_mask_alpha_at(d.layers.layers[1], 15u64) == 0u32
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.moveTo", layer: .Some(3), to: 2, replace: true })
+    assert layer_mask_alpha_at(d.layers.layers[1], 15u64) == edge && d.layers.layers[2].soft_mask.is_empty()
+    let .Some(before) = Snapshot.from_layers(d.layers) else { assert false }
+    assert d.layers.remove_mask(1) && before.apply(mut d.layers)
+    assert layer_mask_alpha_at(d.layers.layers[1], 15u64) == edge
+    assert d.layers.resize_canvas(40, 14, 3, 1, 0u32)
+    assert d.layers.layers[1].soft_mask.len() == 560u64 && layer_mask_alpha_at(d.layers.layers[1], 258u64) == edge
+    assert d.layers.resize_image(20, 7) && d.layers.layers[1].soft_mask.len() == 140u64
+}

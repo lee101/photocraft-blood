@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "Joint target rejects spot inks, second alphas and non-background layers" {
+    let .Some(d) = Document.new(18,9,0xff145886u32) else { assert false }
+    assert channel_execute(mut d,ChannelCommand { op: "channel.new" }).is_some()
+    assert channel_execute(mut d,ChannelCommand { op: "channel.new" }).is_some()
+    assert channel_execute(mut d,ChannelCommand { op: "channel.newSpot" }).is_some()
+    channel_pick(mut d.channels,-1)
+    assert !joint_extend(mut d,0u32,2)
+    assert joint_extend(mut d,0u32,0)
+    assert !joint_extend(mut d,0u32,1)
+    assert d.channels.joint == 0 && d.channels.components == 7u32
+    assert d.add_layer("Artwork") == 1
+    assert d.channels.joint == -1 && !joint_extend(mut d,0u32,0)
+    assert d.select_layer(0) && joint_extend(mut d,0u32,1)
+    assert d.select_layer(1) && d.channels.joint == -1
+}
+
+test "Invalid joint stroke leaves both target planes unchanged" {
+    let .Some(d) = Document.new(32,16,0xff145886u32) else { assert false }
+    assert channel_execute(mut d,ChannelCommand { op: "channel.new",fill: "white" }).is_some()
+    assert joint_extend(mut d,2u32,-1)
+    let before = d.layers.layers[0].canvas.pixels.clone()
+    let c = InkPaint { op: "paint.stroke",points: [[2.5,5.5],[9.0]],size: 5.0 }
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+    assert d.layers.layers[0].canvas.pixels == before
+    assert quick_uniform(d.channels.items[0].coverage.mask,255u8)
+}
+
+test "Merge Spot protects named alphas and the final Multichannel plate" {
+    let .Some(d) = Document.new(32,16,0xff145886u32) else { assert false }
+    assert channel_execute(mut d,ChannelCommand { op: "channel.new" }).is_some()
+    let merge = ChannelCommand { op: "channel.mergeSpot",channel: ch_index(0) }
+    assert channel_execute(mut d,merge).is_none()
+    assert d.channels.count() == 1
+    assert channel_execute(mut d,ChannelCommand { op: "channel.delete",channel: ch_index(0) }).is_some()
+    assert ink_convert(mut d)
+    assert channel_execute(mut d,merge).is_some()
+    assert channel_execute(mut d,merge).is_some()
+    let .Some(before) = inks_encode(d) else { assert false }
+    assert channel_execute(mut d,merge).is_none()
+    let .Some(after) = inks_encode(d) else { assert false }
+    assert before == after
+}

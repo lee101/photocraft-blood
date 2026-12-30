@@ -1,0 +1,109 @@
+namespace openshopblood
+
+priv struct StrokeRun {
+    ticks: Vec<bool> = [],
+    blocks: Vec<[i32; 4]> = [],
+    travel: Vec<f32> = [],
+    air: bool = false,
+    lagging: bool = false,
+    directions: Vec<f32> = [],
+    centers: Vec<PathPoint>,
+    secondary: Vec<PathPoint> = [],
+    pencil: bool,
+    stylus: Vec<Stylus> = [],
+    sizes: Vec<f32> = [],
+    steps: Vec<u64> = [],
+    size_axis: DabAxis = DabAxis {},
+    unsmoothed: bool = false,
+}
+
+priv fn stroke_cell(v: f64, offset: f64) -> f64 {
+    let w = v-offset+0.5
+    let near = std.f64.floor(w+0.5)
+    (if std.f64.abs(w-near) < 1e-7 { near } else { std.f64.floor(w) })+offset
+}
+
+priv fn stroke_snap(p: PathPoint, offset: f64) -> PathPoint {
+    PathPoint { x: stroke_cell(p.x,offset), y: stroke_cell(p.y,offset) }
+}
+
+priv fn stroke_grid(mut out: Vec<PathPoint>, a: PathPoint, b: PathPoint, offset: f64, limit: u64) -> bool {
+    let steep = std.f64.abs(b.y-a.y) > std.f64.abs(b.x-a.x)*(1.0+1e-9)
+    let start = if steep { a.y } else { a.x }
+    let end = if steep { b.y } else { b.x }
+    let m = stroke_cell(start,offset)
+    let n = stroke_cell(end,offset)
+    let count = std.f64.abs(n-m).to_u64()
+    if count+out.len() > limit { return false }
+    for i in 1u64..=count {
+        let c = m+(if n > m { i.to_f64() } else { -i.to_f64() })
+        let minor = openshopblood.stroke_math.minor(if steep { a.x } else { a.y },if steep { b.x-a.x } else { b.y-a.y },start,end-start,c)
+        let v = stroke_cell(minor,offset)
+        let q = if steep { PathPoint { x: v, y: c } } else { PathPoint { x: c, y: v } }
+        let prev = out[out.len()-1u64]
+        let dx = q.x-prev.x
+        let dy = q.y-prev.y
+        if std.num.max(std.f64.abs(dx),std.f64.abs(dy)) > 1.5 {
+            if out.len()+1u64 >= limit { return false }
+            out.push(PathPoint { x: prev.x+std.num.min(1.0,std.num.max(-1.0,dx)), y: prev.y+std.num.min(1.0,std.num.max(-1.0,dy)) })
+        }
+        if out.len() >= limit { return false }
+        out.push(q)
+    }
+    true
+}
+
+priv fn stroke_walk(part: VectorContour, cmd: PathCommand, mut budget: u64, mut pieces_left: u64) -> Option<StrokeRun> {
+    let n = part.knots.len()
+    if n == 0u64 || budget == 0u64 { return .None }
+    let pencil = cmd.tool == "pencil" && (cmd.target == "mask" || (!cmd.simulatePressure && !part.closed))
+    if pencil && cmd.target != "mask" {
+        for i in 1u64..n {
+            let a = part.knots[i-1u64]
+            let b = part.knots[i]
+            if a.anchor != a.outgoing || b.anchor != b.incoming { pencil = false; break }
+        }
+    }
+    let size = cmd.size.to_f32()
+    let grid = pencil && size <= 10.0f32
+    let offset = if (cmd.size+0.5).to_i32()%2 == 0 { 0.0 } else { 0.5 }
+    let step = std.num.max(if !pencil && size <= 1.0f32 { 1.0 } else { 0.5 },(size*0.1f32).to_f64())
+    let next = step
+    let a = part.knots[0].anchor
+    let out: Vec<PathPoint> = [if pencil { stroke_snap(a,offset) } else { a }]
+    let end = if part.closed { n } else { n-1u64 }
+    for i in 0u64..end {
+        let p = part.knots[i].anchor
+        let u = part.knots[i].outgoing
+        let v = part.knots[(i+1u64)%n].incoming
+        let q = part.knots[(i+1u64)%n].anchor
+        let pieces = vm_pieces_at(p,u,v,q,0.1)
+        if pieces.to_u64() > pieces_left { return .None }
+        pieces_left -= pieces.to_u64()
+        for j in 1..=pieces {
+            let t = j.to_f64()/pieces.to_f64()
+            let b = if j == pieces { q } else { PathPoint {
+                x: openshopblood.vector_curve.axis(p.x,u.x,v.x,q.x,t),
+                y: openshopblood.vector_curve.axis(p.y,u.y,v.y,q.y,t),
+            } }
+            let len = vm_norm(b.x-a.x,b.y-a.y)
+            if len > 1e-9 {
+                if grid {
+                    if !stroke_grid(mut out,a,b,offset,budget) { return .None }
+                } else {
+                    while next <= len+1e-9 {
+                        if out.len() >= budget { return .None }
+                        let f = std.num.min(1.0,next/len)
+                        let center = PathPoint { x: openshopblood.stroke_math.along(a.x,b.x,f), y: openshopblood.stroke_math.along(a.y,b.y,f) }
+                        out.push(if pencil { stroke_snap(center,offset) } else { center })
+                        next += step
+                    }
+                    next -= len
+                }
+            }
+            a = b
+        }
+    }
+    budget -= out.len()
+    .Some(StrokeRun { centers: out, pencil })
+}

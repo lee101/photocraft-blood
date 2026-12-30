@@ -1,0 +1,201 @@
+namespace openshopblood
+
+priv fn abr_put_pct(mut out: std.bytes.Bytes,key: str,value: f64) {
+    fx_decimal(mut out,key,"#Prc",openshopblood.abr_math.exported_percent(value.to_f32().to_f64()))
+}
+
+priv fn abr_double(mut out: std.bytes.Bytes,key: str,value: f64) {
+    ty_id(mut out,key)
+    out.push_str("doub")
+    out.push_u64_be(value.to_bits())
+}
+
+priv fn abr_put_axis(mut out: std.bytes.Bytes,key: str,a: DabControl) {
+    let c: i32 = match a.control {
+        "fade" => 1,"penPressure" => 2,"penTilt" => 3,"stylusWheel" => 4,"initialDirection" => 5,
+        "direction" => 6,"rotation" => 8,_ => 0,
+    }
+    fx_object(mut out,key,"brVr",4u32)
+    fx_long(mut out,"bVTy",c)
+    fx_long(mut out,"fStp",std.num.max(1u32,std.num.min(9999u32,a.fadeSteps)).to_i32())
+    abr_put_pct(mut out,"jitter",a.jitter)
+    abr_put_pct(mut out,"Mnm ",a.minimum)
+}
+
+priv fn abr_mask_code(v: str) -> str {
+    match v {
+        "subtract" => "Sbtr","darken" => "Drkn","overlay" => "Ovrl","colorDodge" => "CDdg",
+        "colorBurn" => "CBrn","linearBurn" => "linearBurn","hardMix" => "hardMix",
+        "linearHeight" => "linearHeight","height" => "Hght",_ => "Mltp",
+    }
+}
+
+priv fn abr_put_tip(mut out: std.bytes.Bytes,b: AbrMotion,index: Option<u64>,samples: [AbrRef],name: str,dual: bool) {
+    if index is .Some(i) {
+        fx_object(mut out,"Brsh","sampledBrush",if dual { 10u32 } else { 9u32 })
+        abr_put_text(mut out,"Nm  ",name)
+        abr_put_text(mut out,"sampledData",samples[i].id)
+    } else { fx_object(mut out,"Brsh","computedBrush",8u32) }
+    fx_decimal(mut out,"Dmtr","#Pxl",b.size.to_f32().to_f64())
+    if dual || index.is_none() { abr_put_pct(mut out,"Hrdn",b.hardness) }
+    fx_decimal(mut out,"Angl","#Ang",b.angle.to_f32().to_f64())
+    abr_put_pct(mut out,"Rndn",b.roundness)
+    abr_put_pct(mut out,"Spcn",b.spacing)
+    fx_bool(mut out,"Intr",b.spacingEnabled)
+    fx_bool(mut out,"flipX",b.flipX)
+    fx_bool(mut out,"flipY",b.flipY)
+}
+
+priv fn abr_put_scatter(mut out: std.bytes.Bytes,s: DabScatter) {
+    abr_put_pct(mut out,"Spcn",1.0)
+    abr_double(mut out,"Cnt ",s.count.to_f64())
+    fx_bool(mut out,"bothAxes",s.bothAxes)
+    abr_put_axis(mut out,"countDynamics",s.countJitter)
+    abr_put_axis(mut out,"scatterDynamics",s.scatter)
+}
+
+priv fn abr_put_texture(mut out: std.bytes.Bytes,t: GrainSettings,tile: AbrRef) {
+    fx_bool(mut out,"TxtC",t.eachTip)
+    fx_bool(mut out,"interpretation",true)
+    fx_enum(mut out,"textureBlendMode","BlnM",abr_mask_code(t.mode))
+    abr_put_pct(mut out,"textureDepth",t.depth)
+    abr_put_pct(mut out,"minimumDepth",t.depthJitter.minimum)
+    abr_put_axis(mut out,"textureDepthDynamics",t.depthJitter)
+    fx_object(mut out,"Txtr","Ptrn",2u32)
+    abr_put_text(mut out,"Nm  ",tile.name)
+    abr_put_text(mut out,"Idnt",tile.id)
+    abr_put_pct(mut out,"textureScale",t.scale)
+    fx_bool(mut out,"InvT",t.invert)
+    fx_long(mut out,"textureBrightness",std.f64.round((t.brightness.to_f32()*150.0f32).to_f64()).to_i32())
+    let scale = if t.contrast < 0.0 { 50.0f32 } else { 100.0f32 }
+    fx_long(mut out,"textureContrast",std.f64.round((t.contrast.to_f32()*scale).to_f64()).to_i32())
+}
+
+// A lone flow comes back from import folded into a flat or pressure transfer curve.
+priv fn abr_strength(b: AbrMotion,mut axis: DabControl) -> i32 {
+    let flow = b.flow.to_f32()
+    if b.transfer.enabled && axis.curve.len() == 2u64 && axis.curve[0].len() == 2u64 && axis.curve[1].len() == 2u64
+        && axis.curve[0][1] == 0.0 {
+        let end = axis.curve[1][1].to_f32()
+        if end == 0.0f32 || (axis.control == "penPressure" && end < 1.0f32) {
+            let top = openshopblood.abr_math.strength(axis.minimum.to_f32(),end)
+            flow *= top
+            if flow > 0.0f32 { flow = std.num.max(0.01f32,flow) }
+            if end == 0.0f32 { axis = DabControl {} }
+            else { axis.minimum = (axis.minimum.to_f32()/top).to_f64() }
+        }
+    }
+    std.f64.round((flow*100.0f32).to_f64()).to_i32()
+}
+
+priv fn abr_put_options(mut out: std.bytes.Bytes,b: AbrMotion,p: AbrPreset,flow: i32) {
+    let m = b.mixer
+    let mixer = m.wet != 0.5 || m.load != 0.5 || m.mix != 0.5 || m.flow != 1.0 || m.sampleAllLayers
+    fx_object(mut out,"toolOptions","PbTl",if !p.captured { 2u32 } else if mixer { 18u32 } else { 14u32 })
+    fx_bool(mut out,"brushPreset",true)
+    // The four-character code and the string ID are distinct keys in Photoshop.
+    out.push_u32_be(4u32)
+    out.push_str("flowlong")
+    out.push_u32_be(flow.to_u32())
+    if !p.captured { return }
+    fx_enum(mut out,"Md  ","BlnM",if p.mode.is_empty() { "Nrml" } else { p.mode })
+    fx_long(mut out,"Opct",std.f64.round((b.opacity.to_f32()*100.0f32).to_f64()).to_i32())
+    let s = b.smoothing
+    fx_bool(mut out,"smoothing",s.enabled)
+    abr_double(mut out,"smoothingValue",s.amount.to_f32().to_f64()*100.0)
+    fx_bool(mut out,"smoothingRadiusMode",s.pulledString)
+    fx_bool(mut out,"smoothingCatchup",s.catchUp)
+    fx_bool(mut out,"smoothingCatchupAtEnd",s.catchUpOnEnd)
+    fx_bool(mut out,"smoothingZoomCompensation",s.adjustForZoom)
+    fx_bool(mut out,"pressureSmoothing",false)
+    fx_bool(mut out,"usePressureOverridesSize",b.pressureSize)
+    fx_bool(mut out,"usePressureOverridesOpacity",b.pressureOpacity)
+    fx_bool(mut out,"useLegacy",false)
+    if mixer {
+        fx_long(mut out,"wetness",std.f64.round((m.wet.to_f32()*100.0f32).to_f64()).to_i32())
+        fx_long(mut out,"dryness",std.f64.round((m.load.to_f32()*100.0f32).to_f64()).to_i32())
+        fx_long(mut out,"mix",std.f64.round((m.mix.to_f32()*100.0f32).to_f64()).to_i32())
+        fx_bool(mut out,"sampleMerged",m.sampleAllLayers)
+    }
+}
+
+priv fn abr_describe(mut out: std.bytes.Bytes,p: AbrPreset,b: AbrMotion,samples: [AbrRef],texture: AbrRef) {
+    out.push_str("Objc")
+    smart_desc(mut out,"brushPreset",0u32)
+    let at = out.len()-4u64
+    let count = 15u32
+    abr_put_text(mut out,"Nm  ",p.name)
+    abr_put_tip(mut out,b,p.sample,samples,p.tip_name,false)
+    let s = b.shapeDynamics
+    fx_bool(mut out,"useTipDynamics",s.enabled)
+    if s.enabled {
+        count += 9u32
+        fx_bool(mut out,"flipX",s.flipXJitter)
+        fx_bool(mut out,"flipY",s.flipYJitter)
+        fx_bool(mut out,"brushProjection",s.brushProjection)
+        abr_put_pct(mut out,"minimumDiameter",s.size.minimum)
+        abr_put_pct(mut out,"minimumRoundness",s.roundness.minimum)
+        abr_put_pct(mut out,"tiltScale",s.tiltScale)
+        abr_put_axis(mut out,"szVr",s.size)
+        abr_put_axis(mut out,"angleDynamics",s.angle)
+        abr_put_axis(mut out,"roundnessDynamics",s.roundness)
+    }
+    fx_bool(mut out,"useScatter",b.scattering.enabled)
+    if b.scattering.enabled { count += 5u32; abr_put_scatter(mut out,b.scattering) }
+    let d = b.dualBrush
+    fx_object(mut out,"dualBrush","dualBrush",if d.enabled { 10u32 } else { 1u32 })
+    fx_bool(mut out,"useDualBrush",d.enabled)
+    if d.enabled {
+        fx_bool(mut out,"Flip",d.flip)
+        let second = AbrMotion { size: d.size ?? 20.0,hardness: d.hardness,angle: d.angle,roundness: d.roundness,spacing: d.spacing }
+        abr_put_tip(mut out,second,p.secondary,samples,"Sampled Tip",true)
+        fx_enum(mut out,"BlnM","BlnM",abr_mask_code(d.mode))
+        fx_bool(mut out,"useScatter",d.scatter > 0.0 || d.count > 1u32)
+        abr_put_scatter(mut out,DabScatter { scatter: DabControl { jitter: d.scatter },count: d.count,bothAxes: d.bothAxes })
+    }
+    fx_object(mut out,"brushGroup","brushGroup",1u32)
+    fx_bool(mut out,"useBrushGroup",false)
+    fx_bool(mut out,"useTexture",b.texture.enabled)
+    if b.texture.enabled { count += 11u32; abr_put_texture(mut out,b.texture,texture) }
+    fx_bool(mut out,"protectTexture",b.protectTexture)
+    let axis = b.transfer.flow.clone()
+    let flow = abr_strength(b,mut axis)
+    fx_bool(mut out,"usePaintDynamics",b.transfer.enabled)
+    if b.transfer.enabled {
+        count += 4u32
+        abr_put_axis(mut out,"prVr",axis)
+        abr_put_axis(mut out,"opVr",b.transfer.opacity)
+        abr_put_axis(mut out,"wtVr",b.transfer.wetness)
+        abr_put_axis(mut out,"mxVr",b.transfer.mix)
+    }
+    let c = b.colorDynamics
+    fx_bool(mut out,"useColorDynamics",c.enabled)
+    if c.enabled {
+        count += 6u32
+        abr_put_axis(mut out,"clVr",c.fgBg)
+        abr_put_pct(mut out,"H   ",c.hueJitter)
+        abr_put_pct(mut out,"Strt",c.saturationJitter)
+        abr_put_pct(mut out,"Brgh",c.brightnessJitter)
+        abr_put_pct(mut out,"purity",c.purity)
+        fx_bool(mut out,"colorDynamicsPerTip",c.perTip)
+    }
+    fx_bool(mut out,"Wtdg",b.wetEdges)
+    fx_bool(mut out,"Nose",b.noise)
+    fx_bool(mut out,"Rpt ",b.buildUp)
+    fx_bool(mut out,"useBrushSize",p.capture_size)
+    let pose = b.pose
+    fx_bool(mut out,"useBrushPose",pose.enabled)
+    if pose.enabled {
+        count += 8u32
+        fx_bool(mut out,"overridePoseAngle",pose.overrideRotation)
+        fx_bool(mut out,"overridePoseTiltX",pose.overrideTiltX ?? pose.overrideTilt)
+        fx_bool(mut out,"overridePoseTiltY",pose.overrideTiltY ?? pose.overrideTilt)
+        fx_bool(mut out,"overridePosePressure",pose.overridePressure)
+        abr_put_pct(mut out,"brushPosePressure",pose.pressure)
+        fx_long(mut out,"brushPoseTiltX",std.f64.round((pose.tiltX.to_f32()/0.9f32).to_f64()).to_i32())
+        fx_long(mut out,"brushPoseTiltY",std.f64.round((pose.tiltY.to_f32()/0.9f32).to_f64()).to_i32())
+        fx_long(mut out,"brushPoseAngle",std.f64.round(pose.rotation).to_i32())
+    }
+    if p.captured || flow < 100 { count += 1u32; abr_put_options(mut out,b,p,flow) }
+    patch_u32_be(mut out,at,count)
+}

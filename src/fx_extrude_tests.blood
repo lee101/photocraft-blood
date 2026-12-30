@@ -1,0 +1,58 @@
+namespace openshopblood
+
+test "Extrude scanline clipping preserves the full sweep, including near-zero slopes" {
+    let .Some(src) = Canvas.new(97,63) else { assert false }
+    src.gradient_fill(0,0,96,62,0x00ff8044u32,0xff2277f0u32,.Linear)
+    let item = fx_default(.Extrude,os_filter_default_params(.Extrude))
+    let b = SelectionBounds { x0:2,y0:4,x1:91,y1:57 }
+    for side in [2i32,5i32,13i32,29i32,255i32] {
+        item.params.radius = side
+        for depth in [1i32,93i32,255i32] {
+            item.params.amount_percent = depth
+            for level in [true,false] {
+                item.extrude.level_based = level
+                item.params.seed = 0xffffffffu32
+                let direct = src.clone()
+                let fast = src.clone()
+                fx_extrude(src.pixels,mut direct,item,b,false)
+                fx_extrude(src.pixels,mut fast,item,b,true)
+                assert fast.pixels == direct.pixels
+                assert fast.pixels[0] == src.pixels[0]
+            }
+        }
+    }
+}
+
+test "Extrude skips partial cells and primitive ties favor the earlier block" {
+    let .Some(src) = Canvas.new(18,18) else { assert false }
+    src.gradient_fill(0,0,17,17,0xff932638u32,0xff2277f0u32,.Linear)
+    let b = SelectionBounds { x0:0,y0:0,x1:17,y1:17 }
+    let item = fx_default(.Extrude,os_filter_default_params(.Extrude))
+    item.extrude.mask = true
+    let out = src.clone()
+    fx_extrude(src.pixels,mut out,item,b,true)
+    assert out.pixels == src.pixels
+    let z: Vec<f32> = []
+    for _i in 0..324 { z.push(0.5f32) }
+    fx_block_sweep(src.pixels,mut out,mut z,b,b,18,1,[1.0f32; 4],0.5f32,0.0f32,0.0f32,true,true)
+    assert out.pixels == src.pixels
+}
+
+test "Extrude standard PSD preserves both modes, solid front and partial mask and rounds units" {
+    let item = fx_default(.Extrude,os_filter_default_params(.Extrude))
+    item.radius_px = .Some(9.6)
+    item.strength = .Some(28.5)
+    item.params.seed = 45u32
+    for i in 0i32..16i32 {
+        item.extrude = FxExtrude { pyramids:i%2 == 1,level_based:(i/2)%2 == 1,solid:(i/4)%2 == 1,mask:i >= 8 }
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        fx_write_item(mut out,item)
+        let bytes = std.bytes.Bytes.into_vec(move out)
+        let r = TyReader { pos:0u64,little:false }
+        let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+        assert back.kind == .Extrude && back.params.seed == 0u32
+        assert back.params.radius == 10 && back.params.amount_percent == 29
+        assert back.extrude.pyramids == item.extrude.pyramids && back.extrude.level_based == item.extrude.level_based
+        assert back.extrude.solid == item.extrude.solid && back.extrude.mask == item.extrude.mask
+    }
+}

@@ -1,0 +1,593 @@
+src/photocraft.blood is translated from PhotoCraft, revision
+364af956a07dc1e55bced37308359ab933243d22 (https://github.com/storytold/photocraft).
+Embedded factory brush definitions and sampled tips are generated from
+PhotoCraft crates/paint/src/{presets,brush}.rs by port/embed_brushes.py.
+Brush editing follows crates/engine-paint/src/cmd/brush_cmds.rs.
+rust2blood translates port/preset_math.rs into src/preset_math.blood.
+Clone Stamp follows PhotoCraft crates/engine-core/src/presets/clone_source.rs,
+crates/engine-paint/src/cmd/retouch_cmds/{clone,clone_sampling}.rs and
+crates/paint/src/retouch.rs. rust2blood translates port/clone_math.rs
+into src/clone_math.blood.
+Healing Brush follows PhotoCraft crates/algo/src/poisson.rs and
+crates/engine-paint/src/cmd/retouch_cmds/{heal,pattern_stamp}.rs.
+rust2blood translates port/heal_math.rs into src/heal_math.blood.
+RGB fill compositing follows PhotoCraft crates/{color/src/blend,compose/src/psblend}.rs.
+RGB Behind and Clear follow PhotoCraft crates/engine-core/src/pixel_fill.rs.
+RGB brush composition follows PhotoCraft crates/paint/src/{render,retouch,rng}.rs
+and crates/color/src/blend.rs. rust2blood translates brush_overlap in port/ink_math.rs.
+Flat RGB PSD background detection follows crates/io/src/psd_import.rs.
+Pressure interpolation, spacing, transfer and the fine Eraser profile adapt
+PhotoCraft crates/paint/src/{dynamics,render,lib}.rs. rust2blood translates
+the pressure and transfer kernels in port/ink_math.rs.
+Brush textures adapt PhotoCraft crates/paint/src/{brush,procedural,tile,
+render,dynamics,rng}.rs. rust2blood translates port/grain_math.rs into
+src/grain_math.blood.
+Brush response curves, size dynamics, Transfer and dither adapt PhotoCraft
+crates/paint/src/{curve,dynamics,rng,render}.rs. rust2blood translates
+port/dab_math.rs into src/dab_math.blood.
+Scattering and count jitter follow PhotoCraft crates/paint/src/{brush,
+dynamics,rng}.rs. rust2blood translates spread and signed in port/dab_math.rs.
+Color Dynamics adapts PhotoCraft crates/paint/src/{dynamics,render,rng}.rs
+and crates/raster/src/lib.rs. rust2blood translates port/pigment_math.rs
+into src/pigment_math.blood.
+Wet Edges and Dual Brush adapt PhotoCraft crates/paint/src/{brush,
+dynamics,render,rng}.rs. rust2blood translates port/wet_math.rs into
+src/wet_math.blood.
+Sampled brush tips adapt PhotoCraft crates/paint/src/{tile,reduced_tip,
+render,dynamics}.rs. rust2blood translates port/sample_tip_math.rs into
+src/sample_tip_math.blood.
+Primary ellipse coverage and pose controls adapt PhotoCraft
+crates/paint/src/{render,dynamics,rng}.rs. rust2blood translates
+port/ellipse_math.rs into src/ellipse_math.blood.
+Stylus interpolation, Brush Pose, Tilt Scale and Brush Projection adapt
+PhotoCraft crates/paint/src/{brush,dynamics,render,lib}.rs and
+crates/engine-paint/src/cmd/brush_cmds.rs. rust2blood translates
+port/stylus_math.rs into src/stylus_math.blood.
+Timed smoothing, Pulled String and speed spacing adapt PhotoCraft
+crates/paint/src/{brush,dynamics}.rs. rust2blood translates
+port/smoothing_math.rs into src/smoothing_math.blood.
+Airbrush timing and Eraser falloff adapt PhotoCraft
+crates/paint/src/{dynamics,render}.rs. rust2blood translates
+port/airbrush_math.rs into src/airbrush_math.blood.
+ABR import and export adapt craft-libs crates/psd/src/{abr,patterns}.rs and PhotoCraft
+crates/io/src/abr_map.rs and abr_map/export.rs. Sampled grid snapping and pitch warnings adapt
+crates/paint/src/render.rs and crates/engine-paint/src/cmd/brush_cmds.rs.
+rust2blood translates port/abr_math.rs into src/abr_math.blood.
+Mixer Brush adapts PhotoCraft crates/paint/src/{mixer,dynamics,render,retouch}.rs,
+crates/engine-paint/src/cmd/brush_cmds{.rs,/mixer_live.rs} and
+crates/engine-core/src/cmd/{sample_cmds.rs,channel_cmds/targeting.rs}. rust2blood translates
+port/mixer_math.rs into src/mixer_math.blood.
+Lab transparency adapts PhotoCraft crates/io/src/tiff_layers.rs and crates/paint/src/retouch.rs.
+Lab TIFF chroma handling adapts craft-libs image-codecs TIFF convert_ab.
+rust2blood translates port/tiff_lab_math.rs into src/tiff_lab_math.blood.
+CMYK8 TIFF exchange follows PhotoCraft crates/io/src/tiff_layers.rs.
+rust2blood translates port/tiff_press_math.rs into src/tiff_press_math.blood.
+Gray8 TIFF handling follows PhotoCraft crates/io/src/{flat,tiff_layers}.rs.
+Gray brush composition adapts over_native in crates/paint/src/retouch.rs.
+rust2blood translates port/tiff_gray_math.rs into src/tiff_gray_math.blood.
+TIFF pyramid generation adapts craft-libs crates/image-codecs/src/codecs/tiff/encode.rs.
+rust2blood translates port/tiff_level_math.rs into src/tiff_level_math.blood.
+TIFF orientation mapping adapts craft-libs crates/image-codecs/src/orientation.rs.
+TIFF directory traversal adapts craft-libs crates/image-codecs/src/codecs/tiff_ifd.rs.
+rust2blood translates port/tiff_page_math.rs into src/tiff_page_math.blood.
+TIFF block geometry follows craft-libs crates/tiff/src/image.rs.
+RGB8 TIFF channel handling adapts crates/io/src/{channel_map,tiff_layers}.rs.
+The RGB blend and Dissolve implementations in src/blend.blood also adapt
+crates/color/src/blend.rs and crates/compose/src/composite.rs from that revision.
+Drop and Inner Shadow, Layer Stroke, Color and Gradient Overlay adapt crates/compose/src/{effects/composite,
+effects/blur,effects/distance,effects/paint,psblend,fill_layout}.rs,
+crates/io/src/effects_map.rs and crates/engine-core/src/layer_style.rs.
+Inner and Outer Glow adapt the same sources and crates/compose/src/effects.rs.
+rust2blood translates port/glow_math.rs into src/glow_math.blood.
+Select > Modify adapts crates/algo/src/{selection/morphology,selection_blur,
+matting/morphology}.rs and crates/engine-core/src/cmd/selection_cmds.rs.
+rust2blood translates port/selection_math.rs into src/selection_math.blood.
+Grow and Similar adapt ColorMatcher in crates/algo/src/selection.rs and
+grow_similar in crates/engine-core/src/cmd/selection_cmds.rs. rust2blood
+translates port/match_math.rs into src/match_math.blood.
+Magic Wand adapts the same selection sources (region_levels_by_rule,
+HalvedPairsVisible, fringe coverage, wand_average and magic_wand).
+rust2blood translates port/wand_math.rs into src/wand_math.blood.
+Lasso and Polygonal Lasso adapt crates/algo/src/{selection,selection/lasso,
+selection_blur}.rs and crates/engine-core/src/cmd/selection_cmds.rs.
+rust2blood translates port/lasso_math.rs into src/lasso_math.blood.
+Marquees adapt crates/algo/src/selection/marquee.rs (including the TINY
+levels), crates/engine-core/src/cmd/table/core/select_menu.rs and
+crates/ui-egui/src/canvas/tools/selection.rs. rust2blood translates
+port/marquee_math.rs into src/marquee_math.blood.
+Transform Selection adapts crates/engine-core/src/cmd/{select_extra_cmds,
+transform_cmds}.rs and crates/algo/src/{transform,transform/per_pixel,
+resample}.rs. rust2blood translates port/transform_math.rs into
+src/transform_math.blood. Selection warps adapt crates/geom/src/warp.rs
+(including the measured cylinder profiles), crates/algo/src/warp.rs and
+crates/engine-core/src/cmd/warp_cmds.rs. rust2blood translates
+port/warp_math.rs into src/warp_math.blood. Raster Warp adapts the fold,
+RGBA sampling and selected-pixel lift from the same sources. rust2blood
+translates port/warp_color.rs into src/warp_color.blood.
+Smart Object Warp adapts placement, mesh fitting, split and replacement
+from crates/geom/src/warp.rs, crates/algo/src/warp.rs and
+crates/engine-core/src/cmd/{warp_cmds,smart_cmds/contents}.rs; PSD warp
+layout and frames from crates/io/src/{blocks,smart_map/placed}.rs.
+rust2blood translates port/warp_place.rs into src/warp_place.blood.
+Smart Object sampling and mask exchange also adapt PhotoCraft
+crates/algo/src/{transform,transform/per_pixel}.rs,
+crates/compose/src/filter_mask.rs, crates/io/src/{psd_import,psd_export}.rs
+and crates/engine-core/src/cmd/smart_cmds/{placing,interpolation}.rs.
+rust2blood translates port/{smart_size_math,smart_interp_math,smart_reset_math}.rs into
+the corresponding Blood modules in src/.
+Warp Text adapts crates/text/src/{layout/type_box,render,raster,psd/build}.rs
+and crates/engine-core/src/cmd/{type_extra_cmds,warp_cmds}.rs. rust2blood
+translates port/type_warp_math.rs into src/type_warp_math.blood.
+Type anti-aliasing, line placement and PSD mode handling adapt
+crates/text/src/{render,layout/lines,layout/style,layout/vertical,
+psd/build,psd/import}.rs and crates/engine-core/src/cmd/type_extra_cmds.rs.
+rust2blood translates port/type_aa_math.rs into src/type_aa_math.blood.
+Type outline conversion adapts crates/text/src/render.rs and
+crates/engine-core/src/cmd/type_extra_cmds.rs. rust2blood translates
+port/type_path_math.rs into src/type_path_math.blood.
+Type runs adapt crates/text/src/layout/{area,lines,shaping,style,type_box}.rs,
+render.rs,
+psd/build.rs and crates/engine-core/src/cmd/type_cmds.rs. rust2blood
+translates port/type_mark_math.rs into src/type_mark_math.blood.
+Type color passes adapt visible_color_passes, composite and unpremultiply
+in crates/text/src/render.rs. rust2blood translates port/type_color_math.rs
+into src/type_color_math.blood.
+
+The script sizing, offsets and scale math in port/type_baseline_math.rs
+and its rust2blood output src/type_baseline_math.blood adapt PhotoCraft
+crates/text/src/layout/{style,type_box}.rs, crates/text/src/render.rs
+and crates/engine-core/src/cmd/type_cmds.rs.
+
+src/type_bold.blood and port/type_bold_math.rs adapt the contour
+offsets, radius and spacing from PhotoCraft crates/text/src/embolden.rs,
+render.rs and layout/style.rs. rust2blood generates src/type_bold_math.blood.
+
+Kerning and PSD mode exchange adapt PhotoCraft crates/text/src/optical.rs,
+layout/lines.rs, lib.rs, psd/{build,import}.rs and the caret edit in
+crates/engine-core/src/cmd/type_cmds.rs. rust2blood translates
+port/type_optical_math.rs into src/type_optical_math.blood.
+
+Editable capitalization adapts PhotoCraft crates/text/src/layout/{shaping,style}.rs
+and psd/{build,import}.rs. rust2blood translates port/type_caps_math.rs into
+src/type_caps_math.blood. port/type_caps_table.rs generates the non-ASCII
+case mappings from Rust's Unicode character APIs.
+Combining diacritics adapt PhotoCraft crates/text/src/layout/{lines,shaping}.rs.
+rust2blood translates port/type_cluster_math.rs; src/type_cluster.blood and
+src/type_substitute.blood implement attachment and contextual substitution
+in Blood. port/type_compose_table.py derives pairs from Python unicodedata.
+Vertical Roman placement adapts PhotoCraft crates/text/src/cjk.rs,
+layout/{vertical,shaping,lines}.rs and render.rs. rust2blood translates
+port/type_rotate_math.rs into src/type_rotate_math.blood.
+Type Mask adapts PhotoCraft crates/engine-vector/src/cmd/type_mask_cmds.rs
+and crates/algo/src/selection/combine_mask.rs. rust2blood translates
+port/type_mask_math.rs into src/type_mask_math.blood. The preview follows
+crates/ui-egui/src/tools/type_tool/mask_overlay_colour_tests.rs.
+Multichannel separation and printing adapt PhotoCraft crates/io/src/
+{multichannel_map,channel_map}.rs, crates/compose/src/multichannel.rs,
+crates/engine-core/src/cmd/multichannel_cmds.rs and crates/engine-vector/
+src/cmd/type_mask_cmds.rs. rust2blood translates port/ink_math.rs into
+src/ink_math.blood.
+Multichannel painting adapts PhotoCraft crates/engine-paint/src/cmd/
+{brush_cmds,fill_cmds}.rs, crates/engine-core/src/{pixel_fill,cmd/
+channel_cmds/targeting}.rs, and crates/paint/src/{dynamics,render,rng}.rs.
+The default working gray follows craft-cms builtin.rs (a7a019e).
+Channel management and selection exchange adapt PhotoCraft crates/
+engine-core/src/cmd/channel_cmds.rs and channel_cmds/{manage,selection,
+planes,view,targeting,spot,refs,calc}.rs. Apply Image and Calculations
+also adapt crates/color/src/blend.rs and use rust2blood to translate
+port/calc_math.rs into src/calc_math.blood. The preview and vector sources
+adapt crates/ui-egui/src/dialogs/calculations_ui.rs and
+crates/vector/src/{lib,raster}.rs.
+rust2blood translates port/channel_math.rs
+into src/channel_math.blood. Split and Merge Channels adapt the flat
+document and plane workflows in channel_cmds/{spot,manage}.rs.
+Lab8 preview and split adapt crates/color/src/convert.rs and
+crates/raster/src/lib.rs. rust2blood translates port/lab_math.rs into
+src/lab_math.blood. The Lab D50 identity and sRGB IEC61966-2.1 profiles
+in src/lab_profiles.blood are generated by photocraft-cms (CC0-1.0),
+extracted from PSD resource 1039 after the default mode conversions.
+Coated CMYK conversion adapts craft-cms src/{clut,transform}.rs
+(storytold/craft-libs a7a019e). rust2blood translates port/coated_math.rs
+into src/coated_math.blood. port/coated_oracle.rs generates the transform
+tables in src/coated_grids.blood and extracts the synthetic PhotoCraft
+Coated CMYK profile (photocraft-cms, CC0-1.0).
+CMYK8 painting adapts crates/engine-core/src/pixel_fill.rs and
+crates/engine-paint/src/cmd/{fill_cmds,brush_cmds}.rs using the shared
+rust2blood channel_math, lab_math and coated_math kernels.
+CMYK raster stacks, folders and clipping adapt crates/compose/src/{cmyk,cmyk_split,
+advanced,composite,psblend}.rs, crates/engine-core/src/cmd/params.rs,
+crates/io/src/psd_export/merged.rs and crates/paint/src/{render,retouch}.rs.
+Folder edits follow crates/engine-core/src/{group_options,cmd/layer_multi_cmds/structure}.rs.
+CMYK Invert and Posterize adapt crates/compose/src/{adjust,adjust/tone,
+adjust/channels,cmyk,composite}.rs and crates/io/src/adjust_map.rs.
+Color Balance and Selective Color also adapt crates/compose/src/adjust/color.rs.
+Selective Color command handling adapts crates/engine-core/src/cmd/adjust_cmds.rs.
+Photo Filter adapts crates/engine-core/src/adjust_params.rs, crates/compose/src/adjust.rs,
+crates/compose/src/adjust/color.rs, crates/color/src/convert.rs and the phfl
+reader and writer in crates/io/src/adjust_map.rs and adjust_map/encode.rs.
+Black & White adapts those adjustment, composition and PSD modules and
+the Auto sample and histogram search in crates/engine-core/src/cmd/adjust_cmds.rs.
+Image adjustment edits also adapt crates/engine-core/src/pixels.rs,
+crates/engine-core/src/color_channels.rs, crates/engine-core/src/color_channels/tone.rs
+and crates/compose/src/adjust/tone.rs.
+CMYK Threshold adapts ink_luma in crates/compose/src/adjust/channels.rs.
+Direct Brightness/Contrast adapts crates/engine-core/src/adjust_params.rs
+and crates/compose/src/adjust/{tone,channels}.rs. The Hermite, contrast
+and legacy line kernels pass through port/press_math.rs and rust2blood.
+Editable Brightness/Contrast also adapts crates/compose/src/native.rs
+and the brit/CgEd handling in crates/io/src/adjust_map.rs and
+crates/io/src/adjust_map/encode.rs.
+Light adapts PhotoCraft's compose/src/adjust/light.rs, engine-core/src/
+adjust_params.rs and io/src/adjust_map/encode.rs under crates/. The tone
+curves, local adjustments, adaptive statistics and fitted tables adapt
+craft-libs crates/develop/src/image_tone at revision a7a019e1 (see below).
+Vibrance adapts PhotoCraft crates/compose/src/adjust/{color,temperature_tint,
+vibrance_modern}.rs, engine-core/src/{adjust_params,cmd/sample_cmds}.rs and
+io/src/{adjust_map,adjust_map/encode}.rs. port/embed_vibrance.py repacks
+temperature_tint.bin and vibrance_modern.bin from the same compose folder
+into src/vib_blob.blood. rust2blood translates port/vib_math.rs.
+Hue/Saturation adapts PhotoCraft crates/doc/src/adjust.rs,
+crates/compose/src/adjust/{color,channels}.rs, crates/compose/src/native.rs,
+crates/engine-core/src/{adjust_params,pixels}.rs and
+crates/io/src/adjust_map{,/encode}.rs. rust2blood translates
+port/hue_math.rs into src/hue_math.blood.
+Gradient Map adapts PhotoCraft crates/compose/src/adjust{,/color,/channels}.rs,
+crates/color/src/convert.rs, crates/engine-core/src/{adjust_params,pixels}.rs
+and crates/io/src/{gradient_bake,adjust_map,adjust_map/encode}.rs.
+rust2blood translates port/gm_math.rs into src/gm_math.blood.
+Off-canvas mask handling adapts the stored-tile adjustment and default
+pixel rules in crates/engine-core/src/pixels.rs, crates/raster/src/lib.rs
+and crates/io/src/psd_export.rs.
+Image Size and Canvas Size adapt PhotoCraft
+crates/algo/src/{resample,image,blur,sharpen/exact,resize_noise}.rs,
+crates/engine-core/src/cmd/image_cmds.rs and crates/io/src/psd_export.rs.
+Scale Effects adapts crates/engine-core/src/cmd/{layer_menu_cmds,image_cmds}.rs.
+Shape and fill sizing also adapt crates/engine-core/src/canvas_geom.rs,
+crates/engine-core/src/cmd/vector_cmds/shape.rs and crates/compose/src/extents.rs.
+rust2blood translates port/{size_math,dpi_math,detail_math,style_math,live_math}.rs
+into src/{size_math,dpi_math,detail_math,style_math,live_math}.blood.
+Editable text scaling adapts crates/engine-core/src/canvas_geom.rs and
+crates/text/src/{render,psd}.rs. rust2blood translates port/type_size_math.rs
+into src/type_size_math.blood.
+Channel Mixer additionally adapts crates/compose/src/native.rs and
+crates/io/src/adjust_map.rs.
+RGB8 adjustments also adapt crates/compose/src/adjust.rs,
+crates/compose/src/adjust/channels.rs,
+crates/compose/src/psblend.rs and crates/color/src/blend.rs.
+RGB and CMYK Levels and Curves also adapt crates/engine-core/src/adjust_params.rs,
+crates/doc/src/adjust.rs and crates/io/src/adjust_map/encode.rs.
+CMYK mask coverage adapts crates/doc/src/lib.rs, crates/compose/src/masks.rs
+and crates/vector/src/feather.rs. rust2blood translates port/press_math.rs
+into src/press_math.blood.
+Lab8 painting adapts crates/color/src/{lab8,blend,lib}.rs,
+crates/engine-core/src/pixel_fill.rs and crates/engine-paint/src/cmd/
+{fill_cmds,brush_cmds}.rs. The storage and mix helpers are translated
+from port/lab_math.rs with rust2blood.
+Lab Apply Image and Calculations adapt crates/raster/src/lib.rs and
+crates/engine-core/src/cmd/channel_cmds/{refs,planes,calc}.rs, with
+normalized sample decoding translated from port/lab_math.rs.
+Flat and layered CMYK Apply Image and Calculations adapt the same
+channel_cmds sources, including calc.rs and refs.rs;
+rust2blood translates the tone and plate mix kernels from port/calc_math.rs.
+RGB component targeting and isolated paint
+adapt crates/engine-core/src/{color_channels,cmd/channel_cmds/targeting}.rs
+and the brush and fill commands below. Quick Mask also adapts crates/engine-paint/
+src/cmd/{brush_cmds,fill_cmds}.rs and crates/paint/src/{retouch,render}.rs.
+Bitmap and Indexed Color PSD handling adapts crates/io/src/{palette_map,
+psd_import}.rs and the point-text commit in crates/engine-vector/src/cmd/
+type_mask_cmds.rs. rust2blood translates port/palette_math.rs from the
+distance, threshold and gray formulas in crates/doc/src/mode.rs,
+crates/io/src/palette_map.rs and crates/color/src/convert.rs.
+Color Range adapts LabRange, color_range_lab, hue_range, skin_tones and
+tone_range from crates/algo/src/selection.rs and ColorRangeSamples from
+crates/engine-core/src/cmd/selection_cmds.rs. The sRGB matrix coefficients
+come from the D50 transform in craft-cms (storytold/craft-libs a7a019e).
+rust2blood translates port/range_math.rs into src/range_math.blood.
+The default Gamut Warning table in src/gamut_grid.blood is generated from
+the same craft-cms revision using GamutCheck with its built-in sRGB and
+Coated CMYK profiles. src/gamut.blood adapts the interpolation in
+crates/cms/src/clut.rs and threshold test in crates/cms/src/gamut.rs.
+Proof Colors and Proof Setup adapt crates/engine-core/src/{cmd/color_cmds,
+proof_sim}.rs, crates/ui-egui/src/canvas/display.rs and craft-libs
+crates/cms/src/lut3d.rs. src/proof_grids.blood contains tables generated
+from the pinned PhotoCraft session. rust2blood translates port/proof_math.rs
+into src/proof_math.blood.
+Bevel and Emboss adapt crates/compose/src/effects/{bevel,distance,paint,
+composite,blur}.rs, crates/engine-core/src/layer_style.rs and the same PSD
+mapping. Stroke Emboss and bevel textures also use the same sources,
+crates/compose/src/{effects,pattern}.rs and crates/io/src/blocks.rs.
+rust2blood translates port/bevel_math.rs into src/bevel_math.blood.
+Satin and contours adapt crates/compose/src/{effects/bevel,adjust/tone}.rs,
+crates/engine-core/src/{layer_style,cmd/contour_lib_cmds}.rs and the effect
+mapping above. port/contour_presets.py extracts the pinned picker data.
+rust2blood translates port/contour_math.rs into src/contour_math.blood.
+The SHC codec follows craft-libs crates/psd/src/shc.rs at the revision below.
+Global Light adapts crates/engine-core/src/cmd/layer_menu_cmds.rs.
+rust2blood translates port/shadow_math.rs into src/shadow_math.blood.
+rust2blood translates port/edge_math.rs into src/edge_math.blood.
+rust2blood translates port/overlay_math.rs into src/overlay_math.blood.
+Pattern fills and overlays adapt crates/compose/src/pattern.rs, crates/doc/src/pattern.rs,
+crates/io/src/{blocks,pattern_map}.rs and engine-core's pattern commands.
+Pattern Overlay also adapts crates/io/src/effects_map.rs, crates/compose/src/
+effects/composite.rs and crates/engine-core/src/layer_style.rs.
+port/pattern_math.rs is translated to src/pattern_math.blood with rust2blood.
+The seven procedural presets adapt the CC0 defaults in engine-core/src/state.rs.
+Shape textures adapt crates/compose/src/shape_paint.rs, the vector_cmds
+paint parameters in engine-core and crates/io/src/vector_map.rs.
+The RGB8 pattern codec follows craft-libs crates/psd/src/patterns.rs at
+a7a019e1a4b923a2cd3d75f367214e3d56f92c6f.
+The Smart Filter descriptor mapping and port/fx_code.rs (translated into
+src/fx_code.blood) adapt crates/io/src/{smart_map,effects_map} at the same pin.
+Smart Filter transfer, blur and coverage blending adapt PhotoCraft
+crates/engine-core/src/cmd/smart_cmds/{filters,rendering}.rs,
+crates/algo/src/blur.rs and crates/color/src/blend.rs. rust2blood translates
+the arithmetic in port/fx_math.rs into src/fx_math.blood.
+Detail filters adapt crates/algo/src/{blur,sharpen,sharpen/exact}.rs,
+crates/engine-core/src/filters.rs and crates/io/src/psd_export/smart.rs.
+Emboss, Find Edges, Solarize and Trace Contour adapt crates/algo/src/
+{stylize,stylize2}.rs, crates/engine-core/src/{filters,filters_ext}.rs
+and crates/io/src/smart_map/{import,export}.rs. rust2blood translates
+port/fx_stylize_math.rs into src/fx_stylize_math.blood.
+Diffuse and Wind adapt crates/algo/src/{stylize2,stylize2/wind,
+stylize2/stagger,noise,fxutil}.rs, crates/engine-core/src/filters_ext.rs
+and crates/io/src/smart_map/{import,export}.rs. rust2blood translates
+port/fx_wind_math.rs into src/fx_wind_math.blood.
+Tiles adapts crates/algo/src/{stylize2,noise}.rs, crates/engine-core/src/
+filters_ext.rs and crates/io/src/smart_map/{import,export}.rs. rust2blood
+translates port/fx_tiles_math.rs into src/fx_tiles_math.blood.
+Extrude adapts crates/algo/src/{stylize2,stylize2/extrude,fxutil,noise}.rs,
+crates/engine-core/src/filters_ext.rs and crates/io/src/smart_map/
+{import,export}.rs. rust2blood translates port/fx_extrude_math.rs into
+src/fx_extrude_math.blood.
+Oil Paint adapts crates/algo/src/{oil,oil/round,fxutil,noise}.rs and
+crates/engine-core/src/filters_ext.rs. rust2blood translates
+port/fx_oil_math.rs into src/fx_oil_math.blood.
+Clouds, Difference Clouds and Fibers adapt crates/algo/src/{render,noise}.rs,
+crates/engine-core/src/filters_ext.rs and crates/io/src/smart_map/
+{import,export}.rs. rust2blood translates port/fx_render_math.rs into
+src/fx_render_math.blood.
+Lens Flare adapts crates/algo/src/lens_flare.rs, the Render command
+and smart_map files above. port/flare_tables.py packs the measured
+profiles from crates/algo/src/lens_flare_data.rs into src/fx_flare_data.blood.
+rust2blood translates port/fx_flare_math.rs into src/fx_flare_math.blood.
+Relight adapts crates/algo/src/{relight,relight/prepared,fxutil}.rs and
+crates/engine-core/src/filters_ext.rs. rust2blood translates
+port/fx_relight_math.rs into src/fx_relight_math.blood.
+Lighting Effects adapts crates/algo/src/{render,params_ext,fxutil}.rs
+and crates/engine-core/src/filters_ext.rs. rust2blood translates
+port/fx_lighting_math.rs into src/fx_lighting_math.blood.
+Reduce Noise adapts crates/algo/src/{denoise,fxutil}.rs and
+crates/engine-core/src/{filters_ext,filters/validation}.rs. rust2blood
+translates port/fx_denoise_math.rs into src/fx_denoise_math.blood.
+Filter Gallery adapts crates/algo/src/{artistic,artistic_fx,fxutil}.rs,
+crates/engine-core/src/cmd/gallery_cmds.rs and the GEfc mapping in
+crates/io/src/smart_map/import.rs. rust2blood translates
+port/fx_art_math.rs into src/fx_art_math.blood and port/fx_sketch_math.rs
+into src/fx_sketch_math.blood. port/art_catalogue.py reads the supported
+gallery names, ranges and choices from crates/algo/src/artistic.rs.
+Cutout adapts craft-libs a7a019e1a4b923a2cd3d75f367214e3d56f92c6f,
+crates/cutout/src/{lib,regions,edges,curves,fill,util}.rs, including the
+shared-boundary math in port/fx_sketch_math.rs.
+Last Filter and selection coverage adapt crates/engine-core/src/filters.rs
+and crates/algo/src/lib.rs (mix_selection), using the rust2blood-generated
+fade and mix helpers from fx_blur_math and fx_keycolor_math.
+Color to Alpha adapts crates/algo/src/color_to_alpha.rs and
+crates/engine-core/src/cmd/{color_to_alpha_cmds,params}.rs. rust2blood
+translates port/fx_keycolor_math.rs into src/fx_keycolor_math.blood.
+Crystallize, Mezzotint and Pointillize adapt crates/algo/src/{pixelate,fxutil,
+noise}.rs, crates/engine-core/src/filters_ext.rs and crates/io/src/smart_map/
+{import,export}.rs. rust2blood translates port/fx_cells_math.rs into
+src/fx_cells_math.blood.
+Mosaic, Fragment, Facet and Color Halftone adapt crates/algo/src/{pixelate,
+pixelate/facet,stylize,fxutil}.rs, crates/engine-core/src/{filters,filters_ext}.rs
+and crates/io/src/smart_map/{import,export}.rs. rust2blood translates
+port/fx_pixel_math.rs into src/fx_pixel_math.blood.
+De-Interlace and NTSC Colors adapt crates/algo/src/video.rs,
+crates/engine-core/src/filters_ext.rs and crates/io/src/smart_map/import.rs.
+rust2blood translates port/fx_video_math.rs into src/fx_video_math.blood.
+Custom and HSB/HSL adapt crates/algo/src/other2.rs, crates/engine-core/src/filters.rs
+and crates/io/src/smart_map/{import,export}.rs. rust2blood translates
+port/fx_custom_math.rs into src/fx_custom_math.blood.
+Minimum, Maximum and Offset adapt crates/algo/src/{other,lib}.rs,
+crates/engine-core/src/filters.rs and crates/io/src/smart_map/{import,export}.rs.
+rust2blood translates port/fx_extreme_math.rs into src/fx_extreme_math.blood.
+Median, Dust & Scratches, Add Noise, Despeckle and Sharpen Edges adapt
+crates/algo/src/noise.rs, crates/engine-core/src/filters.rs and
+crates/io/src/smart_map/{import,export}.rs. rust2blood translates
+port/fx_rank_math.rs into src/fx_rank_math.blood.
+Shear, ZigZag, Displace, Twirl, Pinch, Spherize, Ripple, Polar Coordinates
+and Wave adapt crates/algo/src/{distort,distort2,image,noise}.rs,
+including the measured Ripple coefficients, crates/engine-core/src/filters.rs,
+crates/engine-core/src/filters_ext.rs, crates/io/src/{displace_map,smart_map}.rs
+and the craft-psd DspD layout (craft-libs a7a019e, crates/psd/src/displace_map.rs).
+rust2blood translates port/fx_distort_math.rs into src/fx_distort_math.blood.
+Spin and Path Blur adapt crates/algo/src/gallery.rs, gallery/{sample,spin_plan,
+spin_rings,streak}.rs and crates/engine-core/src/filters_ext.rs.
+Tilt-Shift, Iris Blur and Field Blur adapt crates/algo/src/{gallery,fxutil}.rs
+and crates/engine-core/src/{filters_ext,cmd/smart_cmds/rendering}.rs.
+Lens Blur adapts crates/algo/src/{blur2,fxutil,noise}.rs and crates/engine-core/src/{filters,filters_ext}.rs.
+Gaussian, Box and Shape Blur adapt crates/algo/src/{blur,blur2,shape_blur,separable}.rs
+and crates/engine-core/src/{filters,filters_ext,presets/shapes}.rs.
+Radial and Surface Blur adapt crates/algo/src/{blur,blur/radial,image}.rs.
+Smart Blur, Average, Blur and Blur More adapt crates/algo/src/{blur2,average,other2}.rs,
+crates/engine-core/src/{filters,filters_ext}.rs and crates/io/src/smart_map/{import,export}.rs.
+rust2blood translates port/fx_blur_math.rs into src/fx_blur_math.blood.
+The Radial Blur, Surface Blur and Smart Sharpen descriptors adapt crates/io/src/smart_map/{import,export}.rs.
+rust2blood translates port/fx_detail_math.rs into src/fx_detail_math.blood,
+including the noise suppression arithmetic from sharpen.rs::smart_combine.
+Layer Fill adapts crates/compose/src/{psblend,composite}.rs and the percent
+specialization in port/fill.rs (translated into src/fill.blood) adapts
+crates/io/src/psd_export.rs::q255.
+Blend If, RGB channel restrictions and clipping adapt crates/doc/src/blend_if.rs
+and crates/compose/src/{composite,content,advanced}.rs. port/blend_gray.rs and
+its translation src/blend_gray.blood specialize blend_if_gray for RGB8.
+Knockout, including port/knockout_mix.rs and its src/knockout_mix.blood
+translation, adapts crates/compose/src/advanced.rs.
+Layer mask operations, including port/mask_alpha.rs and src/mask_alpha.blood,
+adapt crates/engine-core/src/cmd/{layer_menu_cmds,ops,extra_cmds}.rs.
+Mask density and feathering adapt crates/engine-core/src/cmd/layer_mask_props_cmds.rs
+and crates/vector/src/feather.rs, including port/feather_math.rs and its
+translation src/feather_math.blood.
+Vector masks adapt crates/vector/src/{flatten,raster}.rs, crates/io/src/vector_map.rs
+and crates/engine-core/src/cmd/vector_cmds/vector_mask.rs, including the cubic
+evaluator port/vector_curve.rs and its translation src/vector_curve.blood.
+PSD path records also follow crates/psd/src/path.rs from craft-libs revision
+a7a019e1a4b923a2cd3d75f367214e3d56f92c6f (https://github.com/storytold/craft-libs).
+Document paths, path fills and selection masks adapt PhotoCraft
+crates/engine-core/src/cmd/vector_cmds/paths.rs, crates/io/src/psd_export/resources.rs,
+crates/algo/src/{selection_blur,selection/combine_mask}.rs, crates/geom/src/lib.rs
+and crates/compose/src/psblend.rs, including port/{path_affine,path_mix}.rs and
+their translations src/{path_affine,path_mix}.blood.
+Selection tracing and cubic fitting adapt PhotoCraft crates/vector/src/trace.rs
+and crates/engine-core/src/cmd/vector_cmds/paths.rs, including port/trace_math.rs
+and its translation src/trace_math.blood.
+Path strokes adapt PhotoCraft crates/paint/src/{lib,dynamics,render,rng,retouch}.rs,
+crates/vector/src/flatten.rs, crates/engine-core/src/cmd/vector_cmds/paths.rs and
+crates/engine-paint/src/cmd/brush_cmds.rs, including port/stroke_math.rs and its
+translation src/stroke_math.blood.
+Solid shapes adapt PhotoCraft crates/vector/src/{shapes,trace,raster}.rs,
+crates/engine-core/src/cmd/vector_cmds/{shape,params}.rs and
+crates/io/src/{vector_map,blocks}.rs, including port/shape_math.rs and its
+translation src/shape_math.blood.
+Live shape strokes adapt PhotoCraft crates/vector/src/{lib,stroke,flatten,align_edges}.rs,
+crates/doc/src/vector.rs, crates/engine-core/src/cmd/vector_cmds/{shape,params}.rs
+and crates/io/src/vector_map.rs, including port/outline_math.rs and its
+translation src/outline_math.blood.
+Shape gradients adapt PhotoCraft crates/vector/src/lib.rs, crates/color/src/lib.rs,
+crates/io/src/{blocks,gradient_bake,vector_map}.rs and
+crates/engine-core/src/cmd/vector_cmds/{params,shape}.rs, including
+port/ramp_math.rs and its translation src/ramp_math.blood.
+Standalone fills adapt PhotoCraft crates/compose/src/{content,gradient_fill}.rs,
+crates/engine-core/src/cmd/{solid_fill_cmds,gradient_fill_cmds}.rs and
+crates/io/src/gradient_bake.rs, including port/fill_math.rs and its translation
+src/fill_math.blood.
+The following license applies to the translated and adapted code.
+
+MIT License
+
+Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors
+Copyright (c) 2026 ArtCraft Team and the craft-libs contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Embedded fonts (unmodified font bytes from the pinned PhotoCraft assets):
+Inter Regular and SemiBold, Copyright (c) 2016 The Inter Project Authors.
+JetBrains Mono Regular, Copyright 2020 The JetBrains Mono Project Authors.
+These fonts use the SIL Open Font License 1.1, not the code license.
+Include OFL-Inter.txt and OFL-JetBrainsMono.txt with distributions.
+
+Fallback fonts: unmodified DejaVu Sans and DejaVu Sans Bold 2.37
+from Debian fonts-dejavu-core 2.37-8. Include this notice with distributions.
+
+Fonts are (c) Bitstream (see below). DejaVu changes are in public domain. Glyphs imported from Arev fonts are (c) Tavmjung Bah (see below)
+
+Bitstream Vera Fonts Copyright
+------------------------------
+
+Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved. Bitstream Vera is
+a trademark of Bitstream, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of the fonts accompanying this license ("Fonts") and associated
+documentation files (the "Font Software"), to reproduce and distribute the
+Font Software, including without limitation the rights to use, copy, merge,
+publish, distribute, and/or sell copies of the Font Software, and to permit
+persons to whom the Font Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright and trademark notices and this permission notice shall
+be included in all copies of one or more of the Font Software typefaces.
+
+The Font Software may be modified, altered, or added to, and in particular
+the designs of glyphs or characters in the Fonts may be modified and
+additional glyphs or characters may be added to the Fonts, only if the fonts
+are renamed to names not containing either the words "Bitstream" or the word
+"Vera".
+
+This License becomes null and void to the extent applicable to Fonts or Font
+Software that has been modified and is distributed under the "Bitstream
+Vera" names.
+
+The Font Software may be sold as part of a larger software package but no
+copy of one or more of the Font Software typefaces may be sold by itself.
+
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT,
+TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL BITSTREAM OR THE GNOME
+FOUNDATION BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, INCLUDING
+ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
+THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE
+FONT SOFTWARE.
+
+Except as contained in this notice, the names of Gnome, the Gnome
+Foundation, and Bitstream Inc., shall not be used in advertising or
+otherwise to promote the sale, use or other dealings in this Font Software
+without prior written authorization from the Gnome Foundation or Bitstream
+Inc., respectively. For further information, contact: fonts at gnome dot
+org.
+
+Arev Fonts Copyright
+------------------------------
+
+Copyright (c) 2006 by Tavmjong Bah. All Rights Reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the fonts accompanying this license ("Fonts") and
+associated documentation files (the "Font Software"), to reproduce
+and distribute the modifications to the Bitstream Vera Font Software,
+including without limitation the rights to use, copy, merge, publish,
+distribute, and/or sell copies of the Font Software, and to permit
+persons to whom the Font Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright and trademark notices and this permission notice
+shall be included in all copies of one or more of the Font Software
+typefaces.
+
+The Font Software may be modified, altered, or added to, and in
+particular the designs of glyphs or characters in the Fonts may be
+modified and additional glyphs or characters may be added to the
+Fonts, only if the fonts are renamed to names not containing either
+the words "Tavmjong Bah" or the word "Arev".
+
+This License becomes null and void to the extent applicable to Fonts
+or Font Software that has been modified and is distributed under the
+"Tavmjong Bah Arev" names.
+
+The Font Software may be sold as part of a larger software package but
+no copy of one or more of the Font Software typefaces may be sold by
+itself.
+
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL
+TAVMJONG BAH BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+
+Except as contained in this notice, the name of Tavmjong Bah shall not
+be used in advertising or otherwise to promote the sale, use or other
+dealings in this Font Software without prior written authorization
+from Tavmjong Bah. For further information, contact: tavmjong @ free
+. fr.

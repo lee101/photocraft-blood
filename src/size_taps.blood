@@ -1,0 +1,122 @@
+namespace openshopblood
+
+@derive(Copy,Eq)
+priv enum SizeFilter {
+    Nearest,
+    Linear,
+    Cubic,
+    Smoother,
+    Sharper,
+    Adaptive,
+    Lanczos,
+    Details,
+}
+
+priv struct SizeTaps {
+    start: i64,
+    weights: Vec<f32> = [],
+}
+
+priv fn size_filter(method: str) -> Option<SizeFilter> {
+    match method {
+        "nearest" => .Some(.Nearest),
+        "nearestNeighbor" => .Some(.Nearest),
+        "bilinear" => .Some(.Linear),
+        "bicubic" => .Some(.Cubic),
+        "bicubicSmoother" => .Some(.Smoother),
+        "bicubicSharper" => .Some(.Sharper),
+        "bicubicAutomatic" => .Some(.Adaptive),
+        "automatic" => .Some(.Details),
+        "preserveDetails" => .Some(.Details),
+        "lanczos" => .Some(.Lanczos),
+        _ => .None,
+    }
+}
+
+priv fn size_weight(x: f64,a: f64,lanczos: bool) -> f64 {
+    if lanczos {
+        if x < 0.000000001 { return 1.0 }
+        if x >= 3.0 { return 0.0 }
+        let p = 3.141592653589793*x
+        return 3.0*std.f64.sin(p)*std.f64.sin(p/3.0)/(p*p)
+    }
+    if x < 1.0 { return openshopblood.size_math.keys_inner(x,a) }
+    if x < 2.0 { return openshopblood.size_math.keys_outer(x,a) }
+    0.0
+}
+
+priv fn size_limit(i: i64,lo: i64,hi: i64) -> i64 {
+    std.num.max(lo,std.num.min(hi,i))
+}
+
+priv fn size_cover(o: i64,s: f64) -> i64 {
+    std.f64.floor(o.to_f64()/s+0.000000001).to_i64()
+}
+
+// Coalesce repeated reads of the edge before the floating point convolution.
+priv fn size_fold(first: i64,w: [f64],left: i64,right: i64) -> SizeTaps {
+    let start = size_limit(first,left,right)
+    let last = size_limit(first+w.len.to_i64()-1i64,left,right)
+    let weights = Vec.filled((last-start+1i64).to_u64(),0.0f32)
+    for i in 0u64..w.len {
+        let j = size_limit(first+i.to_i64(),left,right)-start
+        weights[j.to_u64()] += w[i].to_f32()
+    }
+    SizeTaps { start,weights: move weights }
+}
+
+priv fn size_tap(o: i64,s: f64,filter: SizeFilter,design: f64,left: i64,right: i64,low: i64,high: i64) -> SizeTaps {
+    if filter == .Nearest || s == 1.0 {
+        let j = std.f64.floor((o.to_f64()+0.5)/s+0.000000001).to_i64()
+        return SizeTaps { start: size_limit(j,left,right),weights: [1.0f32] }
+    }
+    let lanczos = filter == .Lanczos
+    let linear = filter == .Linear || (lanczos && s < 1.0/4096.0)
+    if linear && s < 0.5 {
+        let i = size_cover(o,s)
+        let n = std.num.max(1i64,size_cover(o+1i64,s)-i)
+        let w = Vec.filled(n.to_u64(),1.0/n.to_f64())
+        return size_fold(i,w,left,right)
+    }
+    let deep = !lanczos && !linear && s < 0.25
+    let inner = s*4.0
+    let l = if deep { std.f64.ceil(left.to_f64()*inner-0.000000001).to_i64() } else { low }
+    let h = if deep { std.num.max(l,std.f64.ceil((right+1i64).to_f64()*inner-0.000000001).to_i64()-1i64) } else { high }
+    let u = openshopblood.size_math.center(o.to_f64(),if deep { 0.25 } else { s })
+    u = std.num.max(l.to_f64(),std.num.min(h.to_f64(),u))
+    if !lanczos {
+        let j = std.f64.floor(u)
+        u = j+std.f64.round((u-j)*128.0)/128.0
+    }
+    if linear {
+        let j = std.f64.floor(u)
+        let weights: [f64; 2] = [1.0-(u-j),u-j]
+        return size_fold(j.to_i64(),weights,left,right)
+    }
+    let scale = std.num.min(1.0,std.num.max(0.25,design))
+    let a = if filter == .Sharper { -1.0-1.6*(1.0-scale) } else if filter == .Smoother { -0.625-0.5*(1.0-scale) } else { -0.75 }
+    let stretch = if lanczos { std.num.max(1.0,1.0/s) } else if filter == .Sharper { 1.05/scale } else if filter == .Smoother { 1.15/scale } else { 1.0/scale }
+    let first = if lanczos { std.f64.ceil(u-3.0*stretch).to_i64() } else { std.f64.floor(u-2.0*stretch).to_i64() }
+    let last = if lanczos { std.f64.floor(u+3.0*stretch).to_i64() } else { std.f64.ceil(u+2.0*stretch).to_i64() }
+    let weights: Vec<f64> = []
+    let sum = 0.0
+    for i in first..=last {
+        let v = size_weight(std.f64.abs((u-i.to_f64())/stretch),a,lanczos)
+        sum += v
+        weights.push(v)
+    }
+    for v in mut weights { v = if lanczos { v*(1.0/sum) } else { v/sum } }
+    if !deep { return size_fold(first,weights,left,right) }
+    // Below quarter scale the Keys filter acts on box averages.
+    let start = size_cover(size_limit(first,l,h),inner)
+    let end = size_cover(size_limit(last,l,h)+1i64,inner)
+    let expanded: Vec<f64> = Vec.filled((end-start).to_u64(),0.0)
+    for i in first..=last {
+        let k = size_limit(i,l,h)
+        let lo = size_cover(k,inner)
+        let hi = size_cover(k+1i64,inner)
+        let v = weights[(i-first).to_u64()]/(hi-lo).to_f64()
+        for j in lo..hi { expanded[(j-start).to_u64()] += v }
+    }
+    size_fold(start,expanded,left,right)
+}

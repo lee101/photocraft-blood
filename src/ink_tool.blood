@@ -1,0 +1,521 @@
+namespace openshopblood
+
+priv struct InkDrag {
+    healing: bool = false,
+    sample_options: Option<BgSettings> = .None,
+    mix_cache: Option<MixWork> = .None,
+    mixing: Option<AbrMixer> = .None,
+    supply: PaintSupply = PaintSupply {},
+    result: PaintSupply = PaintSupply {},
+    borrowed_paper: bool = false,
+    start: u32 = 0u32,
+    timed: bool = false,
+    lagging: bool = false,
+    finish: bool = false,
+    before: Snapshot,
+    dirty: bool,
+    command: InkPaint,
+    grain: BrushGrain = BrushGrain {},
+    tone: f32,
+    swatch: u32,
+    background: u32 = 0xffffffffu32,
+    touched: Vec<u64> = [],
+    replay: BrushReplay = BrushReplay {},
+    previous: Vec<PathPoint> = [],
+    secondary: Vec<PathPoint> = [],
+    stylus: Vec<Stylus> = [],
+    steps: Vec<u64> = [],
+    directions: Vec<f32> = [],
+    device: CmykBrush = CmykBrush {},
+}
+
+priv fn ink_fill_ui(mut s: AppState,background: bool) {
+    let c = InkPaint { op: "edit.fill",contents: if background { "background" } else { "foreground" } }
+    ink_fill_commit(mut s,c)
+}
+
+priv fn ink_fill_commit(mut s: AppState,c: InkPaint) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if !s.doc.channels.cmyk.is_empty() || !s.doc.channels.lab.is_empty() || quick_on(s.doc.channels)
+        || s.doc.channels.inks || s.doc.channels.target >= 0 { before.channels_change = .Some(s.doc.channels.clone()) }
+    if ink_paint(mut s.doc,c,s.fg_rgb,s.bg_rgb).is_none() { s.status = "Cannot fill these channels"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = "Filled ${ink_label(s.doc.channels)}"
+}
+
+pub struct FillDialog {
+    source: i32 = 0,
+    mode: i32 = 0,
+    opacity: i32 = 100,
+    preserve: bool = false,
+}
+
+priv fn fill_source(n: i32) -> str {
+    match n { 0 => "foreground", 1 => "background", 2 => "black", 3 => "gray", _ => "white" }
+}
+
+priv fn fill_label(n: i32) -> str {
+    if n == BLEND_MODE_COUNT { "Behind" }
+    else if n > BLEND_MODE_COUNT { "Clear" }
+    else { blend_mode_name(blend_mode_from_i32(n)) }
+}
+
+priv fn fill_key(mut s: AppState,key: i32,shift: bool) {
+    let step = if shift { 10 } else { 1 }
+    let count = BLEND_MODE_COUNT+2
+    if key == SDLK_ESCAPE { s.file_mode = .None; return }
+    if key == SDLK_TAB { s.fill_dialog.source = (s.fill_dialog.source+if shift { 4 } else { 1 })%5 }
+    if key == SDLK_LEFT { s.fill_dialog.mode = (s.fill_dialog.mode+count-1)%count }
+    if key == SDLK_RIGHT { s.fill_dialog.mode = (s.fill_dialog.mode+1)%count }
+    if key == SDLK_UP { s.fill_dialog.opacity = std.num.min(100,s.fill_dialog.opacity+step) }
+    if key == SDLK_DOWN { s.fill_dialog.opacity = std.num.max(0,s.fill_dialog.opacity-step) }
+    if s.fill_dialog.mode >= BLEND_MODE_COUNT { s.fill_dialog.preserve = false }
+    else if key == SDLK_p { s.fill_dialog.preserve = !s.fill_dialog.preserve }
+    if key != SDLK_RETURN { return }
+    let c = InkPaint { op: "edit.fill",contents: fill_source(s.fill_dialog.source),mode: fill_label(s.fill_dialog.mode),
+        opacity: .Some(s.fill_dialog.opacity.to_f64()),preserveTransparency: s.fill_dialog.preserve }
+    s.file_mode = .None
+    ink_fill_commit(mut s,c)
+}
+
+priv fn rgb_dialog_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let x = s.layout.window_width/2-204
+    let y = s.layout.window_height/2-137
+    let d = s.fill_dialog
+    let white = 0xfff6f6f9u32
+    sdl_fill_rect(s.renderer,x,y,408,274,0xff303038u32)
+    sdl_draw_rect(s.renderer,x,y,408,274,0xff60616au32)
+    sdl_draw_text(s.renderer,s.font,"Fill RGB layer",x+18,y+14,white)
+    shape_button(s,x+18,y+46,372,"Contents: ${fill_source(d.source)}    (Tab)",false)
+    shape_button(s,x+18,y+86,44,"<",false)
+    shape_button(s,x+346,y+86,44,">",false)
+    sdl_draw_text(s.renderer,s.font,fill_label(d.mode),x+78,y+93,white)
+    shape_button(s,x+18,y+126,44,"-",false)
+    shape_button(s,x+346,y+126,44,"+",false)
+    sdl_draw_text(s.renderer,s.font,"Opacity: ${d.opacity}%   (Up / Down)",x+78,y+133,white)
+    if d.mode < BLEND_MODE_COUNT {
+        shape_button(s,x+18,y+166,372,if d.preserve { "[x] Preserve transparency (P)" } else { "[ ] Preserve transparency (P)" },d.preserve)
+    }
+    shape_button(s,x+94,y+222,142,"Cancel (Esc)",false)
+    shape_button(s,x+248,y+222,142,"Fill (Enter)",true)
+}
+
+priv fn rgb_dialog_click(mut s: AppState,mx: i32,my: i32) {
+    let x = mx-s.layout.window_width/2+204
+    let y = my-s.layout.window_height/2+137
+    if x < 18 || x >= 390 { return }
+    if y >= 46 && y < 77 { fill_key(mut s,SDLK_TAB,false) }
+    if y >= 86 && y < 117 && (x < 62 || x >= 346) { fill_key(mut s,if x < 62 { SDLK_LEFT } else { SDLK_RIGHT },false) }
+    if y >= 126 && y < 157 && (x < 62 || x >= 346) { fill_key(mut s,if x < 62 { SDLK_DOWN } else { SDLK_UP },true) }
+    if y >= 166 && y < 197 { fill_key(mut s,SDLK_p,false) }
+    if y >= 222 && y < 253 {
+        if x >= 248 { fill_key(mut s,SDLK_RETURN,false) }
+        else if x >= 94 && x < 236 { fill_key(mut s,SDLK_ESCAPE,false) }
+    }
+}
+
+priv fn rgb_brush_target(d: Document) -> bool {
+    !d.channels.inks && !d.channels.gray && !quick_on(d.channels) && d.channels.target < 0
+        && !component_active(d.channels) && d.channels.cmyk.is_empty() && d.channels.lab.is_empty() && d.palette.is_none()
+}
+
+priv fn rgb_round_tool(s: AppState) -> bool {
+    s.tool == .Brush && s.brush_shape == .Round && rgb_brush_target(s.doc) && !mask_target(s)
+}
+
+priv fn pen_settings(mut cmd: InkPaint,s: AppState) -> bool {
+    if dual_tool(s) || mix_active(s) {
+        cmd.brush.wetEdges = s.pen.wet
+        cmd.brush.dualBrush = dual_settings(s.pen.dual)
+    }
+    if color_brush_tool(s) && s.pen.color.mode != 0 { cmd.brush.colorDynamics = color_settings(s.pen.color) }
+    if (pen_tool(s) || mix_active(s)) {
+        cmd.spacing = s.pen.spacing
+        cmd.brush.aliased = s.pen.aliased
+        pen_apply(mut cmd.brush,s.pen.dynamics)
+        if s.pen.scatter.enabled { cmd.brush.scattering = scatter_settings(s.pen.scatter) }
+    }
+    if dual_tool(s) || mix_active(s) {
+        pose_apply(mut cmd.brush,s.pen.pose)
+        stylus_apply(mut cmd.brush,s.pen.stylus)
+    }
+    if (pen_tool(s) || mix_active(s)) && s.pen.surface != 0 {
+        cmd.brush.texture.enabled = true
+        cmd.brush.texture.pattern.procedural.style = grain_name(s.pen.surface)
+    }
+    if dual_tool(s) || mix_active(s) { smoothing_apply(mut cmd,s.pen.smoothing,s.layout.zoom) }
+    !(pen_tool(s) || mix_active(s)) || abr_motion(mut cmd,s.pen,false)
+}
+
+priv fn ink_start(mut s: AppState,x: i32,y: i32) {
+    ink_start_alt(mut s,x,y,false)
+}
+
+priv fn ink_start_alt(mut s: AppState,x: i32,y: i32,alt: bool) {
+    if stamp_active(s) && !stamp_begin(mut s,x,y,alt) { return }
+    let block = block_active(s)
+    let sample_options: Option<BgSettings> = .None
+    let replace = recolor_active(s)
+    if bg_active(s) || replace {
+        if replace && (s.doc.channels.gray || component_active(s.doc.channels)) { s.status = "Select all color channels"; return }
+        if mask_target(s) || s.doc.channels.target >= 0 || quick_on(s.doc.channels) || component_layer(s.doc).is_none()
+            || (component_active(s.doc.channels) && s.doc.channels.lab.is_empty() && s.doc.channels.cmyk.is_empty()) {
+            s.status = "This tool requires a raster color target"
+            return
+        }
+        sample_options = if replace { .Some(s.recolor_settings.clone()) } else { .Some(s.bg_settings.clone()) }
+    }
+    let sponge = s.tool == .Sponge
+    let layer_mask = (sponge || exposure_active(s) || focus_active(s) || block || mix_active(s)) && mask_target(s)
+    let component = !layer_mask && (component_active(s.doc.channels) || native_target(s.doc.channels) || rgb_brush_target(s.doc))
+    let press = component && !s.doc.channels.cmyk.is_empty()
+    if !layer_mask && !component && !quick_on(s.doc.channels) && s.tool == .Brush && s.doc.channels.target < 0 && !s.doc.channels.all_inks {
+        s.status = "Choose File > Next ink or Ctrl/Cmd+2 for all inks"
+        return
+    }
+    if !mix_active(s) && !quick_on(s.doc.channels) && s.doc.channels.inks && !ink_valid(s.doc) { s.status = "Cannot paint a modified ink preview"; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if component && !s.doc.channels.lab.is_empty() && !lab_valid(s.doc) { s.status = "Invalid Lab preview"; return }
+    if (!component && !layer_mask) || press || !s.doc.channels.lab.is_empty() || s.doc.channels.joint >= 0 { before.channels_change = .Some(s.doc.channels.clone()) }
+    let pencil = pencil_active(s)
+    let erase = s.tool == .Eraser && sample_options.is_none()
+    let cmd = InkPaint { op: "paint.stroke",size: pen_diameter(s).to_f64(),erase,
+        hardness: s.brush_hardness.to_f64()/100.0,opacity: .Some(s.brush_opacity.to_f64()/100.0),seed: .Some(0u64) }
+    if (s.pen.active || (dual_tool(s) && s.pen.stylus.enabled)) && s.pen.mode != 0 {
+        cmd.brush = PenAxes { pressureSize: s.pen.mode != 2,pressureOpacity: s.pen.mode != 1 }
+    }
+    if focus_active(s) {
+        let b = if s.tool == .Smudge { s.smudge_panel } else { s.focus_panel }
+        cmd.op = if s.tool == .Smudge { "paint.smudge" } else if s.tool == .Blur { "paint.blur" } else { "paint.sharpen" }
+        cmd.fingerPainting = b.finger != (alt && b.strength == 100)
+        if s.tool == .Smudge {
+            cmd.brush.pressureSize = b.pressure
+            cmd.brush.pressureOpacity = false
+            cmd.brush.spacingEnabled = !b.speed
+        }
+        cmd.mode = focus_label(b)
+        cmd.strength = b.strength.to_f32()
+        cmd.protectDetail = b.protect
+        cmd.sampleAllLayers = b.all
+        if layer_mask { cmd.target = .Some(.Str { value: "mask" }) }
+        sample_options = .Some(BgSettings {})
+    }
+    else if exposure_active(s) {
+        let b = s.exposure_panel
+        cmd.op = if (s.tool == .Burn) != alt { "paint.burn" } else { "paint.dodge" }
+        cmd.range = exposure_band(b)
+        cmd.exposure = b.exposure.to_f32()
+        cmd.protectTones = b.protect
+        cmd.altSwap = alt
+        cmd.brush.buildUp = b.air
+        cmd.brush.buildUpRate = b.hz.to_f64()
+        cmd.spacing = b.spacing.to_f64()/100.0
+        if layer_mask { cmd.target = .Some(.Str { value: "mask" }) }
+        sample_options = .Some(BgSettings {})
+    }
+    else if sponge {
+        cmd.op = "paint.sponge"
+        cmd.mode = if s.sponge.saturate { "saturate" } else { "desaturate" }
+        cmd.vibrance = s.sponge.vibrance
+        cmd.flow = s.sponge.flow.to_f64()/100.0
+        cmd.spacing = s.sponge.spacing.to_f64()/100.0
+        if layer_mask { cmd.target = .Some(.Str { value: "mask" }) }
+        sample_options = .Some(BgSettings {})
+    }
+    else if replace { cmd.op = "paint.colorReplacement" }
+    else if sample_options.is_some() { cmd.op = "paint.backgroundEraser" }
+    else if mix_active(s) {
+        cmd.op = "paint.mixerBrush"
+        if layer_mask { cmd.target = .Some(.Str { value: "mask" }) }
+    }
+    else if rgb_round_tool(s) {
+        if s.rgb_brush_mode >= BLEND_MODE_COUNT && (stroke_lock(s.doc.layers,s.doc.active_layer()) ?? true) {
+            s.status = "Behind and Clear need unlocked transparency"
+            return
+        }
+        cmd.mode = fill_label(s.rgb_brush_mode)
+    }
+    let i = s.doc.channels.target
+    let spot = !component && (i < 0 || s.doc.channels.items[i.to_u64()].kind == 2u8)
+    let color = if erase { s.bg_rgb } else { s.fg_rgb }
+    if pencil && s.pencil_auto {
+        let .Some(j) = component_layer(s.doc) else { return }
+        let bits = if component_active(s.doc.channels) { s.doc.channels.components } else { color_bits(s.doc.channels) }
+        let .Some(background) = pencil_background(s.doc,j,x.to_i64(),y.to_i64(),bits,color) else { return }
+        if background { color = s.bg_rgb }
+    }
+    let tone = if quick_on(s.doc.channels) { quick_tone(color | 0xff000000u32,s.doc.channels.inks) }
+        else { channel_gray(color | 0xff000000u32,spot,s.doc.channels.inks) }
+    if component {
+        let .Some(j) = component_layer(s.doc) else { s.status = "Choose an unlocked visible raster"; return }
+        // Replay reads the undo plane directly. Uniform runs need no expansion.
+        if before.layers[j].pixels.runs && before.layers[j].pixels.words.len() > 2u64 {
+            let .Some(raw) = before.layers[j].pixels.unpack(s.doc.composite.pixels.len()) else { return }
+            before.layers[j].pixels = HistoryPlane { runs: false,words: move raw }
+        }
+    }
+    let .Some(device) = cmyk_brush(press && !mix_active(s),color | 0xff000000u32) else { return }
+    if press && !mix_active(s) && !press_paint_ok(s.doc,device.display) { s.status = "Invalid CMYK preview"; return }
+    if block {
+        cmd.op = "paint.pencil"
+        cmd.block = true
+        cmd.zoom = s.layout.zoom
+        if !block_prepare(mut cmd) { return }
+        if layer_mask {
+            let active = s.doc.active_layer()
+            if active < 0 || mask_locked(s.doc.layers,active) || quick_on(s.doc.channels) { return }
+            let j = active.to_u64()
+            let .Some(plane) = before.layers[j].mask_pixels else { return }
+            if plane.runs && plane.words.len() > 2u64 {
+                let .Some(raw) = plane.unpack(s.doc.composite.pixels.len()) else { return }
+                before.layers[j].mask_pixels = .Some(HistoryPlane { runs: false,words: move raw })
+            }
+            cmd.target = .Some(.Str { value: "mask" })
+            tone = 1.0f32
+        }
+    } else if !pen_settings(mut cmd,s) { s.status = "Invalid ABR preset"; return }
+    if pencil {
+        cmd.op = "paint.pencil"
+        cmd.size = s.pencil_size.to_f64()
+        if !pencil_prepare(mut cmd) { return }
+    }
+    let mixing: Option<AbrMixer> = .None
+    let supply = PaintSupply {}
+    if mix_active(s) {
+        mixing = .Some(s.pigment.settings.clone())
+        supply = s.pigment.paint.clone()
+        cmd.flow = 1.0
+    }
+    let borrowed_paper = !block && (pen_tool(s) || mix_active(s)) && (s.pen.overrides&32u32) == 0u32 && s.pen.paper.is_some()
+    let prepared = if borrowed_paper { grain_checkout(cmd,mut s.pen.paper) } else { grain_prepare(cmd) }
+    let .Some(grain) = move prepared else { return }
+    if !block && (pen_tool(s) || mix_active(s)) && s.pen.sample is .Some(source) {
+        grain.primary = tip_copy(cmd.brush,source)
+        grain.hard = true
+    }
+    if !block && (pen_tool(s) || mix_active(s)) && (s.pen.overrides&8u32) == 0u32 && s.pen.secondary is .Some(g) {
+        grain.secondary = tip_build(cmd.brush,true,TipGrid { w: g.w,h: g.h,pixels: g.pixels.clone() })
+    }
+    if s.tool == .CloneStamp { stamp_command(mut cmd,s.stamp) }
+    if s.tool == .HealingBrush { healing_command(mut cmd,s) }
+    let timed = (exposure_active(s) && s.exposure_panel.air) || (s.tool == .Smudge && s.smudge_panel.speed)
+        || (!stamp_active(s) && !block && (dual_tool(s) || mix_active(s)) && (s.pen.smoothing.timed || s.pen.smoothing.air))
+    let finish = cmd.brush.smoothing.catchUpOnEnd
+    cmd.brush.smoothing.catchUpOnEnd = false
+    s.ink_drag = .Some(InkDrag { healing: s.tool == .HealingBrush,sample_options: move sample_options,mixing: move mixing,supply: move supply,borrowed_paper,timed,finish,start: s.pen.tick,before,grain: move grain,device: move device,command: cmd,dirty: s.doc.dirty,tone,background: s.bg_rgb,swatch: color | 0xff000000u32 })
+    ink_continue(mut s,x,y)
+}
+
+// A smoothed corner may move when the next pointer sample arrives. Reset
+// only previously touched tiles before replaying from the original density.
+priv fn ink_reset_tiles(mut d: Document,base: ChannelSet,tiles: [u64]) {
+    if tiles.len == 0u64 { return }
+    let gain = ink_gain()
+    let strip = Vec.filled(64u64,[1.0f32,1.0f32,1.0f32])
+    let w = d.width()
+    let cols = (w+63)/64
+    for tile in tiles {
+        let ox = (tile.to_i32()%cols)*64
+        let oy = (tile.to_i32()/cols)*64
+        let width = std.num.min(64,w-ox).to_u64()
+        for y in oy..std.num.min(d.height(),oy+64) {
+            let start = (y*w+ox).to_u64()
+            if quick_on(base) {
+                for k in start..(start+width) { d.channels.quick.mask[k] = base.quick.mask[k] }
+                continue
+            }
+            if !base.cmyk.is_empty() && base.target < 0 {
+                for k in start..(start+width) { d.channels.cmyk[k] = base.cmyk[k] }
+                continue
+            }
+            if !base.lab.is_empty() && base.target < 0 {
+                for k in start..(start+width) { d.channels.lab[k] = base.lab[k] }
+            }
+            if base.joint >= 0 {
+                let j = base.joint.to_u64()
+                for k in start..(start+width) { d.channels.items[j].coverage.mask[k] = base.items[j].coverage.mask[k] }
+                continue
+            }
+            for j in 0u64..base.items.len() {
+                if base.target != j.to_i32() && !(base.target < 0 && base.items[j].kind == 2u8) { continue }
+                for k in start..(start+width) { d.channels.items[j].coverage.mask[k] = base.items[j].coverage.mask[k] }
+            }
+            if base.inks { let _ = ink_span(base,mut d.layers.layers[0].canvas,false,false,gain,mut strip,start,width) }
+        }
+    }
+}
+
+// Smoothing can retract the old tail. Invalidate both tails and replay
+// every overlapping dab in order, including dabs in the unchanged prefix.
+priv fn brush_dirty(old: [PathPoint],next: [PathPoint],prev: [Stylus],pressure: [Stylus],before: [u64],steps: [u64],prior: [f32],directions: [f32],w: i32,h: i32,pad: i32) -> Vec<bool> {
+    let first = 0u64
+    while first < old.len && first < next.len && old[first].x == next[first].x && old[first].y == next[first].y {
+        if pressure.len > 0u64 && !stylus_same(prev[first],pressure[first]) { break }
+        if steps.len > 0u64 && before[first] != steps[first] { break }
+        if directions.len > 0u64 {
+            let i = if steps.len > 0u64 { steps[first] } else { first }
+            if prior[i] != directions[i] { break }
+        }
+        first += 1u64
+    }
+    let cols = (w+63)/64
+    let dirty = Vec.filled((cols*((h+63)/64)).to_u64(),false)
+    for i in first..std.num.max(old.len,next.len) {
+        for pass in 0..2 {
+            if (pass == 0 && i >= old.len) || (pass == 1 && i >= next.len) { continue }
+            let p = if pass == 0 { old[i] } else { next[i] }
+            let x0 = std.num.max(0,p.x.to_i32()-pad)
+            let x1 = std.num.min(w-1,p.x.to_i32()+pad)
+            let y0 = std.num.max(0,p.y.to_i32()-pad)
+            let y1 = std.num.min(h-1,p.y.to_i32()+pad)
+            if x1 < x0 || y1 < y0 { continue }
+            for y in (y0/64)..=(y1/64) {
+                for x in (x0/64)..=(x1/64) { dirty[(y*cols+x).to_u64()] = true }
+            }
+        }
+    }
+    dirty
+}
+
+priv fn ink_continue(mut s: AppState,x: i32,y: i32) {
+    let .Some(g) = std.mem.replace(mut s.ink_drag,.None) else { return }
+    let point = if g.command.block { block_pointer(s.layout,x,y) } else { [x.to_f64()+0.5,y.to_f64()+0.5] }
+    let n = g.command.points.len()
+    let time = stroke_elapsed(s.pen.tick,g.start)
+    if n > 0u64 && g.command.points[n-1u64][0] == point[0] && g.command.points[n-1u64][1] == point[1]
+        && (!g.timed || (g.command.points[n-1u64][6] == time && (!s.pen.active || g.command.points[n-1u64][2] == s.pen.pressure.to_f64()))) {
+        s.ink_drag = .Some(move g)
+        return
+    }
+    if g.timed {
+        let force = if s.pen.active { s.pen.pressure.to_f64() } else { 1.0f64 }
+        g.command.points.push([point[0],point[1],force,0.0,0.0,0.0,time,1.0,if s.pen.active { 1.0 } else { 0.0 }])
+    } else if s.pen.active { g.command.points.push([point[0],point[1],s.pen.pressure.to_f64()]) }
+    else { g.command.points.push([point[0],point[1]]) }
+    if heal_patterned(g.command) {
+        s.ink_drag = .Some(move g)
+        return
+    }
+    let other = if g.command.op == "paint.cloneStamp" { stamp_tab(s) } else { -1 }
+    if other == -2 { s.ink_drag = .Some(move g); ink_drag_finish(mut s,false); return }
+    let done = ink_replay_tabs(mut s.doc,mut g,true,s.tabs,other)
+    s.ink_drag = .Some(move g)
+    s.needs_composite = true
+    if !done { ink_drag_finish(mut s,false); s.status = "Stroke exceeds brush limits" }
+}
+
+priv fn ink_replay(mut d: Document,mut g: InkDrag,incremental: bool) -> bool {
+    let editor: Vec<Option<EditorTab>> = []
+    ink_replay_tabs(mut d,mut g,incremental,editor,-1)
+}
+
+priv fn ink_replay_tabs(mut d: Document,mut g: InkDrag,incremental: bool,editor: [Option<EditorTab>],other: i32) -> bool {
+    let .Some(run) = ink_placement(g.command,!g.grain.primary.levels.is_empty()) else { return false }
+    g.lagging = run.lagging
+    if g.sample_options is .Some(b) {
+        return sample_replay(mut d,g.command,b,g.swatch,g.background,g.grain,run,mut g.mix_cache,incremental).is_some()
+    }
+    if g.mixing is .Some(m) {
+        g.result = g.supply.clone()
+        return mix_replay(mut d,g.command,g.grain,run,m,ramp_rgba(g.swatch),mut g.result,mut g.mix_cache,incremental).is_some()
+    }
+    let pixel_mask = g.command.block && g.command.target.is_some()
+    let rgb = rgb_brush_target(d) || pixel_mask
+    let dirty: Vec<bool> = []
+    if incremental && rgb && !g.previous.is_empty() {
+        let tip = stroke_tip(PathCommand { op: "paint.stroke",size: g.command.size,hardness: g.command.hardness },false)
+        if g.command.block { tip.pad = block_pad(g.command.size) }
+        else if !g.grain.primary.levels.is_empty() { tip.pad = sample_pad(tip) }
+        tip.pad = projected_pad(g.command.brush,tip.pad)
+        dirty = brush_dirty(g.previous,run.centers,g.stylus,run.stylus,g.steps,run.steps,g.directions,run.directions,d.width(),d.height(),tip.pad)
+        if g.command.brush.dualBrush.enabled {
+            let p: Vec<f32> = []
+            let steps: Vec<u64> = []
+            let empty: Vec<Stylus> = []
+            let second = dual_tip(g.command)
+            if !g.grain.secondary.levels.is_empty() { second.pad = sample_pad(second) }
+            let changed = brush_dirty(g.secondary,run.secondary,empty,empty,steps,steps,p,p,d.width(),d.height(),second.pad)
+            for i in 0u64..dirty.len() { if changed[i] { dirty[i] = true } }
+        }
+    }
+    if (component_active(d.channels) || native_target(d.channels) || rgb) {
+        let j = d.active_layer().to_u64()
+        let w = d.width()
+        let cols = (w+63)/64
+        if !pixel_mask { brush_reset(mut d.layers.layers[j].extent,g.before.layers[j].extent,g.replay.previous) }
+        for tile in g.touched {
+            if !dirty.is_empty() && !dirty[tile] { continue }
+            let ox = (tile.to_i32()%cols)*64
+            let oy = (tile.to_i32()/cols)*64
+            for y in oy..std.num.min(d.height(),oy+64) {
+                for x in ox..std.num.min(w,ox+64) {
+                    let k = (y*w+x).to_u64()
+                    if pixel_mask {
+                        let .Some(plane) = g.before.layers[j].mask_pixels else { return false }
+                        d.layers.layers[j].mask.pixels[k] = plane.words[if plane.runs { 1u64 } else { k }]
+                        continue
+                    }
+                    if !g.before.layers[j].process.is_empty() { d.layers.layers[j].process[k] = g.before.layers[j].process[k] }
+                    d.layers.layers[j].canvas.pixels[k] = g.before.layers[j].pixels.words[if g.before.layers[j].pixels.runs { 1u64 } else { k }]
+                }
+            }
+        }
+    }
+    if g.before.channels_change is .Some(base) { ink_reset_tiles(mut d,base,g.touched) }
+    let target = d.channels.target
+    let bits = if pixel_mask { 0u32 } else if native_target(d.channels) { color_bits(d.channels) } else if component_active(d.channels) { d.channels.components } else if rgb { 7u32 } else { 0u32 }
+    let tabs: Vec<Option<Document>> = []
+    let done = ink_brush_source(mut d,g.command,target,g.tone,g.swatch,bits,mut g.touched,g.device,run,dirty,g.grain,g.background,mut g.replay,tabs,editor,other).is_some()
+    if pixel_mask { mask_rebuild(mut d.layers.layers[d.active_layer().to_u64()]) }
+    if incremental && rgb {
+        g.previous = move run.centers
+        g.secondary = move run.secondary
+        g.stylus = move run.stylus
+        g.steps = move run.steps
+        g.directions = move run.directions
+    }
+    done
+}
+
+priv fn ink_drag_finish(mut s: AppState,commit: bool) {
+    s.pen.active = false
+    let .Some(g) = std.mem.replace(mut s.ink_drag,.None) else { return }
+    let save = commit
+    if commit && g.healing { save = healing_commit(mut s,mut g) }
+    else if commit && g.finish {
+        g.command.brush.smoothing.catchUpOnEnd = true
+        save = ink_replay(mut s.doc,mut g,true)
+    }
+    if g.borrowed_paper { s.pen.paper = .Some(grain_return(mut g.grain)) }
+    if save {
+        s.history.record(move g.before)
+        s.doc.dirty = true
+        if stamp_op(g.command.op) {
+            if !heal_patterned(g.command) && g.command.stamp.aligned && !s.stamp.paired {
+                s.stamp.ax = g.command.points[0][0].to_i32()
+                s.stamp.ay = g.command.points[0][1].to_i32()
+                s.stamp.paired = true
+            }
+            s.status = if g.healing { "Healing Brush" } else { "Clone Stamp" }
+        }
+        else if g.command.op == "paint.blur" { s.status = "Blur" }
+        else if g.command.op == "paint.smudge" { s.status = "Smudge" }
+        else if g.command.op == "paint.sharpen" { s.status = "Sharpen" }
+        else if g.command.op == "paint.dodge" { s.status = "Dodge" }
+        else if g.command.op == "paint.burn" { s.status = "Burn" }
+        else if g.command.op == "paint.sponge" { s.status = "Sponge" }
+        else if g.command.op == "paint.colorReplacement" { s.status = "Color Replacement" }
+        else if g.sample_options.is_some() { s.status = "Background Eraser" }
+        else if g.mixing.is_some() {
+            s.pigment.paint = move g.result
+            s.status = "Mixer Brush  |  Alt+click: sample  |  Alt+X: settings"
+        } else { s.status = "Painted ${ink_label(s.doc.channels)}" }
+    } else {
+        if std.mem.replace(mut g.before.channels_change,.None) is .Some(base) { s.doc.channels = move base }
+        let _ = g.before.apply(mut s.doc.layers)
+        s.doc.dirty = g.dirty
+        s.status = "Ink stroke cancelled"
+    }
+    s.needs_composite = true
+}

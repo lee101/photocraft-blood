@@ -1,0 +1,55 @@
+namespace openshopblood
+
+// PhotoCraft's ordinary CMYK compositor only handles separable adjustments.
+// A mixer instead uses the native Normal stack, or the display compositor
+// when a blend, clip or isolated adjustment makes that stack ineligible.
+priv fn mixer_collect(s: LayerStack,mut t: PressTree,parent: u64,adjustments: bool) -> bool {
+    let i = t.first[parent]
+    while i < s.layers.len() {
+        let j = i
+        i = t.next[j]
+        let l = s.layers[j]
+        if !l.visible { continue }
+        if l.node.clipped || l.blend_mode != .Normal { return false }
+        if l.node.kind == .Group {
+            if press_strength(l) < 1.0f32 || l.fill_alpha != 255u8 || (l.has_mask && l.mask_enabled) { return false }
+            if !mixer_collect(s,mut t,j,adjustments && l.node.pass_through) { return false }
+        } else {
+            if l.has_mask && l.mask_enabled && l.properties.feather > 0.0f32 { return false }
+            if !adjustments && l.node.kind == .Adjustment { return false }
+            t.ink_steps.push(j)
+        }
+    }
+    true
+}
+
+priv fn mixer_native(s: LayerStack,t: PressTree,k: u64,display: [f32],separate: [f32]) -> [f32; 5] {
+    let p = [0.0f32; 5]
+    for j in t.ink_steps {
+        let l = s.layers[j]
+        let mask = if l.has_mask && l.mask_enabled { mask_value(l,k) } else { 1.0f32 }
+        let fill = if l.process_fill >= 0 { l.process_fill.to_f32()/100.0f32 } else { l.fill_alpha.to_f32()/255.0f32 }
+        let opacity = press_strength(l)*fill
+        if l.node.kind == .Adjustment {
+            let ink = press_adjust_content(p,l,t,j,display,separate)
+            let w = opacity*mask
+            for u in 0u64..4u64 {
+                let v = openshopblood.press_math.adjusted(p[u],ink[u],w)
+                p[u] = (255u8-ink_byte8(1.0f32-v)).to_f32()/255.0f32
+            }
+            p[4] = ink_byte8(p[4]).to_f32()/255.0f32
+        } else {
+            let alpha = (l.canvas.pixels[k]>>24).to_f32()/255.0f32*opacity*mask
+            if alpha <= 0.0f32 { continue }
+            let keep = p[4]*(1.0f32-alpha)
+            let ink = ramp_rgba(~l.process[k])
+            p[4] = alpha+keep
+            for u in 0u64..4u64 {
+                p[u] = if alpha >= 1.0f32 { ink[u] } else { (ink[u]*alpha+p[u]*keep)/p[4] }
+            }
+        }
+    }
+    if p[4] <= 0.0f32 { return [0.0f32; 5] }
+    let rgb = coated_rgb(display,[p[0],p[1],p[2],p[3]])
+    [rgb[0],rgb[1],rgb[2],0.0f32,p[4]]
+}

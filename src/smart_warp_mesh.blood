@@ -1,0 +1,50 @@
+namespace openshopblood
+
+// Top-level mesh parameters cover the contents, even if the inverse image
+// of the warp box reaches beyond them. Pad those edges with constant patches.
+priv fn smart_pad_axis(knots: [f64],extent: f64,left: f64,right: f64) -> Option<(Vec<f64>,i32)> {
+    let span = right-left
+    let k: Vec<f64> = []
+    let prepend = -left/span > 1e-9
+    if prepend { k.push(0.0) }
+    for x in knots { k.push((x*extent-left)/span) }
+    if (right-extent)/span > 1e-9 { k.push(1.0) }
+    k[0] = 0.0
+    let last = k.len()-1u64
+    k[last] = 1.0
+    if !warp_knots(k) { return .None }
+    .Some((move k,if prepend { 3i32 } else { 0i32 }))
+}
+
+priv fn smart_content_mesh(obj: SmartObject,g: WarpGrid,b: [f64],inv: [f64; 9]) -> Option<WarpSpec> {
+    let w = obj.width.to_f64()
+    let h = obj.height.to_f64()
+    let bounds: Vec<f64> = [std.num.min(b[0],0.0),std.num.min(b[1],0.0),std.num.max(b[2],w),std.num.max(b[3],h)]
+    let ax = smart_pad_axis(g.us,w,bounds[0],bounds[2])?
+    let ay = smart_pad_axis(g.vs,h,bounds[1],bounds[3])?
+    let cols = g.us.len().to_i32()*3-2
+    let rows = g.vs.len().to_i32()*3-2
+    let points: Vec<Vec<f64>> = []
+    for j in 0i32..(ay.0.len().to_i32()*3-2) {
+        let y = std.num.min(rows-1,std.num.max(0,j-ay.1))
+        for i in 0i32..(ax.0.len().to_i32()*3-2) {
+            let x = std.num.min(cols-1,std.num.max(0,i-ax.1))
+            let p = g.points[(y*cols+x).to_u64()]
+            let q = warp_project(inv,p.x,p.y)?
+            points.push([q.x,q.y])
+        }
+    }
+    let mesh = WarpMesh { us: ax.0.clone(),vs: ay.0.clone(),points: move points }
+    .Some(WarpSpec { style: "custom",bounds: move bounds,mesh: .Some(move mesh) })
+}
+
+priv fn smart_store_warp(obj: SmartObject,w: WarpSpec,g: WarpGrid,m: [f64; 9]) -> Option<WarpSpec> {
+    let inv = outline_inverse(m)?
+    let k = warp_kind(w.style)?
+    if k == 17 && w.content_knots {
+        let bounds = warp_box(inv,w.bounds)?
+        return smart_content_mesh(obj,g,bounds,inv)
+    }
+    if k >= 16 && !warp_upright(m) { return smart_fit_through(g,m,inv,warp_box(inv,w.bounds)?) }
+    warp_reframe(w,inv)
+}

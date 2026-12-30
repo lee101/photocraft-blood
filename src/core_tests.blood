@@ -4,11 +4,11 @@ test "blend modes valid, names, cycle, and math" {
     assert blend_mode_valid(0)
     assert blend_mode_valid(13)
     assert !blend_mode_valid(-1)
-    assert !blend_mode_valid(14)
+    assert !blend_mode_valid(33)
     assert blend_mode_name(.Normal) == "Normal"
     assert blend_mode_name(.Exclusion) == "Exclusion"
-    assert blend_mode_cycle(.Normal, -1) == .Exclusion
-    assert blend_mode_cycle(.Exclusion, 1) == .Normal
+    assert blend_mode_cycle(.Normal, -1) == .PaintNetColorDodge
+    assert blend_mode_cycle(.PaintNetColorDodge, 1) == .Normal
     assert blend_mode_channel(.Multiply, 128u8, 255u8) == 128u8
     assert blend_mode_channel(.Multiply, 128u8, 0u8) == 0u8
     assert blend_mode_channel(.Screen, 0u8, 128u8) == 128u8
@@ -210,7 +210,7 @@ test "all 8 basic and 13 advanced adjustments" {
     assert inv_c.get_pixel(0, 0) == 0xFFEF2030u32
 }
 
-test "all 18 filters with defaults" {
+test "all 72 filters with defaults or required inputs" {
     let .Some(orig) = Canvas.new(24, 24) else { assert false }
     orig.gradient_fill(0, 0, 23, 23, 0xFF336699u32, 0xFFEEAA44u32, .Linear)
     orig.draw_rect_filled(6, 6, 17, 17, 0xFFCC2244u32)
@@ -218,9 +218,11 @@ test "all 18 filters with defaults" {
         let .Some(f) = os_filter_from_i32(fi) else { assert false }
         let p = os_filter_default_params(f)
         let tmp = orig.clone()
+        if f == .Displace { assert !tmp.apply_filter(f,p); continue }
         assert tmp.apply_filter(f, p)
         assert tmp.width == 24 && tmp.height == 24
-        assert (tmp.get_pixel(12, 12) >> 24) == 0xFFu32
+        let alpha = if f == .ColorToAlpha { 221u32 } else { 255u32 }
+        assert (tmp.get_pixel(12, 12) >> 24) == alpha
     }
     assert os_luminance_rgb(255u8, 255u8, 255u8) == 255u8
     assert os_luminance_rgb(0u8, 0u8, 0u8) == 0u8

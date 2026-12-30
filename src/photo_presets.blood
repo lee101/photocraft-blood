@@ -1,0 +1,80 @@
+namespace openshopblood
+
+// PhotoCraft 364af956: engine-core PHOTO_FILTERS, in menu order.
+priv fn photo_preset_id(key: str) -> i32 {
+    match key {
+        "warming85" => 0,
+        "warmingLBA" => 1,
+        "warming81" => 2,
+        "cooling80" => 3,
+        "coolingLBB" => 4,
+        "cooling82" => 5,
+        "red" => 6,
+        "orange" => 7,
+        "yellow" => 8,
+        "green" => 9,
+        "cyan" => 10,
+        "blue" => 11,
+        "violet" => 12,
+        "magenta" => 13,
+        "sepia" => 14,
+        "deepRed" => 15,
+        "deepBlue" => 16,
+        "deepEmerald" => 17,
+        "deepYellow" => 18,
+        "underwater" => 19,
+        _ => -1,
+    }
+}
+
+priv fn photo_preset_name(i: u64) -> str {
+    match i {
+        0u64 => "Warming Filter (85)",
+        1u64 => "Warming Filter (LBA)",
+        2u64 => "Warming Filter (81)",
+        3u64 => "Cooling Filter (80)",
+        4u64 => "Cooling Filter (LBB)",
+        5u64 => "Cooling Filter (82)",
+        6u64 => "Red",
+        7u64 => "Orange",
+        8u64 => "Yellow",
+        9u64 => "Green",
+        10u64 => "Cyan",
+        11u64 => "Blue",
+        12u64 => "Violet",
+        13u64 => "Magenta",
+        14u64 => "Sepia",
+        15u64 => "Deep Red",
+        16u64 => "Deep Blue",
+        17u64 => "Deep Emerald",
+        18u64 => "Deep Yellow",
+        19u64 => "Underwater",
+        _ => "Custom",
+    }
+}
+
+priv fn photo_preset(i: u64) -> u32 {
+    match i {
+        0u64 => 0xffec8a00u32,
+        1u64 => 0xfffa9600u32,
+        2u64 => 0xffebb113u32,
+        3u64 => 0xff006dffu32,
+        4u64 => 0xff005dffu32,
+        5u64 => 0xff00b5ffu32,
+        6u64 => 0xffea1a1au32,
+        7u64 => 0xfff38417u32,
+        8u64 => 0xfff9e31cu32,
+        9u64 => 0xff19c919u32,
+        10u64 => 0xff1dcbeau32,
+        11u64 => 0xff1d35eau32,
+        12u64 => 0xff9b1deau32,
+        13u64 => 0xffe318e3u32,
+        14u64 => 0xffac7a33u32,
+        15u64 => 0xffff0000u32,
+        16u64 => 0xff0022cdu32,
+        17u64 => 0xff008d00u32,
+        18u64 => 0xffffd500u32,
+        19u64 => 0xff00c2b1u32,
+        _ => 0xff000000u32,
+    }
+}

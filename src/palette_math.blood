@@ -1,0 +1,13 @@
+namespace openshopblood.palette_math
+
+pub fn distance(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((v_r * v_r) + (v_g * v_g)) + (v_b * v_b))
+}
+
+pub fn black(v_r: f32, v_g: f32, v_b: f32, v_alpha: f32) -> bool {
+    ((((((v_r + v_g) + v_b) / 3.0) * v_alpha) + (1.0 - v_alpha)) < 0.5)
+}
+
+pub fn gray(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.299 * v_r) + (0.587 * v_g)) + (0.114 * v_b))
+}

@@ -1,0 +1,65 @@
+namespace openshopblood
+
+priv fn smart_sampling_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let .Some(obj) = s.doc.layers.layers[s.doc.active_layer().to_u64()].smart else { return }
+    let method = if obj.interpolation < 0 { 2 } else { obj.interpolation }
+    sdl_draw_text(s.renderer,s.font,"Interpolation",70,30,0xffdadce4u32)
+    let names = ["Nearest","Bilinear","Bicubic"]
+    for i in 0i32..3i32 {
+        let x = 180+i*86
+        sdl_fill_rect(s.renderer,x,27,83,21,if method == i { 0xff216ca1u32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,names[i.to_u64()],x+10,30,0xffeeeeeeu32)
+    }
+    sdl_fill_rect(s.renderer,442,27,142,21,0xff414149u32)
+    sdl_draw_text(s.renderer,s.font,"Reset Transform",452,30,0xffeeeeeeu32)
+    if s.layout.window_width >= 980 {
+        let help = if obj.warp.is_some() { "Warp uses its mesh sampler" } else { "Drag to move or drag a corner for perspective" }
+        sdl_draw_text(s.renderer,s.font,help,598,30,0xffdadce4u32)
+    }
+}
+
+priv fn smart_reset_available(d: Document) -> bool {
+    let i = d.active_layer()
+    rgb_editable(d) && i >= 0 && d.layers.layers[i.to_u64()].smart.is_some()
+}
+
+priv fn smart_reset_action(mut s: AppState) {
+    let i = s.doc.active_layer()
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    let .Some(result) = smart_reset(mut s.doc,i) else {
+        s.status = "Cannot reset transform: check layer locks, masks and source"
+        return
+    }
+    if !result.changed {
+        s.status = "Smart Object is already at its original size and orientation"
+        return
+    }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = "Smart Object transform reset"
+}
+
+priv fn smart_sampling_click(mut s: AppState,x: i32) -> bool {
+    if s.tool != .Move || s.file_mode != .None || s.typing.is_some() || s.smart_drag.is_some()
+        || mask_target(s) || quick_on(s.doc.channels) || (s.channel_panel.open && component_active(s.doc.channels))
+        || (fx_current(s) && (s.fx.mask || (s.fx.selected >= 0 && s.fx.selected < fx_count(s)))) { return false }
+    let i = s.doc.active_layer()
+    if i < 0 { return false }
+    if x >= 442 && x < 584 && s.doc.layers.layers[i.to_u64()].smart.is_some() {
+        smart_reset_action(mut s)
+        return true
+    }
+    if x < 180 || x >= 438 || (x-180)%86 >= 83 { return false }
+    let .Some(obj) = s.doc.layers.layers[i.to_u64()].smart else { return false }
+    let method = (x-180)/86
+    if obj.interpolation == method { return true }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return true }
+    if !smart_set_sampling(mut s.doc,i,method) {
+        s.status = "Cannot change interpolation: check layer locks and source"
+        return true
+    }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = "Smart Object interpolation changed"
+    true
+}

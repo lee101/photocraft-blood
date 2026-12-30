@@ -1,0 +1,83 @@
+namespace openshopblood
+
+// The pickup square follows the maximum tip size, not a pressure-scaled dab.
+priv fn smudge_square(dab: MixDab,radius: i32) -> [i32; 4] {
+    let x = std.f64.floor(dab.center.x).to_i32()
+    let y = std.f64.floor(dab.center.y).to_i32()
+    [x-radius,y-radius,x+radius+1,y+radius+1]
+}
+
+priv fn smudge_load(d: Document,mut w: MixWork,box: [i32; 4],finger: bool,front: [f32; 5]) -> bool {
+    let side = (box[2]-box[0]).to_u64()
+    let n = side*side
+    if w.keys.len() < n { w.keys = Vec.filled(n,0u64) }
+    if !finger && !mix_tiles(d,mut w,box) { return false }
+    w.smear = Vec.filled(n,front)
+    if finger {
+        if w.fmt.plane == .Color && front[4] != 1.0f32 {
+            for p in mut w.smear {
+                for ch in 0u64..w.fmt.channels { p[ch] *= p[4] }
+            }
+        }
+        return true
+    }
+    for i in 0u64..n {
+        let key = w.keys[i]
+        let p = if w.focus_all { w.spatial[key] } else { w.pixels[key] }
+        if w.fmt.plane == .Color {
+            for ch in 0u64..w.fmt.channels { p[ch] *= p[4] }
+        } else { p[4] = 1.0f32 }
+        w.smear[i] = p
+    }
+    true
+}
+
+priv fn smudge_apply(d: Document,mut w: MixWork,buf: FocusBuffer,r: [i32; 4],box: [i32; 4]) -> bool {
+    let width = (r[2]-r[0]).to_u64()
+    let side = (box[2]-box[0]).to_u64()
+    let keep = buf.strength
+    let channels = w.fmt.channels
+    let blend = mix_rgb(w.fmt) && buf.mode != .Normal
+    for y in r[1]..r[3] {
+        let row = (y-r[1]).to_u64()*width
+        let line = std.num.max(0,y-box[1]).to_u64()*side
+        for x in r[0]..r[2] {
+            let i = row+(x-r[0]).to_u64()
+            let cov = w.cover[i]
+            if cov <= 0.0f32 { continue }
+            let key = w.keys[i]
+            let p = if buf.all { w.spatial[key] } else { w.pixels[key] }
+            if x < box[0] || y < box[1] || x >= box[2] || y >= box[3] {
+                if buf.all { w.pixels[key] = p }
+                continue
+            }
+            let q = w.smear[line+(x-box[0]).to_u64()]
+            if q[4] > 1e-6f32 && q[4] != 1.0f32 {
+                for ch in 0u64..channels { q[ch] /= q[4] }
+            }
+            let out = focus_blur(w.fmt,.Normal,p,q,if blend { keep } else { cov*keep })
+            if blend {
+                // Non-normal modes always blend against the pre-stroke pixel.
+                let base = if buf.all { mix_composite(d,w.fmt,w.layer,x,y,w.original[key]) } else { ramp_rgba(w.original[key][0]) }
+                let rgb = focus_blend(buf.mode,base,[out[0],out[1],out[2],out[4]])
+                for ch in 0u64..3u64 { out[ch] = openshopblood.smudge_math.backdrop(out[ch],rgb[ch],base[3]) }
+                out = focus_blur(w.fmt,.Normal,p,out,cov)
+            }
+            if w.fmt.gray { out[1] = out[0]; out[2] = out[0] }
+            w.pixels[key] = out
+            if buf.all { w.spatial[key] = out }
+        }
+    }
+    if keep == 1.0f32 { return true }
+    if !mix_tiles(d,mut w,box) { return false }
+    for i in 0u64..w.smear.len() {
+        let key = w.keys[i]
+        let p = if buf.all { w.spatial[key] } else { w.pixels[key] }
+        let a = if w.fmt.plane == .Color { p[4] } else { 1.0f32 }
+        let v = w.smear[i]
+        for ch in 0u64..channels { v[ch] = openshopblood.smudge_math.pickup(v[ch],p[ch],a,keep) }
+        v[4] = openshopblood.smudge_math.pickup(v[4],a,1.0f32,keep)
+        w.smear[i] = v
+    }
+    true
+}

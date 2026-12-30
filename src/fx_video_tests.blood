@@ -1,0 +1,33 @@
+namespace openshopblood
+
+test "De-Interlace interpolates four rows and extrapolates the last kept row" {
+    let .Some(c) = Canvas.new(1,7) else { assert false }
+    let src = [0xff000014u32,0u32,0xff000028u32,0u32,0xff000064u32,0u32,0xff0000c8u32]
+    for i in 0u64..7u64 { c.pixels[i] = src[i] }
+    fx_deinterlace(mut c,FxField { even:true },.None)
+    assert c.pixels[1] == 0xff00001eu32
+    assert c.pixels[3] == 0xff00003eu32
+    assert c.pixels[5] == 0xff00009cu32
+    assert c.pixels[6] == 0xff0000d2u32
+}
+
+test "De-Interlace uses selection-relative field numbers and leaves an unpaired odd line" {
+    let .Some(c) = Canvas.new(1,4) else { assert false }
+    let src = [0xff000001u32,0xff000002u32,0xff000003u32,0xff000004u32]
+    for i in 0u64..4u64 { c.pixels[i] = src[i] }
+    fx_deinterlace(mut c,FxField { duplicate:true },.Some(SelectionBounds { x0:0,y0:1,x1:0,y1:3 }))
+    assert c.pixels[0] == src[0] && c.pixels[1] == src[2] && c.pixels[3] == src[3]
+    let p = fx_field_mix([0x00ff0000u32,0xff0000ffu32,0u32,0u32],[1,1,0,0],2,true)
+    assert p == 0x800000ffu32
+}
+
+test "NTSC Colors preserves safe RGB and alpha, compressing saturated signals" {
+    let .Some(c) = Canvas.new(3,1) else { assert false }
+    c.pixels[0] = 0x58ff0000u32
+    c.pixels[1] = 0x9aff00ffu32
+    c.pixels[2] = 0xffffff00u32
+    fx_ntsc(mut c,true)
+    assert c.pixels[0] == 0x58b50000u32
+    assert c.pixels[1] == 0x9ad200d2u32
+    assert c.pixels[2] == 0xffffff00u32
+}

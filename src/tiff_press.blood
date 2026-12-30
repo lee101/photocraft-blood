@@ -1,0 +1,114 @@
+namespace openshopblood
+
+priv fn tif_press_direct(s: LayerStack,layered: bool) -> bool {
+    if s.layers.len() != 1u64 { return false }
+    let l = s.layers[0]
+    l.node.kind == .Raster && l.visible && !l.has_mask && l.blend_mode == .Normal
+        && l.fill_alpha == 255u8 && press_strength(l) == 1.0f32 && (!layered || (l.protection&1u32) != 0u32)
+        && l.process.len() == s.width.to_u64()*s.height.to_u64()
+}
+
+priv fn tif_press_rows(mut l: Layer,b: TifBlock,data: [u8]) {
+    let step = if b.planar { 1u64 } else { b.samples }
+    let first = if b.planar { b.plane } else { 0u64 }
+    let last = if b.planar { first+1u64 } else if b.alpha != 0u64 { 5u64 } else { 4u64 }
+    let shifts = [16u32,8u32,0u32,24u32,0u32]
+    for j in first..last {
+        for y in 0u64..b.rows {
+            let src = y*b.stride*step+j-first
+            let row = b.first.to_i64()+y.to_i64()*b.down
+            let prev = 0u32
+            for x in 0u64..b.cols {
+                let dst = (row+x.to_i64()*b.across).to_u64()
+                let v = (prev+data[src].to_u32())&255u32
+                if b.predictor == 2u64 { prev = v }
+                if j == 4u64 {
+                    l.canvas.pixels[dst] = v<<24
+                    if b.alpha == 1u64 {
+                        let p = ~l.process[dst]
+                        for shift in [16u32,8u32,0u32,24u32] {
+                            let ink = openshopblood.tiff_press_math.straight((p>>shift)&255u32,v)
+                            l.process[dst] = openshopblood.tiff_press_math.deposit(l.process[dst],ink,shift)
+                        }
+                    }
+                } else {
+                    l.process[dst] = openshopblood.tiff_press_math.deposit(l.process[dst],v,shifts[j])
+                }
+                src += step
+            }
+        }
+    }
+}
+
+priv fn tif_press_finish(mut stack: LayerStack,mut ch: ChannelSet,keep: bool) -> Option<()> {
+    if !ch.icc.is_empty() && ch.icc != coated_profile()? { return .None }
+    let table = coated_table(true)?
+    ch.eyes = 15u32
+    if press_stack(stack) {
+        if !press_install(mut stack,table) { return .None }
+        if stack.layers.len() == 1u64 && !stack.layers[0].process_alpha && !stack.layers[0].has_mask
+            && stack.layers[0].visible && stack.layers[0].opacity_percent == 100
+            && stack.layers[0].fill_alpha == 255u8 && stack.layers[0].blend_mode == .Normal {
+            if keep { ch.cmyk = std.mem.replace(mut stack.layers[0].process,[]) }
+            stack.layers[0].process = []
+        }
+    } else {
+        if stack.layers.len() != 1u64 { return .None }
+        let raw = stack.layers[0].canvas.pixels.clone()
+        cmyk_render(raw,mut stack.layers[0].canvas.pixels,table,0u32)
+        if keep { ch.cmyk = move raw }
+    }
+    .Some(())
+}
+
+// Average ink densities, not inverted PSD plate bytes: half ties round
+// toward more ink. Each level uses the already quantized previous level.
+priv fn tif_press_half(c: Canvas,plates: [u32],alpha: bool,matted: bool,mut next: Vec<u32>) -> Option<Canvas> {
+    let half = Canvas.new((c.width+1)/2,(c.height+1)/2)?
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    let shifts = [16u32,8u32,0u32,24u32]
+    let dst = 0u64
+    for y in 0u64..half.height.to_u64() {
+        let top = y*2u64
+        let bottom = std.num.min(h,top+2u64)
+        for x in 0u64..half.width.to_u64() {
+            let left = x*2u64
+            let right = std.num.min(w,left+2u64)
+            let total = [0u32; 4]
+            let weight = 0u32
+            for sy in top..bottom {
+                for sx in left..right {
+                    let k = sy*w+sx
+                    let a = c.pixels[k]>>24
+                    let v = ~plates[k]
+                    let factor = if alpha { a } else { 255u32 }
+                    for j in 0u64..4u64 {
+                        let ink = (v>>shifts[j])&255u32
+                        if !alpha && !matted { ink = openshopblood.tiff_press_math.matte(ink,a) }
+                        total[j] += ink*factor
+                    }
+                    weight += factor
+                }
+            }
+            let n = ((right-left)*(bottom-top)).to_u32()
+            half.pixels[dst] = openshopblood.tiff_level_math.average(weight,n)<<24
+            let p = 0u32
+            for j in 0u64..4u64 {
+                p |= openshopblood.tiff_level_math.average(total[j],weight)<<shifts[j]
+            }
+            next.push(~p)
+            dst += 1u64
+        }
+    }
+    .Some(move half)
+}
+
+priv fn tif_press_pixel(mut band: Vec<u8>,plate: u32,alpha: u32,transparent: bool) {
+    for shift in [16u32,8u32,0u32,24u32] {
+        let ink = ((~plate)>>shift)&255u32
+        let sample = if transparent { ink } else { openshopblood.tiff_press_math.matte(ink,alpha) }
+        band.push(sample.to_u8())
+    }
+    if transparent { band.push(alpha.to_u8()) }
+}

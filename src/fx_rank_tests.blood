@@ -1,0 +1,58 @@
+namespace openshopblood
+
+test "Sliding RGBA rank matches a full window on narrow strips and repeated edges" {
+    for w in [1i32,2i32,13i32] {
+        for h in [1i32,3i32,8i32] {
+            let .Some(c) = Canvas.new(w,h) else { assert false }
+            for i in 0u64..c.pixels.len() { c.pixels[i] = bench_lcg(i.to_u32()) }
+            let slow = c.clone()
+            let fast = c.clone()
+            for r in [1i32,2i32,5i32,17i32] {
+                for square in [false,true] {
+                    let t = if square { 34.0f32 } else { 0.0f32 }
+                    fx_rank_direct(c,mut slow,r,square,t)
+                    fx_rank_render(c.pixels,mut fast,r,square,t)
+                    assert slow.pixels == fast.pixels
+                }
+            }
+        }
+    }
+}
+
+test "Dust tests RGB jointly at a strict threshold and alpha independently" {
+    let .Some(c) = Canvas.new(3,3) else { assert false }
+    c.clear(0x80404040u32)
+    c.pixels[4] = 0x85414a42u32
+    let src = c.pixels.clone()
+    fx_rank_render(src,mut c,1,true,10.0f32)
+    assert c.pixels[4] == 0x85414a42u32
+    fx_rank_render(src,mut c,1,true,9.0f32)
+    assert c.pixels[4] == 0x85404040u32
+    fx_rank_render(src,mut c,1,true,4.0f32)
+    assert c.pixels[4] == 0x80404040u32
+}
+
+test "Dust replaces any positive feather coverage and keeps unselected specks" {
+    let .Some(d) = Document.new(7,3,0xff000000u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[8] = 0xffffffffu32
+    d.layers.layers[0].canvas.pixels[12] = 0xffffffffu32
+    d.selection.active = true
+    d.selection.mask[8] = 1u8
+    assert d.apply_filter(.DustScratches,os_filter_default_params(.DustScratches))
+    assert d.layers.layers[0].canvas.pixels[8] == 0xff000000u32
+    assert d.layers.layers[0].canvas.pixels[12] == 0xffffffffu32
+}
+
+test "Median refuses a wholly empty raster and retains decimal descriptor radius" {
+    let .Some(d) = Document.new(4,4,0u32) else { assert false }
+    assert !d.apply_filter(.Median,os_filter_default_params(.Median))
+    let item = fx_default(.Median,os_filter_default_params(.Median))
+    item.radius_px = .Some(510.5)
+    assert fx_detail_radius(item) == 500.0
+    let data = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut data,item)
+    let bytes = std.bytes.Bytes.into_vec(move data)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert back.radius_px == .Some(510.5)
+}

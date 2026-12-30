@@ -1,0 +1,75 @@
+namespace openshopblood
+
+priv fn size_ramp(move ramp: Option<Ramp>,sx: f64,sy: f64) -> Option<Ramp> {
+    let .Some(g) = move ramp else { return .None }
+    let a = g.angle.to_f64()*0.017453292519943295
+    let angle = std.f64.atan2(sy*std.f64.sin(a),sx*std.f64.cos(a))*57.29577951308232
+    if std.f64.abs(angle-std.f64.round(angle)) < 0.000001 { angle = std.f64.round(angle) }
+    if angle <= -180.0 { angle += 360.0 }
+    g.angle = angle.to_f32()
+    .Some(move g)
+}
+
+priv fn size_texture_paint(move texture: Option<PatternPlacement>,sx: f64,sy: f64,k: f32) -> Option<PatternPlacement> {
+    let .Some(pt) = move texture else { return .None }
+    pt.scale = std.num.min(10.0f32,std.num.max(0.01f32,pt.scale*k))
+    pt.dx = openshopblood.live_math.phase(pt.dx.to_f64(),sx).to_f32()
+    pt.dy = openshopblood.live_math.phase(pt.dy.to_f64(),sy).to_f32()
+    .Some(move pt)
+}
+
+// Keep the transformed path exact; live parameters describe the next
+// geometric edit and need not regenerate an anisotropically scaled arc.
+priv fn size_shape(spec: ShapeSpec,sx: f64,sy: f64,k: f32) -> ShapeSpec {
+    let sh = spec.clone()
+    sh.a = xform_pt(spec.a,sx,0.0,0.0,sy,0.0,0.0)
+    sh.b = xform_pt(spec.b,sx,0.0,0.0,sy,0.0,0.0)
+    let small = std.num.min(sx,sy)
+    sh.radius *= small
+    for j in 0u64..4u64 { sh.radii[j] *= small }
+    if spec.kind == .Line {
+        if spec.arrow_start || spec.arrow_end {
+            sh = shape_resize(spec,sx,sy,0,0)
+        } else {
+            let len = tr_len(tr_sub(spec.b,spec.a))
+            let next = tr_len(tr_sub(sh.b,sh.a))
+            sh.weight *= if len > 0.0 && next > 0.0 { openshopblood.live_math.line_scale(sx,sy,len,next) } else { small }
+        }
+    }
+    if sh.stroke.enabled { sh.stroke.width *= k }
+    sh.texture = size_texture_paint(std.mem.replace(mut sh.texture,.None),sx,sy,k)
+    sh.stroke.texture = size_texture_paint(std.mem.replace(mut sh.stroke.texture,.None),sx,sy,k)
+    sh.ramp = size_ramp(std.mem.replace(mut sh.ramp,.None),sx,sy)
+    sh.stroke.ramp = size_ramp(std.mem.replace(mut sh.stroke.ramp,.None),sx,sy)
+    sh
+}
+
+// Imported fills can carry pixels a fresh evaluation cannot reproduce.
+// A scalar pattern period can follow only a proportional, unclamped resize.
+priv fn size_keep_fill(p: LiveFill,w: i32,h: i32,sx: f64,sy: f64,k: f32,resize: bool) -> bool {
+    if !p.authored { return false }
+    if !resize { return sx <= 1.0 && sy <= 1.0 }
+    if p.pattern is .Some(pt) {
+        let tolerance = openshopblood.live_math.tolerance(w.to_f64(),h.to_f64())
+        let scale = pt.scale*k
+        return std.f64.abs(sx-sy) <= tolerance && scale >= 0.01f32 && scale <= 10.0f32
+    }
+    true
+}
+
+priv fn size_fill(mut l: Layer,tiles: [PatternTile],sx: f64,sy: f64,k: f32,resize: bool) -> bool {
+    let .Some(p) = std.mem.replace(mut l.paint,.None) else { return false }
+    if resize {
+        p.pattern = size_texture_paint(std.mem.replace(mut p.pattern,.None),sx,sy,k)
+        p.ramp = size_ramp(std.mem.replace(mut p.ramp,.None),sx,sy)
+    }
+    if p.pattern is .Some(pt) && pat_find(tiles,pt.id).is_none() { return false }
+    let authored = p.authored
+    if authored {
+        if p.ramp is .Some(g) { p.frame = fill_frame(l,g.align) }
+        if p.pattern is .Some(pt) { p.frame = fill_frame(l,pt.link) }
+    }
+    l.paint = .Some(move p)
+    if !authored { fill_redraw(mut l,tiles,true) }
+    true
+}

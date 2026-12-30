@@ -1,0 +1,77 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct VibSettings {
+    // Temperature, Tint, Vibrance, Saturation.
+    values: [f32; 4] = [0.0f32; 4],
+    legacy: bool = false,
+    original: bool = false,
+}
+
+priv fn vib_modern(p: VibSettings) -> bool {
+    !p.legacy && ((p.values[2] != 0.0f32) != (p.values[3] != 0.0f32))
+}
+
+priv fn vib_weight(c: [f32; 3],mx: f32,d: f32) -> f32 {
+    let h = if mx == c[0] { (c[1]-c[2])/d }
+        else if mx == c[1] { (c[2]-c[0])/d+2.0f32 }
+        else { (c[0]-c[1])/d+4.0f32 }
+    if h < 0.0f32 { h += 6.0f32 }
+    h *= 60.0f32
+    if h <= 30.0f32 { return 1.0f32 }
+    if h < 45.0f32 { return (45.0f32-h)/15.0f32 }
+    if h < 300.0f32 { return 0.0f32 }
+    (h-300.0f32)/60.0f32
+}
+
+priv fn vib_linear(c: [f32; 3],v: f32) -> [f32; 3] {
+    let mx = std.num.max(c[0],std.num.max(c[1],c[2]))
+    let mn = std.num.min(c[0],std.num.min(c[1],c[2]))
+    if mx <= 0.0f32 || mx-mn <= 0.000000001f32 { return c }
+    let t = 1.0f32-mn/mx
+    let x = 1.0f32-t
+    let z = std.num.max(0.0f32,1.0f32-mx)
+    let shape = t*x*(2.0f32-t+t*t)*mx*z
+    let t2 = t
+    let v2 = mx
+    if v < 0.0f32 {
+        let shadow = std.num.max(0.0f32,1.0f32-mx*16.0f32)
+        t2 = openshopblood.vib_math.reduced(t,-v)*(1.0f32+v*shadow*shadow)
+        v2 = mx+v*shape
+    } else {
+        let w = vib_weight(c,mx,mx-mn)
+        let a = openshopblood.vib_math.ordinary(t,x,z,v)
+        let b = openshopblood.vib_math.skin(t,x,z,v)
+        t2 = std.num.min(1.0f32,t+v*t*x*std.num.max(0.0f32,a+w*(b-a)))
+        v2 = mx+v/4.0f32*shape
+    }
+    let m2 = v2*(1.0f32-t2)
+    let k = (v2-m2)/(mx-mn)
+    [m2+(c[0]-mn)*k,m2+(c[1]-mn)*k,m2+(c[2]-mn)*k]
+}
+
+priv fn vib_content(base: [f32; 5],p: VibSettings,g: VibGrid,table: [f32]) -> [f32; 5] {
+    let c = vib_sample(g,[base[0],base[1],base[2]])
+    let v = p.values[2]/100.0f32
+    let s = p.values[3]/100.0f32
+    if !(g.n > 0u64 && vib_modern(p)) {
+        for i in 0u64..3u64 { c[i] = lt_linear(c[i],table) }
+        if v != 0.0f32 { c = vib_linear(c,v) }
+        if s != 0.0f32 {
+            let grey = 0.288f32*c[0]+0.712f32*c[1]
+            for i in 0u64..3u64 { c[i] = grey+(1.0f32+s)*(c[i]-grey) }
+        }
+        for i in 0u64..3u64 { c[i] = photo_gamma(ramp_unit(c[i])) }
+    }
+    [c[0],c[1],c[2],base[3],base[4]]
+}
+
+priv fn vib_pixels(mut pixels: Vec<u32>,p: VibSettings) {
+    let g = vib_build(p,true)
+    let table = photo_table()
+    for px in mut pixels {
+        let v = ramp_rgba(px)
+        let r = vib_content([v[0],v[1],v[2],0.0f32,v[3]],p,g,table)
+        px = (px&0xff000000u32) | (ink_byte8(r[0]).to_u32()<<16) | (ink_byte8(r[1]).to_u32()<<8) | ink_byte8(r[2]).to_u32()
+    }
+}

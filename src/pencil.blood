@@ -1,0 +1,76 @@
+namespace openshopblood
+
+priv fn pencil_match(l: Layer,x: i64,y: i64,bits: u32,color: u32) -> bool {
+    let p = size_sample(l,x,y)
+    let fg = if component_single(bits) { ink_byte8(channel_gray(color,false,false)).to_u32()*0x10101u32 } else { color }
+    p>>24 != 0u32 && ((p^fg)& ~press_keep(bits)) == 0u32
+}
+
+priv fn pencil_background(d: Document,j: u64,x: i64,y: i64,bits: u32,color: u32) -> Option<bool> {
+    let l = d.layers.layers[j]
+    let inside = x >= 0i64 && y >= 0i64 && x < d.width().to_i64() && y < d.height().to_i64()
+    let k = if inside { (y*d.width().to_i64()+x).to_u64() } else { 0u64 }
+    if !d.channels.cmyk.is_empty() {
+        let raw = if !inside { press_edge(l,x,y) } else if l.process.is_empty() { [d.channels.cmyk[k],255u32] }
+            else { [l.process[k],l.canvas.pixels[k]>>24] }
+        if raw[1] == 0u32 { return .Some(false) }
+        let ink = if component_single(bits) { ink_byte8(ink_gray(color,true)).to_u32()*0x01010101u32 }
+            else { cmyk_pack(cmyk_brush(true,color)?.inks) }
+        return .Some(((raw[0]^ink)& ~press_keep(bits)) == 0u32)
+    }
+    if !d.channels.lab.is_empty() {
+        if !inside || d.channels.lab[k]>>24 == 0u32 { return .Some(false) }
+        let lab = lab_swatch(ramp_rgba(color))
+        let target = 0u32
+        for i in 0u64..3u64 {
+            let v = if component_single(bits) { channel_gray(color,false,false) } else { lab[i] }
+            let level = ink_byte8(v).to_u32()
+            if bits == 7u32 {
+                let scale = if i == 0u64 { 32768.0f32 } else { 32640.0f32 }
+                let f = (ramp_unit(v)*scale+0.5f32).to_u32()
+                level = if i == 0u64 { openshopblood.lab_math.nearest(f) } else { (f+64u32)/128u32 }
+            }
+            target = (target<<8)|level
+        }
+        return .Some(((d.channels.lab[k]^target)& ~press_keep(bits)) == 0u32)
+    }
+    let fg = if d.channels.gray { ink_byte8(ink_gray(color,true)).to_u32()*0x10101u32 } else { color }
+    .Some(pencil_match(l,x,y,bits,fg))
+}
+
+priv fn pencil_profile(mut tip: StrokeTip,rgb: bool) {
+    if tip.damage < 0 { return }
+    tip.mode = 1
+    tip.reach2 = tip.radius*tip.radius
+    tip.damage = std.f32.ceil(tip.radius).to_i32()+1
+    if rgb {
+        tip.band = pencil_band(2.0f32*tip.radius,tip.hardness*100.0f32)
+        if tip.band[0] > 0u32 { tip.reach2 = (tip.radius+1.0f32)*(tip.radius+1.0f32) }
+    }
+}
+
+priv fn pencil_pixel(tip: StrokeTip,dx: f32,dy: f32,d2: f32) -> f32 {
+    if tip.band[0] == 0u32 { return if d2 <= tip.reach2 { 1.0f32 } else { 0.0f32 } }
+    let x = (2.0f32*std.f32.abs(dx)).to_u32()
+    let y = (2.0f32*std.f32.abs(dy)).to_u32()
+    let a = std.num.max(x,y)
+    let b = std.num.min(x,y)
+    let flipped = tip.band[1] != 0u32 && pencil_flip(tip.band[1],a,b)
+    if openshopblood.pencil_math.covers(a,b,tip.band[0],flipped) { 1.0f32 } else { 0.0f32 }
+}
+
+priv fn pencil_active(s: AppState) -> bool {
+    s.pencil && s.tool == .Brush && !mix_active(s) && s.brush_shape == .Round && !mask_target(s)
+        && (rgb_brush_target(s.doc) || native_target(s.doc.channels) || component_active(s.doc.channels))
+}
+
+priv fn pencil_prepare(mut c: InkPaint) -> bool {
+    if c.block { return block_prepare(mut c) }
+    if c.brush.pressureOpacity && !c.erase { c.brush.transfer.enabled = true }
+    c.brush.aliased = true
+    if !c.erase && !rgb_fill_name(c.mode,"clear") && c.opacity is .Some(value) {
+        if value < 0.0 || value > 1.0 { return false }
+        c.opacity = .Some(ink_byte8(value.to_f32()).to_f64()/255.0)
+    }
+    true
+}

@@ -1,19 +1,94 @@
 namespace openshopblood
 
+// Plain photographs stay raw; blank layers, masks and sparse strokes use (length, ARGB) runs.
+pub struct HistoryPlane {
+    pub runs: bool,
+    pub words: Vec<u32>,
+}
+
+pub fn HistoryPlane.pack(pixels: Vec<u32>) -> HistoryPlane {
+    let words: Vec<u32> = []
+    let start = 0u64
+    let n = pixels.len()
+    while start < n {
+        if words.len() + 2u64 >= n || words.len() >= 65536u64 {
+            return HistoryPlane { runs: false, words: pixels.clone() }
+        }
+        let value = pixels[start]
+        let end = start + 1u64
+        while end < n && pixels[end] == value { end += 1u64 }
+        words.push((end - start).to_u32())
+        words.push(value)
+        start = end
+    }
+    HistoryPlane { runs: true, words }
+}
+
+pub fn HistoryPlane.unpack(plane: HistoryPlane, count: u64) -> Option<Vec<u32>> {
+    if !plane.runs {
+        if plane.words.len() != count { return .None }
+        return .Some(plane.words.clone())
+    }
+    if plane.words.len() % 2u64 != 0u64 { return .None }
+    let pixels = Vec.filled(count, 0u32)
+    let pos = 0u64
+    for i in 0u64..(plane.words.len() / 2u64) {
+        let n = plane.words[2u64 * i].to_u64()
+        if n == 0u64 || n > count - pos { return .None }
+        let value = plane.words[2u64 * i + 1u64]
+        for j in pos..(pos + n) { pixels[j] = value }
+        pos += n
+    }
+    if pos != count { return .None }
+    .Some(pixels)
+}
+
 pub struct LayerSnapshot {
+    pub process: Vec<u32> = [],
+    pub process_alpha: bool = false,
+    pub process_opacity: i32 = -1,
+    pub process_strength: f32 = -1.0f32,
+    pub process_fill: i32 = -1,
+    pub gradient_map: GradientMap = GradientMap {},
+    pub adjust_descriptor: Vec<u8> = [],
+    pub tones: Vec<PressRow> = [],
+    pub smart: Option<SmartObject>,
+    pub paint: Option<LiveFill> = .None,
+    pub shape: Option<ShapeSpec>,
+    pub type_data: Option<TypeSpec>,
     pub node: LayerNode,
     pub visible: bool,
+    pub protection: u32,
     pub locked: bool,
+    pub advanced: BlendOptions,
+    pub style: LayerStyle = LayerStyle {},
+    pub transparency_shapes: bool,
+    pub fill_alpha: u8,
     pub opacity_percent: i32,
     pub blend_mode: BlendMode,
+    pub vector: Option<VectorMask>,
     pub has_mask: bool,
+    pub mask_linked: bool,
+    pub properties: MaskProperties,
+    pub extent: SizePlane = SizePlane {},
+    pub spill: MaskSpill = MaskSpill {},
+    pub mask_default: u8,
     pub mask_enabled: bool,
     pub name: str,
-    pub pixels: Vec<u32>,
-    pub mask_pixels: Option<Vec<u32>>,
+    pub pixels: HistoryPlane,
+    pub mask_pixels: Option<HistoryPlane>,
 }
 
 pub struct Snapshot {
+    filter_overlay: Option<[u16; 6]> = .None,
+    channels_change: Option<ChannelSet> = .None,
+    palette_change: Option<Option<PsdPalette>> = .None,
+    pub dpi: f32 = 72.0f32,
+    pub light: GlobalLight = GlobalLight {},
+    pub paths: PathBook,
+    pub patterns: Vec<PatternTile> = [],
+    pub matte: Option<u32>,
+    pub selection: Option<Selection>,
     pub width: i32,
     pub height: i32,
     pub active_layer: i32,
@@ -27,25 +102,53 @@ pub fn Snapshot.from_layers(stack: LayerStack) -> Option<Snapshot> {
     }
     let snap_layers: Vec<LayerSnapshot> = []
     for l in stack.layers {
-        let mask_px: Option<Vec<u32>> = if l.has_mask && l.mask.is_valid() {
-            .Some(l.mask.pixels.clone())
+        let mask_px: Option<HistoryPlane> = if l.has_mask && l.mask.is_valid() {
+            .Some(HistoryPlane.pack(l.mask.pixels))
         } else {
             .None
         }
         snap_layers.push(LayerSnapshot {
             node: l.node,
+            process: l.process.clone(),
+            process_alpha: l.process_alpha,
+            process_opacity: l.process_opacity,
+            process_strength: l.process_strength,
+            gradient_map: l.gradient_map.clone(),
+            adjust_descriptor: l.adjust_descriptor.clone(),
+            tones: tone_settings(l.tones),
+            process_fill: l.process_fill,
+            smart: l.smart.clone(),
+            paint: l.paint.clone(),
+            shape: l.shape.clone(),
+            type_data: l.type_data.clone(),
             visible: l.visible,
+            protection: l.protection,
             locked: l.locked,
+            advanced: l.advanced,
+            style: l.style.clone(),
+            transparency_shapes: l.transparency_shapes,
+            fill_alpha: l.fill_alpha,
             opacity_percent: l.opacity_percent,
             blend_mode: l.blend_mode,
+            vector: l.vector.clone(),
             has_mask: l.has_mask,
+            mask_linked: l.mask_linked,
+            properties: l.properties,
+            extent: l.extent.clone(),
+            spill: l.spill.clone(),
+            mask_default: l.mask_default,
             mask_enabled: l.mask_enabled,
             name: l.name.clone(),
-            pixels: l.canvas.pixels.clone(),
+            pixels: HistoryPlane.pack(l.canvas.pixels),
             mask_pixels: mask_px,
         })
     }
     .Some(Snapshot {
+        paths: stack.paths.clone(),
+        filter_overlay: stack.filter_overlay,
+        dpi: stack.dpi,light: stack.light,patterns: stack.patterns.clone(),
+        matte: .None,
+        selection: .None,
         width: stack.width,
         height: stack.height,
         active_layer: stack.active_layer,
@@ -55,7 +158,7 @@ pub fn Snapshot.from_layers(stack: LayerStack) -> Option<Snapshot> {
 }
 
 pub fn Snapshot.apply(snap: Snapshot, mut stack: LayerStack) -> bool {
-    if snap.width != stack.width || snap.height != stack.height {
+    if (snap.width != stack.width || snap.height != stack.height) && (snap.selection.is_none() || snap.channels_change.is_none()) {
         return false
     }
     let n = snap.layers.len().to_i32()
@@ -65,33 +168,69 @@ pub fn Snapshot.apply(snap: Snapshot, mut stack: LayerStack) -> bool {
     let per_layer = snap.width.to_u64() * snap.height.to_u64()
     let rebuilt: Vec<Layer> = []
     for sl in snap.layers {
-        let px = if sl.pixels.len() == per_layer {
-            sl.pixels.clone()
-        } else {
-            Vec.filled(per_layer, 0u32)
-        }
+        let .Some(px) = sl.pixels.unpack(per_layer) else { return false }
         let mask = if sl.has_mask {
-            let mpx = match sl.mask_pixels {
-                .Some(mp) => if mp.len() == per_layer { mp.clone() } else { Vec.filled(per_layer, 0xFFFFFFFFu32) },
-                .None => Vec.filled(per_layer, 0xFFFFFFFFu32),
-            }
+            let .Some(mp) = sl.mask_pixels else { return false }
+            let .Some(mpx) = mp.unpack(per_layer) else { return false }
             Canvas { width: snap.width, height: snap.height, pixels: mpx }
         } else {
             Canvas.empty()
         }
+        let tones = sl.tones.clone()
+        if !tones.is_empty() && !tone_prepare(mut tones,sl.node.adjustment.kind == .Curves) { return false }
         rebuilt.push(Layer {
+            gradient_map: sl.gradient_map.clone(),
+            adjust_descriptor: sl.adjust_descriptor.clone(),
+            tones: move tones,
             node: sl.node,
+            process: sl.process.clone(),
+            process_alpha: sl.process_alpha,
+            process_opacity: sl.process_opacity,
+            process_strength: sl.process_strength,
+            process_fill: sl.process_fill,
+            smart: sl.smart.clone(),
+            paint: sl.paint.clone(),
+            shape: sl.shape.clone(),
+            type_data: sl.type_data.clone(),
             canvas: Canvas { width: snap.width, height: snap.height, pixels: px },
             mask,
+            vector: sl.vector.clone(),
+            vector_pixels: [],
             has_mask: sl.has_mask,
+            mask_linked: sl.mask_linked,
+            properties: sl.properties,
+            soft_mask: [],
+            extent: sl.extent.clone(),
+            spill: sl.spill.clone(),
+            mask_default: sl.mask_default,
             mask_enabled: if sl.has_mask { sl.mask_enabled } else { true },
             visible: sl.visible,
+            protection: sl.protection,
             locked: sl.locked,
+            advanced: sl.advanced,
+            style: sl.style.clone(),
+            transparency_shapes: sl.transparency_shapes,
+            fill_alpha: sl.fill_alpha,
             opacity_percent: sl.opacity_percent,
             blend_mode: sl.blend_mode,
             name: sl.name.clone(),
         })
     }
+    for l in mut rebuilt {
+        mask_rebuild(mut l)
+        if l.shape is .Some(sh) && ol_baked(sh) && !sh.masked_pattern { continue }
+        if l.vector is .Some(vm) {
+            let .Some(pixels) = vm_raster(vm, snap.width, snap.height) else { return false }
+            l.vector_pixels = pixels
+        }
+    }
+    stack.paths = snap.paths.clone()
+    stack.dpi = snap.dpi
+    stack.filter_overlay = snap.filter_overlay
+    stack.light = snap.light
+    stack.patterns = snap.patterns.clone()
+    stack.width = snap.width
+    stack.height = snap.height
     stack.layers = rebuilt
     let active = snap.active_layer
     if active < 0 { active = 0 }
@@ -116,11 +255,62 @@ pub fn HistoryStack.clear(mut h: HistoryStack) {
     h.redo.clear()
 }
 
+priv fn snapshot_words(snap: Snapshot) -> u64 {
+    let words = paths_words(snap.paths)
+    if snap.channels_change is .Some(channels) {
+        words += channels.cmyk.len()+channels.lab.len()+(channels.quick.mask.len()+channels.icc.len()+3u64)/4u64
+        for ch in channels.items { words += (ch.coverage.mask.len()+ch.name.len()+3u64)/4u64 }
+    }
+    if snap.palette_change is .Some(mode) && mode is .Some(p) {
+        words += p.colors.len()+(p.indices.len()+3u64)/4u64
+    }
+    for tile in snap.patterns { words += tile.image.pixels.len()+(tile.id.len()+tile.name.len()+3u64)/4u64 }
+    if snap.selection is .Some(sel) {
+        words += (sel.mask.len() + 3u64) / 4u64
+        if sel.outside is .Some(p) { words += (p.data.len()+3u64)/4u64 }
+    }
+    for layer in snap.layers {
+        words += layer.extent.pixels.len()+(layer.extent.alpha.len()+3u64)/4u64
+        words += (layer.spill.bytes.len()+3u64)/4u64
+        words += 5u64*(layer.gradient_map.stops.len()+layer.gradient_map.samples.len())
+        words += (layer.adjust_descriptor.len()+3u64)/4u64
+        for row in layer.tones { words += 5u64+3u64*row.curve.points.len() }
+        words += layer.process.len()+layer.pixels.words.len()+34u64*layer.style.items.len()
+        for item in layer.style.items {
+            words += 3u64*item.relief.profile.points.len()+(item.relief.profile.name.len()+3u64)/4u64
+            words += 3u64*item.curve.points.len()+(item.curve.name.len()+3u64)/4u64
+            if item.pattern is .Some(pt) { words += 8u64+(pt.id.len()+3u64)/4u64 }
+            if item.gradient is .Some(g) { words += 16u64+3u64*(g.stops.len()+g.opacity.len()) }
+        }
+        if layer.vector is .Some(vm) { for sub in vm.contours { words += 8u64 + 14u64*sub.knots.len() } }
+        if layer.paint is .Some(paint) && paint.ramp is .Some(ramp) {
+            words += 3u64*ramp.stops.len()+3u64*ramp.opacity.len()
+        }
+        if layer.shape is .Some(sh) {
+            if sh.ramp is .Some(g) { words += 3u64*g.stops.len()+3u64*g.opacity.len() }
+            if sh.stroke.ramp is .Some(g) { words += 3u64*g.stops.len()+3u64*g.opacity.len() }
+        }
+        if layer.smart is .Some(obj) {
+            words += (obj.data.len() + obj.fx.mask.len() + 3u64) / 4u64
+            if obj.warp is .Some(w) && w.mesh is .Some(m) {
+                words += 10u64*m.points.len()+2u64*(m.us.len()+m.vs.len())
+            }
+        }
+        if layer.type_data is .Some(t) { words += (t.text.len() + 48u64*t.marks.len() + 3u64) / 4u64 }
+        if layer.mask_pixels is .Some(mask) { words += mask.words.len() }
+    }
+    words
+}
+
 priv fn push_bounded(mut list: Vec<Snapshot>, cap: u64, move snap: Snapshot) {
     if cap == 0u64 {
         return
     }
-    if list.len() >= cap {
+    // Keep at least one undo for a large edit, but don't retain 20 full-size photos.
+    let total = snapshot_words(snap)
+    for item in list { total += snapshot_words(item) }
+    while !list.is_empty() && (list.len() >= cap || total > 67_108_864u64) {
+        total -= snapshot_words(list[0u64])
         let last = list.len() - 1u64
         for j in 0u64..last {
             list.swap(j, j + 1u64)
@@ -130,13 +320,18 @@ priv fn push_bounded(mut list: Vec<Snapshot>, cap: u64, move snap: Snapshot) {
     list.push(move snap)
 }
 
+pub fn HistoryStack.record(mut h: HistoryStack, move before: Snapshot) {
+    h.redo.clear()
+    push_bounded(mut h.undo, h.capacity, move before)
+}
+
 pub fn HistoryStack.push(mut h: HistoryStack, layers: LayerStack) {
     if h.capacity == 0u64 {
         return
     }
+    h.redo.clear()
     let .Some(snap) = Snapshot.from_layers(layers) else { return }
     push_bounded(mut h.undo, h.capacity, move snap)
-    h.redo.clear()
 }
 
 pub fn HistoryStack.undo(mut h: HistoryStack, mut layers: LayerStack) -> bool {
@@ -159,4 +354,38 @@ pub fn HistoryStack.redo(mut h: HistoryStack, mut layers: LayerStack) -> bool {
     }
     let next = h.redo.pop() catch { _ => return false }
     next.apply(mut layers)
+}
+
+// Only selection-consuming edits remember the selection. Ordinary pixel
+// history should not change a marquee the user made after the edit.
+pub fn HistoryStack.step(mut h: HistoryStack, mut d: Document, redo: bool) -> bool {
+    let count = if redo { h.redo.len() } else { h.undo.len() }
+    if count == 0u64 { return false }
+    let layer_only = if redo { h.redo[count-1].selection.is_none() && h.redo[count-1].matte.is_none() && h.redo[count-1].palette_change.is_none() && h.redo[count-1].channels_change.is_none() }
+        else { h.undo[count-1].selection.is_none() && h.undo[count-1].matte.is_none() && h.undo[count-1].palette_change.is_none() && h.undo[count-1].channels_change.is_none() }
+    if layer_only { return if redo { h.redo(mut d.layers) } else { h.undo(mut d.layers) } }
+    let .Some(cur) = Snapshot.from_layers(d.layers) else { return false }
+    let prev = if redo { h.redo.pop() catch { std.NotFound { .. } => return false } }
+        else { h.undo.pop() catch { std.NotFound { .. } => return false } }
+    let resized = prev.width != d.width() || prev.height != d.height()
+    let comp = Canvas.empty()
+    if resized {
+        let .Some(c) = Canvas.new(prev.width,prev.height) else {
+            if redo { h.redo.push(move prev) } else { h.undo.push(move prev) }
+            return false
+        }
+        comp = move c
+    }
+    if !prev.apply(mut d.layers) {
+        if redo { h.redo.push(move prev) } else { h.undo.push(move prev) }
+        return false
+    }
+    if resized { d.composite = move comp }
+    if prev.channels_change is .Some(channels) { cur.channels_change = .Some(std.mem.replace(mut d.channels,move channels)) }
+    if prev.palette_change is .Some(mode) { cur.palette_change = .Some(std.mem.replace(mut d.palette,mode)) }
+    if prev.selection is .Some(sel) { cur.selection = .Some(std.mem.replace(mut d.selection, sel)) }
+    if prev.matte is .Some(bg) { cur.matte = .Some(d.background_color); d.background_color = bg }
+    if redo { push_bounded(mut h.undo, h.capacity, move cur) }
+    else { push_bounded(mut h.redo, h.capacity, move cur) }
+    true
 }

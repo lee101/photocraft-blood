@@ -1,0 +1,34 @@
+namespace openshopblood.glow_math
+
+pub fn precise(v_d: f64, v_solid: f64, v_soft: f64, v_spread_ramp: bool) -> f64 {
+    if (!v_spread_ramp && (v_d <= v_solid)) {
+        return 1.0
+    }
+    let v_v = (0.5 * (1.0 - ((v_d - v_solid) / v_soft)))
+    if (v_v < 0.0) {
+        return 0.0
+    }
+    if (v_v > 1.0) {
+        return 1.0
+    }
+    v_v
+}
+
+pub fn outer_noise(v_v: f64, v_amount: f64, v_n: f64) -> f64 {
+    let v_delta = (v_amount * ((2.0 * v_n) - 1.0))
+    let v_slope = (v_v * ((1.0 / 0.24) - 1.0))
+    if ((v_delta > 0.0) && (v_slope < 1.0)) {
+        return (v_v + (v_delta * v_slope))
+    }
+    (v_v + v_delta)
+}
+
+pub fn inner_noise(v_v: f64, v_a: f64, v_n: f64) -> f64 {
+    if (v_v >= 0.95) {
+        return (v_v * (1.0 + (((v_n - 0.5) * 2.0) * v_a)))
+    }
+    if (v_n < ((v_a * (1.0 - v_v)) * (0.22 + (0.024 / v_v)))) {
+        return 0.0
+    }
+    (v_v * (1.0 + (v_a * ((2.0 * v_n) - v_v))))
+}

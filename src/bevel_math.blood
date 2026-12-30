@@ -1,0 +1,18 @@
+namespace openshopblood.bevel_math
+
+pub fn clamp_ratio(v_x: f64, v_span: f64) -> f64 {
+    if (v_span < 0.001) {
+        if (v_x >= 0.001) {
+            return 1.0
+        }
+        return (v_x / 0.001)
+    }
+    if (v_x >= v_span) {
+        return 1.0
+    }
+    (v_x / v_span)
+}
+
+pub fn slope_dot(v_x: f64, v_y: f64, v_light_x: f64, v_light_y: f64, v_light_z: f64, v_length: f64) -> f64 {
+    ((((v_x * v_light_x) + (v_y * v_light_y)) + v_light_z) / v_length)
+}

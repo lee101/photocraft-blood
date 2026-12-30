@@ -1,0 +1,74 @@
+namespace openshopblood
+
+priv fn jpeg_noise_edge(a: f32,b: f32) -> bool {
+    std.f32.abs(a-b) >= 2.0f32*(12.0f32/255.0f32)-0.000001f32
+}
+
+priv fn jpeg_noise_spread(mut v: Vec<f32>,at: u64,d: u64,before: u64,after: u64) {
+    if before < 2u64 || after < 2u64 { return }
+    let jump = v[at]-v[at-d]
+    let excess = openshopblood.fx_denoise_math.excess(v[at-2u64*d],v[at-d],v[at],v[at+d])
+    let cap = std.num.max(0.0f32,2.0f32*(12.0f32/255.0f32)-std.f32.abs(jump))
+    let step = if jump > 0.0f32 { std.num.max(0.0f32,std.num.min(excess,std.num.min(jump,cap))) }
+        else { std.num.min(0.0f32,std.num.max(excess,std.num.max(jump,-cap))) }
+    if step == 0.0f32 { return }
+    // Locate the neighboring edges before changing either side of the block.
+    let left = std.num.min(before,4u64)
+    let right = std.num.min(after,4u64)
+    for i in 1u64..left {
+        if jpeg_noise_edge(v[at-(i+1u64)*d],v[at-i*d]) { left = i; break }
+    }
+    for i in 1u64..right {
+        if jpeg_noise_edge(v[at+i*d],v[at+(i-1u64)*d]) { right = i; break }
+    }
+    for i in 0u64..4u64 {
+        let change = step*(4u64-i).to_f32()*0.125f32
+        if i < left { v[at-(i+1u64)*d] += change }
+        if i < right { v[at+i*d] -= change }
+    }
+}
+
+priv fn jpeg_noise_border(p: i32) -> i32 {
+    let offset = (p%8+8)%8
+    if offset == 0 { 0 } else if offset == 7 { 2 } else { -1 }
+}
+
+priv fn jpeg_noise_clean(mut v: Vec<f32>,w: u64,h: u64,x0: i32,y0: i32) {
+    for y in 0u64..h {
+        let x = ((8-x0%8)%8).to_u64()
+        while x < w {
+            jpeg_noise_spread(mut v,y*w+x,1u64,x,w-x)
+            x += 8u64
+        }
+    }
+    let edge = ((8-y0%8)%8).to_u64()
+    while edge < h {
+        for x in 0u64..w { jpeg_noise_spread(mut v,edge*w+x,w,edge,h-edge) }
+        edge += 8u64
+    }
+    let src = v.clone()
+    for y in 1u64..h-1u64 {
+        let across_y = jpeg_noise_border(y0+y.to_i32())
+        for x in 1u64..w-1u64 {
+            let across_x = jpeg_noise_border(x0+x.to_i32())
+            if across_y < 0 && across_x < 0 { continue }
+            let at = y*w+x
+            let own = src[at]
+            let sum = 0.0f32
+            let weights = 0.0f32
+            for i in 0u64..3u64 {
+                let row = at-w+i*w
+                for j in 0u64..3u64 {
+                    let a = src[row-1u64+j]
+                    if (across_x == j.to_i32() && jpeg_noise_edge(a,src[row])) ||
+                       (across_y == i.to_i32() && jpeg_noise_edge(a,src[at-1u64+j])) { continue }
+                    let diff = (a-own)/(45.0f32/255.0f32)
+                    let k = std.num.max(0.0f32,1.0f32-diff*diff)
+                    sum += k*a
+                    weights += k
+                }
+            }
+            v[at] = (own+sum/weights)*0.5f32
+        }
+    }
+}

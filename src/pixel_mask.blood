@@ -1,0 +1,114 @@
+namespace openshopblood
+
+priv fn pixel_mask_index(d: Document,id: Option<i32>) -> Option<u64> {
+    let i = d.active_layer()
+    if id is .Some(key) { i = mask_index(d.layers,key) }
+    if quick_on(d.channels) || mask_locked(d.layers,i) { return .None }
+    let j = i.to_u64()
+    if !d.layers.layers[j].has_mask || d.layers.layers[j].mask.pixels.len() != d.selection.mask.len() { return .None }
+    .Some(j)
+}
+
+// Mask samples use PhotoCraft's integer grayscale transfer, even when
+// their parent is an RGB or CMYK adjustment layer.
+priv fn pixel_mask_sample(v: f32,l: Layer,tree: PressTree) -> [f32; 5] {
+    let adj = l.node.adjustment
+    let original = [v,v,v,0.0f32,1.0f32]
+    let gamma = 1.732f32
+    if adj.kind == .Exposure {
+        let e = adj.exposure
+        if e.gain == 1.0f32 && e.offset == 0.0f32 && e.gamma == 1.0f32 { return original }
+        let x = ramp_unit(openshopblood.press_math.exposure_linear(tone_pow(v,gamma),e.gain,e.offset))
+        if e.gamma != 1.0f32 { x = tone_pow(x,e.power) }
+        let y = tone_pow(x,1.0f32/gamma)
+        return [y,y,y,0.0f32,1.0f32]
+    }
+    if adj.kind == .GradientMap {
+        let t = openshopblood.gm_math.lum(v,v,v)
+        let c = gm_space(gm_sample(l.gradient_map,if l.gradient_map.reverse { 1.0f32-t } else { t }),1)
+        let y = 0.222504f32*c[0]+0.716878f32*c[1]+0.060618f32*c[2]
+        let f = lab_inverse(range_xyz(y))
+        let gray = lab_gamma(ramp_unit(openshopblood.lab_math.red(f*0.96422f32,f,f*0.82521f32)))
+        return [gray,gray,gray,0.0f32,1.0f32]
+    }
+    if adj.kind == .Vibrance { return original }
+    if adj.kind == .PhotoFilter {
+        let linear = tone_pow(v,gamma)
+        let rgb = [linear,linear,linear]
+        let out = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            let x = photo_dot(tree.photo_matrices[0],i*3u64,rgb)
+            out[i] = tone_pow(std.num.max(0.0f32,x),1.0f32/gamma)
+        }
+        return photo_finish(original,out,adj.photo.preserve)
+    }
+    let blank: Vec<f32> = []
+    press_adjust_content(original,l,tree,0u64,blank,blank)
+}
+
+priv fn pixel_mask_gray(v: u8,c: [f32; 5],w: u8) -> u8 {
+    let f = v.to_f32()/255.0f32
+    let k = w.to_f32()/255.0f32
+    ink_byte8(openshopblood.palette_math.gray(openshopblood.press_math.selected(f,c[0],k),
+        openshopblood.press_math.selected(f,c[1],k),openshopblood.press_math.selected(f,c[2],k)))
+}
+
+priv fn pixel_mask_render(source: [u32],outside: u8,spill: MaskSpill,sel: Selection,settings: Layer) -> Option<(Vec<u32>,u8,MaskSpill)> {
+    let l = settings.clone()
+    if l.node.adjustment.kind == .SelectiveColor || l.node.adjustment.kind == .ChannelMixer { return .None }
+    if !pixel_prepare(mut l) { return .None }
+    let tree = PressTree { rgb: true }
+    press_setup(mut tree,l,1u64,0u64)
+    let colors: Vec<[f32; 5]> = []
+    let levels: Vec<u8> = []
+    for i in 0u64..256u64 {
+        let c = pixel_mask_sample(i.to_f32()/255.0f32,l,tree)
+        colors.push(c)
+        levels.push(pixel_mask_gray(i.to_u8(),c,255u8))
+    }
+    let dither = tree.spatial && l.node.adjustment.kind == .GradientMap
+    let width = std.num.max(1u64,sel.width.to_u64())
+    if dither && !sel.active {
+        let fill = mask_dither(outside,colors[outside.to_u64()],255u8,0i64,0i64)
+        let output = Vec.filled(source.len,mask_color(fill))
+        let edge = spill_render(spill,source,width.to_i64(),sel.height.to_i64(),outside,fill,colors,mut output)?
+        return .Some((move output,fill,move edge))
+    }
+    let output = Vec.filled(source.len,0u32)
+    for i in 0u64..source.len {
+        let v = (source[i]>>24).to_u8()
+        let w = if sel.active { sel.mask[i] } else { 255u8 }
+        let y = if dither {
+            mask_dither(v,colors[v.to_u64()],w,(i%width).to_i64(),(i/width).to_i64())
+        } else if w == 255u8 { levels[v.to_u64()] } else if w == 0u8 { v }
+            else { pixel_mask_gray(v,colors[v.to_u64()],w) }
+        output[i] = mask_color(y)
+    }
+    if sel.active { return .Some((move output,outside,spill.clone())) }
+    let fill = levels[outside.to_u64()]
+    let edge = spill.clone()
+    for v in mut edge.bytes { v = levels[v.to_u64()] }
+    .Some((move output,fill,move edge))
+}
+
+priv fn pixel_mask_command(mut d: Document,c: PressAdjust) -> bool {
+    if c.op == "layer.newAdjustmentLayer.hueSaturation" { return false }
+    let .Some(a) = pixel_mask_index(d,c.layer) else { return false }
+    let .Some(l) = pixel_settings(c) else { return false }
+    let old = d.layers.layers[a].mask_default
+    let .Some((pixels,fill,edge)) = pixel_mask_render(d.layers.layers[a].mask.pixels,old,d.layers.layers[a].spill,d.selection,l) else { return false }
+    if !spill_allowed(d.layers,a,edge) { return false }
+    let original = std.mem.replace(mut d.layers.layers[a].mask.pixels,move pixels)
+    let prior = std.mem.replace(mut d.layers.layers[a].spill,move edge)
+    d.layers.layers[a].mask_default = fill
+    mask_rebuild(mut d.layers.layers[a])
+    if !d.refresh_composite() {
+        d.layers.layers[a].mask.pixels = move original
+        d.layers.layers[a].spill = move prior
+        d.layers.layers[a].mask_default = old
+        mask_rebuild(mut d.layers.layers[a])
+        return false
+    }
+    d.dirty = true
+    true
+}

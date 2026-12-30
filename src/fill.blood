@@ -1,0 +1,5 @@
+namespace openshopblood.fill
+
+pub fn q255(v_percent: u64) -> u64 {
+    (((v_percent * 255) + 50) / 100)
+}

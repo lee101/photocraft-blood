@@ -1,0 +1,9 @@
+namespace openshopblood.block_math
+
+pub fn lower(v_v: f64, v_edge: f64) -> f64 {
+    (v_v - ((v_edge * 7.0) / 16.0))
+}
+
+pub fn upper(v_v: f64, v_edge: f64) -> f64 {
+    (v_v + ((v_edge * 9.0) / 16.0))
+}

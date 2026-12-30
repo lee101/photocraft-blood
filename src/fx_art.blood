@@ -1,0 +1,383 @@
+namespace openshopblood
+
+@derive(Copy,std.Json)
+pub struct ArtColor {
+    pub red: f64,
+    pub green: f64,
+    pub blue: f64,
+    pub alpha: f64,
+}
+
+priv fn art_color(value: std.json.Value) -> Option<ArtColor> {
+    let c = fx_paper(value)?
+    .Some(ArtColor { red:c[0],green:c[1],blue:c[2],alpha:c[3] })
+}
+
+priv fn art_rgba(value: Option<ArtColor>,fallback: [f64; 4]) -> [f64; 4] {
+    if value is .Some(c) { [c.red,c.green,c.blue,c.alpha] } else { fallback }
+}
+
+// The GEfc pair retains the original pattern and a/b fields. Additional
+// effects store parameter slots in the order declared by art_fields.
+@derive(Copy,std.Json)
+pub struct ArtEffect {
+    pub style: i32 = 0,
+    pub c: f64 = 0.0,
+    pub d: f64 = 0.0,
+    pub fifth: f64 = 0.0,
+    pub sixth: f64 = 0.0,
+    pub seventh: f64 = 0.0,
+    pub pattern: i32 = -1,
+    pub a: f64 = 4.0,
+    pub b: f64 = 7.0,
+    pub visible: bool = true,
+    pub glow: Option<ArtColor> = .None,
+    pub ink: Option<ArtColor> = .None,
+    pub paper: Option<ArtColor> = .None,
+}
+
+priv fn art_valid(effects: [ArtEffect]) -> bool {
+    if effects.is_empty() || effects.len > 32u64 { return false }
+    for e in effects {
+        if e.style != 0 {
+            if e.style < 2 || e.style >= ART_COUNT || e.pattern != -1 { return false }
+            let fields = art_fields(e.style)
+            for i in 0u64..fields.len() {
+                let v = art_get(e,i)
+                if !(v >= fields[i].lo && v <= fields[i].hi) { return false }
+                if !fields[i].choices.is_empty() && v != std.f64.trunc(v) { return false }
+            }
+            continue
+        }
+        if e.pattern < -1 || e.pattern > 2 { return false }
+        if !(e.a >= (if e.pattern < 0 { 0.0 } else { 1.0 }) && e.a <= (if e.pattern < 0 { 10.0 } else { 12.0 })) { return false }
+        if !(e.b >= 0.0 && e.b <= (if e.pattern < 0 { 10.0 } else { 50.0 })) { return false }
+    }
+    true
+}
+
+priv fn art_clamp(x: f32) -> f32 { std.num.min(1.0f32,std.num.max(0.0f32,x)) }
+
+priv fn art_luma(p: [f32; 4]) -> f32 {
+    openshopblood.fx_lighting_math.luminance(p[0],p[1],p[2])
+}
+
+// A running sum per scan line, transposing between axes. Each pass
+// clamps its own endpoints, including on images smaller than the radius.
+priv fn art_blur(mut buf: Vec<f32>,mut tmp: Vec<f32>,width: i32,height: i32,sigma: f32) {
+    let radii = fx_box_radii(sigma)
+    if radii[2] == 0u64 { radii[0] = 1u64 }
+    let w = width
+    let h = height
+    for _axis in 0..2 {
+        for pass in 0u64..3u64 {
+            let r = radii[pass].to_i32()
+            if r == 0 && pass != 2u64 { continue }
+            let norm = 1.0/(2*r+1).to_f64()
+            for y in 0..h {
+                let start = y*w
+                let sum = 0.0
+                for j in -r..=r { sum += buf[(start+std.num.max(0,std.num.min(j,w-1))).to_u64()].to_f64() }
+                for x in 0..w {
+                    let i = if pass == 2u64 { x*h+y } else { start+x }
+                    tmp[i.to_u64()] = (sum*norm).to_f32()
+                    sum += buf[(start+std.num.min(w-1,x+r+1)).to_u64()].to_f64() - buf[(start+std.num.max(0,x-r)).to_u64()].to_f64()
+                }
+            }
+            std.mem.swap(mut buf,mut tmp)
+        }
+        std.mem.swap(mut w,mut h)
+    }
+}
+
+priv fn art_sobel(l: [f32],x: i32,y: i32,w: i32,h: i32) -> [f32; 2] {
+    let top = std.num.max(y-1,0)*w
+    let mid = y*w
+    let bot = std.num.min(y+1,h-1)*w
+    let left = std.num.max(x-1,0)
+    let right = std.num.min(x+1,w-1)
+    let tl = l[(top+left).to_u64()]
+    let tr = l[(top+right).to_u64()]
+    let bl = l[(bot+left).to_u64()]
+    let br = l[(bot+right).to_u64()]
+    let gx = openshopblood.fx_art_math.gradient(tr,l[(mid+right).to_u64()],br,tl,l[(mid+left).to_u64()],bl)
+    let gy = openshopblood.fx_art_math.gradient(bl,l[(bot+x).to_u64()],br,tl,l[(top+x).to_u64()],tr)
+    [gx,gy]
+}
+
+priv fn art_chrome(l: [f32],x: i32,y: i32,w: i32,h: i32,detail: f32) -> f32 {
+    let g = art_sobel(l,x,y,w,h)
+    let phase = openshopblood.fx_art_math.wave(l[(y*w+x).to_u64()],detail,std.f32.sqrt(g[0]*g[0]+g[1]*g[1]),std.f64.PI.to_f32())
+    let v = 0.5f32+0.5f32*std.f64.sin(phase.to_f64()).to_f32()
+    openshopblood.fx_art_math.hermite(art_clamp((v-0.05f32)/(0.95f32-0.05f32)))
+}
+
+priv fn art_cycle(x: f32) -> f32 {
+    let u = x-std.f64.trunc(x.to_f64()).to_f32()
+    if u < 0.0f32 { u+1.0f32 } else { u }
+}
+
+priv fn art_cos(t: f32) -> f32 { std.f64.cos((2.0f32*std.f64.PI.to_f32()*t).to_f64()).to_f32() }
+
+priv fn art_ranks() -> Vec<f32> {
+    let wave = Vec.filled(128u64,0.0f32)
+    for i in 0u64..128u64 { wave[i] = art_cos((i.to_f32()+0.5f32)/128.0f32) }
+    let rank = Vec.filled(16384u64,0.0f32)
+    for i in 0u64..16384u64 { rank[i] = (wave[i%128u64]+wave[i/128u64])*0.5f32 }
+    let buf = Vec.filled(16384u64,0.0f32)
+    let step = 1u64
+    while step < rank.len() {
+        let i = 0u64
+        while i < rank.len() {
+            let a = i
+            let b = i+step
+            for j in i..i+step*2u64 {
+                if b == i+step*2u64 || (a < i+step && rank[a] <= rank[b]) {
+                    buf[j] = rank[a]; a += 1u64
+                } else { buf[j] = rank[b]; b += 1u64 }
+            }
+            i += step*2u64
+        }
+        std.mem.swap(mut rank,mut buf)
+        step *= 2u64
+    }
+    rank
+}
+
+priv fn art_offsets(gain: f32) -> Vec<f32> {
+    let half = 0.5f32/gain
+    let levels = Vec.filled(256u64,0.0f32)
+    levels[0] = -half-1.0f32
+    levels[255] = 1.0f32+half+1.0f32
+    for i in 1u64..255u64 {
+        let target = i.to_f32()/255.0f32
+        let lo = levels[0]
+        let hi = levels[255]
+        for _j in 0..40 {
+            let mid = (lo+hi)*0.5f32
+            if mid == lo || mid == hi { break }
+            let cover = openshopblood.fx_art_math.cover(art_clamp(mid-half),art_clamp(mid+half),mid,gain)
+            if cover < target { lo = mid } else { hi = mid }
+        }
+        levels[i] = (lo+hi)*0.5f32
+    }
+    levels
+}
+
+// Restrict the exact lower-bound search to a short run, without
+// quantizing the spot function or changing how tied samples rank.
+priv fn art_bins(ranks: [f32]) -> Vec<u64> {
+    let bins = Vec.filled(4098u64,0u64)
+    let i = 0u64
+    for k in 0u64..4098u64 {
+        let edge = k.to_f32()/2048.0f32-1.0f32
+        while i < ranks.len && ranks[i] < edge { i += 1u64 }
+        bins[k] = i
+    }
+    bins
+}
+
+priv fn art_dot(ranks: [f32],bins: [u64],spot: f32) -> f32 {
+    let slot = ((spot.to_f64()+1.0)*2048.0).to_u64()
+    let lo = if bins.is_empty() { 0u64 } else { bins[slot] }
+    let hi = if bins.is_empty() { ranks.len } else { bins[slot+1u64] }
+    while lo < hi {
+        let m = (lo+hi)/2u64
+        if ranks[m] < spot { lo = m+1u64 } else { hi = m }
+    }
+    lo.to_f32()/16384.0f32
+}
+
+priv fn art_render(mut c: Canvas,item: SmartFilter,mask: [u8],area: Option<SelectionBounds>,fast: bool) {
+    art_render_mode(mut c,item,mask,area,fast,false)
+}
+
+priv fn art_render_mode(mut c: Canvas,item: SmartFilter,mask: [u8],area: Option<SelectionBounds>,fast: bool,gray: bool) {
+    let end = item.art.len()
+    while end > 0u64 && !item.art[end-1u64].visible { end -= 1u64 }
+    if end == 0u64 { return }
+    let halo: i32 = 0
+    let tile: i32 = 512
+    let ranks: Vec<f32> = []
+    let cut = end
+    for k in 0u64..end {
+        let e = item.art[k]
+        if !e.visible { continue }
+        if e.style == ART_CUTOUT { cut = k; halo = 0; tile = 256; continue }
+        // Bilinear coordinates subtract the tile origin in f32. Match PhotoCraft's
+        // document grid for displacements to retain its rounding at the seams.
+        if e.style == ART_GLASS || e.style == ART_OCEAN_RIPPLE || e.style == ART_SPATTER || e.style == ART_SPRAYED_STROKES || e.style == ART_ANGLED_STROKES || e.style == ART_ROUGH_PASTELS { tile = 256 }
+        if e.style != 0 { halo += sketch_reach(e); continue }
+        if e.pattern == 0 && ranks.is_empty() { ranks = art_ranks() }
+        let sigma = if e.pattern < 0 { 1.0f32+e.b.to_f32()*0.4f32 } else { (1.5f32+2.0f32*e.a.to_f32())*0.15f32 }
+        let r = fx_box_radii(sigma)
+        halo += std.num.max(1,(r[0]+r[1]+r[2]).to_i32())+(if e.pattern < 0 { 3 } else { 1 })
+    }
+    // All stages share a single clamped source halo. Re-padding between
+    // stages would turn the previous stage's boundary into a hard seam.
+    let frame = area ?? SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+    let single = frame.x1/tile == frame.x0/tile && frame.y1/tile == frame.y0/tile
+    let bins: Vec<u64> = if fast && !ranks.is_empty() { art_bins(ranks) } else { [] }
+    let src: Vec<u32> = if single { [] } else { c.pixels.clone() }
+    // Trace only once across the full reference bounds. Effects before the
+    // last Cutout see the entire window; later effects see clipped tile halos.
+    let trace = CutTrace {}
+    if cut < end {
+        let original: Vec<[f32; 4]> = []
+        art_window(src,mut c,item,mask,fast,ranks,bins,0u64,cut+1u64,frame,0,frame,frame,gray,mut original,true)
+        trace = cut_trace(original,frame.x1-frame.x0+1,frame.y1-frame.y0+1,item.art[cut])
+    }
+    let y = frame.y0
+    while y <= frame.y1 {
+        let x = frame.x0
+        while x <= frame.x1 {
+            let right = if cut < end { x+tile } else { (x/tile+1)*tile }
+            let bottom = if cut < end { y+tile } else { (y/tile+1)*tile }
+            let b = SelectionBounds { x0:x,y0:y,x1:std.num.min(right-1,frame.x1),y1:std.num.min(bottom-1,frame.y1) }
+            if cut == end { art_tile(src,mut c,item,mask,fast,ranks,bins,end,b,halo,frame,gray) }
+            else {
+                let r = SelectionBounds { x0:std.num.max(frame.x0,x-halo),y0:std.num.max(frame.y0,y-halo),
+                    x1:std.num.min(frame.x1,b.x1+halo),y1:std.num.min(frame.y1,b.y1+halo) }
+                let rgb = cut_render(trace,r.x1-r.x0+1,r.y1-r.y0+1,(frame.x0-r.x0).to_f32(),(frame.y0-r.y0).to_f32())
+                art_window(src,mut c,item,mask,fast,ranks,bins,cut,end,r,0,frame,b,gray,mut rgb,false)
+            }
+            x = b.x1+1
+        }
+        y = if cut < end { y+tile } else { (y/tile+1)*tile }
+    }
+}
+
+priv fn art_tile(src: [u32],mut c: Canvas,item: SmartFilter,mask: [u8],fast: bool,ranks: [f32],bins: [u64],end: u64,bounds: SelectionBounds,halo: i32,frame: SelectionBounds,gray: bool) {
+    let rgb: Vec<[f32; 4]> = []
+    art_window(src,mut c,item,mask,fast,ranks,bins,0u64,end,bounds,halo,frame,bounds,gray,mut rgb,false)
+}
+
+priv fn art_window(src: [u32],mut c: Canvas,item: SmartFilter,mask: [u8],fast: bool,ranks: [f32],bins: [u64],begin: u64,end: u64,bounds: SelectionBounds,halo: i32,frame: SelectionBounds,clip: SelectionBounds,gray: bool,mut rgb: Vec<[f32; 4]>,capture: bool) {
+    let w = bounds.x1-bounds.x0+1+halo*2
+    let h = bounds.y1-bounds.y0+1+halo*2
+    let ox = bounds.x0-halo
+    let oy = bounds.y0-halo
+    let l = Vec.filled((w*h).to_u64(),0.0f32)
+    let tmp = Vec.filled(l.len(),0.0f32)
+    // Retain full straight RGB only if a later effect needs the colors.
+    let prepared = !rgb.is_empty()
+    let hidden: Vec<bool> = []
+    let first = end
+    for k in begin..end {
+        let stage = item.art[k]
+        if !stage.visible { continue }
+        if first == end { first = k }
+        if stage.style == ART_GLOWING_EDGES && hidden.is_empty() { hidden = Vec.filled(l.len(),false) }
+        if rgb.is_empty() && (stage.style == ART_WATER_PAPER || stage.style >= ART_TEXTURIZER) {
+            rgb = Vec.filled(l.len(),[0.0f32; 4])
+        }
+    }
+    let photocopy = item.art[first].style == ART_PHOTOCOPY
+    for y in 0..h {
+        let row = std.num.min(c.height-1,std.num.max(0,y+oy))*c.width
+        for x in 0..w {
+            let col = std.num.min(c.width-1,std.num.max(0,x+ox))
+            let i = (row+col).to_u64()
+            let p = fx_rgba(if src.is_empty() { c.pixels[i] } else { src[i] })
+            let idx = (y*w+x).to_u64()
+            if !hidden.is_empty() { hidden[idx] = p[3] == 0.0f32 }
+            if prepared { continue }
+            l[idx] = sketch_input(p,photocopy)
+            if !rgb.is_empty() { rgb[idx] = p }
+        }
+    }
+    for j in begin..end {
+        if capture && j+1u64 == end { return }
+        let e = item.art[j]
+        if !e.visible { continue }
+        let cell = 1.5f32+2.0f32*e.a.to_f32()
+        let sigma = if e.pattern < 0 { 1.0f32+e.b.to_f32()/10.0f32*4.0f32 } else { cell*0.15f32 }
+        let aux: Vec<f32> = []
+        let brush = e.style >= ART_ACCENTED_EDGES && e.style <= ART_GLOWING_EDGES
+        let artistic = e.style >= ART_COLORED_PENCIL && e.style <= ART_WATERCOLOR
+        if e.style == ART_CUTOUT {
+            if !prepared || j != begin {
+                let shape = cut_trace(rgb,w,h,e)
+                let painted = cut_render(shape,w,h,0.0f32,0.0f32)
+                std.mem.swap(mut rgb,mut painted)
+            }
+        } else if e.style == ART_NEON_GLOW {
+            paint_neon(mut rgb,mut l,mut tmp,w,h,e,sketch_color(art_rgba(e.ink,item.ink)),sketch_color(art_rgba(e.paper,item.paper)))
+        } else if artistic { paint_prepare(mut rgb,mut l,mut tmp,w,h,ox,oy,e,fast,sketch_color(art_rgba(e.paper,item.paper))) }
+        else if e.style == ART_GLOWING_EDGES { art_glow_prepare(mut rgb,mut l,mut tmp,hidden,w,h,e,fast) }
+        else if brush { brush_prepare(mut rgb,mut l,mut tmp,w,h,ox,oy,e) }
+        else if e.style != 0 { aux = sketch_prepare(mut l,mut tmp,mut rgb,w,h,ox,oy,e,fast) }
+        else { art_blur(mut l,mut tmp,w,h,sigma) }
+        let next = j+1u64
+        while next < end && !item.art[next].visible { next += 1u64 }
+        let photo = next < end && item.art[next].style == ART_PHOTOCOPY
+        let fg = art_rgba(e.ink,item.ink)
+        let bg = art_rgba(e.paper,item.paper)
+        let ink_rgb = sketch_color(fg)
+        let paper_rgb = sketch_color(bg)
+        let gain = 0.5f32+e.b.to_f32()*0.6f32
+        let levels: Vec<f32> = if e.pattern < 0 { [] } else { art_offsets(gain) }
+        let diag: Vec<f32> = []
+        let low = std.num.min(ox+oy+1,oy-ox-w+1)
+        let high = std.num.max(ox+oy+w+h,oy-ox+h)
+        if e.pattern == 0 {
+            // Each diagonal has a single phase. Reuse it across the frame.
+            if fast {
+                for k in low..=high { diag.push(art_cos(art_cycle(k.to_f32()*0.7071067811865476f32/cell))) }
+            }
+        }
+        // Displacements must sample the unmodified input throughout the stage.
+        let displace = e.style == ART_GLASS || e.style == ART_OCEAN_RIPPLE || e.style == ART_PATCHWORK || e.style == ART_STAINED_GLASS
+        let buffer: Vec<[f32; 4]> = []
+        if displace && next < end { buffer = Vec.filled(l.len(),[0.0f32; 4]) }
+        let trim = if j+1u64 == end { halo } else { 0 }
+        if fast && e.style == ART_STAINED_GLASS { aux = pane_cache(e,w,h,ox,oy,trim) }
+        for y in trim..h-trim {
+            for x in trim..w-trim {
+                let i = (y*w+x).to_u64()
+                let p = [0.0f32; 4]
+                if brush || artistic || e.style == ART_NEON_GLOW || e.style == ART_CUTOUT { p = rgb[i] }
+                else if e.style >= ART_CRAQUELURE && e.style <= ART_STAINED_GLASS {
+                    p = art_texture_pixel(e,rgb,aux,w,h,x,y,ox,oy,frame,ink_rgb,paper_rgb)
+                } else if e.style != 0 {
+                    p = sketch_pixel(e,l,aux,rgb,w,h,x,y,ox,oy,ink_rgb,paper_rgb)
+                } else if e.pattern < 0 {
+                    let v = art_chrome(l,x,y,w,h,e.a.to_f32())
+                    p = [v; 4]
+                } else {
+                    let spot = 0.0f32
+                    if e.pattern == 0 {
+                        let a = ox+x+oy+y+1
+                        let b = oy+y-ox-x
+                        let u = if fast { diag[(a-low).to_u64()] } else { art_cos(art_cycle(a.to_f32()*0.7071067811865476f32/cell)) }
+                        let v = if fast { diag[(b-low).to_u64()] } else { art_cos(art_cycle(b.to_f32()*0.7071067811865476f32/cell)) }
+                        spot = art_dot(ranks,bins,(u+v)*0.5f32)
+                    } else {
+                        let dx = (x+ox).to_f32()+0.5f32-(frame.x0+frame.x1+1).to_f32()/2.0f32
+                        let dy = (y+oy).to_f32()+0.5f32-(frame.y0+frame.y1+1).to_f32()/2.0f32
+                        let t = if e.pattern == 1 { std.f32.sqrt(dx*dx+dy*dy) } else { (y+oy).to_f32()+0.5f32 }
+                        spot = std.f32.abs(art_cycle(t/cell)-0.5f32)*2.0f32
+                    }
+                    let tone = art_clamp(1.0f32-l[i])*255.0f32
+                    let k = tone.to_u64()
+                    let ink = art_clamp(openshopblood.fx_art_math.ink(levels[k],levels[std.num.min(255u64,k+1u64)],tone-k.to_f32(),spot,gain))
+                    for q in 0u64..3u64 { p[q] = openshopblood.fx_blur_math.fade(bg[q].to_f32(),fg[q].to_f32(),ink) }
+                }
+                if j+1u64 == end {
+                    if prepared && (x+ox < clip.x0 || y+oy < clip.y0 || x+ox > clip.x1 || y+oy > clip.y1) { continue }
+                    let dest = ((y+oy)*c.width+x+ox).to_u64()
+                    for k in 0u64..3u64 { p[k] = art_clamp(p[k]) }
+                    if gray { p = [art_luma(p); 4] }
+                    let old = c.pixels[dest]
+                    p[3] = (old>>24).to_f32()/255.0f32
+                    c.pixels[dest] = if mask.is_empty() { fx_straight_pack(p) } else { fx_fade_rgba(old,p,mask[dest]) }
+                } else {
+                    tmp[i] = sketch_input(p,photo)
+                    if displace { buffer[i] = p } else if !rgb.is_empty() { rgb[i] = p }
+                }
+            }
+        }
+        if !buffer.is_empty() { std.mem.swap(mut rgb,mut buffer) }
+        std.mem.swap(mut l,mut tmp)
+    }
+}

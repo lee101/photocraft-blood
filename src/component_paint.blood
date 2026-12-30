@@ -1,0 +1,197 @@
+namespace openshopblood
+
+priv fn rgb_blend_dab(p: u32,src: [f32; 4],w: f32,noise: f32,mode: BlendMode,locked: bool,behind: bool) -> u32 {
+    if locked && p < 0x01000000u32 { return p }
+    let base = ramp_rgba(p)
+    let a = if locked { 1.0f32 } else { base[3] }
+    let weight = src[3]*w
+    if weight <= 0.0f32 || (behind && a == 1.0f32) { return p }
+    let inside = fill_special(mode) && w < 1.0f32
+    let under = (1.0f32-a)*weight
+    let alpha = if behind || inside { a+under } else { weight+a*(1.0f32-weight) }
+    let top = src
+    if inside && mode != .HardMix {
+        let neutral = match mode {
+            .ColorBurn | .LinearBurn => 1.0f32,
+            .VividLight | .LinearLight => 0.5f32,
+            _ => 0.0f32,
+        }
+        for i in 0u64..3u64 { top[i] = neutral+(src[i]-neutral)*w }
+    }
+    let mixed = if behind { [0.0f32; 3] }
+        else { working_blend([base[0],base[1],base[2]],top,mode,if mode == .HardMix { w } else { 1.0f32 }) }
+    let bias = (noise-0.5f32)/255.0f32
+    let out = if locked { p&0xff000000u32 } else { ink_byte8(alpha+bias).to_u32()<<24 }
+    for i in 0u64..3u64 {
+        let v = if behind { openshopblood.ink_math.behind(base[i],src[i],a,under) }
+            else if inside { openshopblood.ink_math.brush_overlap(base[i],mixed[i],src[i],a,src[3],weight,alpha) }
+            else { openshopblood.press_math.display_mix(base[i],src[i],mixed[i],a,weight,alpha) }
+        out |= ink_byte8(v+bias).to_u32()<<((2u64-i)*8u64).to_u32()
+    }
+    out
+}
+
+priv fn rgb_fill_name(name: str,label: str) -> bool {
+    let j = 0u64
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c == 32u8 || c == 45u8 || c == 95u8 || c == 40u8 || c == 41u8 { continue }
+        while j < label.len() && (label.byte(j) == 32u8 || label.byte(j) == 40u8) { j += 1u64 }
+        if j >= label.len() || ascii_lower(c) != ascii_lower(label.byte(j)) { return false }
+        j += 1u64
+    }
+    j == label.len() || (j+1u64 == label.len() && label.byte(j) == 41u8)
+}
+
+priv fn rgb_fill_mode(name: str) -> Option<BlendMode> {
+    if rgb_fill_name(name,"paintNetColorBurn") || rgb_fill_name(name,"colorburnpaint.net") { return .Some(.PaintNetColorBurn) }
+    if rgb_fill_name(name,"paintNetColorDodge") || rgb_fill_name(name,"colordodgepaint.net") { return .Some(.PaintNetColorDodge) }
+    for i in 0..BLEND_MODE_COUNT {
+        let mode = blend_mode_from_i32(i)
+        if rgb_fill_name(name,blend_mode_name(mode)) { return .Some(mode) }
+    }
+    .None
+}
+
+priv fn rgb_alpha_fill(mut canvas: Canvas,sel: Selection,src: [f32; 4],opacity: f32,clear: bool) {
+    for k in 0u64..canvas.pixels.len() {
+        let w = if sel.active { opacity*(sel.mask[k].to_f32()/255.0f32) } else { opacity }
+        if w <= 0.0f32 { continue }
+        let p = canvas.pixels[k]
+        let a = (p>>24).to_f32()/255.0f32
+        if clear {
+            let alpha = a*(1.0f32-w)
+            canvas.pixels[k] = if alpha <= 0.0f32 { 0u32 } else { (p&0xffffffu32)|(ink_byte8(alpha).to_u32()<<24) }
+            continue
+        }
+        let under = src[3]*w*(1.0f32-a)
+        if under <= 0.0f32 { continue }
+        let out = ink_byte8(a+under).to_u32()<<24
+        let base = ramp_rgba(p)
+        for i in 0u64..3u64 {
+            let v = openshopblood.ink_math.behind(base[i],src[i],a,under)
+            out |= ink_byte8(v).to_u32()<<((2u64-i)*8u64).to_u32()
+        }
+        canvas.pixels[k] = out
+    }
+}
+
+priv fn rgb_blend_fill(mut canvas: Canvas,sel: Selection,src: [f32; 4],opacity: f32,mode: BlendMode,write_alpha: bool) {
+    let width = canvas.width.to_u64()
+    let previous = 0u32
+    let coverage = 0.0f32
+    let out = 0u32
+    for k in 0u64..canvas.pixels.len() {
+        let w = if sel.active { opacity*(sel.mask[k].to_f32()/255.0f32) } else { opacity }
+        let weight = src[3]*w
+        if weight <= 0.0f32 { continue }
+        let p = canvas.pixels[k]
+        if mode == .Dissolve {
+            let threshold = (ramp_threshold(k%width,k/width)*255.0f32).to_u32()+1u32
+            if threshold > (weight*255.0f32+0.5001f32).to_u32() { continue }
+        }
+        if p == previous && w == coverage {
+            canvas.pixels[k] = out
+            continue
+        }
+        previous = p
+        coverage = w
+        let base = ramp_rgba(p)
+        let a = if write_alpha { base[3] } else { 1.0f32 }
+        let inside = fill_special(mode) && w < 1.0f32
+        let alpha = if inside { a+(1.0f32-a)*weight } else { weight+a*(1.0f32-weight) }
+        let mixed = if mode == .Dissolve { [src[0],src[1],src[2]] }
+            else { working_blend([base[0],base[1],base[2]],src,mode,if inside { w } else { 1.0f32 }) }
+        out = if !write_alpha { p&0xff000000u32 } else if mode == .Dissolve { 0xff000000u32 }
+            else { ink_byte8(alpha).to_u32()<<24 }
+        for i in 0u64..3u64 {
+            let v = if mode == .Dissolve { mixed[i] }
+                else if inside { openshopblood.ink_math.overlap(base[i],mixed[i],src[i],a,src[3],weight,alpha) }
+                else { openshopblood.press_math.display_mix(base[i],src[i],mixed[i],a,weight,alpha) }
+            out |= ink_byte8(v).to_u32()<<((2u64-i)*8u64).to_u32()
+        }
+        canvas.pixels[k] = out
+    }
+}
+
+priv fn component_layer(d: Document) -> Option<u64> {
+    let i = d.active_layer()
+    if d.channels.inks || quick_on(d.channels) || d.palette.is_some() || stroke_lock(d.layers,i).is_none() { return .None }
+    let j = i.to_u64()
+    let layer = d.layers.layers[j]
+    if layer.node.kind != .Raster || !layer.visible || !layer.canvas.is_valid()
+        || layer.canvas.width != d.width() || layer.canvas.height != d.height() { return .None }
+    .Some(j)
+}
+
+priv fn component_stroke(p: u32,bits: u32,src: [f32; 3],amount: f32,noise: f32) -> u32 {
+    if p < 0x01000000u32 { return p }
+    let out = p
+    for i in 0i32..3i32 {
+        if (bits&component_bit(i)) == 0u32 { continue }
+        let shift = (16-i*8).to_u32()
+        let old = ((p>>shift)&255u32).to_f32()/255.0f32
+        let value = openshopblood.channel_math.stroke(old,src[i.to_u64()],amount,noise)
+        out = (out & ~(255u32<<shift)) | (ink_byte8(value).to_u32()<<shift)
+    }
+    out
+}
+
+priv fn component_fill(mut pixels: Vec<u32>,bits: u32,sel: Selection,src: [f32; 3],opacity: f32,mode: BlendMode,write_alpha: bool) {
+    let solid = (ink_byte8(opacity).to_u32()<<24) | (ink_byte8(src[0]).to_u32()<<16)
+        | (ink_byte8(src[1]).to_u32()<<8) | ink_byte8(src[2]).to_u32()
+    let keep = 0xffffffffu32
+    let table = [0u32; 768]
+    for i in 0i32..3i32 {
+        if (bits&component_bit(i)) == 0u32 { continue }
+        let shift = (16-i*8).to_u32()
+        keep = keep & ~(255u32<<shift)
+        for v in 0u64..256u64 {
+            let value = ink_mix(mode,v.to_f32()/255.0f32,src[i.to_u64()],opacity)
+            table[256u64*i.to_u64()+v] = ink_byte8(value).to_u32()<<shift
+        }
+    }
+    for k in 0u64..pixels.len() {
+        let p = pixels[k]
+        let clip = if sel.active { sel.mask[k] } else { 255u8 }
+        if clip == 0u8 || opacity <= 0.0f32 { continue }
+        if write_alpha && p < 0x01000000u32 && clip == 255u8 {
+            pixels[k] = solid
+            continue
+        }
+        if write_alpha && p < 0xff000000u32 {
+            let a = (p>>24).to_f32()/255.0f32
+            let w = opacity*(clip.to_f32()/255.0f32)
+            // Difference applies partial coverage inside the blend.
+            let inside = mode == .Difference && w < 1.0f32
+            let alpha = if inside { a+(1.0f32-a)*w } else { w+a*(1.0f32-w) }
+            let pixel = ink_byte8(alpha).to_u32()<<24
+            for i in 0u64..3u64 {
+                let shift = (16u64-8u64*i).to_u32()
+                let dst = ((p>>shift)&255u32).to_f32()/255.0f32
+                let value = if inside {
+                    (a/alpha)*ink_mix(mode,dst,src[i],w)+((1.0f32-a)*w/alpha)*src[i]
+                } else {
+                    openshopblood.press_math.display_mix(dst,src[i],ink_blend(mode,dst,src[i]),a,w,alpha)
+                }
+                pixel |= ink_byte8(value).to_u32()<<shift
+            }
+            pixels[k] = pixel
+            continue
+        }
+        if p < 0x01000000u32 && bits != 7u32 { continue }
+        let out = p & keep
+        if clip == 255u8 {
+            out |= table[((p>>16)&255u32).to_u64()] | table[256u64+((p>>8)&255u32).to_u64()] | table[512u64+(p&255u32).to_u64()]
+        } else {
+            let amount = opacity*(clip.to_f32()/255.0f32)
+            for i in 0i32..3i32 {
+                if (bits&component_bit(i)) == 0u32 { continue }
+                let shift = (16-i*8).to_u32()
+                let old = ((p>>shift)&255u32).to_f32()/255.0f32
+                out |= ink_byte8(ink_mix(mode,old,src[i.to_u64()],amount)).to_u32()<<shift
+            }
+        }
+        pixels[k] = out
+    }
+}

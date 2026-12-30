@@ -1,0 +1,63 @@
+namespace openshopblood
+
+priv fn shadow_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    let j = s.doc.active_layer().to_u64()
+    let i = s.ranges.selected
+    let c = s.doc.layers.layers[j].style.items[i].clone()
+    if y >= 48 && y < 79 && x >= 92 {
+        c.color = 0xff000000u32 | (if x < 230 { s.fg_rgb } else { s.bg_rgb })
+    } else if y >= 94 && y < 294 && (y-94)%40 < 31 && x >= 248 && x < 329 {
+        let step = if (mods & KMOD_SHIFT) != 0u16 { 10.0f32 } else if (mods & KMOD_ALT) != 0u16 { 0.1f32 } else { 1.0f32 }
+        let d = if x < 290 { -step } else { step }
+        let row = (y-94)/40
+        if row == 0 { c.size = ol_ui_step(c.size,d,0.0f32,250.0f32) }
+        else if c.satin {
+            if row == 1 { c.distance = ol_ui_step(c.distance,d,1.0f32,250.0f32) }
+            else if row == 2 { c.angle = ol_ui_step(c.angle,d,-360.0f32,360.0f32) }
+            else { return }
+        } else if row == 1 { c.distance = ol_ui_step(c.distance,d,0.0f32,30000.0f32) }
+        else if row == 2 { c.spread = ramp_unit(c.spread+d/100.0f32) }
+        else if row == 3 {
+            if c.global {
+                let light = s.doc.layers.light
+                s.doc.layers.light = light_edit(light,LightParams { angle: .Some(light.angle+d) })
+            } else { c.angle = ol_ui_step(c.angle,d,-180.0f32,180.0f32) }
+        } else { c.noise = ramp_unit(c.noise+d/100.0f32) }
+    } else if y >= 304 && y < 335 {
+        if c.satin { c.invert = !c.invert }
+        else if x < 190 { c.global = !c.global }
+        else if c.shadow == 2 { c.knock = !c.knock }
+    } else if y >= 343 && y < 374 {
+        if x < 250 { s.ranges.curve_point = 0u64; s.ranges.curve_page = true; return }
+        c.aa = !c.aa
+    } else { return }
+    s.doc.layers.layers[j].style.items[i] = move c
+    s.needs_composite = true
+}
+
+priv fn shadow_draw(s: AppState,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let j = s.doc.active_layer().to_u64()
+    let c = s.doc.layers.layers[j].style.items[s.ranges.selected]
+    let fg = 0xfff1f2f6u32
+    sdl_draw_text(s.renderer,s.font,if c.satin { "Satin" } else if c.shadow == 1 { "Inner Shadow" } else { "Drop Shadow" },x+16,y+13,fg)
+    shape_button(s,x+210,y+5,156,"< Layer Effects",false)
+    sdl_fill_rect(s.renderer,x+14,y+48,72,31,c.color)
+    shape_button(s,x+92,y+48,134,"Foreground",false)
+    shape_button(s,x+230,y+48,136,"Background",false)
+    ol_stepper(s,x+39,y+94,"Size (px)",c.size)
+    ol_stepper(s,x+39,y+134,"Distance",c.distance)
+    if c.satin {
+        ol_stepper(s,x+39,y+174,"Angle",c.angle)
+        shape_button(s,x+14,y+304,352,"Invert",c.invert)
+    } else {
+        ol_stepper(s,x+39,y+174,if c.shadow == 1 { "Choke (%)" } else { "Spread (%)" },c.spread*100.0f32)
+        ol_stepper(s,x+39,y+214,"Angle",if c.global { s.doc.layers.light.angle } else { c.angle })
+        ol_stepper(s,x+39,y+254,"Noise (%)",c.noise*100.0f32)
+        shape_button(s,x+14,y+304,172,"Global light",c.global)
+        if c.shadow == 2 { shape_button(s,x+190,y+304,176,"Knock out",c.knock) }
+    }
+    let name = if c.curve.name.len() > 16u64 || c.curve.name == "" { "Custom" } else { c.curve.name.clone() }
+    shape_button(s,x+14,y+343,232,"Contour: $name >",false)
+    shape_button(s,x+250,y+343,116,"Anti-alias",c.aa)
+    sdl_draw_text(s.renderer,s.font,"Mode, opacity and RGB: Layer Effects",x+16,y+381,fg)
+}

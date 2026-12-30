@@ -1,0 +1,87 @@
+namespace openshopblood
+
+// One nonzero-winding coverage plane per color, including disjoint runs.
+// Preserve the first appearance order, not hash order or per-letter order.
+priv struct TypePass {
+    color: u32,
+    edges: Vec<TwEdge> = [],
+}
+
+priv fn type_pass(mut passes: Vec<TypePass>,mut table: Vec<u32>,color: u32) -> u64 {
+    let n = passes.len()
+    if n > 0u64 && passes[n-1u64].color == color { return n-1u64 }
+    let slot = color.to_u64()%table.len()
+    while table[slot] != 0u32 {
+        let i = table[slot].to_u64()-1u64
+        if passes[i].color == color { return i }
+        slot = (slot+1u64)%table.len()
+    }
+    table[slot] = n.to_u32()+1u32
+    passes.push(TypePass { color })
+    n
+}
+
+// Only mixed-color text needs floating-point compositing. Keep touched
+// 32x32 tiles until all passes are finished, then quantize just once.
+priv struct TypeInkTile {
+    x: i32,
+    y: i32,
+    pixels: Vec<[f32; 4]>,
+}
+
+priv struct TypeInk {
+    cols: u64,
+    map: Vec<u32> = [],
+    tiles: Vec<TypeInkTile> = [],
+    work: u64 = 0u64,
+}
+
+priv fn ink_add(mut ink: TypeInk,x: i32,y: i32,src: [f32; 4],alpha: f32) {
+    let tx = x/32
+    let ty = y/32
+    let index = ty.to_u64()*ink.cols+tx.to_u64()
+    if ink.map[index] == 0u32 {
+        let pixels = Vec.filled(1024u64,[0.0f32,0.0f32,0.0f32,0.0f32])
+        ink.tiles.push(TypeInkTile { x: tx*32,y: ty*32,pixels: move pixels })
+        ink.map[index] = ink.tiles.len().to_u32()
+    }
+    let tile = ink.map[index].to_u64()-1u64
+    let i = ((y%32)*32+x%32).to_u64()
+    let dst = ink.tiles[tile].pixels[i]
+    ink.tiles[tile].pixels[i] = [
+        openshopblood.type_color_math.over(src[0],dst[0],alpha),
+        openshopblood.type_color_math.over(src[1],dst[1],alpha),
+        openshopblood.type_color_math.over(src[2],dst[2],alpha),
+        openshopblood.type_color_math.over(1.0f32,dst[3],alpha),
+    ]
+}
+
+priv fn ink_byte(x: f32) -> u32 {
+    (std.num.min(1.0f32,x)*255.0f32+0.5f32).to_u32()
+}
+
+priv fn ink_finish(ink: TypeInk,mut c: Canvas) {
+    for tile in ink.tiles {
+        for row in 0i32..std.num.min(32,c.height-tile.y) {
+            let base = ((tile.y+row)*c.width+tile.x).to_u64()
+            for col in 0i32..std.num.min(32,c.width-tile.x) {
+                let p = tile.pixels[(row*32+col).to_u64()]
+                let alpha = ink_byte(p[3])
+                if alpha == 0u32 { continue }
+                let r = ink_byte(openshopblood.type_color_math.straight(p[0],p[3]))
+                let g = ink_byte(openshopblood.type_color_math.straight(p[1],p[3]))
+                let b = ink_byte(openshopblood.type_color_math.straight(p[2],p[3]))
+                c.pixels[base+col.to_u64()] = (alpha << 24) | (r << 16) | (g << 8) | b
+            }
+        }
+    }
+}
+
+priv fn ink_bounds(mut cache: TypeCache,box: AppRect) {
+    if cache.previous is .Some(old) {
+        let x = std.num.min(old.x,box.x)
+        let y = std.num.min(old.y,box.y)
+        cache.previous = .Some(AppRect { x,y,width: std.num.max(old.x+old.width,box.x+box.width)-x,
+            height: std.num.max(old.y+old.height,box.y+box.height)-y })
+    } else { cache.previous = .Some(box) }
+}

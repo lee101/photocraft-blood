@@ -1,0 +1,150 @@
+namespace openshopblood
+
+priv fn type_path_point(grid: Option<WarpGrid>,p: PathPoint) -> PathPoint {
+    if grid is .Some(g) { return warp_map(g,p.x,p.y) }
+    p
+}
+
+priv fn type_path_handle(a: PathPoint,c: PathPoint) -> PathPoint {
+    PathPoint { x: openshopblood.type_path_math.elevate(a.x,c.x),
+        y: openshopblood.type_path_math.elevate(a.y,c.y) }
+}
+
+priv fn type_path_area(knots: [VectorKnot]) -> f64 {
+    let sum = 0.0f64
+    let a = knots[knots.len()-1u64].anchor
+    for k in knots {
+        sum += openshopblood.type_path_math.area_term(a.x,a.y,k.anchor.x,k.anchor.y)
+        a = k.anchor
+    }
+    sum*0.5
+}
+
+// Unlike the raster pen, the path recorder maps controls directly before
+// elevating quadratic segments. Close keeps the last incoming handle.
+priv fn type_path_glyph(mut vm: VectorMask,path: Path,grid: Option<WarpGrid>) -> bool {
+    let parts: Vec<VectorContour> = []
+    let knots: Vec<VectorKnot> = []
+    let outer = 0.0f64
+    for s in path.segments {
+        if s.verb == .Close {
+            if knots.len() >= 2u64 {
+                let last = knots[knots.len()-1u64]
+                let first = knots[0].anchor
+                if std.f64.abs(last.anchor.x-first.x) < 1e-9 && std.f64.abs(last.anchor.y-first.y) < 1e-9 {
+                    knots[0].incoming = last.incoming
+                    let _ = knots.pop() catch { std.NotFound { .. } => return false }
+                }
+            }
+            if knots.len() >= 2u64 {
+                let area = type_path_area(knots)
+                if std.f64.abs(area) >= std.f64.abs(outer) { outer = area }
+                let points = std.mem.replace(mut knots,[])
+                parts.push(VectorContour { knots: move points,closed: true,op: if area < 0.0 { 2 } else { 1 } })
+            } else { knots.clear() }
+            continue
+        }
+        let anchor = type_path_point(grid,match s.verb {
+            .Quadratic => s.p1,.Cubic => s.p2,_ => s.p0,
+        })
+        let incoming = anchor
+        if s.verb == .Quadratic || s.verb == .Cubic {
+            if knots.is_empty() { return false }
+            let i = knots.len()-1u64
+            let c = type_path_point(grid,s.p0)
+            if s.verb == .Quadratic {
+                let start = knots[i].anchor
+                knots[i].outgoing = type_path_handle(start,c)
+                incoming = type_path_handle(anchor,c)
+            } else {
+                knots[i].outgoing = c
+                incoming = type_path_point(grid,s.p1)
+            }
+        }
+        knots.push(VectorKnot { anchor,incoming,outgoing: anchor,smooth: false })
+    }
+    // Counters subtract only after all of this glyph's outer contours.
+    for op in 1i32..=2i32 {
+        for i in 0u64..parts.len() {
+            let fill = (parts[i].op == 2) == (outer < 0.0)
+            if fill != (op == 1) { continue }
+            let points = std.mem.replace(mut parts[i].knots,[])
+            vm.contours.push(VectorContour { knots: move points,closed: true,op })
+        }
+    }
+    knots.is_empty()
+}
+
+priv fn type_path(t: TypeSpec) -> Option<VectorMask> {
+    let f = TypeFont.load(t.face)?
+    let flow = t.flow(f)?
+    let grid = tw_grid(t,f,flow)
+    let vm = VectorMask.new()
+    let total = 0u64
+    for i in 0u64..flow.ink_count() {
+        let g = flow.ink_at(i)
+        if g.overflow || g.code == 10u32 || g.code == 9u32 || g.code == 32u32 { continue }
+        let path = Path.new()
+        if !glyph_outline(f,flow,g,mut path) || !place_outline(g,mut path) { return .None }
+        let from = vm.contours.len()
+        if !type_path_glyph(mut vm,path,grid) || vm.contours.len() > 4096u64 { return .None }
+        for i in from..vm.contours.len() { total += vm.contours[i].knots.len() }
+        if total > 100000u64 { return .None }
+    }
+    for m in type_marks(t,f,flow) {
+        if vm.contours.len() >= 4096u64 { return .None }
+        let knots: Vec<VectorKnot> = []
+        for i in 0..4 {
+            let p = mark_corner(m,i)
+            let q = mark_corner(m,(i+1)%4)
+            let n = if grid is .Some(w) { tw_steps(w,p,q) } else { 1 }
+            total += n.to_u64()
+            if total > 100000u64 { return .None }
+            for j in 0..n {
+                let anchor = type_path_point(grid,mix_pt(p,q,j.to_f64()/n.to_f64()))
+                knots.push(VectorKnot { anchor,incoming: anchor,outgoing: anchor,smooth: false })
+            }
+        }
+        vm.contours.push(VectorContour { knots: move knots,closed: true,op: 1 })
+    }
+    if t.scale_x != 1.0 || t.scale_y != 1.0 {
+        for contour in mut vm.contours {
+            for k in mut contour.knots {
+                k.anchor = type_place(t,k.anchor)
+                k.incoming = type_place(t,k.incoming)
+                k.outgoing = type_place(t,k.outgoing)
+            }
+        }
+    }
+    .Some(move vm)
+}
+
+priv fn type_convert(mut d: Document,op: str,layer: Option<i32>) -> Option<str> {
+    let i = if layer is .Some(id) { mask_index(d.layers,id) } else { d.active_layer() }
+    if i < 0 || i >= d.layer_count() { return .None }
+    let j = i.to_u64()
+    if d.layers.layers[j].node.kind != .Type { return .None }
+    let id = d.layers.layers[j].node.id
+    let t = d.layers.layers[j].type_data?
+    if op == "type.rasterizeTypeLayer" {
+        if d.layers.layers[j].locked { return .None }
+        d.layers.layers[j].node.kind = .Raster
+        d.layers.layers[j].extent = SizePlane {}
+        d.layers.layers[j].type_data = .None
+        d.dirty = true
+        return .Some("{\"layer\":$id,\"layers\":[$id]}")
+    }
+    let work = op == "type.createWorkPath"
+    if !work && (op != "type.convertToShape" || mask_locked(d.layers,i) || d.layers.layers[j].vector.is_some()) { return .None }
+    let vm = type_path(t)?
+    let count = vm.contours.len()
+    if work {
+        if !paths_put(mut d.layers.paths,"",move vm) { return .None }
+        d.selection.deselect()
+        d.dirty = true
+        return .Some("{\"subpaths\":$count}")
+    }
+    let sh = shape_free(t.color)
+    if !shape_store_as(mut d,i,"",sh,move vm,true) { return .None }
+    .Some("{\"layer\":$id,\"layers\":[$id],\"subpaths\":$count}")
+}

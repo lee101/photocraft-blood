@@ -1,0 +1,92 @@
+namespace openshopblood
+
+test "Ink brush rejects invalid input without modifying the document" {
+    let .Some(d) = Document.new(16,12,0xffffffffu32) else { assert false }
+    assert ink_convert(mut d)
+    let mask = d.channels.items[1].coverage.mask.clone()
+    let c = InkPaint { op: "paint.stroke",points: [[2.5,5.5],[9.0]],size: 5.0 }
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+    c.points = [[2.5,5.5],[9.0,3.0]]
+    c.spacing = 0.0
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+    c.spacing = 0.1
+    d.channels.all_inks = false
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_none()
+    assert d.channels.items[1].coverage.mask == mask && ink_valid(d)
+    c.target = .Some(std.json.decode<std.json.Value>("{\"channel\":1}") catch { _ => { assert false } })
+    assert ink_paint(mut d,c,0u32,0xffffffu32).is_some()
+    assert d.channels.items[1].coverage.mask != mask && d.channels.items[2].coverage.mask == mask
+}
+
+test "Single ink fills round half-density ties down while all inks round up" {
+    let .Some(d) = Document.new(2,1,0xffffffffu32) else { assert false }
+    assert ink_convert(mut d)
+    let cmd = InkPaint { op: "edit.fill",contents: "black",opacity: .Some(50.0) }
+    assert ink_paint(mut d,cmd,0u32,0xffffffu32).is_some()
+    assert d.channels.items[0].coverage.mask[0] == 128u8
+    d.channels.items[1].coverage.mask[0] = 0u8
+    assert ink_preview(d.channels,mut d.layers.layers[0].canvas)
+    d.channels.target = 1
+    assert ink_paint(mut d,cmd,0u32,0xffffffu32).is_some()
+    assert d.channels.items[1].coverage.mask[0] == 127u8
+    assert d.channels.items[0].coverage.mask[0] == 128u8 && ink_valid(d)
+}
+
+test "Multichannel PSD protects the preview and rejects truncated separations" {
+    let .Some(d) = Document.new(5,3,0xffff0000u32) else { assert false }
+    assert ink_convert(mut d)
+    assert d.channels.items[0].coverage.mask[0] == 0u8
+    assert d.channels.items[1].coverage.mask[0] == 255u8
+    let .Some(bytes) = inks_encode(d) else { assert false }
+    for k in 0u64..bytes.len() { assert inks_open(bytes[0u64..k]).is_none() }
+    let .Some(copy) = inks_open(bytes) else { assert false }
+    for j in 0u64..3u64 {
+        assert copy.channels.items[j].name == d.channels.items[j].name
+        assert copy.channels.items[j].coverage.mask == d.channels.items[j].coverage.mask
+    }
+    copy.layers.layers[0].canvas.pixels[2] = 0u32
+    assert inks_encode(copy).is_none()
+}
+
+test "Multichannel alpha channels cannot be targeted as ink" {
+    let .Some(d) = Document.new(6,3,0xffffffffu32) else { assert false }
+    assert ink_convert(mut d)
+    d.channels.target = 1
+    assert ink_available(d.channels)
+    d.channels.items[1].kind = 1u8
+    assert !ink_available(d.channels)
+    d.channels.target = -1
+    assert ink_available(d.channels)
+}
+
+test "RGB uses ordered ink data, not ink display colors, and remaps alpha targets" {
+    let .Some(d) = Document.new(4,2,0xff12579bu32) else { assert false }
+    assert d.channels.add("Matte") == 0
+    d.channels.items[0].coverage.mask[3] = 97u8
+    assert ink_convert(mut d)
+    assert d.channels.reorder(3,1)
+    d.channels.target = 1
+    assert ink_preview(d.channels,mut d.layers.layers[0].canvas)
+    let .Some(how) = ink_to_rgb(mut d) else { assert false }
+    assert how == "channels" && d.channels.target == 0 && d.channels.count() == 1
+    assert d.channels.items[0].coverage.mask[3] == 97u8
+    for p in d.composite.pixels { assert p == 0xff12579bu32 }
+}
+
+test "RGB PSD transparency and all sixteen extra planes have independent slots" {
+    let .Some(d) = Document.new(3,2,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[0] = 0xffffffffu32
+    for i in 0i32..16i32 {
+        assert d.channels.add("Mask $i") == i
+        d.channels.items[i.to_u64()].coverage.mask[4] = (i+1).to_u8()
+    }
+    let .Some(data) = psd_encode_rgb(d.layers,0u32,d.channels) else { assert false }
+    let s = ChannelSet.empty()
+    let .Some(stack) = psd_rgb_layers(data,mut s) else { assert false }
+    assert stack.layer_count() == 1 && s.count() == 16
+    for j in 0u64..16u64 {
+        assert s.items[j].name == d.channels.items[j].name && s.items[j].coverage.active
+        assert s.items[j].coverage.mask == d.channels.items[j].coverage.mask
+    }
+    assert psd_decode_layers(data[0u64..data.len()-1u64]).is_none()
+}

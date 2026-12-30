@@ -1,0 +1,110 @@
+namespace openshopblood
+
+priv fn tif_extra_count(ch: ChannelSet) -> u64 {
+    if ch.inks { return 0u64 }
+    ch.items.len()+(if quick_on(ch) { 1u64 } else { 0u64 })
+}
+
+priv fn tif_channel_resources(mut out: std.bytes.Bytes,ch: ChannelSet,alpha: bool) -> Option<()> {
+    let count = tif_extra_count(ch)
+    if count == 0u64 { return .Some(()) }
+    if quick_on(ch) {
+        // Only metadata is needed for the Photoshop resources. Avoid cloning
+        // the document-sized masks when appending the temporary Quick Mask.
+        let names = ChannelSet.empty()
+        for item in ch.items {
+            names.items.push(AlphaChannel { name:item.name.clone(),kind:item.kind,display:item.display,
+                solidity:item.solidity,coverage:Selection.new(1,1)? })
+        }
+        names.items.push(AlphaChannel { name:"Quick Mask",kind:ch.quick.kind,display:ch.quick.color,
+            solidity:ch.quick.opacity,coverage:Selection.new(1,1)? })
+        channel_names(mut out,names,alpha)
+    } else { channel_names(mut out,ch,alpha) }
+    let listed = count+(if alpha { 1u64 } else { 0u64 })
+    out.push_str("8BIM")
+    out.push_u16_be(1053u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be((4u64*listed).to_u32())
+    if alpha { out.push_u32_be(0u32) }
+    for i in 0u64..count { out.push_u32_be(3u32+i.to_u32()) }
+    if quick_on(ch) {
+        out.push_str("8BIM")
+        out.push_u16_be(1022u16)
+        out.push_u16_be(0u16)
+        out.push_u32_be(3u32)
+        out.push_u16_be(((if ch.gray { 0u64 } else if !ch.cmyk.is_empty() { 3u64 } else { 2u64 })+listed).to_u16())
+        out.push_u16_be(0u16)
+    }
+    .Some(())
+}
+
+priv fn tif_channel_info(data: [u8],w: i32,h: i32,n: u64,alpha: bool,colors: u64,mut ch: ChannelSet) -> Option<i32> {
+    let r = PsdCursor { pos:0u64,end:data.len,bad:false,little:false }
+    let quick = -1i32
+    let names = 0u64
+    let wide = false
+    while r.pos < r.end {
+        if !psd_tag(data,mut r,"8BIM") { return .None }
+        let id = psd_take(data,mut r,2u64)
+        let len = psd_take(data,mut r,1u64).to_u64()
+        let _ = psd_sub(mut r,len+1u64-len%2u64)
+        let size = psd_take(data,mut r,4u64).to_u64()
+        let body = psd_sub(mut r,size)
+        if size%2u64 != 0u64 { let _ = psd_take(data,mut r,1u64) }
+        if r.bad { return .None }
+        if id == 1022u32 {
+            let idx = psd_take(data,mut body,2u64).to_i32()
+            quick = idx-colors.to_i32()-(if alpha { 1 } else { 0 })
+            if body.bad || quick < 0 || quick >= n.to_i32() { return .None }
+        } else if id == 1045u32 || (id == 1006u32 && !wide) {
+            wide = id == 1045u32
+            names = 0u64
+            while body.pos < body.end {
+                let chars = psd_take(data,mut body,if wide { 4u64 } else { 1u64 }).to_u64()
+                let _ = psd_sub(mut body,if wide { chars*2u64 } else { chars })
+                names += 1u64
+                if body.bad || names > CHANNELS_MAX+1u64 { return .None }
+            }
+        }
+    }
+    let skip = alpha && names == n+1u64
+    if skip { ch.items.push(AlphaChannel { name:"Transparency",coverage:Selection.new(1,1)? }) }
+    for i in 0u64..n {
+        let number = i+1u64
+        let sel = Selection.new(w,h)?
+        sel.active = true
+        ch.items.push(AlphaChannel { name:"Alpha $number",coverage:move sel })
+    }
+    ink_resources(data,mut ch)?
+    if skip && !ch.remove(0) { return .None }
+    .Some(quick)
+}
+
+priv fn tif_channel_rows(mut ch: ChannelSet,b: TifBlock,data: [u8]) {
+    let samples = b.samples
+    let base = samples-ch.items.len()
+    for k in 0u64..ch.items.len() {
+        let flip = if ch.items[k].kind == 2u8 { 255u8 } else { 0u8 }
+        for y in 0u64..b.rows {
+            let src = base+k+y*b.stride*samples
+            let dst = b.first.to_i64()+y.to_i64()*b.down
+            let prev = 0u32
+            for x in 0u64..b.cols {
+                let val = (prev+data[src].to_u32())&255u32
+                ch.items[k].coverage.mask[dst.to_u64()] = val.to_u8()^flip
+                if b.predictor == 2u64 { prev = val }
+                src += samples
+                dst += b.across
+            }
+        }
+    }
+}
+
+priv fn tif_channel_finish(mut ch: ChannelSet,quick: i32) -> Option<()> {
+    if quick >= 0 {
+        let q = ch.items.remove(quick.to_u64()) catch { _ => return .None }
+        if q.kind == 2u8 { return .None }
+        ch.quick = QuickMask { kind:q.kind,color:q.display,opacity:q.solidity,mask:move q.coverage.mask }
+    }
+    .Some(())
+}

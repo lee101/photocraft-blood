@@ -1,0 +1,97 @@
+namespace openshopblood
+
+priv fn paths_color(cmd: PathCommand, fg: u32, bg: u32) -> Option<u32> {
+    match cmd.contents {
+        "white" => return .Some(0xffffffffu32),
+        "gray" => return .Some(0xff808080u32),
+        "black" => return .Some(0xff000000u32),
+        "foreground" => return .Some(fg | 0xff000000u32),
+        "background" => return .Some(bg | 0xff000000u32),
+        "color" => {},
+        _ => return .None,
+    }
+    let .Some(value) = cmd.color else { return .Some(fg | 0xff000000u32) }
+    if value is .Str { value: text } {
+        let start = if text.starts_with("#") { 1u64 } else { 0u64 }
+        if text.len() != start+6u64 && text.len() != start+8u64 { return .None }
+        let rgb = 0u32
+        for i in start..text.len() {
+            let c = ascii_lower(text.byte(i)).to_u32()
+            let digit = if c >= 48u32 && c <= 57u32 { c-48u32 }
+                else if c >= 97u32 && c <= 102u32 { c-87u32 } else { return .None }
+            rgb = (rgb << 4) | digit
+        }
+        return .Some(if text.len() == start+6u64 { 0xff000000u32 | rgb } else { (rgb >> 8) | (rgb << 24) })
+    }
+    let rgba = std.json.decode<Vec<f64>>(std.json.encode(value)) catch { std.json.Bad { .. } => return .None }
+    if rgba.len() != 3u64 && rgba.len() != 4u64 { return .None }
+    let argb = 0u32
+    for i in [3u64,0u64,1u64,2u64] {
+        let v = if i < rgba.len() { std.num.min(1.0,std.num.max(0.0,rgba[i])) } else { 1.0 }
+        argb = (argb << 8) | (v*255.0+0.5).to_u32()
+    }
+    .Some(argb)
+}
+
+priv fn paths_mode(name: str) -> Option<BlendMode> {
+    if name.is_empty() { return .Some(.Normal) }
+    for i in 0i32..BLEND_MODE_COUNT {
+        let mode = blend_mode_from_i32(i)
+        let label = blend_mode_name(mode)
+        let j = 0u64
+        for k in 0u64..label.len() {
+            if label.byte(k) == 32u8 && (j == name.len() || name.byte(j) != 32u8) { continue }
+            if j == name.len() || ascii_lower(label.byte(k)) != ascii_lower(name.byte(j)) { j = 0u64; break }
+            j += 1u64
+        }
+        if j == name.len() && mode != .Dissolve { return .Some(mode) }
+    }
+    .None
+}
+
+priv fn paths_paint(dst: u32, src: u32, amount: f64, mode: BlendMode, keep: bool) -> u32 {
+    let ab = (dst >> 24).to_f64()/255.0
+    if keep && ab == 0.0 { return dst }
+    let a = amount*(src >> 24).to_f64()/255.0
+    if a <= 0.0 { return dst }
+    let ao = a+ab*(1.0-a)
+    let blend = if mode == .Normal { src } else { blend_mode_composite(dst | 0xff000000u32,src | 0xff000000u32,mode) }
+    let result = if keep { dst & 0xff000000u32 } else { (ao*255.0+0.5).to_u32() << 24 }
+    for shift in [0u32,8u32,16u32] {
+        let b = ((dst >> shift) & 255u32).to_f64()
+        let s = ((src >> shift) & 255u32).to_f64()
+        let mixed = ((blend >> shift) & 255u32).to_f64()
+        let value = if keep { b+(mixed-b)*a } else { openshopblood.path_mix.channel(b,s,mixed,ab,a,ao) }
+        result = result | ((value+0.5).to_u32() << shift)
+    }
+    result
+}
+
+priv fn paths_fill(mut d: Document, cmd: PathCommand, fg: u32, bg: u32) -> bool {
+    let i = match cmd.layer { .Some(id) => mask_index(d.layers,id), .None => d.active_layer() }
+    if mask_locked(d.layers,i) || d.layers.layers[i.to_u64()].node.kind != .Raster { return false }
+    let .Some(color) = paths_color(cmd,fg,bg) else { return false }
+    let .Some(mode) = paths_mode(cmd.mode) else { return false }
+    let .Some(vm) = path_resolve(d.layers,cmd.name,cmd.saved,true) else { return false }
+    if !paths_subset(mut vm,cmd) || cmd.feather > 1000.0 || !std.f64.is_finite(cmd.feather) || !std.f64.is_finite(cmd.opacity) { return false }
+    let .Some(pixels) = vm_coverage(vm,d.width(),d.height(),false) else { return false }
+    let drawn = false
+    for v in mut pixels {
+        if vm.inverted { v = 1.0f32-v }
+        if v > 0.0f32 { drawn = true }
+        if !cmd.antiAlias { v = if v >= 0.5f32 { 1.0f32 } else { 0.0f32 } }
+    }
+    if !drawn { return false }
+    if cmd.feather >= 0.1 { paths_blur(mut pixels,d.width(),d.height(),cmd.feather,std.f64.ceil(3.0*cmd.feather).to_i32(),false) }
+    let opacity = std.num.max(0.0,std.num.min(1.0,cmd.opacity/100.0))
+    let j = i.to_u64()
+    for p in 0u64..pixels.len() {
+        let coverage = pixels[p].to_f64()
+        if d.selection.active { coverage *= d.selection.mask[p].to_f64()/255.0 }
+        if coverage <= 0.0 { continue }
+        let dst = d.layers.layers[j].canvas.pixels[p]
+        d.layers.layers[j].canvas.pixels[p] = paths_paint(dst,color,coverage*opacity,mode,cmd.preserveTransparency)
+    }
+    d.dirty = true
+    d.refresh_composite()
+}

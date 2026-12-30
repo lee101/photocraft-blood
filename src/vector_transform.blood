@@ -1,0 +1,75 @@
+namespace openshopblood
+
+priv struct VmUpdate {
+    layer: u64,
+    shape: Option<ShapeSpec>,
+    path: VectorMask,
+    pixels: Vec<f32>,
+    painted: Option<Canvas>,
+}
+
+priv fn vm_project(p: PathPoint, src: [f64], dst: [f64]) -> Option<PathPoint> {
+    let a = quad_terms(src)
+    let b = quad_terms(dst)
+    let x = p.x-src[0]
+    let y = p.y-src[1]
+    let u = a[3]*x-a[1]*y
+    let v = a[0]*y-a[2]*x
+    let w = a[0]*a[3]-a[1]*a[2]+(b[4]-a[4])*u+(b[5]-a[5])*v
+    if w == 0.0 { return .None }
+    .Some(PathPoint { x: dst[0]+(b[0]*u+b[1]*v)/w, y: dst[1]+(b[2]*u+b[3]*v)/w })
+}
+
+// Prepare all paths before moving content; whole-document resizes include unlinked masks.
+priv fn vm_prepare(s: LayerStack, only: i32, w: i32, h: i32, sx: f64, sy: f64, dx: i32, dy: i32, q: [f64]) -> Option<Vec<VmUpdate>> {
+    vm_prepare_scaled(s,only,w,h,sx,sy,dx,dy,q,1.0f32,false)
+}
+
+priv fn vm_prepare_scaled(s: LayerStack, only: i32, w: i32, h: i32, sx: f64, sy: f64, dx: i32, dy: i32, q: [f64],factor: f32,image: bool) -> Option<Vec<VmUpdate>> {
+    let changes: Vec<VmUpdate> = []
+    for i in 0u64..s.layers.len() {
+        if only >= 0 && i != only.to_u64() { continue }
+        let .Some(old) = s.layers[i].vector else { continue }
+        if only >= 0 && !old.linked { continue }
+        let vm = old.clone()
+        if factor != 1.0f32 { vm.properties.feather = size_feather(vm.properties.feather,factor) }
+        for sub in mut vm.contours {
+            for k in mut sub.knots {
+                if q.len == 8u64 {
+                    let .Some(obj) = s.layers[i].smart else { return .None }
+                    k.anchor = vm_project(k.anchor,obj.quad,q)?
+                    k.incoming = vm_project(k.incoming,obj.quad,q)?
+                    k.outgoing = vm_project(k.outgoing,obj.quad,q)?
+                } else {
+                    k.anchor = xform_pt(k.anchor,sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64())
+                    k.incoming = xform_pt(k.incoming,sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64())
+                    k.outgoing = xform_pt(k.outgoing,sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64())
+                }
+                if !valid_pt(k.anchor) || !valid_pt(k.incoming) || !valid_pt(k.outgoing) { return .None }
+            }
+        }
+        let pixels: Vec<f32> = []
+        let shape: Option<ShapeSpec> = .None
+        if s.layers[i].shape is .Some(spec) {
+            let next = if image { size_shape(spec,sx,sy,factor) } else { shape_resize(spec,sx,sy,dx,dy) }
+            next.masked_pattern = false
+            shape = .Some(move next)
+        }
+        let painted: Option<Canvas> = .None
+        if shape is .Some(sh) && ol_baked(sh) {
+            let rgba = ol_render(sh,vm,w,h,s.patterns)?
+            painted = .Some(Canvas { width: w,height: h,pixels: move rgba })
+        } else { pixels = vm_raster(vm,w,h)? }
+        changes.push(VmUpdate { layer: i, shape, path: vm, pixels,painted })
+    }
+    .Some(move changes)
+}
+
+priv fn vm_commit(mut s: LayerStack, move changes: Vec<VmUpdate>) {
+    for v in move changes {
+        if move v.painted is .Some(c) { s.layers[v.layer].canvas = move c }
+        s.layers[v.layer].shape = v.shape
+        s.layers[v.layer].vector = .Some(v.path)
+        s.layers[v.layer].vector_pixels = v.pixels
+    }
+}

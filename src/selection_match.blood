@@ -1,0 +1,224 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct MatchCommand {
+    op: str,
+    tolerance: f32 = 32.0f32,
+    sampleAllLayers: bool = false,
+}
+
+@derive(Copy)
+priv struct ColorBranch {
+    start: u32,
+    end: u32,
+    shift: u64 = 0u64,
+    cut: i32 = 0,
+    right: u32 = 0u32,
+}
+
+priv struct ColorIndex {
+    colors: Vec<u64> = [],
+    nodes: Vec<ColorBranch> = [],
+    transparent: bool = false,
+    tolerance: i32,
+}
+
+priv fn match_byte(p: u64,shift: u64) -> i32 { ((p>>shift)&65535u64).to_i32() }
+
+// Split on the highest varying bit. Every descent consumes at least one
+// of 64 bits. A subtree of identical colors needs just one comparison.
+priv fn match_build(mut tree: ColorIndex,start: u64,end: u64) {
+    let id = tree.nodes.len()
+    tree.nodes.push(ColorBranch { start: start.to_u32(),end: end.to_u32() })
+    if end-start <= 12u64 { return }
+    let first = tree.colors[start]
+    let diff = 0u64
+    for i in start+1u64..end { diff |= first ^ tree.colors[i] }
+    if diff == 0u32 { tree.nodes[id].end = (start+1u64).to_u32(); return }
+    let shift = 0u64
+    for k in [16u64,32u64,48u64] {
+        if match_byte(diff,k) > match_byte(diff,shift) { shift = k }
+    }
+    let bit = 32768i32
+    while bit > match_byte(diff,shift) { bit = bit/2 }
+    let cut = (match_byte(first,shift)/(bit*2))*bit*2+bit
+    let mid = start
+    for i in start..end {
+        if match_byte(tree.colors[i],shift) < cut {
+            let p = tree.colors[i]
+            tree.colors[i] = tree.colors[mid]
+            tree.colors[mid] = p
+            mid += 1u64
+        }
+    }
+    tree.nodes[id].shift = shift
+    tree.nodes[id].cut = cut
+    match_build(mut tree,start,mid)
+    let right = tree.nodes.len().to_u32()
+    tree.nodes[id].right = right
+    match_build(mut tree,mid,end)
+}
+
+priv fn match_find(tree: ColorIndex,id: u64,q: u64) -> bool {
+    let n = tree.nodes[id]
+    let t = tree.tolerance
+    if n.right != 0u32 {
+        let v = match_byte(q,n.shift)
+        if v < n.cut {
+            return match_find(tree,id+1u64,q) || (v+t >= n.cut && match_find(tree,n.right.to_u64(),q))
+        }
+        return match_find(tree,n.right.to_u64(),q) || (v-t < n.cut && match_find(tree,id+1u64,q))
+    }
+    for i in n.start.to_u64()..n.end.to_u64() {
+        let p = tree.colors[i]
+        if p == q || (openshopblood.match_math.close(match_byte(p,32u64),match_byte(q,32u64),t)
+            && openshopblood.match_math.close(match_byte(p,16u64),match_byte(q,16u64),t)
+            && openshopblood.match_math.close(match_byte(p,0u64),match_byte(q,0u64),t)
+            && openshopblood.match_math.close(match_byte(p,48u64),match_byte(q,48u64),t)) { return true }
+    }
+    false
+}
+
+priv fn match_hit(tree: ColorIndex,q: u64) -> bool {
+    (tree.transparent && q < 0x1000000000000u64) || match_find(tree,0u64,q)
+}
+
+// A collision evicts an entry; only the full 64-bit sample can give a hit.
+priv fn match_slot(q: u64) -> u64 {
+    let h = q ^ (q>>29) ^ (q>>13) ^ (q>>47)
+    (h ^ (h>>7))&8191u64
+}
+
+priv fn match_mask(mut s: Selection,px: [u32],fine: [u64],grow: bool,t: i32) -> bool {
+    if !s.active || px.len != s.mask.len() { return false }
+    let tree = ColorIndex { tolerance: t }
+    let last = 0u64
+    let cache = Vec.filled(8192u64,65535u64)
+    let count = 0u64
+    for i in 0u64..px.len {
+        if s.mask[i] < 128u8 { continue }
+        count += 1u64
+        let p = match_sample(px,fine,i)
+        if p == last && !tree.colors.is_empty() { continue }
+        let slot = match_slot(p)
+        if cache[slot] == p { continue }
+        cache[slot] = p
+        if p < 0x1000000000000u64 { tree.transparent = true }
+        tree.colors.push(p)
+        last = p
+    }
+    if count == 0u64 { return false }
+    s.outside = .None
+    if count == px.len || t >= 65025 { s.select_all(); return true }
+    let end = tree.colors.len()
+    match_build(mut tree,0u64,end)
+    if !grow {
+        let hits = Vec.filled(8192u64,true)
+        let hit = false
+        for i in 0u64..px.len {
+            let p = match_sample(px,fine,i)
+            if i == 0u64 || p != last {
+                last = p
+                let slot = match_slot(p)
+                if cache[slot] != p {
+                    hits[slot] = s.mask[i] >= 128u8 || match_hit(tree,p)
+                    cache[slot] = p
+                }
+                hit = hits[slot]
+            }
+            s.mask[i] = if hit { 255u8 } else { 0u8 }
+        }
+        return true
+    }
+    let w = s.width.to_u64()
+    let stack: Vec<u32> = []
+    for v in mut s.mask { v = if v >= 128u8 { 255u8 } else { 0u8 } }
+    for i in 0u64..px.len {
+        if s.mask[i] == 0u8 { continue }
+        let x = i%w
+        if (x > 0u64 && s.mask[i-1u64] == 0u8) || (x+1u64 < w && s.mask[i+1u64] == 0u8)
+            || (i >= w && s.mask[i-w] == 0u8) || (i+w < px.len && s.mask[i+w] == 0u8) { stack.push(i.to_u32()) }
+    }
+    // 1 marks a rejected neighbor. Never query it again or add new seed colors.
+    while !stack.is_empty() {
+        let pos = stack.pop() catch { std.NotFound { .. } => break }
+        let i = pos.to_u64()
+        let x = i%w
+        for j in [if x > 0u64 { i-1u64 } else { i },if x+1u64 < w { i+1u64 } else { i },
+                  if i >= w { i-w } else { i },if i+w < px.len { i+w } else { i }] {
+            if s.mask[j] != 0u8 { continue }
+            if match_hit(tree,match_sample(px,fine,j)) { s.mask[j] = 255u8; stack.push(j.to_u32()) }
+            else { s.mask[j] = 1u8 }
+        }
+    }
+    for v in mut s.mask { if v == 1u8 { v = 0u8 } }
+    true
+}
+
+priv fn match_selection(d: Document,mut s: Selection,cmd: MatchCommand) -> bool {
+    if !s.active || d.active_layer() < 0 { return false }
+    let layer = d.layers.layers[d.active_layer().to_u64()]
+    let grow = cmd.op == "select.grow"
+    let tol = ((cmd.tolerance+0.000255f32)*255.0f32).to_i32()
+    if !cmd.sampleAllLayers {
+        if layer.node.kind == .Group && grow {
+            for v in s.mask { if v >= 128u8 { s.select_all(); return true } }
+            return false
+        }
+        if layer.node.kind == .Raster { return match_mask(mut s,layer.canvas.pixels,[],grow,tol) }
+    }
+    match_mask(mut s,d.composite.pixels,match_composite(d),grow,tol)
+}
+
+// One channel unit is 1/255 of a byte level: normal source-over on an
+// opaque RGB8 base is exact, including differences below a display level.
+priv fn match_sample(px: [u32],fine: [u64],i: u64) -> u64 {
+    if fine.len > 0u64 { return fine[i] }
+    let p = px[i].to_u64()
+    ((p&255u64) | ((p&0xff00u64)<<8) | ((p&0xff0000u64)<<16) | ((p&0xff000000u64)<<24))*255u64
+}
+
+priv fn match_normal_stack(d: Document) -> bool {
+    if d.layers.solo_index >= 0 { return false }
+    for l in d.layers.layers {
+        if l.node.kind != .Raster || l.node.clipped || l.blend_mode != .Normal || l.style.active()
+            || l.advanced.active() || l.advanced.knockout != 0u32 || l.canvas.pixels.len() != d.composite.pixels.len() { return false }
+    }
+    true
+}
+
+// Pack one sample at a time. Only Grow/Similar retain the high precision
+// buffer; the Wand consumes each sample immediately as an RGB8 pixel.
+priv fn match_stack_rgba(d: Document,i: u64) -> [f32; 4] {
+    let alpha = 0.0f32
+    let rgb = [0.0f32,0.0f32,0.0f32]
+    for l in d.layers.layers {
+        if !l.visible { continue }
+        let p = l.canvas.pixels[i]
+        let a = (p>>24).to_f32()/255.0f32*l.opacity_percent.to_f32()/100.0f32*l.fill_alpha.to_f32()/255.0f32
+        if l.has_mask || !l.vector.is_none() { a *= vm_combined(l,i) }
+        if a == 0.0f32 { continue }
+        let base = alpha*(1.0f32-a)
+        alpha = a+base
+        let inv = 1.0f32/alpha
+        for c in 0u64..3u64 {
+            let channel = ((p>>(8u64*c).to_u32())&255u32).to_f32()/255.0f32
+            rgb[c] = (base*rgb[c]+a*channel)*inv
+        }
+    }
+    [rgb[2],rgb[1],rgb[0],alpha]
+}
+
+priv fn match_stack_pixel(d: Document,i: u64) -> u64 {
+    let rgba = match_stack_rgba(d,i)
+    let q = (rgba[3]*65025.0f32+0.5f32).to_u64()<<48
+    for c in 0u64..3u64 { q |= (rgba[2u64-c]*65025.0f32+0.5f32).to_u64()<<(16u64*c) }
+    q
+}
+
+priv fn match_composite(d: Document) -> Vec<u64> {
+    if !match_normal_stack(d) { return [] }
+    let out = Vec.filled(d.composite.pixels.len(),0u64)
+    for i in 0u64..out.len() { out[i] = match_stack_pixel(d,i) }
+    out
+}

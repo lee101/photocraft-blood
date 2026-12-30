@@ -1,0 +1,170 @@
+namespace openshopblood
+
+priv struct PaintSupply {
+    reservoir: Option<[f32; 4]> = .None,
+    amount: f32 = 0.0f32,
+    pickup: Option<[f32; 4]> = .None,
+    sampledOver: Option<[f32; 4]> = .None,
+    spatial: Option<Vec<[f32; 4]>> = .None,
+    color: Option<[f32; 4]> = .None,
+    cleaned: bool = false,
+}
+
+@derive(std.Json)
+priv struct MixerCommand {
+    size: Option<std.json.Value> = .None,
+    wet: Option<f32> = .None,
+    load: Option<f32> = .None,
+    mix: Option<f32> = .None,
+    flow: Option<f32> = .None,
+    sampleAllLayers: Option<bool> = .None,
+    cleanAfterStroke: Option<bool> = .None,
+    loadAfterStroke: Option<bool> = .None,
+    mixerState: Option<SupplyJson> = .None,
+    x: Option<f64> = .None,
+    y: Option<f64> = .None,
+    on: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct SupplyJson {
+    reservoir: Option<Vec<f32>> = .None,
+    amount: f32 = 0.0f32,
+    pickup: Option<Vec<f32>> = .None,
+    sampledOver: Option<Vec<f32>> = .None,
+    spatial: Option<Vec<Vec<f32>>> = .None,
+    color: Option<Vec<f32>> = .None,
+    cleaned: bool = false,
+}
+
+priv fn mix_values(c: [f32; 4]) -> Vec<f32> { [c[0],c[1],c[2],c[3]] }
+
+priv fn mix_channels(c: Option<[f32; 4]>) -> Option<Vec<f32>> { .Some(mix_values(c?)) }
+
+priv fn mix_read_color(a: [f32]) -> Option<[f32; 4]> {
+    if a.len != 4u64 { return .None }
+    for f in a { if !std.f32.is_finite(f) || std.f32.abs(f) > 1000000.0f32 { return .None } }
+    .Some([a[0],a[1],a[2],a[3]])
+}
+
+priv fn mix_state(s: SupplyJson,paint: [f32; 4]) -> Option<PaintSupply> {
+    let state = PaintSupply { amount: s.amount,cleaned: s.cleaned }
+    if s.reservoir is .Some(v) { state.reservoir = .Some(mix_read_color(v)?) }
+    if s.pickup is .Some(v) { state.pickup = .Some(mix_read_color(v)?) }
+    if s.sampledOver is .Some(v) { state.sampledOver = .Some(mix_read_color(v)?) }
+    if s.spatial is .Some(grid) {
+        if grid.len() != 4096u64 { return .None }
+        let pixels: Vec<[f32; 4]> = []
+        for pixel in grid { pixels.push(mix_read_color(pixel)?) }
+        state.spatial = .Some(move pixels)
+    }
+    if s.color is .Some(v) { state.color = .Some(mix_read_color(v)?) }
+    else if s.reservoir.is_some() || s.spatial.is_some() { state.color = .Some(paint) }
+    .Some(move state)
+}
+
+priv struct MixerTool {
+    solid: bool = false,
+    paint: PaintSupply = PaintSupply {},
+    settings: AbrMixer = AbrMixer {},
+    active: bool = false,
+}
+
+priv fn mix_load(mut state: PaintSupply,color: [f32; 4]) {
+    state.cleaned = false
+    state.spatial = .None
+    state.reservoir = .Some(color)
+    state.amount = 1.0f32
+    state.sampledOver = .None
+}
+
+priv fn mix_end(mut state: PaintSupply,color: [f32; 4],m: AbrMixer) {
+    let reload = m.loadAfterStroke && !state.cleaned
+    let sampled = state.reservoir.is_some() && state.sampledOver == .Some(color)
+    let spatial = if reload { std.mem.replace(mut state.spatial,.None) } else { Option<Vec<[f32; 4]>>.None }
+    let paint = if sampled || spatial.is_some() { state.reservoir ?? color } else { color }
+    if m.cleanAfterStroke { state = PaintSupply { cleaned: state.cleaned } }
+    if reload {
+        mix_load(mut state,paint)
+        state.spatial = move spatial
+        if sampled { state.sampledOver = .Some(color) }
+    }
+    state.color = .Some(color)
+}
+
+priv fn mix_color(c: InkPaint) -> Option<[f32; 4]> {
+    if c.color is .Some(v) && std.json.encode(v).starts_with("[") {
+        let a = std.json.decode<Vec<f32>>(std.json.encode(v)) catch { _ => return .None }
+        if a.len() != 3u64 && a.len() != 4u64 { return .None }
+        for f in a { if f < 0.0f32 || f > 1.0f32 { return .None } }
+        return .Some([a[0],a[1],a[2],if a.len() == 4u64 { a[3] } else { 1.0f32 }])
+    }
+    .Some(ramp_rgba(paths_color(PathCommand { op: "path.fill",color: c.color.clone() },0u32,0xffffffu32)?))
+}
+
+priv fn mix_options(base: AbrMixer,p: MixerCommand) -> AbrMixer {
+    AbrMixer {
+        wet: ramp_unit((p.wet ?? (base.wet.to_f32()*100.0f32))/100.0f32).to_f64(),
+        load: std.num.max(0.01f32,ramp_unit((p.load ?? (base.load.to_f32()*100.0f32))/100.0f32)).to_f64(),
+        mix: ramp_unit((p.mix ?? (base.mix.to_f32()*100.0f32))/100.0f32).to_f64(),
+        flow: std.num.max(0.01f32,ramp_unit((p.flow ?? (base.flow.to_f32()*100.0f32))/100.0f32)).to_f64(),
+        sampleAllLayers: p.sampleAllLayers ?? base.sampleAllLayers,
+        loadAfterStroke: p.loadAfterStroke ?? base.loadAfterStroke,
+        cleanAfterStroke: p.cleanAfterStroke ?? base.cleanAfterStroke,
+    }
+}
+
+priv fn mixer_command(mut d: Document,mut tool: MixerTool,c: InkPaint,p: MixerCommand) -> Option<str> {
+    let fg = if quick_on(d.channels) || d.channels.target >= 0 { [1.0f32; 4] } else { [0.0f32,0.0f32,0.0f32,1.0f32] }
+    mixer_colored(mut d,mut tool,c,p,fg)
+}
+
+priv fn mixer_colored(mut d: Document,mut tool: MixerTool,c: InkPaint,p: MixerCommand,fg: [f32; 4]) -> Option<str> {
+    if c.op == "brush.mixer.load" || c.op == "brush.mixer.clean" {
+        if c.op == "brush.mixer.load" { mix_load(mut tool.paint,if c.color.is_some() { mix_color(c)? } else { fg }) }
+        else { tool.paint = PaintSupply { cleaned: true } }
+        tool.paint.color = .Some(fg)
+        return .Some(std.json.encode(SupplyJson { amount: tool.paint.amount,cleaned: tool.paint.cleaned,color: mix_channels(tool.paint.color),
+            reservoir: mix_channels(tool.paint.reservoir),pickup: mix_channels(tool.paint.pickup) }))
+    }
+    if c.op.starts_with("brush.mixer.") && c.op != "brush.mixer.sample" {
+        let on = false
+        if c.op == "brush.mixer.autoLoad" { on = p.on ?? !tool.settings.loadAfterStroke; tool.settings.loadAfterStroke = on }
+        else if c.op == "brush.mixer.autoClean" { on = p.on ?? !tool.settings.cleanAfterStroke; tool.settings.cleanAfterStroke = on }
+        else if c.op == "brush.mixer.sampleAllLayers" { on = p.on ?? !tool.settings.sampleAllLayers; tool.settings.sampleAllLayers = on }
+        else { return .None }
+        return .Some("{\"on\":$on}")
+    }
+    let m = mix_options(c.brush.mixer ?? tool.settings,p)
+    if c.op == "brush.mixer.sample" {
+        let g = grain_prepare(c)?
+        return mix_capture(d,c,g,m,fg,false,mut tool.paint)
+    }
+    if c.op == "paint.mixerLoad" {
+        if m.sampleAllLayers && !mix_layers_ok(d) { return .None }
+        let x = std.f64.floor(p.x?).to_i32()
+        let y = std.f64.floor(p.y?).to_i32()
+        if x < 0 || y < 0 || x >= d.width() || y >= d.height() { return .Some("{\"loaded\":false}") }
+        let size = 1i32
+        if p.size is .Some(z) && !(z is .Str { value: text } && text == "point") {
+            size = std.json.decode<i32>(std.json.encode(z)) catch { _ => return .None }
+        }
+        let color = mix_average(d,x,y,size,m.sampleAllLayers)?
+        if color[3] <= 0.0f32 { return .Some("{\"loaded\":false}") }
+        color[3] = 1.0f32
+        mix_load(mut tool.paint,color)
+        tool.paint.sampledOver = .Some(fg)
+        tool.paint.color = .Some(fg)
+        return .Some("{\"loaded\":true,\"color\":${std.json.encode(mix_values(color))}}")
+    }
+    let paint = if c.color.is_none() { fg } else { mix_color(c)? }
+    let grain = grain_prepare(c)?
+    let run = ink_placement(c,!grain.primary.levels.is_empty())?
+    let cache: Option<MixWork> = .None
+    if p.mixerState is .Some(old) {
+        tool.paint = mix_state(old,paint)?
+    }
+    let reply = mix_replay(mut d,c,grain,run,m,paint,mut tool.paint,mut cache,false)?
+    d.dirty = true
+    .Some(reply)
+}

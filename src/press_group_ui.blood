@@ -1,0 +1,32 @@
+namespace openshopblood
+
+priv fn test_ui_press_group(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let before = s.doc.composite.pixels.clone()
+    let plates = s.doc.layers.layers[1].process.clone()
+    let total = s.history.undo.len()
+    handle_key(mut s,SDLK_g,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.active_layer() != 2 || !s.doc.layers.layers[2].node.pass_through
+        || s.doc.composite.pixels != before { return false }
+    handle_key(mut s,SDLK_n,KMOD_CTRL)
+    s.fg_rgb = 0xed7046u32
+    handle_key(mut s,SDLK_BACKSPACE,KMOD_ALT)
+    render_frame(mut s)
+    if s.doc.layer_count() != 4 || s.doc.active_layer() != 2 || s.doc.composite.pixels == before { return false }
+    let id = s.doc.layers.layers[3].node.id
+    if s.doc.layers.layers[1].node.parent_id != id || s.doc.layers.layers[2].node.parent_id != id
+        || !s.doc.select_layer(3) { return false }
+    cycle_layer_blend(mut s,1)
+    render_frame(mut s)
+    if s.doc.layers.layers[3].node.pass_through || !capture_renderer_bmp(s,"test-artifacts/press-group.bmp") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/press-group.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/press-group.psd") else { return false }
+    if copy.composite.pixels != s.doc.composite.pixels || copy.layers.layers[1].process != plates
+        || !press_folder(copy.layers.layers[3]) || copy.layers.layers[2].node.parent_id != copy.layers.layers[3].node.id { return false }
+    handle_key(mut s,SDLK_g,KMOD_CTRL|KMOD_SHIFT)
+    render_frame(mut s)
+    if s.doc.layer_count() != 3 || s.doc.layers.layers[2].node.parent_id != 0 { return false }
+    for _ in 0..5 { handle_key(mut s,SDLK_z,KMOD_CTRL) }
+    render_frame(mut s)
+    s.doc.layer_count() == 2 && s.doc.composite.pixels == before && s.history.undo.len() == total
+}

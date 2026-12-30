@@ -1,0 +1,115 @@
+namespace openshopblood
+
+priv struct EraseGrid {
+    width: i32 = 0,
+    count: i32 = 0,
+    source: Vec<[f32; 5]>,
+    reach: Vec<f32>,
+    best: Vec<f32>,
+    near: Vec<bool>,
+    limited: Vec<f32> = [],
+    queue: Vec<i32> = [],
+}
+
+priv fn erase_distance(a: [f32; 5],b: [f32; 5],channels: u64,lab: bool) -> f32 {
+    let hi = 0.0f32
+    let lo = 0.0f32
+    for k in 0u64..channels {
+        let diff = a[k]-b[k]
+        hi = std.num.max(hi,diff)
+        lo = std.num.max(lo,-diff)
+    }
+    if lab { std.num.max(hi,lo) } else { hi+lo }
+}
+
+priv fn erase_adjacent(i: i32,w: i32,n: i32) -> [i32; 4] {
+    [if i%w == 0 { -1 } else { i-1 },if i%w == w-1 { -1 } else { i+1 },
+     if i < w { -1 } else { i-w },if i+w >= n { -1 } else { i+w }]
+}
+
+priv fn erase_enqueue(mut g: EraseGrid,i: i32) {
+    let at = g.queue.len()
+    g.queue.push(i)
+    while at > 0u64 {
+        let parent = (at-1u64)/2u64
+        let other = g.queue[parent]
+        if g.best[other.to_u64()] >= g.best[i.to_u64()] { break }
+        g.queue[at] = other
+        at = parent
+    }
+    g.queue[at] = i
+}
+
+priv fn erase_dequeue(mut g: EraseGrid) -> i32 {
+    let i = g.queue[0]
+    let last = g.queue.pop() catch { std.NotFound { .. } => return i }
+    if g.queue.is_empty() { return i }
+    let at = 0u64
+    while 2u64*at+1u64 < g.queue.len() {
+        let child = 2u64*at+1u64
+        if child+1u64 < g.queue.len() && g.best[g.queue[child+1u64].to_u64()] > g.best[g.queue[child].to_u64()] { child += 1u64 }
+        if g.best[g.queue[child].to_u64()] <= g.best[last.to_u64()] { break }
+        g.queue[at] = g.queue[child]
+        at = child
+    }
+    g.queue[at] = last
+    i
+}
+
+// A path is limited by its weakest pixel. The first visit from the
+// strongest frontier is final because all arrivals share the same cap.
+priv fn erase_connect(mut g: EraseGrid,seed: i32,barrier: bool) {
+    if g.reach[seed.to_u64()] <= 0.0f32 { return }
+    g.best[seed.to_u64()] = 1.0f32
+    g.queue.push(seed)
+    while !g.queue.is_empty() {
+        let i = if barrier { erase_dequeue(mut g) } else { g.queue.pop() catch { std.NotFound { .. } => break } }
+        for j in erase_adjacent(i,g.width,g.count) {
+            if j < 0 { continue }
+            let k = j.to_u64()
+            if g.best[k] > 0.0f32 || g.reach[k] <= 0.0f32 { continue }
+            g.best[k] = std.num.min(g.best[i.to_u64()],g.reach[k])
+            if barrier { erase_enqueue(mut g,j) } else { g.queue.push(j) }
+        }
+    }
+}
+
+priv fn erase_noise(g: EraseGrid,i: i32,n: u64) -> bool {
+    let mean = [0.0f32; 5]
+    let count = 0.0f32
+    for j in erase_adjacent(i,g.width,g.count) {
+        if j < 0 || g.best[j.to_u64()] <= 0.0f32 { continue }
+        for k in 0u64..n { mean[k] += g.source[j.to_u64()][k] }
+        count += 1.0f32
+    }
+    if count == 0.0f32 { return false }
+    let inv = 1.0f32/count
+    for k in 0u64..n { mean[k] *= inv }
+    erase_distance(g.source[i.to_u64()],mean,n,false) > 6.0f32/255.0f32
+}
+
+// Stop at steps, but cross a smooth ramp with similar differences on
+// either side. Small jumps also need the matched-neighbour noise test.
+priv fn erase_edges(mut g: EraseGrid,seed: i32,n: u64) {
+    if g.best[seed.to_u64()] <= 0.0f32 { return }
+    g.near[seed.to_u64()] = true
+    g.queue.push(seed)
+    while !g.queue.is_empty() {
+        let i = g.queue.pop() catch { std.NotFound { .. } => break }
+        let p = g.source[i.to_u64()]
+        let adj = erase_adjacent(i,g.width,g.count)
+        for axis in 0u64..4u64 {
+            let j = adj[axis]
+            if j < 0 || g.near[j.to_u64()] || g.best[j.to_u64()] <= 0.0f32 { continue }
+            let jump = erase_distance(p,g.source[j.to_u64()],n,false)
+            let back = adj[axis^1u64]
+            let behind = if back >= 0 && g.source[back.to_u64()][4] > 0.0f32 {
+                erase_distance(g.source[back.to_u64()],p,n,false)
+            } else { 0.0f32 }
+            if jump > behind*1.5f32+4.0f32/255.0f32 { continue }
+            if jump > 0.0f32 && jump < 20.0f32/255.0f32 && erase_noise(g,j,n) { continue }
+            g.near[j.to_u64()] = true
+            g.queue.push(j)
+        }
+    }
+}

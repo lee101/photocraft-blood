@@ -1,0 +1,13 @@
+namespace openshopblood.detail_math
+
+pub fn detail(v_original: f32, v_blurred: f32, v_amount: f32) -> f32 {
+    (v_original + (v_amount * (v_original - v_blurred)))
+}
+
+pub fn reduce(v_original: f64, v_total: f64, v_weight: f64, v_strength: f64) -> f64 {
+    ((v_original * (1.0 - v_strength)) + ((v_total / v_weight) * v_strength))
+}
+
+pub fn exponent(v_offset: f32, v_sigma: f32) -> f32 {
+    ((0.0 - (v_offset * v_offset)) / ((2.0 * v_sigma) * v_sigma))
+}

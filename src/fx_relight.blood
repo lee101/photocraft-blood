@@ -1,0 +1,192 @@
+namespace openshopblood
+
+@derive(Copy,std.Json)
+pub struct FxRelight {
+    pub angle: f64 = 45.0,
+    pub elevation: f64 = 40.0,
+    pub intensity: f64 = 40.0,
+    pub ambient: f64 = 55.0,
+    pub warmth: f64 = 0.0,
+    pub softness: f64 = 25.0,
+}
+
+priv fn fx_relight_valid(p: FxRelight) -> bool {
+    p.angle >= -180.0 && p.angle <= 180.0 && p.elevation >= 0.0 && p.elevation <= 90.0 &&
+    p.intensity >= 0.0 && p.intensity <= 100.0 && p.ambient >= 0.0 && p.ambient <= 100.0 &&
+    p.warmth >= -100.0 && p.warmth <= 100.0 && p.softness >= 1.0 && p.softness <= 100.0
+}
+
+priv fn fx_relight_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxRelight {} } else { item.relight }
+    item.relight = FxRelight { angle:p.angle ?? v.angle,elevation:p.elevation ?? v.elevation,
+        intensity:p.intensity ?? v.intensity,ambient:p.ambient ?? v.ambient,
+        warmth:p.warmth ?? v.warmth,softness:p.softness ?? v.softness }
+    fx_valid(item)
+}
+
+priv fn fx_relight_reply(v: FxRelight) -> str {
+    let angle = fx_distort_num(v.angle)
+    let elevation = fx_distort_num(v.elevation)
+    let intensity = fx_distort_num(v.intensity)
+    let ambient = fx_distort_num(v.ambient)
+    let warmth = fx_distort_num(v.warmth)
+    let softness = fx_distort_num(v.softness)
+    "{\"filter\":\"relight\",\"angle\":$angle,\"elevation\":$elevation,\"intensity\":$intensity,\"ambient\":$ambient,\"warmth\":$warmth,\"softness\":$softness}"
+}
+
+priv fn relight_direction(p: FxRelight) -> [f32; 3] {
+    let a = (p.angle.to_f32()*0.01745329252f32).to_f64()
+    let e = (p.elevation.to_f32()*0.01745329252f32).to_f64()
+    let x = std.f64.cos(a).to_f32()*std.f64.cos(e).to_f32()
+    let y = -std.f64.sin(a).to_f32()*std.f64.cos(e).to_f32()
+    let z = std.f64.sin(e).to_f32()
+    let m = std.f32.sqrt(x*x+y*y+z*z)
+    [x/m,y/m,z/m]
+}
+
+priv fn relight_color(p: FxRelight) -> [f32; 3] {
+    let w = p.warmth.to_f32()/100.0f32
+    if w >= 0.0f32 { [1.0f32+0.15f32*w,1.0f32-0.05f32*w,1.0f32-0.25f32*w] }
+    else { [1.0f32+0.20f32*w,1.0f32+0.10f32*w,1.0f32-0.15f32*w] }
+}
+
+// Pairs of luminance and validity. Alpha zero contributes neither; partial
+// coverage has the same weight as opaque pixels, not a premultiplied weight.
+priv fn relight_horizontal(src: [f32],mut dst: Vec<f32>,n: u64,r: u64) {
+    let taps = r*2u64+1u64
+    let norm = 1.0/taps.to_f64()
+    let y = 0.0f64
+    let a = 0.0f64
+    for i in 0u64..taps {
+        y += src[2u64*i].to_f64()
+        a += src[2u64*i+1u64].to_f64()
+    }
+    dst[0] = (y*norm).to_f32()
+    dst[1] = (a*norm).to_f32()
+    for i in 1u64..n {
+        let j = 2u64*i
+        let k = j+4u64*r
+        y += src[k].to_f64()-src[j-2u64].to_f64()
+        a += src[k+1u64].to_f64()-src[j-1u64].to_f64()
+        dst[j] = (y*norm).to_f32()
+        dst[j+1u64] = (a*norm).to_f32()
+    }
+}
+
+priv struct RelightPass {
+    ring: Vec<f32>,
+    sums: Vec<f64>,
+    offset: u64 = 0u64,
+    norm: f64,
+}
+
+priv fn relight_pass(width: u64,r: u64) -> RelightPass {
+    let taps = 2u64*r+1u64
+    RelightPass { ring:Vec.filled(width*taps,0.0f32),sums:Vec.filled(width,0.0f64),norm:1.0/taps.to_f64() }
+}
+
+priv fn relight_push(mut pass: RelightPass,mut row: Vec<f32>) {
+    let at = pass.offset
+    for i in 0u64..pass.sums.len() {
+        let v = row[i]
+        let sum = pass.sums[i]+(v.to_f64()-pass.ring[at+i].to_f64())
+        pass.ring[at+i] = v
+        pass.sums[i] = sum
+        row[i] = (sum*pass.norm).to_f32()
+    }
+    pass.offset += pass.sums.len()
+    if pass.offset == pass.ring.len() { pass.offset = 0u64 }
+}
+
+priv fn relight_slab(src: [u32],mut c: Canvas,p: FxRelight,b: SelectionBounds,r: [u64],step: u64) {
+    let light = relight_direction(p)
+    let color = relight_color(p)
+    let ambient = p.ambient.to_f32()/100.0f32
+    let intensity = p.intensity.to_f32()/100.0f32
+    let reach = step+r[0]+r[1]+r[2]
+    let width = (b.x1-b.x0+1).to_u64()
+    let padded = width+2u64*reach
+    let pitch = width+2u64*step
+    let raw = Vec.filled(padded*2u64,0.0f32)
+    let line = Vec.filled(padded*2u64,0.0f32)
+    let first = relight_pass(pitch*2u64,r[0])
+    let second = relight_pass(pitch*2u64,r[1])
+    let third = relight_pass(pitch*2u64,r[2])
+    let rows = 2u64*step+1u64
+    let field = Vec.filled(pitch*rows,0.0f32)
+    let x0 = b.x0-reach.to_i32()
+    let total = (b.y1-b.y0+1).to_u64()+2u64*reach
+    let previous = -1
+    for t in 0u64..total {
+        let sy = std.num.max(0,std.num.min(c.height-1,b.y0+t.to_i32()-reach.to_i32()))
+        // Repeated halo rows have identical horizontal convolutions.
+        if sy == previous {
+            for j in 0u64..pitch*2u64 { line[j] = raw[j] }
+        } else {
+            for j in 0u64..padded {
+                let x = std.num.max(0,std.num.min(c.width-1,x0+j.to_i32()))
+                let pixel = src[(sy*c.width+x).to_u64()]
+                let i = 2u64*j
+                if pixel>>24 == 0u32 {
+                    raw[i] = 0.0f32
+                    raw[i+1u64] = 0.0f32
+                } else {
+                    let v = fx_rgba(pixel)
+                    raw[i] = openshopblood.fx_relight_math.luma(v[0],v[1],v[2])
+                    raw[i+1u64] = 1.0f32
+                }
+            }
+            relight_horizontal(raw,mut line,padded-2u64*r[0],r[0])
+            relight_horizontal(line,mut raw,pitch+2u64*r[2],r[1])
+            relight_horizontal(raw,mut line,pitch,r[2])
+            if sy == 0 || sy == c.height-1 {
+                for j in 0u64..pitch*2u64 { raw[j] = line[j] }
+            }
+            previous = sy
+        }
+        relight_push(mut first,mut line)
+        if t < 2u64*r[0] { continue }
+        relight_push(mut second,mut line)
+        if t < 2u64*(r[0]+r[1]) { continue }
+        relight_push(mut third,mut line)
+        let bottom = (t%rows)*pitch
+        for i in 0u64..pitch {
+            let w = line[2u64*i+1u64]
+            field[bottom+i] = if w > 0.000001f32 { line[2u64*i]/w } else { 0.5f32 }
+        }
+        if t < 2u64*reach { continue }
+        let top = ((t+1u64)%rows)*pitch
+        let mid = ((t-step)%rows)*pitch
+        let y = b.y0+(t-2u64*reach).to_i32()
+        let base = (y*c.width+b.x0).to_u64()
+        for x in 0u64..width {
+            if src[base+x]>>24 == 0u32 { continue }
+            let i = x+step
+            let s = std.num.max(0.04f32,field[mid+i])
+            let dx = (field[mid+x]-field[mid+i+step])*2.0f32
+            let dy = (field[top+i]-field[bottom+i])*2.0f32
+            let m = std.f32.sqrt(dx*dx+dy*dy+1.0f32)
+            let dot = openshopblood.fx_relight_math.dot(dx/m,dy/m,1.0f32/m,light[0],light[1],light[2])
+            let shade = ambient+intensity*std.num.max(0.0f32,dot)
+            let rgb = fx_rgba(src[base+x])
+            for k in 0u64..3u64 {
+                rgb[k] = openshopblood.fx_relight_math.channel(rgb[k],s,shade,color[k])
+            }
+            c.pixels[base+x] = fx_straight_pack(rgb)
+        }
+    }
+}
+
+priv fn fx_relight_render(src: [u32],mut c: Canvas,p: FxRelight,frame: SelectionBounds,area: SelectionBounds,slab: i32) {
+    if p.intensity == 0.0 { return }
+    let side = std.num.min(frame.x1-frame.x0+1,frame.y1-frame.y0+1)
+    let sigma = std.num.min(96.0f32,std.num.max(2.0f32,openshopblood.fx_relight_math.sigma(p.softness.to_f32(),side.to_f32())))
+    let step = std.num.min(32u64,std.f64.round(sigma.to_f64()).to_u64())
+    let radii = fx_box_radii(sigma)
+    let x = area.x0
+    while x <= area.x1 {
+        let end = std.num.min(x+slab-1,area.x1)
+        relight_slab(src,mut c,p,SelectionBounds { x0:x,y0:area.y0,x1:end,y1:area.y1 },radii,step)
+        x = end+1
+    }
+}

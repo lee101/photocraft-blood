@@ -1,0 +1,124 @@
+namespace openshopblood
+
+priv fn fx_detail_radius(item: SmartFilter) -> f64 {
+    if item.kind == .LensBlur { return item.lens.radius }
+    if item.kind == .Despeckle { return 2.0 }
+    if fx_extreme_kind(item.kind) {
+        let low = if item.kind == .Minimum && !item.disc { 1.0 } else { 0.2 }
+        return std.num.min(500.0,std.num.max(low,item.radius_px ?? item.params.radius.to_f64()))
+    }
+    if item.kind == .Median || item.kind == .DustScratches {
+        return std.num.max(1.0,std.num.min(500.0,item.radius_px ?? item.params.radius.to_f64()))
+    }
+    if item.kind == .BoxBlur && item.radius_px is .Some(raw) {
+        return std.num.min(2000.0,std.num.max(1.0,raw))
+    }
+    if item.kind == .Sharpen { return 0.5 }
+    if item.kind == .SharpenMore { return 0.6 }
+    if item.kind == .SharpenEdges { return 0.8 }
+    item.radius_px ?? item.params.radius.to_f64()
+}
+
+priv fn fx_strength(item: SmartFilter) -> f64 {
+    if item.kind == .AddNoise { return std.num.max(0.1,std.num.min(400.0,item.strength ?? item.params.amount_percent.to_f64())) }
+    if item.kind == .Sharpen { return 60.0 }
+    if item.kind == .SharpenMore { return 150.0 }
+    if item.kind == .SharpenEdges { return 100.0 }
+    item.strength ?? item.params.amount_percent.to_f64()
+}
+
+priv fn fx_gaussian(sigma: f32) -> Vec<f32> {
+    fx_sample_gaussian(sigma,std.f64.ceil((3.0f32*sigma).to_f64()).to_i32())
+}
+
+priv fn fx_sample_gaussian(sigma: f32,reach: i32) -> Vec<f32> {
+    let weights = Vec.filled((2*reach+1).to_u64(),0.0f32)
+    let sum = 0.0f32
+    for i in -reach..=reach {
+        let exponent = openshopblood.detail_math.exponent(i.to_f32(),sigma)
+        let weight = std.f64.exp(exponent.to_f64()).to_f32()
+        weights[(i+reach).to_u64()] = weight
+        sum += weight
+    }
+    for v in mut weights { v /= sum }
+    weights
+}
+
+// Measured High Pass weights, from the centre outwards in 1/256 units.
+// Unsharp Mask instead uses the ordinary Gaussian even at small radii.
+priv fn fx_high_profile(slot: u64) -> Vec<f32> {
+    match slot {
+        0u64 => [256.0f32],
+        1u64 => [238.0f32,9.0],
+        2u64 => [184.0f32,36.0],
+        3u64 => [146.0f32,55.0],
+        4u64 => [122.0f32,60.0,7.0],
+        5u64 => [96.0f32,60.0,18.0,2.0],
+        6u64 => [72.0f32,52.0,28.0,10.0,2.0],
+        7u64 => [58.0f32,43.0,30.0,17.0,7.0,2.0],
+        8u64 => [44.4f32,39.3,28.3,18.9,10.8,5.3,2.2,0.8,0.2],
+        _ => {
+            let k = fx_gaussian(3.0f32)
+            let row: Vec<f32> = []
+            for i in (k.len()/2u64)..k.len() { row.push(k[i]*256.0f32) }
+            row
+        },
+    }
+}
+
+priv fn fx_high_kernel(sigma: f32) -> Vec<f32> {
+    let sizes = [0.1f32,0.2,0.3,0.5,0.7,1.0,1.5,2.0,2.5,3.0]
+    for i in 0u64..9u64 {
+        if sigma >= sizes[i+1u64] { continue }
+        let a = fx_high_profile(i)
+        let b = fx_high_profile(i+1u64)
+        let t = std.num.max(0.0f32,(sigma-sizes[i])/(sizes[i+1u64]-sizes[i]))
+        let r = (if t == 0.0f32 { a.len() } else { b.len() })-1u64
+        let weights = Vec.filled(2u64*r+1u64,0.0f32)
+        for j in 0u64..=r {
+            let x = if j < a.len() { a[j] } else { 0.0f32 }
+            let v = (x*(1.0f32-t)+b[j]*t)/256.0f32
+            weights[r+j] = v
+            weights[r-j] = v
+        }
+        return move weights
+    }
+    fx_gaussian(sigma)
+}
+
+priv fn fx_detail(src: [u32],mut c: Canvas,item: SmartFilter) {
+    fx_detail_selected(src,mut c,item,[])
+}
+
+priv fn fx_detail_selected(src: [u32],mut c: Canvas,item: SmartFilter,mask: [u8]) {
+    let sigma = fx_detail_radius(item).to_f32()
+    let radii: Vec<u64> = []
+    let weights: Vec<f32> = []
+    if item.kind == .HighPass && sigma >= 64.0f32 {
+        radii = fx_box_radii(sigma)
+    } else if item.kind == .HighPass { weights = fx_high_kernel(sigma) }
+    else { weights = fx_gaussian(sigma) }
+    fx_convolve(src,mut c,radii,weights,.Some(item.clone()),mask)
+}
+
+priv fn fx_detail_pixel(original: u32,blurred: [f32; 4],item: SmartFilter,coverage: u8) -> u32 {
+    if original>>24 == 0u32 { return original }
+    let gain = fx_strength(item).to_f32()/100.0f32
+    let threshold = item.threshold.to_f32()/255.0f32
+    let p = fx_rgba(original)
+    let out = original&0xff000000u32
+    for i in 0u64..3u64 {
+        let b = if blurred[3] > 0.0000001f32 { blurred[i]/blurred[3] } else { 0.0f32 }
+        let d = p[i]-b
+        let value = if item.kind == .HighPass { openshopblood.fx_detail_math.high(p[i],b) }
+            else if item.kind == .SmartSharpen {
+                let nr = item.reduce_noise.to_f32()/100.0f32
+                let attenuation = if nr == 0.0f32 { 0.0f32 } else { std.f64.exp((-40.0f32*std.num.max(d,-d)).to_f64()).to_f32() }
+                openshopblood.fx_detail_math.smart(p[i],d,gain,nr,attenuation)
+            }
+            else { openshopblood.fx_detail_math.thresholded(p[i],d,std.num.max(d,-d),gain,threshold) }
+        let mixed = if coverage == 255u8 { value } else { openshopblood.fx_blur_math.fade(p[i],value,coverage.to_f32()/255.0f32) }
+        out |= ink_byte8(mixed).to_u32()<<(16u32-8u32*i.to_u32())
+    }
+    out
+}

@@ -1,0 +1,95 @@
+namespace openshopblood
+
+priv struct ArtParam {
+    key: str,
+    label: str,
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    choices: Vec<str> = [],
+}
+
+priv fn art_id(e: ArtEffect) -> i32 {
+    if e.style != 0 { e.style } else if e.pattern >= 0 { ART_HALFTONE_PATTERN } else { ART_CHROME }
+}
+
+priv fn art_get(e: ArtEffect,i: u64) -> f64 {
+    match i {
+        0u64 => e.a,1u64 => e.b,2u64 => if e.pattern >= 0 { e.pattern.to_f64() } else { e.c },
+        3u64 => e.d,4u64 => e.fifth,5u64 => e.sixth,_ => e.seventh,
+    }
+}
+
+priv fn art_set(mut e: ArtEffect,i: u64,v: f64) {
+    if i == 0u64 { e.a = v }
+    else if i == 1u64 { e.b = v }
+    else if i == 2u64 && e.pattern >= 0 { e.pattern = v.to_i32() }
+    else if i == 2u64 { e.c = v }
+    else if i == 3u64 { e.d = v }
+    else if i == 4u64 { e.fifth = v }
+    else if i == 5u64 { e.sixth = v }
+    else { e.seventh = v }
+}
+
+priv fn art_new(id: i32) -> ArtEffect {
+    let e = ArtEffect {}
+    if id == ART_HALFTONE_PATTERN { e.pattern = 0 } else { e.style = id }
+    let fields = art_fields(id)
+    for i in 0u64..fields.len() { art_set(mut e,i,fields[i].initial) }
+    e
+}
+
+priv fn art_param_value(p: ArtParam,raw: std.json.Value) -> Option<f64> {
+    if p.key == "invert" {
+        let flag = std.json.decode<bool>(std.json.encode(raw)) catch { _ => false }
+        if flag { return .Some(1.0) }
+    } else if !p.choices.is_empty() && raw is .Str { value:name } {
+        for i in 0u64..p.choices.len() {
+            let label = p.choices[i]
+            if label.len() != name.len() { continue }
+            let same = true
+            for j in 0u64..name.len() {
+                if ascii_lower(name.byte(j)) != ascii_lower(label.byte(j)) { same = false; break }
+            }
+            if same { return .Some(i.to_f64()) }
+        }
+        return .None
+    }
+    let v = std.json.decode<f64>(std.json.encode(raw)) catch { _ => {
+        if !p.choices.is_empty() && p.key != "invert" { return .None }
+        let flag = std.json.decode<bool>(std.json.encode(raw)) catch { _ => return .Some(p.initial) }
+        if flag { 1.0 } else { 0.0 }
+    } }
+    if p.key == "invert" { return .Some(if v == 0.0 { 0.0 } else { 1.0 }) }
+    let clamped = std.num.max(p.lo,std.num.min(p.hi,v))
+    .Some(if p.choices.is_empty() { clamped } else { std.f64.round(clamped) })
+}
+
+priv fn art_parse(id: i32,raw: std.json.Value,local: bool) -> Option<ArtEffect> {
+    if id < 0 || id >= ART_COUNT { return .None }
+    let e = art_new(id)
+    let fields = art_fields(id)
+    if raw is .Object { keys,values } {
+        for j in 0u64..keys.len() {
+            if local && keys[j] == "foreground" { e.ink = art_color(values[j]) }
+            if local && keys[j] == "background" { e.paper = art_color(values[j]) }
+            let matched = local || keys[j] == "op" || keys[j] == "target" || keys[j] == "layer"
+            if keys[j] == "foreground" && art_uses_foreground(id) { matched = true }
+            if keys[j] == "background" && art_uses_background(id) { matched = true }
+            for i in 0u64..fields.len() {
+                if keys[j] == fields[i].key {
+                    matched = true
+                    let v = art_param_value(fields[i],values[j])?
+                    art_set(mut e,i,v)
+                    break
+                }
+            }
+            if keys[j] == "glowColor" && (local || id == ART_NEON_GLOW) {
+                e.glow = art_color(values[j])
+                matched = true
+            }
+            if !matched { return .None }
+        }
+    }
+    .Some(e)
+}

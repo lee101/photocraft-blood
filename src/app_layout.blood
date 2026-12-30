@@ -4,7 +4,7 @@ pub const APP_LAYOUT_WINDOW_WIDTH: i32 = 1280
 pub const APP_LAYOUT_WINDOW_HEIGHT: i32 = 800
 pub const APP_LAYOUT_CANVAS_WIDTH: i32 = 800
 pub const APP_LAYOUT_CANVAS_HEIGHT: i32 = 600
-pub const APP_LAYOUT_TOOL_COUNT: i32 = 8
+pub const APP_LAYOUT_TOOL_COUNT: i32 = 28
 
 @derive(Copy, Eq, Show)
 pub struct AppRect {
@@ -27,6 +27,8 @@ pub struct AppLayout {
     pub window_width: i32,
     pub window_height: i32,
     pub canvas: AppRect,
+    pub image_width: i32,
+    pub image_height: i32,
     pub viewport: AppRect,
     pub options_bar: AppRect,
     pub zoom: f64,
@@ -44,14 +46,14 @@ pub fn app_layout_view(mut layout: AppLayout, zoom_in: f64, pan_x: i32, pan_y: i
     if zoom <= 0.0 {
         let vw = if layout.viewport.width > 32 { layout.viewport.width - 32 } else { layout.viewport.width }
         let vh = if layout.viewport.height > 32 { layout.viewport.height - 32 } else { layout.viewport.height }
-        let zx = vw.to_f64() / APP_LAYOUT_CANVAS_WIDTH.to_f64()
-        let zy = vh.to_f64() / APP_LAYOUT_CANVAS_HEIGHT.to_f64()
+        let zx = vw.to_f64() / layout.image_width.to_f64()
+        let zy = vh.to_f64() / layout.image_height.to_f64()
         zoom = if zx < zy { zx } else { zy }
         if zoom > 1.0 { zoom = 1.0 }
     }
     layout.zoom = zoom
-    let w = (APP_LAYOUT_CANVAS_WIDTH.to_f64() * zoom).to_i32()
-    let h = (APP_LAYOUT_CANVAS_HEIGHT.to_f64() * zoom).to_i32()
+    let w = (layout.image_width.to_f64() * zoom).to_i32()
+    let h = (layout.image_height.to_f64() * zoom).to_i32()
     if w < 1 { w = 1 }
     if h < 1 { h = 1 }
     layout.canvas = AppRect {
@@ -75,6 +77,8 @@ pub fn app_layout_compute(width_in: i32, height_in: i32, compact: bool) -> AppLa
         window_width: width,
         window_height: height,
         canvas: AppRect.zero(),
+        image_width: APP_LAYOUT_CANVAS_WIDTH,
+        image_height: APP_LAYOUT_CANVAS_HEIGHT,
         viewport,
         options_bar: if compact { AppRect.zero() } else { AppRect { x: 0, y: 0, width, height: top } },
         zoom: 1.0,
@@ -95,8 +99,8 @@ pub fn app_layout_compact() -> AppLayout {
 }
 
 pub fn app_layout_canvas_to_screen(layout: AppLayout, x: i32, y: i32) -> (i32, i32) {
-    let sx = layout.canvas.x + ((x.to_i64() * layout.canvas.width.to_i64() + APP_LAYOUT_CANVAS_WIDTH.to_i64() - 1) / APP_LAYOUT_CANVAS_WIDTH.to_i64()).to_i32()
-    let sy = layout.canvas.y + ((y.to_i64() * layout.canvas.height.to_i64() + APP_LAYOUT_CANVAS_HEIGHT.to_i64() - 1) / APP_LAYOUT_CANVAS_HEIGHT.to_i64()).to_i32()
+    let sx = layout.canvas.x + ((x.to_i64() * layout.canvas.width.to_i64() + layout.image_width.to_i64() - 1) / layout.image_width.to_i64()).to_i32()
+    let sy = layout.canvas.y + ((y.to_i64() * layout.canvas.height.to_i64() + layout.image_height.to_i64() - 1) / layout.image_height.to_i64()).to_i32()
     (sx, sy)
 }
 
@@ -104,19 +108,19 @@ pub fn app_layout_screen_to_canvas(layout: AppLayout, screen_x: i32, screen_y: i
     if !layout.viewport.contains(screen_x, screen_y) || !layout.canvas.contains(screen_x, screen_y) {
         return .None
     }
-    let cx = ((screen_x - layout.canvas.x).to_i64() * APP_LAYOUT_CANVAS_WIDTH.to_i64() / layout.canvas.width.to_i64()).to_i32()
-    let cy = ((screen_y - layout.canvas.y).to_i64() * APP_LAYOUT_CANVAS_HEIGHT.to_i64() / layout.canvas.height.to_i64()).to_i32()
+    let cx = ((screen_x - layout.canvas.x).to_i64() * layout.image_width.to_i64() / layout.canvas.width.to_i64()).to_i32()
+    let cy = ((screen_y - layout.canvas.y).to_i64() * layout.image_height.to_i64() / layout.canvas.height.to_i64()).to_i32()
     .Some((cx, cy))
 }
 
 pub fn app_layout_screen_to_canvas_clamped(layout: AppLayout, screen_x: i32, screen_y: i32) -> (i32, i32) {
-    let cx = al_clamp(((screen_x - layout.canvas.x).to_i64() * APP_LAYOUT_CANVAS_WIDTH.to_i64() / layout.canvas.width.to_i64()).to_i32(), 0, APP_LAYOUT_CANVAS_WIDTH - 1)
-    let cy = al_clamp(((screen_y - layout.canvas.y).to_i64() * APP_LAYOUT_CANVAS_HEIGHT.to_i64() / layout.canvas.height.to_i64()).to_i32(), 0, APP_LAYOUT_CANVAS_HEIGHT - 1)
+    let cx = al_clamp(((screen_x - layout.canvas.x).to_i64() * layout.image_width.to_i64() / layout.canvas.width.to_i64()).to_i32(), 0, layout.image_width - 1)
+    let cy = al_clamp(((screen_y - layout.canvas.y).to_i64() * layout.image_height.to_i64() / layout.canvas.height.to_i64()).to_i32(), 0, layout.image_height - 1)
     (cx, cy)
 }
 
 pub fn app_layout_toolbar_button(layout: AppLayout, index: i32) -> AppRect {
-    let step = (layout.viewport.height - 16) / 12
+    let step = (layout.viewport.height - 16) / ((APP_LAYOUT_TOOL_COUNT + 1) / 2)
     if step > 44 { step = 44 }
     if step < 28 { step = 28 }
     AppRect {

@@ -1,0 +1,15 @@
+namespace openshopblood.tiff_gray_math
+
+pub fn level(v_byte: u32, v_shift: u32, v_mask: u32, v_white_zero: bool) -> u32 {
+    let v_raw = ((v_byte >> v_shift) & v_mask)
+    let v_gray = if v_white_zero {
+        (v_mask - v_raw)
+    } else {
+        v_raw
+    }
+    (v_gray * (255 / v_mask))
+}
+
+pub fn over(v_old: f32, v_tone: f32, v_alpha: f32, v_amount: f32, v_out: f32) -> f32 {
+    (((v_tone * v_amount) + ((v_old * v_alpha) * (1.0 - v_amount))) / v_out)
+}

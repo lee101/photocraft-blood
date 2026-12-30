@@ -1,0 +1,124 @@
+namespace openshopblood
+
+priv fn warp_project(m: [f64; 9],x: f64,y: f64) -> Option<PathPoint> {
+    let w = openshopblood.warp_place.affine(m[6],m[7],m[8],x,y)
+    if std.f64.abs(w) < 1e-12 { return .None }
+    let px = openshopblood.warp_place.affine(m[0],m[1],m[2],x,y)/w
+    let py = openshopblood.warp_place.affine(m[3],m[4],m[5],x,y)/w
+    if !(std.f64.abs(px) <= 1048576.0 && std.f64.abs(py) <= 1048576.0) { return .None }
+    .Some(PathPoint { x: px,y: py })
+}
+
+priv fn warp_rect(w: i32,h: i32) -> [f64; 4] { [0.0,0.0,w.to_f64(),h.to_f64()] }
+
+priv fn warp_placement(q: [f64],frame: [f64; 4]) -> Option<[f64; 9]> {
+    if !smart_valid(q) { return .None }
+    let points: Vec<Vec<f64>> = [[q[0],q[1]],[q[2],q[3]],[q[4],q[5]],[q[6],q[7]]]
+    outline_quad(frame,points)
+}
+
+priv fn warp_corners(m: [f64; 9],b: [f64; 4]) -> Option<Vec<f64>> {
+    let q: Vec<f64> = []
+    for i in 0i32..4i32 {
+        let p = warp_project(m,if i == 0 || i == 3 { b[0] } else { b[2] },if i < 2 { b[1] } else { b[3] })?
+        q.push(p.x)
+        q.push(p.y)
+    }
+    if !smart_valid(q) { return .None }
+    .Some(move q)
+}
+
+priv fn warp_box(m: [f64; 9],bounds: [f64]) -> Option<Vec<f64>> {
+    if bounds.len != 4u64 { return .None }
+    let q = warp_corners(m,[bounds[0],bounds[1],bounds[2],bounds[3]])?
+    let b: Vec<f64> = [q[0],q[1],q[0],q[1]]
+    for i in 1u64..4u64 {
+        let j = i*2u64
+        b[0] = std.num.min(b[0],q[j])
+        b[1] = std.num.min(b[1],q[j+1u64])
+        b[2] = std.num.max(b[2],q[j])
+        b[3] = std.num.max(b[3],q[j+1u64])
+    }
+    .Some(move b)
+}
+
+priv fn smart_warp_frame(obj: SmartObject) -> Option<SelectionBounds> {
+    let m = warp_placement(obj.quad,warp_rect(obj.width,obj.height))?
+    let b = if obj.warp is .Some(w) { warp_box(m,w.bounds)? }
+        else { warp_box(m,warp_rect(obj.width,obj.height))? }
+    let r = SelectionBounds { x0: std.f64.round(b[0]).to_i32(),y0: std.f64.round(b[1]).to_i32(),
+        x1: std.f64.round(b[2]).to_i32()-1,y1: std.f64.round(b[3]).to_i32()-1 }
+    if r.x1 < r.x0 || r.y1 < r.y0 { return .None }
+    .Some(r)
+}
+
+priv fn warp_upright(m: [f64; 9]) -> bool {
+    m[0] > 0.0 && m[4] > 0.0 && m[8] > 0.0 && m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0
+}
+
+priv fn warp_reframe(w: WarpSpec,m: [f64; 9]) -> Option<WarpSpec> {
+    let out = w.clone()
+    out.bounds = warp_box(m,w.bounds)?
+    let k = warp_kind(w.style)?
+    out.style = warp_style(k)
+    if k == 16 {
+        if !warp_upright(m) || w.values.len() != 7u64 { return .None }
+        let v = w.values
+        let a = warp_project(m,v[0],v[1])?
+        let b = warp_project(m,v[2],v[3])?
+        out.values = [a.x,a.y,b.x,b.y,openshopblood.warp_place.depth(v[4],m[0],m[4]),
+            openshopblood.warp_place.depth(v[5],m[0],m[4]),v[6]]
+    } else if k == 17 {
+        if !warp_upright(m) { return .None }
+        let .Some(mesh) = std.mem.replace(mut out.mesh,.None) else { return .None }
+        for p in mut mesh.points {
+            if p.len() != 2u64 { return .None }
+            let q = warp_project(m,p[0],p[1])?
+            p[0] = q.x
+            p[1] = q.y
+        }
+        out.mesh = .Some(move mesh)
+    } else { out.mesh = .None }
+    .Some(move out)
+}
+
+priv fn warp_changes(l: Layer,spec: WarpSpec,g: WarpGrid) -> Option<bool> {
+    let .Some(obj) = l.smart else { return .Some(!g.points.is_empty()) }
+    if g.points.is_empty() { return .Some(obj.warp.is_some()) }
+    if obj.warp is .Some(old) && warp_kind(old.style) == .Some(16) && warp_kind(spec.style) == .Some(16) {
+        let m = warp_placement(obj.quad,warp_rect(obj.width,obj.height))?
+        if warp_upright(m) {
+            let shown = warp_reframe(old,m)?
+            for i in 0u64..4u64 { if std.f64.abs(shown.bounds[i]-spec.bounds[i]) > 1e-7 { return .Some(true) } }
+            for i in 0u64..7u64 { if std.f64.abs(shown.values[i]-spec.values[i]) > 1e-9 { return .Some(true) } }
+            return .Some(false)
+        }
+    }
+    .Some(true)
+}
+
+priv fn smart_draw(src: Canvas,q: [f64],width: i32,height: i32,warp: Option<WarpSpec>,method: i32,saved: Option<[f64; 9]>) -> Option<Canvas> {
+    let .Some(w) = warp else { return smart_render_basis(src,q,width,height,src.width,src.height,method,saved) }
+    let g = warp_spec_grid(w)?
+    if g.points.is_empty() { return smart_render_basis(src,q,width,height,src.width,src.height,method,saved) }
+    g.placement = .Some(warp_placement(q,warp_rect(src.width,src.height))?)
+    let b = SelectionBounds { x0: 0,y0: 0,x1: src.width-1,y1: src.height-1 }
+    let mesh = warp_geometry(b,g)?
+    let out = Canvas.new(width,height)?
+    if !warp_rgba(src,mut out,b,mesh,1) { return .None }
+    .Some(move out)
+}
+
+priv fn smart_warp_edit(doc: Document,i: u64,obj: SmartObject,spec: WarpSpec,g: WarpGrid,filter: i32) -> Option<WarpEdit> {
+    let src = smart_source(obj.data)?
+    let m = warp_placement(obj.quad,warp_rect(src.width,src.height))?
+    let edit = WarpEdit { index: i,canvas: Canvas.empty() }
+    if !g.points.is_empty() {
+        edit.warp = .Some(smart_store_warp(obj,spec,g,m)?)
+        let l = doc.layers.layers[i]
+        if l.has_mask && l.mask_linked { edit.mask = .Some(warp_carried(l.mask,l.mask_default,g,filter)?) }
+    }
+    edit.canvas = smart_draw(src,obj.quad,doc.width(),doc.height(),edit.warp,obj.interpolation,obj.basis)?
+    if !obj.fx.render(mut edit.canvas) { return .None }
+    .Some(move edit)
+}

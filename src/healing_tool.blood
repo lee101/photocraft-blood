@@ -1,0 +1,79 @@
+namespace openshopblood
+
+priv struct HealPanel {
+    aligned: bool = false,
+    mode: i32 = 0,
+    pattern: i32 = 0,
+}
+
+priv fn stamp_active(s: AppState) -> bool {
+    s.tool == .CloneStamp || s.tool == .HealingBrush
+}
+
+priv fn heal_label(mode: i32) -> str {
+    match mode {
+        1 => "replace",
+        2 => "multiply",
+        3 => "screen",
+        4 => "darken",
+        5 => "lighten",
+        6 => "color",
+        7 => "luminosity",
+        _ => "normal",
+    }
+}
+
+priv fn heal_options_click(mut s: AppState,x: i32,reverse: bool) {
+    let col = (x-8)/138
+    if s.tool == .HealingBrush {
+        if col == 1 { s.healing.aligned = !s.healing.aligned; return }
+        if col == 3 { s.healing.mode = (s.healing.mode+if reverse { 7 } else { 1 })%8; return }
+        if col == 7 {
+            let n = 8+s.doc.layers.patterns.len().to_i32()
+            s.healing.pattern = (s.healing.pattern+if reverse { n-1 } else { 1 })%n
+            return
+        }
+    }
+    stamp_click(mut s.stamp,x,reverse)
+}
+
+priv fn heal_source(s: AppState) -> str {
+    let i = s.healing.pattern
+    if i > 0 && i <= 7 { return pat_builtin_name((i-1).to_u64()) }
+    if i >= 8 && (i-8).to_u64() < s.doc.layers.patterns.len() { return s.doc.layers.patterns[(i-8).to_u64()].name.clone() }
+    "Sampled"
+}
+
+priv fn healing_command(mut cmd: InkPaint,s: AppState) {
+    let b = s.stamp
+    b.aligned = s.healing.aligned
+    stamp_command(mut cmd,b)
+    cmd.mode = heal_label(s.healing.mode)
+    if s.healing.pattern > 0 {
+        cmd.op = "paint.healingBrush"
+        cmd.stamp.source = .None
+        cmd.stamp.anchor = .None
+        cmd.stamp.sourceLayer = .None
+        cmd.stamp.sourceMode = .Some("pattern")
+        cmd.stamp.pattern = .Some(heal_source(s))
+    } else if cmd.mode == "replace" { cmd.mode = "normal" }
+}
+
+priv fn stamp_tab(s: AppState) -> i32 {
+    if s.stamp.tab == s.tab_id { return -1 }
+    for i in 0u64..s.tabs.len() {
+        if s.tabs[i] is .Some(t) && t.tab_id == s.stamp.tab { return i.to_i32() }
+    }
+    -2
+}
+
+// A sampled drag displays the clone texture. Rebuild coverage once on
+// release, after ink_replay_tabs has restored all preview tiles.
+priv fn healing_commit(mut s: AppState,mut g: InkDrag) -> bool {
+    let pattern = heal_patterned(g.command)
+    let other = if pattern { -1 } else { stamp_tab(s) }
+    if other == -2 { return false }
+    g.command.op = "paint.healingBrush"
+    if !pattern && s.healing.mode == 1 { return true }
+    ink_replay_tabs(mut s.doc,mut g,false,s.tabs,other)
+}

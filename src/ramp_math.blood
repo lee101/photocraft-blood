@@ -1,0 +1,12 @@
+namespace openshopblood.ramp_math
+
+pub fn linear(v_along: f64, v_corner: f64, v_chord: f64) -> f64 {
+    (((v_along - v_corner) / v_chord) + 0.5)
+}
+
+pub fn remap(v_u: f64, v_midpoint: f64) -> f64 {
+    if (v_u <= v_midpoint) {
+        return ((0.5 * v_u) / v_midpoint)
+    }
+    (0.5 + ((0.5 * (v_u - v_midpoint)) / (1.0 - v_midpoint)))
+}

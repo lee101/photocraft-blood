@@ -1,0 +1,121 @@
+namespace openshopblood
+
+// Run three successive sweeps together, one row apart. At each column
+// the upper row sees the newly updated lower row and its own old right
+// neighbour, exactly as in three row-major passes.
+priv fn heal_relax(w: u64,h: u64,mask: [bool],mut v: Vec<f32>,fine: bool) {
+    let runs: Vec<[u64; 3]> = []
+    for y in 0u64..(h+2u64) {
+        let prev = 0u64
+        let start = 0u64
+        for x in 0u64..w {
+            let i = y*w+x
+            let bits = 0u64
+            if y < h && mask[i] { bits |= 1u64 }
+            if y > 0u64 && y <= h && mask[i-w] { bits |= 2u64 }
+            if y >= 2u64 && mask[i-w*2u64] { bits |= 4u64 }
+            if bits != prev {
+                if prev != 0u64 { runs.push([start,i,prev]) }
+                prev = bits
+                start = i
+            }
+        }
+        if prev != 0u64 { runs.push([start,(y+1u64)*w,prev]) }
+    }
+    let omega = if fine { 1.7f32 } else { 1.85f32 }
+    let limit = if fine { 10u64 } else { 667u64 }
+    for _ in 0u64..limit {
+        let peak = 0.0f32
+        for run in runs {
+            let bits = run[2]
+            if bits == 7u64 && run[0] >= w*3u64 && run[1] <= w*(h-1u64) && run[0]%w != 0u64 && run[1]%w != 0u64 {
+                for i in run[0]..run[1] {
+                    let j = i-w
+                    let k = j-w
+                    let a = openshopblood.heal_math.neighbors(v[i-1u64],v[i+1u64],v[j],v[i+w])
+                    v[i] += openshopblood.heal_math.relax(v[i],a,4.0f32,omega)
+                    let b = openshopblood.heal_math.neighbors(v[j-1u64],v[j+1u64],v[k],v[i])
+                    v[j] += openshopblood.heal_math.relax(v[j],b,4.0f32,omega)
+                    let c = openshopblood.heal_math.neighbors(v[k-1u64],v[k+1u64],v[k-w],v[j])
+                    let delta = openshopblood.heal_math.relax(v[k],c,4.0f32,omega)
+                    v[k] += delta
+                    peak = std.num.max(peak,std.f32.abs(delta))
+                }
+                continue
+            }
+            for pass in 0u64..3u64 {
+                if (bits&(1u64<<pass.to_u32())) == 0u64 { continue }
+                let offset = pass*w
+                for i in (run[0]-offset)..(run[1]-offset) {
+                    let sum = 0.0f32
+                    let count = 0.0f32
+                    if i%w > 0u64 { sum += v[i-1u64]; count += 1.0f32 }
+                    if i%w+1u64 < w { sum += v[i+1u64]; count += 1.0f32 }
+                    if i >= w { sum += v[i-w]; count += 1.0f32 }
+                    if i+w < w*h { sum += v[i+w]; count += 1.0f32 }
+                    let delta = openshopblood.heal_math.relax(v[i],sum,count,omega)
+                    v[i] += delta
+                    if pass == 2u64 { peak = std.num.max(peak,std.f32.abs(delta)) }
+                }
+            }
+        }
+        if peak < 0.00002f32 { break }
+    }
+}
+
+priv fn heal_membrane(w: u64,h: u64,mask: [bool],mut v: Vec<f32>,depth: i32) {
+    let known = 0u64
+    let sum = 0.0f32
+    let nonzero = false
+    for i in 0u64..mask.len {
+        if !mask[i] {
+            sum += v[i]
+            known += 1u64
+            if v[i] != 0.0f32 { nonzero = true }
+        }
+    }
+    if !nonzero || known == mask.len { return }
+    let fine = w >= 8u64 && h >= 8u64 && mask.len-known > 64u64 && depth < 16
+    if fine {
+        let cw = (w+1u64)/2u64
+        let ch = (h+1u64)/2u64
+        let holes = Vec.filled(cw*ch,true)
+        let coarse = Vec.filled(cw*ch,0.0f32)
+        for y in 0u64..ch {
+            for x in 0u64..cw {
+                let s = 0.0f32
+                let n = 0u64
+                for dy in 0u64..2u64 {
+                    let b = y*2u64+dy
+                    if b >= h { break }
+                    for dx in 0u64..2u64 {
+                        let a = x*2u64+dx
+                        if a < w && !mask[b*w+a] { s += v[b*w+a]; n += 1u64 }
+                    }
+                }
+                if n > 0u64 {
+                    holes[y*cw+x] = false
+                    coarse[y*cw+x] = s/n.to_f32()
+                }
+            }
+        }
+        heal_membrane(cw,ch,holes,mut coarse,depth+1)
+        for y in 0u64..h {
+            let fy = std.num.min((ch-1u64).to_f32(),std.num.max(0.0f32,y.to_f32()*0.5f32-0.25f32))
+            let top = fy.to_u64()*cw
+            let bottom = std.num.min(top+cw,(ch-1u64)*cw)
+            let ty = fy-std.f32.floor(fy)
+            for x in 0u64..w {
+                if !mask[y*w+x] { continue }
+                let fx = std.num.min((cw-1u64).to_f32(),std.num.max(0.0f32,x.to_f32()*0.5f32-0.25f32))
+                let l = fx.to_u64()
+                let r = std.num.min(l+1u64,cw-1u64)
+                v[y*w+x] = openshopblood.clone_math.bilinear(coarse[top+l],coarse[top+r],coarse[bottom+l],coarse[bottom+r],fx-l.to_f32(),ty)
+            }
+        }
+    } else {
+        let mean = sum/known.to_f32()
+        for i in 0u64..mask.len { if mask[i] { v[i] = mean } }
+    }
+    heal_relax(w,h,mask,mut v,fine)
+}

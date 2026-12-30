@@ -1,0 +1,25 @@
+namespace openshopblood.fx_art_math
+
+pub fn wave(v_luma: f32, v_detail: f32, v_edge: f32, v_pi: f32) -> f32 {
+    ((((v_luma * (2.5 + ((v_detail / 10.0) * 3.0))) + (v_edge * 6.0)) * 2.0) * v_pi)
+}
+
+pub fn hermite(v_t: f32) -> f32 {
+    ((v_t * v_t) * (3.0 - (2.0 * v_t)))
+}
+
+pub fn gradient(v_a: f32, v_b: f32, v_c: f32, v_d: f32, v_e: f32, v_f: f32) -> f32 {
+    ((((v_a + (2.0 * v_b)) + v_c) - ((v_d + (2.0 * v_e)) + v_f)) / 8.0)
+}
+
+pub fn cover(v_lo: f32, v_hi: f32, v_tau: f32, v_gain: f32) -> f32 {
+    if (v_hi > v_lo) {
+        (v_lo + (((0.5 + (v_tau * v_gain)) * (v_hi - v_lo)) - ((0.5 * v_gain) * ((v_hi * v_hi) - (v_lo * v_lo)))))
+    } else {
+        v_lo
+    }
+}
+
+pub fn ink(v_lo: f32, v_hi: f32, v_t: f32, v_spot: f32, v_gain: f32) -> f32 {
+    (0.5 + (((v_lo + ((v_hi - v_lo) * v_t)) - v_spot) * v_gain))
+}

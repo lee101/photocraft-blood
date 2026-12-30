@@ -1,0 +1,248 @@
+namespace openshopblood
+
+priv fn abr_mark(mut out: std.bytes.Bytes) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0u32)
+    at
+}
+
+priv fn abr_length(mut out: std.bytes.Bytes,at: u64) {
+    let n = out.len()-at-4u64
+    patch_u32_be(mut out,at,n.to_u32())
+}
+
+priv fn abr_close(mut out: std.bytes.Bytes,at: u64) {
+    abr_length(mut out,at)
+    while out.len()%4u64 != 0u64 { out.push_byte(0u8) }
+}
+
+priv fn abr_uuid(bytes: [u8]) -> str {
+    let h = ""
+    let digest = std.hash.blake3(bytes)
+    std.enc.push_hex(mut h,digest,16u64)
+    "${h[0u64..8u64]}-${h[8u64..12u64]}-${h[12u64..16u64]}-${h[16u64..20u64]}-${h[20u64..32u64]}"
+}
+
+priv fn abr_rect_out(mut out: std.bytes.Bytes,g: TipGrid) {
+    out.push_u64_be(0u64)
+    out.push_u32_be(g.h.to_u32())
+    out.push_u32_be(g.w.to_u32())
+}
+
+priv struct AbrRef {
+    id: str = "",
+    name: str = "",
+}
+
+priv fn abr_embed(mut out: std.bytes.Bytes,g: TipGrid,pattern: bool,mut ids: std.Map<str,u64>) -> Option<AbrRef> {
+    if g.w < 1 || g.h < 1 || g.w > 2500 || g.h > 2500 || g.pixels.len() != (g.w*g.h).to_u64() { return .None }
+    let wide = false
+    for v in g.pixels {
+        if (v*65535.0f32+0.5f32).to_u32()%257u32 != 0u32 { wide = true; break }
+    }
+    let depth = if wide { 16u32 } else { 8u32 }
+    let stride = g.w.to_u64()*(depth/8u32).to_u64()
+    let raw = std.bytes.Bytes.with_capacity(8u64+stride*g.h.to_u64())
+    raw.push_u32_be(g.w.to_u32())
+    raw.push_u32_be(g.h.to_u32())
+    for v in g.pixels {
+        if wide { raw.push_u16_be((v*65535.0f32+0.5f32).to_u16()) }
+        else { raw.push_byte((v*255.0f32+0.5f32).to_u8()) }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let id = abr_uuid(bytes)
+    let old = ids.lookup_str(id)
+    let n = old ?? (ids.len()+1u64)
+    let name = "Brush Texture $n"
+    if old.is_some() { return .Some(AbrRef { id,name }) }
+    ids.insert(id.clone(),n)
+    let at = abr_mark(mut out)
+    if pattern {
+        out.push_u32_be(1u32)
+        out.push_u32_be(1u32)
+        out.push_u16_be(g.h.to_u16())
+        out.push_u16_be(g.w.to_u16())
+        smart_unicode(mut out,name)
+    }
+    out.push_byte(id.len().to_u8())
+    out.push_str(id)
+    if !pattern { out.push_u32_be(65536u32) }
+    out.push_u32_be(3u32)
+    let list = abr_mark(mut out)
+    abr_rect_out(mut out,g)
+    out.push_u32_be(if pattern { 24u32 } else { 56u32 })
+    if !pattern { for i in 0..55 { out.push_u32_be(0u32) } }
+    out.push_u32_be(1u32)
+    let channel = abr_mark(mut out)
+    out.push_u32_be(depth)
+    abr_rect_out(mut out,g)
+    out.push_u16_be(depth.to_u16())
+    if wide && pattern {
+        out.push_byte(0u8)
+        out.push_bytes(bytes[8u64..bytes.len()])
+    } else {
+        out.push_byte(1u8)
+        let table = out.len()
+        for y in 0..g.h { out.push_u16_be(0u16) }
+        let packed: Vec<u8> = []
+        for y in 0u64..g.h.to_u64() {
+            let start = 8u64+y*stride
+            packed.clear()
+            pack_bits_row(bytes[start..start+stride],mut packed)
+            patch_u16_be(mut out,table+y*2u64,packed.len().to_u16())
+            out.push_bytes(packed)
+        }
+    }
+    abr_length(mut out,channel)
+    let missing: i32 = if pattern { 25 } else { 2 }
+    for i in 0..missing { out.push_u32_be(0u32) }
+    abr_length(mut out,list)
+    abr_close(mut out,at)
+    if out.len() > 268435456u64 { return .None }
+    .Some(AbrRef { id,name })
+}
+
+priv fn abr_list_out(mut out: std.bytes.Bytes,key: str) -> u64 {
+    out.push_u32_be(16u32)
+    smart_desc(mut out,"null",1u32)
+    ty_id(mut out,key)
+    out.push_str("VlLs")
+    abr_mark(mut out)
+}
+
+priv fn abr_hierarchy(mut out: std.bytes.Bytes,book: AbrLibrary) -> bool {
+    out.push_str("8BIMphry")
+    let start = abr_mark(mut out)
+    let count = abr_list_out(mut out,"hierarchy")
+    let n = 0u32
+    let previous: Vec<str> = []
+    for p in book.presets {
+        let k = 0u64
+        while k < previous.len() && k < p.folder.len() && previous[k] == p.folder[k] { k += 1u64 }
+        for i in k..previous.len() {
+            out.push_str("Objc")
+            smart_desc(mut out,"groupEnd",0u32)
+            n += 1u32
+        }
+        for i in k..p.folder.len() {
+            out.push_str("Objc")
+            smart_desc(mut out,"Grup",2u32)
+            abr_put_text(mut out,"Nm  ",p.folder[i])
+            let seed = std.bytes.Bytes.with_capacity(16u64)
+            seed.push_u32_be(n)
+            seed.push_str(p.folder[i])
+            abr_put_text(mut out,"zuid",abr_uuid(std.bytes.Bytes.into_vec(move seed)))
+            n += 1u32
+        }
+        previous = p.folder.clone()
+        out.push_str("Objc")
+        smart_desc(mut out,"preset",0u32)
+        n += 1u32
+        if out.len() > 268435456u64 { return false }
+    }
+    for i in 0u64..previous.len() {
+        out.push_str("Objc")
+        smart_desc(mut out,"groupEnd",0u32)
+        n += 1u32
+    }
+    patch_u32_be(mut out,count,n)
+    abr_close(mut out,start)
+    true
+}
+
+priv fn abr_file(book: AbrLibrary) -> Option<Vec<u8>> {
+    if book.presets.is_empty() || book.presets.len() > 20000u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_u16_be(6u16)
+    out.push_u16_be(2u16)
+    out.push_str("8BIMsamp")
+    let samp = abr_mark(mut out)
+    let ids = std.Map.new<str,u64>()
+    let samples: Vec<AbrRef> = []
+    let used = Vec.filled(book.samples.len(),false)
+    let textures = Vec.filled(book.patterns.len(),false)
+    for p in book.presets {
+        if p.sample is .Some(i) { used[i] = true }
+        if p.secondary is .Some(i) { used[i] = true }
+        if p.pattern is .Some(i) { textures[i] = true }
+    }
+    for i in 0u64..book.samples.len() {
+        let item = AbrRef {}
+        if used[i] { item = abr_embed(mut out,book.samples[i],false,mut ids)? }
+        samples.push(move item)
+    }
+    abr_close(mut out,samp)
+    let patterns: Vec<AbrRef> = []
+    let fallback = AbrRef {}
+    let folders = false
+    let motions: Vec<AbrMotion> = []
+    let paper = false
+    for p in book.presets {
+        if !p.folder.is_empty() { folders = true }
+        let b = AbrMotion { size: p.size.to_f64(),hardness: p.hardness.to_f64()/100.0,roundness: p.ratio.to_f64()/100.0,
+            angle: p.angle.to_f64(),spacing: p.spacing.to_f64() }
+        if !p.settings.is_empty() { b = std.json.decode<AbrMotion>(p.settings) catch { _ => return .None } }
+        if b.texture.enabled && p.pattern.is_none() { paper = true }
+        motions.push(move b)
+    }
+    if paper || !textures.is_empty() {
+        out.push_str("8BIMpatt")
+        let patt = abr_mark(mut out)
+        let tiles = std.Map.new<str,u64>()
+        for i in 0u64..textures.len() {
+            let item = AbrRef {}
+            if textures[i] { item = abr_embed(mut out,book.patterns[i].grid,true,mut tiles)? }
+            patterns.push(move item)
+        }
+        if paper { fallback = abr_embed(mut out,grain_procedural(GrainSource {})?,true,mut tiles)? }
+        abr_close(mut out,patt)
+    }
+    // Keep each descriptor tree below the reader's field budget even with every axis enabled.
+    let start = 0u64
+    while start < book.presets.len() {
+        let end = std.num.min(start+2000u64,book.presets.len())
+        out.push_str("8BIMdesc")
+        let desc = abr_mark(mut out)
+        let count = abr_list_out(mut out,"Brsh")
+        patch_u32_be(mut out,count,(end-start).to_u32())
+        for i in start..end {
+            let p = book.presets[i]
+            let texture = fallback.clone()
+            if p.pattern is .Some(index) { texture = patterns[index].clone() }
+            abr_describe(mut out,p,motions[i],samples,texture)
+            if out.len() > 268435456u64 { return .None }
+        }
+        abr_close(mut out,desc)
+        start = end
+    }
+    if folders && !abr_hierarchy(mut out,book) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn abr_save(book: AbrLibrary,path: str) -> bool needs { std.sys.Fs } {
+    let n = path.len()
+    if n < 5u64 || path.byte(n-4u64) != 46u8 || (path.byte(n-3u64)|32u8) != 97u8
+        || (path.byte(n-2u64)|32u8) != 98u8 || (path.byte(n-1u64)|32u8) != 114u8 { return false }
+    let .Some(bytes) = abr_file(book) else { return false }
+    let fd = std.sys.Fs.open(path,.CreateNew) catch { _ => return false }
+    let ok = true
+    std.sys.Fs.write_all(fd,bytes) catch { _ => ok = false }
+    std.sys.Fs.close(move fd) catch { _ => ok = false }
+    if !ok { std.sys.Fs.remove(path) catch { _ => return false } }
+    ok
+}
+
+priv fn abr_convert(input: str,path: str) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let .Some(book) = abr_open(input) else { std.sys.Stdio.eprintln("No readable ABR brushes"); return 1u8 }
+    if !abr_save(book,path) { std.sys.Stdio.eprintln("Export failed: choose a new .abr file"); return 1u8 }
+    if book.partial || book.reduced || book.smaller_texture || book.skipped != 0u64 {
+        std.sys.Stdio.eprintln("Exported with import limitations; check skipped settings and reduced tiles")
+    }
+    0u8
+}
+
+priv fn abr_put_text(mut out: std.bytes.Bytes,key: str,value: str) {
+    ty_id(mut out,key)
+    out.push_str("TEXT")
+    smart_unicode(mut out,value)
+}

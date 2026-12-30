@@ -1,0 +1,136 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct VibDrop {
+    point: str,
+    color: Option<Vec<f32>> = .None,
+    at: Option<Vec<f64>> = .None,
+    size: Option<std.json.Value> = .None,
+    zoom: Option<f64> = .None,
+}
+
+priv fn vib_size(drop: VibDrop) -> Option<i32> {
+    let .Some(raw) = drop.size else { return .Some(1) }
+    if raw is .Str { value: name } {
+        if name == "point" { return .Some(1) }
+        return .None
+    }
+    let size = std.json.decode<i32>(std.json.encode(raw)) catch { _ => return .None }
+    for n in [1i32,3,5,11,31,51,101] { if size == n { return .Some(size) } }
+    .None
+}
+
+// Stop at the layer's own input, before the enclosing group's opacity or mask.
+priv fn vib_input(d: Document,drop: VibDrop) -> Option<[f32; 3]> {
+    if drop.point != "whiteBalance" || !rgb_editable(d) { return .None }
+    if drop.color is .Some(c) {
+        if c.len() != 3u64 { return .None }
+        for x in c { if !(x >= 0.0f32 && x <= 1.0f32) { return .None } }
+        return .Some([c[0],c[1],c[2]])
+    }
+    let .Some(at) = drop.at else { return .None }
+    if at.len() != 2u64 || at[0] < 0.0 || at[1] < 0.0 || at[0] >= d.width().to_f64() || at[1] >= d.height().to_f64() { return .None }
+    let size = vib_size(drop)?
+    let side = size
+    if drop.zoom is .Some(z) {
+        if z <= 0.0 { return .None }
+        if z <= 1.0 && size > 1 { side = std.num.min(4096.0,std.f64.round((size+1).to_f64()/z)).to_i32() }
+    }
+    let x0 = at[0].to_i32()-(side-1)/2
+    let y0 = at[1].to_i32()-(side-1)/2
+    if !rgb_adjust_stack(d.layers) { return .None }
+    let tree = press_render_tree(d.layers)?
+    tree.rgb = true
+    tree.split = false
+    let bg = ramp_rgba(d.background_color)
+    let initial = [bg[0],bg[1],bg[2],0.0f32,bg[3]]
+    lt_prepare(d.layers,mut tree,initial)
+    let active = d.active_layer()
+    if active < 0 || !measure_path(d.layers,mut tree,active.to_u64()) { return .None }
+    tree.measuring = active
+    let blank: Vec<f32> = []
+    let sum = [0.0f64; 3]
+    let alpha = 0.0f64
+    let count = 0u64
+    for y in std.num.max(0,y0)..std.num.min(d.height(),y0+side) {
+        for x in std.num.max(0,x0)..std.num.min(d.width(),x0+side) {
+            let k = y.to_u64()*d.width().to_u64()+x.to_u64()
+            let c = press_scope(d.layers,tree,d.layers.layers.len(),k,initial,blank,blank)
+            count += 1u64
+            if c[4] <= 0.0f32 { continue }
+            if size == 1 { return .Some([c[0],c[1],c[2]]) }
+            for i in 0u64..3u64 { sum[i] += (c[i]*255.0f32).to_f64()*c[4].to_f64() }
+            alpha += c[4].to_f64()
+        }
+    }
+    if count == 0u64 || ink_byte8((alpha/count.to_f64()).to_f32()) == 0u8 { return .None }
+    let c = [0.0f32; 3]
+    for i in 0u64..3u64 { c[i] = std.f64.round_ties_even(sum[i]/alpha).to_f32()/255.0f32 }
+    .Some(c)
+}
+
+// Reuse anchor grids for all 40401 combinations. Search the raw measured
+// responses, not the interpolated preview of a particular document.
+priv fn vib_sweep(axis: i32) -> Vec<VibGrid> {
+    let grids: Vec<VibGrid> = []
+    grids.push(VibGrid {})
+    for sign in 0i32..2i32 {
+        for a in [1i32,5,10,25,40,50,60,75,90,100] { grids.push(vib_load(axis*2+sign,a)) }
+    }
+    grids
+}
+
+priv fn vib_at(grids: [VibGrid],v: i32,c: [f32; 3]) -> [f32; 3] {
+    if v == 0 { return c }
+    let m = if v < 0 { -v } else { v }
+    let i = if v < 0 { 11u64 } else { 1u64 }
+    let lo = 0i32
+    for hi in [1i32,5,10,25,40,50,60,75,90,100] {
+        if m <= hi {
+            let w = (m-lo).to_f32()/(hi-lo).to_f32()
+            let a = if lo == 0 { c } else { vib_sample(grids[i-1u64],c) }
+            let b = vib_sample(grids[i],c)
+            let out = a
+            for k in 0u64..3u64 { out[k] = a[k]+(b[k]-a[k])*w }
+            return out
+        }
+        lo = hi
+        i += 1u64
+    }
+    c
+}
+
+priv fn vib_balance(c: [f32; 3],p: VibSettings) -> VibSettings {
+    let modern = vib_modern(p)
+    let axis = if p.values[2] != 0.0f32 { 2i32 } else { 3i32 }
+    let stage = if modern { vib_stage(axis,p.values[axis.to_u64()]) }
+        else { VibStage { lower: VibGrid {},upper: VibGrid {},w: 0.0f32 } }
+    let temp = vib_sweep(0)
+    let tint = vib_sweep(1)
+    let best = 255001i32
+    let cost = 201i32
+    let result = p
+    let blank: Vec<f32> = []
+    let grid = VibGrid {}
+    for t in -100i32..=100i32 {
+        let warm = vib_at(temp,t,c)
+        for u in -100i32..=100i32 {
+            let v = vib_at(tint,u,warm)
+            let o = if modern { vib_apply(stage,v) } else {
+                let r = vib_content([v[0],v[1],v[2],0.0f32,1.0f32],p,grid,blank)
+                [r[0],r[1],r[2]]
+            }
+            let chroma = std.num.max(o[0],std.num.max(o[1],o[2]))-std.num.min(o[0],std.num.min(o[1],o[2]))
+            let score = std.f32.round(chroma*255000.0f32).to_i32()
+            let distance = std.num.max(t,-t)+std.num.max(u,-u)
+            if score < best || (score == best && distance < cost) {
+                best = score
+                cost = distance
+                result.values[0] = t.to_f32()
+                result.values[1] = u.to_f32()
+            }
+        }
+    }
+    if result.values != p.values { result.original = false }
+    result
+}

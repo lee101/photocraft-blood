@@ -1,0 +1,805 @@
+namespace openshopblood
+
+priv fn fx_bool(mut out: std.bytes.Bytes, key: str, value: bool) {
+    ty_id(mut out, key)
+    out.push_str("bool")
+    out.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+priv fn fx_long(mut out: std.bytes.Bytes, key: str, value: i32) {
+    ty_id(mut out, key)
+    out.push_str("long")
+    out.push_u32_be(if value < 0 { (4294967296i64 + value.to_i64()).to_u32() } else { value.to_u32() })
+}
+
+priv fn fx_unit(mut out: std.bytes.Bytes, key: str, unit: str, value: i32) {
+    fx_decimal(mut out,key,unit,value.to_f64())
+}
+
+priv fn fx_decimal(mut out: std.bytes.Bytes,key: str,unit: str,value: f64) {
+    ty_id(mut out, key)
+    out.push_str("UntF")
+    out.push_str(unit)
+    out.push_u64_be(value.to_bits())
+}
+
+priv fn fx_enum(mut out: std.bytes.Bytes, key: str, class: str, value: str) {
+    ty_id(mut out, key)
+    out.push_str("enum")
+    ty_id(mut out, class)
+    ty_id(mut out, value)
+}
+
+priv fn fx_object(mut out: std.bytes.Bytes, key: str, class: str, count: u32) {
+    ty_id(mut out, key)
+    out.push_str("Objc")
+    smart_desc(mut out, class, count)
+}
+
+priv fn fx_mode_key(mode: BlendMode) -> str {
+    match mode {
+        .Normal => "normal", .Darken => "darken", .Multiply => "multiply", .ColorBurn => "colorBurn",
+        .Lighten => "lighten", .Screen => "screen", .ColorDodge => "colorDodge", .Overlay => "overlay",
+        .SoftLight => "softLight", .HardLight => "hardLight", .Difference => "difference",
+        .Exclusion => "exclusion", .Hue => "hue", .Saturation => "saturation", .Color => "color",
+        .Luminosity => "luminosity",
+        .LinearBurn => "linearBurn",
+        .DarkerColor => "darkerColor",
+        .LinearDodge => "linearDodge",
+        .LighterColor => "lighterColor",
+        .VividLight => "vividLight",
+        .LinearLight => "linearLight",
+        .PinLight => "pinLight",
+        .HardMix => "hardMix",
+        .Subtract => "blendSubtraction",
+        .Divide => "blendDivide",
+        _ => psd_blend_key(mode),
+    }
+}
+
+priv fn fx_private(item: SmartFilter) -> bool {
+    let f = item.kind
+    (f == .FilterGallery && art_private(item)) || f == .ColorToAlpha || f == .ReduceNoise || f == .LightingEffects || f == .Relight || f == .OilPaint || f == .DeInterlace || f == .HsbHsl || (f == .Custom && !fx_matrix_whole(item.matrix)) ||
+        (fx_extreme_kind(f) && item.disc) || (f == .Displace && item.distort.missing_map) || f == .Shear || fx_gallery_kind(f) || f == .ShapeBlur || f == .LensBlur
+}
+
+priv fn fx_params_count(kind: OsFilter) -> u32 {
+    match kind {
+        .Facet | .Fragment | .NtscColors | .Despeckle | .Average | .Blur | .BlurMore | .Invert | .FindEdges | .Sharpen | .SharpenMore | .SharpenEdges | .Solarize => 0u32,
+        .Wind | .TraceContour | .DeInterlace | .DustScratches | .ShapeBlur | .SurfaceBlur | .MotionBlur => 2u32,
+        .TiltShift | .IrisBlur | .FieldBlur | .SpinBlur | .PathBlur | .LensBlur => 1u32,
+        .Twirl | .Pinch | .PolarCoordinates => 1u32, .Ripple | .Spherize => 2u32,
+        .Wave => 10u32, .Shear => 1u32, .ZigZag => 3u32, .Displace => 6u32,
+        .Extrude => 6u32,
+        .LensFlare | .Fibers | .Tiles | .Custom | .Offset | .RadialBlur => 3u32,
+        .Emboss | .UnsharpMask => 3u32,
+        .SmartBlur | .AddNoise => 4u32,
+        .ColorHalftone | .SmartSharpen => 5u32,
+        _ => 1u32,
+    }
+}
+
+priv fn fx_write_item(mut out: std.bytes.Bytes, filter: SmartFilter) {
+    let f = filter.kind
+    let p = filter.params
+    let n = if f == .FilterGallery { art_count(filter) } else if f == .Custom && fx_private(filter) { 1u32 } else if fx_extreme_kind(f) && filter.disc { 2u32 } else if f == .Displace && filter.distort.missing_map { 1u32 } else if f == .ShapeBlur && !filter.shape_path.is_empty() { 3u32 } else if f == .RadialBlur && filter.explicit_center { 4u32 } else { fx_params_count(f) }
+    out.push_str("Objc")
+    smart_desc(mut out, "filterFX", if f == .Displace { 6u32 } else if n == 0u32 { 7u32 } else { 8u32 })
+    ty_id(mut out, "Nm  ")
+    out.push_str("TEXT")
+    let name = if f == .Pixelate { "Mosaic" } else { os_filter_name(f) }
+    smart_unicode(mut out, if n == 0u32 || fx_cloud_kind(f) { name } else { "$name..." })
+    fx_object(mut out, "blendOptions", "blendOptions", 2u32)
+    ty_id(mut out,"Opct")
+    out.push_str("UntF#Prc")
+    out.push_u64_be(filter.opacity.to_bits())
+    fx_enum(mut out, "Md  ", "BlnM", fx_mode_key(filter.mode))
+    fx_bool(mut out, "enab", filter.visible)
+    fx_bool(mut out, "hasoptions", n != 0u32)
+    for key in ["FrgC", "BckC"] {
+        if f == .Displace { continue }
+        if f == .FilterGallery || f == .LensFlare || fx_texture_kind(f) { fx_render_object(mut out,key,"RGBC","",3u32) }
+        else { fx_object(mut out, key, "RGBC", 3u32) }
+        for component in ["Rd  ", "Grn ", "Bl  "] {
+            ty_id(mut out, component)
+            out.push_str("doub")
+            let i = if component == "Rd  " { 0u64 } else if component == "Grn " { 1u64 } else { 2u64 }
+            let value = if key == "FrgC" { std.num.max(0.0,std.num.min(1.0,filter.ink[i]))*255.0 } else if f == .FilterGallery || f == .Pointillize || f == .Tiles || fx_texture_kind(f) { std.num.max(0.0,std.num.min(1.0,filter.paper[i]))*255.0 } else { 255.0 }
+            out.push_u64_be(value.to_bits())
+        }
+    }
+    if n > 0u32 {
+        if f == .FilterGallery || f == .LensFlare || fx_texture_kind(f) { fx_render_object(mut out,"Fltr",fx_class(f),name,n) }
+        else { fx_object(mut out, "Fltr", fx_class(f), n) }
+        if f == .FilterGallery { art_write(mut out,filter) }
+        else if f == .LensFlare { fx_write_flare(mut out,filter.flare) }
+        else if fx_texture_kind(f) { fx_write_texture(mut out,filter) }
+        else if fx_cell_kind(f) { fx_long(mut out,"ClSz",type_round(fx_detail_radius(filter))) }
+        else if f == .Extrude { fx_write_extrude(mut out,filter) }
+        else if f == .Tiles {
+            fx_long(mut out,"TlNm",p.levels)
+            fx_long(mut out,"TlOf",type_round(fx_strength(filter)))
+            fx_enum(mut out,"FlCl","FlCl",fx_tile_fill(filter.pattern_mode,true))
+        }
+        else if f == .Diffuse { fx_enum(mut out,"Md  ","DfsM",fx_wind_name(f,filter.pattern_mode,true)) }
+        else if f == .Wind {
+            fx_enum(mut out,"WndM","WndM",fx_wind_name(f,filter.pattern_mode,true))
+            fx_enum(mut out,"Drct","Drct",if filter.from_left { "Rght" } else { "Left" })
+        }
+        else if f == .Mezzotint { fx_enum(mut out,"MztT","MztT",fx_mezzo_name(filter.mezzo,true)) }
+        else if f == .ColorHalftone { fx_write_screen(mut out,filter) }
+        else if f == .DeInterlace {
+            fx_bool(mut out,"eliminateEven",filter.field.even)
+            fx_bool(mut out,"duplicate",filter.field.duplicate)
+        } else if fx_matrix_kind(f) { fx_write_matrix(mut out,filter) }
+        else if f == .Offset {
+            fx_long(mut out,"Hrzn",filter.shift_x)
+            fx_long(mut out,"Vrtc",filter.shift_y)
+            fx_enum(mut out,"Fl  ","FlMd",if filter.edge_mode == 1 { "Rpt " } else if filter.edge_mode == 2 { "Bckg" } else { "Wrp " })
+        } else if fx_extreme_kind(f) && filter.disc {
+            fx_decimal(mut out,"Rds ","#Pxl",filter.radius_px ?? fx_detail_radius(filter))
+            fx_bool(mut out,"preserveRoundness",true)
+        } else if fx_distort_kind(f) { fx_write_distort(mut out,filter) }
+        else if fx_gallery_kind(f) {
+            ty_id(mut out,"gallerySettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.gallery))
+        } else if f == .LightingEffects {
+            ty_id(mut out,"lightingSettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.lamps))
+        } else if f == .ColorToAlpha {
+            ty_id(mut out,"keyColorSettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.key_color))
+        } else if f == .ReduceNoise {
+            ty_id(mut out,"denoiseSettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.denoise))
+        } else if f == .Relight {
+            ty_id(mut out,"relightSettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.relight))
+        } else if f == .OilPaint {
+            ty_id(mut out,"oilSettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.oil))
+        } else if f == .LensBlur {
+            ty_id(mut out,"lensSettings")
+            out.push_str("TEXT")
+            smart_unicode(mut out,std.json.encode(filter.lens))
+        } else if f == .ShapeBlur {
+            fx_decimal(mut out,"Rds ","#Pxl",fx_detail_radius(filter))
+            fx_long(mut out,"shapeIndex",filter.shape)
+            if !filter.shape_path.is_empty() {
+                ty_id(mut out,"shapePath")
+                out.push_str("TEXT")
+                smart_unicode(mut out,filter.shape_path)
+            }
+        } else if f == .SmartBlur { fx_write_smart_blur(mut out,filter) }
+        else if f == .RadialBlur { fx_write_radial(mut out,filter) }
+        else if f == .DustScratches {
+            fx_long(mut out,"Rds ",type_round(fx_detail_radius(filter)))
+            fx_long(mut out,"Thsh",type_round(filter.threshold))
+        } else if f == .SurfaceBlur {
+            fx_decimal(mut out,"Rds ","#Pxl",fx_detail_radius(filter))
+            fx_long(mut out,"Thsh",type_round(filter.threshold))
+        } else if f == .SmartSharpen {
+            fx_bool(mut out,"useLegacy",false)
+            fx_decimal(mut out,"Amnt","#Prc",fx_strength(filter))
+            fx_decimal(mut out,"Rds ","#Pxl",fx_detail_radius(filter))
+            fx_decimal(mut out,"noiseReduction","#Prc",filter.reduce_noise)
+            fx_enum(mut out,"blur","blurType","GsnB")
+        } else if f == .MotionBlur {
+            fx_long(mut out, "Angl", p.angle_degrees)
+            fx_decimal(mut out,"Dstn","#Pxl",fx_detail_radius(filter))
+        } else if f == .Pixelate {
+            fx_decimal(mut out,"ClSz","#Pxl",fx_detail_radius(filter))
+        } else if f == .TraceContour {
+            fx_long(mut out,"Lvl ",type_round(filter.threshold))
+            fx_enum(mut out,"Edg ","CntE",if filter.edge_mode == 1 { "Upr " } else { "Lwr " })
+        } else if f == .Emboss {
+            fx_long(mut out, "Angl", p.angle_degrees)
+            fx_long(mut out, "Hght", p.radius)
+            fx_long(mut out, "Amnt", p.amount_percent)
+        } else if f == .AddNoise {
+            fx_enum(mut out,"Dstr","Dstr",if filter.gaussian_noise { "Gsn " } else { "Unfr" })
+            fx_decimal(mut out,"Nose","#Prc",filter.strength ?? fx_strength(filter))
+            fx_bool(mut out,"Mnch",filter.monochromatic)
+            // PhotoCraft's Add Noise writer saturates unsigned seeds to a signed long.
+            fx_long(mut out,"FlRs",std.num.min(p.seed,2147483647u32).to_i32())
+        } else {
+            // PhotoCraft preserves the entered Box or Median radius in the
+            // descriptor and clamps it only for rendering.
+            fx_decimal(mut out,"Rds ","#Pxl",filter.radius_px ?? fx_detail_radius(filter))
+            if f == .UnsharpMask {
+                fx_decimal(mut out,"Amnt","#Prc",fx_strength(filter))
+                fx_long(mut out,"Thsh",type_round(filter.threshold))
+            }
+        }
+    }
+    fx_long(mut out, "filterID", fx_id(f).to_i32())
+}
+
+priv fn fx_write_descriptor(mut out: std.bytes.Bytes, fx: SmartFilters) -> Option<()> {
+    if fx.items.len() > FX_LIMIT { return .None }
+    // Keep unsupported stages (including round extrema) in an indexed
+    // extension, separate from the interoperable Photoshop list.
+    let extra = 0u32
+    for item in fx.items { if fx_private(item) { extra += 1u32 } }
+    fx_object(mut out,"filterFX","filterFXStyle",if extra == 0u32 { 6u32 } else { 7u32 })
+    fx_bool(mut out, "enab", fx.enabled)
+    fx_bool(mut out, "validAtPosition", true)
+    fx_bool(mut out, "filterMaskEnable", fx.mask_enabled)
+    fx_bool(mut out, "filterMaskLinked", false)
+    fx_bool(mut out, "filterMaskExtendWithWhite", true)
+    ty_id(mut out, "filterFXList")
+    out.push_str("VlLs")
+    out.push_u32_be(fx.items.len().to_u32()-extra)
+    for item in fx.items {
+        if !fx_valid(item) { return .None }
+        if !fx_private(item) { fx_write_item(mut out,item) }
+    }
+    if extra != 0u32 {
+        ty_id(mut out,"openShopFiltersV1")
+        out.push_str("VlLs")
+        out.push_u32_be(2u32*extra)
+        for i in 0u64..fx.items.len() {
+            if !fx_private(fx.items[i]) { continue }
+            out.push_str("long")
+            out.push_u32_be(i.to_u32())
+            fx_write_item(mut out,fx.items[i])
+        }
+    }
+    .Some(())
+}
+
+priv fn fx_header(d: [u8], mut r: TyReader, class: str) -> Option<u64> {
+    let _ = r.text(d)?
+    let actual = r.id(d, false)?
+    let n = r.num(d, 4u64)?
+    if actual != class || n > 64u64 { return .None }
+    .Some(n)
+}
+
+priv fn fx_read_mode(key: str) -> Option<BlendMode> {
+    match key {
+        "Nrml" => return .Some(.Normal),
+        "Drkn" => return .Some(.Darken),
+        "Mltp" => return .Some(.Multiply),
+        "CBrn" => return .Some(.ColorBurn),
+        "Lghn" => return .Some(.Lighten),
+        "Scrn" => return .Some(.Screen),
+        "CDdg" => return .Some(.ColorDodge),
+        "Ovrl" => return .Some(.Overlay),
+        "SftL" => return .Some(.SoftLight),
+        "HrdL" => return .Some(.HardLight),
+        "Dfrn" => return .Some(.Difference),
+        "Xclu" => return .Some(.Exclusion),
+        "H   " => return .Some(.Hue),
+        "Strt" => return .Some(.Saturation),
+        "Clr " => return .Some(.Color),
+        "Lmns" => return .Some(.Luminosity),
+        _ => {},
+    }
+    for i in 0i32..26i32 {
+        let mode = blend_mode_from_i32(i)
+        if key == fx_mode_key(mode) || key == psd_blend_key(mode) { return .Some(mode) }
+    }
+    .None
+}
+
+priv fn fx_read_num(d: [u8], mut r: TyReader, kind: str) -> Option<i32> {
+    if kind == "long" {
+        let n = r.num(d, 4u64)?
+        return .Some(if n >= 2147483648u64 { (n.to_i64() - 4294967296i64).to_i32() } else { n.to_i32() })
+    }
+    if kind == "UntF" {
+        let unit = r.id(d, true)?
+        if unit != "#Pxl" && unit != "#Prc" { return .None }
+    } else if kind != "doub" { return .None }
+    let v = std.f64.from_bits(r.num(d, 8u64)?)
+    if !std.f64.is_finite(v) || std.f64.abs(v) > 1000000.0 { return .None }
+    .Some(type_round(v))
+}
+
+// Legacy, lens and motion variants cannot be represented by this kernel.
+priv fn fx_read_sharpen(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 5u64 && n != 6u64 { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        let kind = r.id(d,true)?
+        let flag = match key {
+            "useLegacy" => 1u32, "blur" => 2u32, "Amnt" => 4u32,
+            "Rds " => 8u32, "noiseReduction" => 16u32, "presetKind" => 32u32,
+            _ => return .None,
+        }
+        if seen & flag != 0u32 { return .None }
+        seen |= flag
+        if key == "useLegacy" {
+            if kind != "bool" || r.num(d,1u64)? != 0u64 { return .None }
+        } else if key == "blur" || key == "presetKind" {
+            if kind != "enum" { return .None }
+            let ty = r.id(d,false)?
+            let v = r.id(d,false)?
+            if key == "blur" {
+                if ty != "blurType" || v != "GsnB" { return .None }
+            } else if ty != "presetKindType" { return .None }
+        } else {
+            let unit = if key == "Rds " { "#Pxl" } else { "#Prc" }
+            if kind != "UntF" || r.id(d,true)? != unit { return .None }
+            let v = std.f64.from_bits(r.num(d,8u64)?)
+            if !std.f64.is_finite(v) || v < 0.0 || v > 500.0 { return .None }
+            if key == "Amnt" { item.strength = .Some(v); item.params.amount_percent = type_round(v) }
+            else if key == "Rds " { item.radius_px = .Some(v); item.params.radius = type_round(v) }
+            else { item.reduce_noise = v }
+        }
+    }
+    if (seen & 31u32) != 31u32 { return .None }
+    .Some(())
+}
+
+priv fn fx_read_fields(d: [u8], mut r: TyReader, mut item: SmartFilter, class: str) -> Option<()> {
+    let n = fx_header(d, mut r, class)?
+    if class == "GEfc" { return art_read(d,mut r,mut item,n) }
+    if class == "Embs" || class == "TrcC" { return fx_read_style(d,mut r,mut item,class,n) }
+    if class == "LnsF" { return fx_read_flare(d,mut r,mut item,n) }
+    if class == "Clds" || class == "DfrC" || class == "Fbrs" {
+        return fx_read_texture(d,mut r,mut item,n,class == "Fbrs")
+    }
+    if class == "Extr" { return fx_read_extrude(d,mut r,mut item,n) }
+    if class == "Tls " { return fx_read_tiles(d,mut r,mut item,n) }
+    if class == "Dfs " || class == "Wnd " {
+        item.kind = if class == "Wnd " { .Wind } else { .Diffuse }
+        return fx_read_wind(d,mut r,mut item,n)
+    }
+    if class == "Crst" || class == "Pntl" || class == "Mztn" { return fx_read_pattern(d,mut r,mut item,class,n) }
+    if class == "ClrH" { return fx_read_screen(d,mut r,mut item,n) }
+    if class == "Msc " {
+        if n != 1u64 || r.id(d,false)? != "ClSz" { return .None }
+        let tag = r.id(d,true)?
+        if tag == "long" { item.params.radius = fx_read_num(d,mut r,tag)? }
+        else {
+            if tag == "UntF" { if r.id(d,true)? != "#Pxl" { return .None } }
+            else if tag != "doub" { return .None }
+            let v = std.f64.from_bits(r.num(d,8u64)?)
+            if !(v >= 2.0 && v <= 200.0) { return .None }
+            item.radius_px = .Some(v)
+            item.params.radius = std.f32.floor(v.to_f32()+0.5f32).to_i32()
+        }
+        return .Some(())
+    }
+    if class == "Wave" { return fx_read_wave(d,mut r,mut item,n) }
+    if class == "OBsh" || class == "ZgZg" || class == "Dspl" || class == "Twrl" || class == "Pnch" ||
+        class == "Plr " || class == "Rple" || class == "Sphr" { return fx_read_distort(d,mut r,mut item,class,n) }
+    if class == "AdNs" { return fx_read_noise(d,mut r,mut item,n) }
+    if class == "DstS" {
+        if n != 2u64 { return .None }
+        let seen = 0u32
+        for _i in 0u64..n {
+            let key = r.id(d,false)?
+            if r.id(d,true)? != "long" { return .None }
+            let v = r.num(d,4u64)?
+            if key == "Rds " && v >= 1u64 && v <= 500u64 {
+                item.params.radius = v.to_i32()
+                seen |= 1u32
+            } else if key == "Thsh" && v <= 255u64 {
+                item.threshold = v.to_f64()
+                seen |= 2u32
+            } else { return .None }
+        }
+        if seen != 3u32 { return .None }
+        return .Some(())
+    }
+    if class == "OBdi" {
+        if n != 2u64 || r.id(d,false)? != "eliminateEven" || r.id(d,true)? != "bool" { return .None }
+        let even = r.num(d,1u64)?
+        if even > 1u64 || r.id(d,false)? != "duplicate" || r.id(d,true)? != "bool" { return .None }
+        let dup = r.num(d,1u64)?
+        if dup > 1u64 { return .None }
+        item.field = FxField { even:even == 1u64,duplicate:dup == 1u64 }
+        return .Some(())
+    }
+    if class == "Cstm" || class == "OBhs" { return fx_read_matrix(d,mut r,mut item,n,class == "OBhs") }
+    if class == "Ofst" { return fx_read_offset(d,mut r,mut item,n) }
+    if class == "Mnm " || class == "Mxm " || class == "Mdn " || class == "GsnB" || class == "boxblur" {
+        let disc = n == 2u64 && (class == "Mnm " || class == "Mxm ")
+        if (!disc && n != 1u64) || r.id(d,false)? != "Rds " { return .None }
+        let kind = r.id(d,true)?
+        if kind == "UntF" && r.id(d,true)? != "#Pxl" { return .None }
+        let radius = if kind == "UntF" || kind == "doub" { std.f64.from_bits(r.num(d,8u64)?) }
+            else if kind == "long" { r.num(d,4u64)?.to_f64() } else { return .None }
+        if !std.f64.is_finite(radius) { return .None }
+        if disc {
+            if r.id(d,false)? != "preserveRoundness" || r.id(d,true)? != "bool" || r.num(d,1u64)? != 1u64 { return .None }
+            item.disc = true
+        }
+        if class == "GsnB" && (radius < 0.1 || radius > 1000.0) { return .None }
+        item.radius_px = .Some(radius)
+        item.params.radius = type_round(std.num.min(2000.0,std.num.max(0.1,radius)))
+        return .Some(())
+    }
+    if class == "OBts" || class == "OBir" || class == "OBfb" || class == "OBpb" || class == "OBsp" {
+        if n != 1u64 || r.id(d,false)? != "gallerySettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 262144u64 { return .None }
+        item.gallery = std.json.decode<FxGallery>(raw) catch { _ => return .None }
+        if class == "OBsp" { item.kind = .SpinBlur }
+        if class == "OBpb" {
+            item.kind = .PathBlur
+            if !fx_gallery_valid(item) { return .None }
+            item.params.radius = if item.gallery.paths.is_empty() { 0 } else { type_round(item.gallery.paths[0].speed) }
+        } else {
+            if !fx_gallery_valid(item) { return .None }
+            item.params.radius = type_round(item.gallery.pins[0].blur)
+        }
+        return .Some(())
+    }
+    if class == "OBLE" {
+        if n != 1u64 || r.id(d,false)? != "lightingSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4194304u64 { return .None }
+        item.lamps = std.json.decode<FxLighting>(raw) catch { _ => return .None }
+        if !fx_lighting_valid(item.lamps) { return .None }
+        return .Some(())
+    }
+    if class == "OBca" {
+        if n != 1u64 || r.id(d,false)? != "keyColorSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4096u64 { return .None }
+        item.key_color = std.json.decode<FxKeyColor>(raw) catch { _ => return .None }
+        if !fx_key_valid(item.key_color) { return .None }
+        return .Some(())
+    }
+    if class == "OBdn" {
+        if n != 1u64 || r.id(d,false)? != "denoiseSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4096u64 { return .None }
+        item.denoise = std.json.decode<FxDenoise>(raw) catch { _ => return .None }
+        if !fx_denoise_valid(item.denoise) { return .None }
+        return .Some(())
+    }
+    if class == "OBrL" {
+        if n != 1u64 || r.id(d,false)? != "relightSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4096u64 { return .None }
+        item.relight = std.json.decode<FxRelight>(raw) catch { _ => return .None }
+        if !fx_relight_valid(item.relight) { return .None }
+        return .Some(())
+    }
+    if class == "OBop" {
+        if n != 1u64 || r.id(d,false)? != "oilSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4096u64 { return .None }
+        item.oil = std.json.decode<FxOil>(raw) catch { _ => return .None }
+        if !fx_oil_valid(item.oil) { return .None }
+        return .Some(())
+    }
+    if class == "OBlb" {
+        if n != 1u64 || r.id(d,false)? != "lensSettings" || r.id(d,true)? != "TEXT" { return .None }
+        let raw = r.text(d)?
+        if raw.len() > 4096u64 { return .None }
+        item.lens = std.json.decode<FxLens>(raw) catch { _ => return .None }
+        if !fx_lens_valid(item) { return .None }
+        item.params.radius = type_round(item.lens.radius)
+        return .Some(())
+    }
+    if class == "OBsb" {
+        if (n != 2u64 && n != 3u64) || r.id(d,false)? != "Rds " || r.id(d,true)? != "UntF" || r.id(d,true)? != "#Pxl" { return .None }
+        let radius = std.f64.from_bits(r.num(d,8u64)?)
+        if !std.f64.is_finite(radius) || radius < 5.0 || radius > 1000.0 { return .None }
+        if r.id(d,false)? != "shapeIndex" || r.id(d,true)? != "long" { return .None }
+        let index = r.num(d,4u64)?
+        if index > 8u64 { return .None }
+        item.shape = index.to_i32()
+        if n == 3u64 {
+            if r.id(d,false)? != "shapePath" || r.id(d,true)? != "TEXT" { return .None }
+            item.shape_path = r.text(d)?
+            if item.shape_path.is_empty() || item.shape_path.len() > TYPE_MAX_BYTES { return .None }
+        }
+        item.params.radius = type_round(radius)
+        item.radius_px = .Some(radius)
+        return .Some(())
+    }
+    if class == "SmrB" { return fx_read_smart_blur(d,mut r,mut item,n) }
+    if class == "RdlB" || class == "surfaceBlur" { return fx_read_blur(d,mut r,mut item,n,class == "RdlB") }
+    if class == "smartSharpen" { return fx_read_sharpen(d,mut r,mut item,n) }
+    for _k in 0u64..n {
+        let key = r.id(d, false)?
+        let kind = r.id(d, true)?
+        if kind == "enum" {
+            let _ = r.id(d, false)?
+            let value = r.id(d, false)?
+            if key == "Md  " { item.mode = fx_read_mode(value)? }
+            else if key != "Dstr" || value != "Unfr" { return .None }
+        } else if kind == "bool" {
+            if key != "Mnch" || r.num(d, 1u64)? != 0u64 { return .None }
+        } else {
+            if key == "Opct" && (kind == "UntF" || kind == "doub") {
+                if kind == "UntF" && r.id(d,true)? != "#Prc" { return .None }
+                let v = std.f64.from_bits(r.num(d,8u64)?)
+                if !std.f64.is_finite(v) || v < 0.0 || v > 100.0 { return .None }
+                // PhotoCraft writes f32 opacity as an f64 percentage. Keep
+                // integer percentages canonical only if the f32 is identical.
+                let whole = std.f64.round(v)
+                item.opacity = if (v/100.0).to_f32() == (whole/100.0).to_f32() { whole } else { v }
+                continue
+            }
+            if (class == "UnsM" || class == "MtnB" || class == "HghP") && (kind == "UntF" || kind == "doub")
+                && (key == "Rds " || key == "Dstn" || key == "Amnt") {
+                let unit = if key == "Amnt" { "#Prc" } else { "#Pxl" }
+                if kind == "UntF" && r.id(d,true)? != unit { return .None }
+                let v = std.f64.from_bits(r.num(d,8u64)?)
+                if !std.f64.is_finite(v) || v < 0.0 || v > 2000.0 { return .None }
+                if key == "Amnt" { item.strength = .Some(v); item.params.amount_percent = type_round(v) }
+                else { item.radius_px = .Some(v); item.params.radius = type_round(v) }
+                continue
+            }
+            let v = fx_read_num(d, mut r, kind)?
+            if class == "RGBC" { continue }
+            if key == "Opct" { item.opacity = v.to_f64() }
+            else if key == "Angl" { item.params.angle_degrees = v }
+            else if key == "Amnt" || key == "Nose" { item.params.amount_percent = v }
+            else if key == "Rds " || key == "Dstn" || key == "ClSz" { item.params.radius = v }
+            else if key == "FlRs" && v >= 0 { item.params.seed = v.to_u32() }
+            else if key == "Thsh" && class == "UnsM" { item.threshold = v.to_f64() }
+            else { return .None }
+        }
+    }
+    .Some(())
+}
+
+priv fn fx_read_item(d: [u8], mut r: TyReader) -> Option<SmartFilter> {
+    if r.id(d, true)? != "Objc" { return .None }
+    let n = fx_header(d, mut r, "filterFX")?
+    let item = SmartFilter { kind: .Invert, params: os_filter_default_params(.Invert), visible: true, opacity: 100.0, mode: .Normal }
+    let id = 0u32
+    let class = ""
+    for _k in 0u64..n {
+        let key = r.id(d, false)?
+        let kind = r.id(d, true)?
+        if kind == "TEXT" { let _ = r.text(d)? }
+        else if kind == "bool" {
+            let v = r.num(d, 1u64)?
+            if key == "enab" { item.visible = v != 0u64 }
+        } else if kind == "long" && key == "filterID" { id = r.num(d, 4u64)?.to_u32() }
+        else if kind == "Objc" && key == "blendOptions" { fx_read_fields(d, mut r, mut item, key)? }
+        else if kind == "Objc" && key == "BckC" { fx_read_paper(d,mut r,mut item.paper)? }
+        else if kind == "Objc" && key == "FrgC" { fx_read_paper(d,mut r,mut item.ink)? }
+        else if kind == "Objc" && key == "Fltr" {
+            let pos = r.pos
+            let _ = r.text(d)?
+            class = r.id(d, false)?
+            r.pos = pos
+            fx_read_fields(d, mut r, mut item, class)?
+        } else { return .None }
+    }
+    if id == 0u32 { return .None }
+    for i in 0i32..OS_FILTER_COUNT {
+        let f = os_filter_from_i32(i)?
+        if fx_id(f) != id { continue }
+        if (fx_params_count(f) > 0u32 && class != fx_class(f)) || (!class.is_empty() && class != fx_class(f)) { return .None }
+        item.kind = f
+        if class.is_empty() {
+            item.params = os_filter_default_params(f)
+            if f == .SharpenEdges { item.threshold = 6.0 }
+        }
+        if !fx_valid(item) { return .None }
+        return .Some(item)
+    }
+    .None
+}
+
+priv fn fx_read_descriptor(d: [u8], mut r: TyReader) -> Option<SmartFilters> {
+    let fx = SmartFilters.new()
+    let n = fx_header(d, mut r, "filterFXStyle")?
+    let indices: Vec<u64> = []
+    let private_items: Vec<SmartFilter> = []
+    for _i in 0u64..n {
+        let key = r.id(d, false)?
+        let kind = r.id(d, true)?
+        if kind == "bool" {
+            let value = r.num(d, 1u64)? != 0u64
+            if key == "enab" { fx.enabled = value }
+            if key == "filterMaskEnable" { fx.mask_enabled = value }
+            if key == "filterMaskLinked" && value { return .None }
+        } else if kind == "VlLs" && key == "filterFXList" {
+            let count = r.num(d, 4u64)?
+            if count > FX_LIMIT || !fx.items.is_empty() { return .None }
+            for _k in 0u64..count {
+                let item = fx_read_item(d,mut r)?
+                if fx_private(item) { return .None }
+                fx.items.push(item)
+            }
+        } else if kind == "VlLs" && key == "openShopFiltersV1" {
+            let count = r.num(d,4u64)?
+            if count%2u64 != 0u64 || count > FX_LIMIT*2u64 || !indices.is_empty() { return .None }
+            for i in 0u64..(count/2u64) {
+                if r.id(d,true)? != "long" { return .None }
+                let index = r.num(d,4u64)?
+                if i > 0u64 && index <= indices[i-1u64] { return .None }
+                let item = fx_read_item(d,mut r)?
+                if !fx_private(item) { return .None }
+                indices.push(index)
+                private_items.push(item)
+            }
+        } else { return .None }
+    }
+    if fx.items.len()+indices.len() > FX_LIMIT { return .None }
+    for i in 0u64..indices.len() {
+        let last = fx.items.len()
+        fx.items.push(private_items[i].clone())
+        if !fx.reorder(last,indices[i]) { return .None }
+    }
+    .Some(move fx)
+}
+
+priv fn fx_rect(mut out: std.bytes.Bytes, w: i32, h: i32) {
+    out.push_u64_be(0u64)
+    out.push_u32_be(h.to_u32())
+    out.push_u32_be(w.to_u32())
+}
+
+// Photoshop needs the placed, unfiltered colour planes as well as the
+// grayscale filter mask. Transparency lives in slot 25, not slot 3.
+priv fn fx_plane(mut out: std.bytes.Bytes, c: Canvas, mask: [u8], slot: u64) {
+    let at = out.len()
+    out.push_u64_be(0u64)
+    out.push_u16_be(1u16)
+    let counts = out.len()
+    // FEid uses PSB row lengths even inside ordinary PSD documents.
+    for _y in 0i32..c.height { out.push_u32_be(0u32) }
+    let row = Vec.filled(c.width.to_u64(), 255u8)
+    let packed: Vec<u8> = []
+    let shift = if slot == 0u64 { 16u32 } else if slot == 1u64 { 8u32 } else if slot == 2u64 { 0u32 } else { 24u32 }
+    for y in 0u64..c.height.to_u64() {
+        let pos = y * c.width.to_u64()
+        if slot == 26u64 {
+            if !mask.is_empty() { row.copy_from_slice(0u64, mask, pos, row.len()) }
+        } else {
+            for x in 0u64..row.len() {
+                let px = c.pixels[pos + x]
+                row[x] = if slot < 3u64 && px >> 24 == 0u32 { 255u8 } else { ((px >> shift) & 255u32).to_u8() }
+            }
+        }
+        packed.clear()
+        pack_bits_row(row, mut packed)
+        out.push_bytes(packed)
+        patch_u32_be(mut out, counts + 4u64 * y, packed.len().to_u32())
+    }
+    patch_u32_be(mut out, at + 4u64, (out.len() - at - 8u64).to_u32())
+}
+
+priv fn fx_write_cache(stack: LayerStack, mut out: std.bytes.Bytes) -> Option<()> {
+    let at = 0u64
+    for layer in stack.layers {
+        let .Some(obj) = layer.smart else { continue }
+        if obj.fx.items.is_empty() { continue }
+        if obj.placed.is_empty() || obj.placed.len() > 255u64 { return .None }
+        let src = smart_source(obj.data)?
+        let c = smart_draw(src, obj.quad, stack.width, stack.height, obj.warp,obj.interpolation,obj.basis)?
+        if !obj.fx.mask.is_empty() && obj.fx.mask.len() != c.pixels.len() { return .None }
+        if at == 0u64 {
+            out.push_str("8BIMFEid")
+            at = out.len()
+            out.push_u32_be(0u32)
+            out.push_u32_be(3u32)
+        }
+        let section = out.len()
+        out.push_u64_be(0u64)
+        out.push_byte(obj.placed.len().to_u8())
+        out.push_str(obj.placed)
+        out.push_u32_be(1u32)
+        let record = out.len()
+        out.push_u64_be(0u64)
+        fx_rect(mut out, c.width, c.height)
+        out.push_u32_be(8u32)
+        out.push_u32_be(24u32)
+        for slot in 0u64..26u64 {
+            let present = slot < 3u64 || slot == 25u64
+            out.push_u32_be(if present { 1u32 } else { 0u32 })
+            if present { fx_plane(mut out, c, obj.fx.mask, slot) }
+        }
+        patch_u32_be(mut out, record + 4u64, (out.len() - record - 8u64).to_u32())
+        out.push_byte(1u8)
+        fx_rect(mut out, c.width, c.height)
+        fx_plane(mut out, c, obj.fx.mask, 26u64)
+        patch_u32_be(mut out, section + 4u64, (out.len() - section - 8u64).to_u32())
+        while (out.len() - section) % 4u64 != 0u64 { out.push_byte(0u8) }
+        if out.len() > 536870912u64 { return .None }
+    }
+    if at != 0u64 { smart_block_end(mut out, at) }
+    // FMsk describes the mask overlay colour and opacity, not FEid coverage.
+    if at != 0u64 || stack.filter_overlay.is_some() {
+        let overlay = stack.filter_overlay ?? [0u16,65535u16,0u16,0u16,0u16,50u16]
+        out.push_str("8BIMFMsk")
+        out.push_u32_be(12u32)
+        for v in overlay { out.push_u16_be(v) }
+    }
+    .Some(())
+}
+
+priv fn fx_read_mask(d: [u8], mut r: TyReader, w: i32, h: i32, mut budget: u64) -> Option<Vec<u8>> {
+    let p = r.take(d, 16u64)?
+    let rect_reader = PsdCursor { pos: p, end: p + 16u64, little: r.little, bad: false }
+    let rect = psd_bounds(d, mut rect_reader)?
+    let len = r.num(d, 8u64)?
+    let at = r.take(d, len)?
+    let plane = PsdCursor { pos: at, end: at + len, little: r.little, bad: false }
+    let pixels = rect.w.to_u64() * rect.h.to_u64() + w.to_u64() * h.to_u64()
+    if pixels > budget { return .None }
+    budget -= pixels
+    let decoded = psd_plane_counts(d, mut plane, rect, 4u64)?
+    let mask = Vec.filled(w.to_u64() * h.to_u64(), 255u8)
+    let non_white = false
+    for y in 0i32..rect.h {
+        let dy = rect.y.to_i64() + y.to_i64()
+        if dy < 0i64 || dy >= h.to_i64() { continue }
+        for x in 0i32..rect.w {
+            let dx = rect.x.to_i64() + x.to_i64()
+            if dx < 0i64 || dx >= w.to_i64() { continue }
+            let v = decoded[(y * rect.w + x).to_u64()]
+            if v != 255u8 { non_white = true }
+            mask[dy.to_u64() * w.to_u64() + dx.to_u64()] = v
+        }
+    }
+    if !non_white { mask.clear() }
+    .Some(move mask)
+}
+
+priv fn fx_read_cache(d: [u8], little: bool, mut stack: LayerStack) -> Option<()> {
+    let r = TyReader { pos: 0u64, little }
+    let version = r.num(d, 4u64)?
+    if version < 1u64 || version > 3u64 { return .None }
+    let sections = 0i32
+    let records = 0i32
+    let budget = MAX_STACK_PIXELS * 2u64
+    let seen: Vec<str> = []
+    while r.pos < d.len() {
+        sections += 1
+        if sections > MAX_LAYERS { return .None }
+        let n = r.num(d, 8u64)?
+        let pos = r.take(d, n)?
+        let body = d[pos..(pos + n)]
+        let b = TyReader { pos: 0u64, little }
+        while b.pos < n {
+            records += 1
+            if records > MAX_LAYERS { return .None }
+            let id = smart_pascal(body, mut b)?
+            if b.num(body, 4u64)? != 1u64 { return .None }
+            let size = b.num(body, 8u64)?
+            let at = b.take(body, size)?
+            let item = body[at..(at + size)]
+            let it = TyReader { pos: 0u64, little }
+            let _ = it.take(item, 16u64)?
+            if it.num(item, 4u64)? != 8u64 { return .None }
+            let slots = it.num(item, 4u64)?
+            if slots > 64u64 { return .None }
+            for _slot in 0u64..(slots + 2u64) {
+                if it.num(item, 4u64)? != 0u64 {
+                    let len = it.num(item, 8u64)?
+                    if len < 2u64 { return .None }
+                    let _ = it.take(item, len)?
+                }
+            }
+            if it.pos != item.len() { return .None }
+            if b.pos == n || b.num(body, 1u64)? == 0u64 { continue }
+            for previous in seen { if previous == id { return .None } }
+            seen.push(id.clone())
+            let mask = fx_read_mask(body, mut b, stack.width, stack.height, mut budget)?
+            for i in 0u64..stack.layers.len() {
+                if stack.layers[i].smart is .Some(ref_obj) && ref_obj.placed == id {
+                    let .Some(obj) = std.mem.replace(mut stack.layers[i].smart, .None) else { return .None }
+                    obj.fx.mask = mask.clone()
+                    if fx_mask_visible(obj.fx) {
+                        fx_restore_base(item,little,slots,mut stack.layers[i],mask,mut budget)?
+                    }
+                    stack.layers[i].smart = .Some(move obj)
+                }
+            }
+        }
+        let _ = r.take(d, std.num.min(d.len() - r.pos, (4u64 - n % 4u64) % 4u64))?
+    }
+    .Some(())
+}

@@ -1,0 +1,21 @@
+namespace openshopblood.type_aa_math
+
+pub fn coverage_power(v_mode: i32) -> f64 {
+    if (v_mode == 2) {
+        0.55
+    } else if (v_mode == 1) {
+        1.35
+    } else {
+        2.2
+    }
+}
+
+pub fn engine_mode(v_mode: i32, v_platform: i32) -> i32 {
+    if (v_mode < 5) {
+        v_mode
+    } else if ((v_platform >= 5) && (v_platform <= 255)) {
+        v_platform
+    } else {
+        3
+    }
+}

@@ -1,0 +1,280 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct FxOtherDialog {
+    pub kind: OsFilter = .Offset,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub tenths: i32 = 10,
+    pub mode: i32 = 0,
+    pub field: i32 = 0,
+    pub replace: bool = true,
+    pub negative: bool = false,
+    pub decimal: bool = false,
+    pub preview: bool = true,
+    pub pending: bool = true,
+}
+
+priv fn fx_other_mode(kind: OsFilter,mode: i32) -> str {
+    if kind != .Offset { return if mode == 0 { "Squareness" } else { "Roundness" } }
+    if mode == 1 { "Repeat edge" } else if mode == 2 { "Transparent" } else { "Wrap" }
+}
+
+priv fn fx_other_label(item: SmartFilter,slot: i32) -> str {
+    if item.kind == .Offset {
+        if slot == 1 { return "X ${item.shift_x}" }
+        if slot == 2 { return "Y ${item.shift_y}" }
+        return fx_other_mode(item.kind,item.edge_mode)
+    }
+    if slot == 1 { return "-  ${std.json.encode(fx_detail_radius(item))} px  +" }
+    if slot == 2 { return fx_other_mode(item.kind,if item.disc { 1 } else { 0 }) }
+    ""
+}
+
+priv fn fx_other_step(mut item: SmartFilter,slot: i32,step: i32,shift: bool) -> bool {
+    if item.kind == .Offset {
+        let delta = (if shift { 10.0 } else { 1.0 })*step.to_f64()
+        if slot == 1 { item.shift_x = fx_other_distance(item.shift_x.to_f64()+delta) }
+        else if slot == 2 { item.shift_y = fx_other_distance(item.shift_y.to_f64()+delta) }
+        else { item.edge_mode = (item.edge_mode+step+3)%3 }
+    } else {
+        if slot == 2 { item.disc = !item.disc }
+        else if slot != 1 { return false }
+        let delta = if slot == 2 { 0.0 } else if shift { 0.1 } else { 1.0 }
+        let r = std.f64.round((fx_detail_radius(item)+step.to_f64()*delta)*10.0)/10.0
+        item.radius_px = .Some(std.num.min(500.0,std.num.max(if item.disc { 0.2 } else { 1.0 },r)))
+        item.params.radius = type_round(fx_detail_radius(item))
+    }
+    true
+}
+
+priv fn fx_other_item(q: FxOtherDialog) -> SmartFilter {
+    let item = fx_default(q.kind,os_filter_default_params(q.kind))
+    if q.kind == .Offset {
+        item.shift_x = q.x
+        item.shift_y = q.y
+        item.edge_mode = q.mode
+    } else {
+        item.disc = q.mode == 1
+        item.radius_px = .Some(std.num.max(if item.disc { 2 } else { 10 },q.tenths).to_f64()/10.0)
+        item.params.radius = type_round(fx_detail_radius(item))
+    }
+    item
+}
+
+priv fn fx_other_preview(mut s: AppState) {
+    s.other_dialog.pending = false
+    s.preview_active = false
+    if !s.other_dialog.preview { return }
+    if fx_editor_kind(s.other_dialog.kind) && s.doc.fx_target() is .Some(k) { fx_matrix_preview(mut s,k); return }
+    let target = if s.other_dialog.kind == .ColorToAlpha { fx_key_target(s.doc) } else { doc_active_editable(s.doc) }
+    let .Some(k) = target else { return }
+    let draft = s.doc.layers.layers[k].canvas.clone()
+    let item = if fx_editor_kind(s.other_dialog.kind) { fx_matrix_item(s) } else { fx_other_item(s.other_dialog) }
+    if item.kind == .FilterGallery {
+        if s.doc.selection.active { art_render_mode(mut draft,item,s.doc.selection.mask,s.doc.selection.bounds(),true,s.doc.channels.gray) }
+        else { art_render_mode(mut draft,item,[],.None,true,s.doc.channels.gray) }
+    } else if item.kind == .ColorToAlpha {
+        fx_key_layer(mut draft,item.key_color,s.doc.channels.gray,s.doc.selection)
+    } else if item.kind == .LensFlare && s.doc.selection.active {
+        if s.doc.selection.bounds() is .Some(b) { fx_flare_render(mut draft,item.flare,b,128) }
+    } else if fx_texture_kind(item.kind) && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_render_texture(mut draft,item,b,.None,true)
+    } else if item.kind == .LightingEffects && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_lighting_render(s.doc.layers.layers[k].canvas.pixels,mut draft,item.lamps,b)
+    } else if item.kind == .ReduceNoise && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_denoise_render(s.doc.layers.layers[k].canvas.pixels,mut draft,item.denoise,b,s.doc.selection.mask,false)
+    } else if item.kind == .Relight && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_relight_render(s.doc.layers.layers[k].canvas.pixels,mut draft,item.relight,b,b,1024)
+    } else if item.kind == .OilPaint && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_oil_render(s.doc.layers.layers[k].canvas.pixels,mut draft,item.oil,b)
+    } else if item.kind == .Extrude && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_extrude(s.doc.layers.layers[k].canvas.pixels,mut draft,item,b,true)
+    } else if item.kind == .Tiles && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_tiles(s.doc.layers.layers[k].canvas.pixels,mut draft,item,b)
+    } else if fx_wind_kind(item.kind) && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_wind(s.doc.layers.layers[k].canvas.pixels,mut draft,item,b)
+    } else if fx_cell_kind(item.kind) && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        fx_cells_render(s.doc.layers.layers[k].canvas.pixels,mut draft,item,b,true)
+    } else if fx_pixel_editor(item.kind) && s.doc.selection.active {
+        let .Some(b) = s.doc.selection.bounds() else { return }
+        if item.kind == .Pixelate { fx_mosaic_selected(mut draft,item.params.radius,b,s.doc.selection.mask) }
+        else { fx_halftone(s.doc.layers.layers[k].canvas.pixels,mut draft,item,b) }
+    } else if item.kind == .DeInterlace && s.doc.selection.active {
+        fx_deinterlace(mut draft,item.field,s.doc.selection.bounds())
+    } else if !fx_detail_render(s.doc.layers.layers[k].canvas.pixels,mut draft,item) { return }
+    if item.kind != .FilterGallery && item.kind != .Pixelate && item.kind != .ColorToAlpha && item.kind != .ReduceNoise { s.doc.selection.clamp_edit(mut draft,s.doc.layers.layers[k].canvas.pixels) }
+    // Render the real stack with a temporary replacement, leaving both
+    // editable pixels and the saved composite untouched between frames.
+    if s.preview_canvas.width != draft.width || s.preview_canvas.height != draft.height {
+        let .Some(canvas) = Canvas.new(draft.width,draft.height) else { return }
+        s.preview_canvas = move canvas
+    }
+    std.mem.swap(mut s.doc.layers.layers[k].canvas,mut draft)
+    std.mem.swap(mut s.doc.composite,mut s.preview_canvas)
+    let bg = s.doc.background_color
+    if item.kind == .ColorToAlpha && k == 0u64 { s.doc.background_color = 0u32 }
+    let ok = s.doc.refresh_composite()
+    s.doc.background_color = bg
+    std.mem.swap(mut s.doc.composite,mut s.preview_canvas)
+    std.mem.swap(mut s.doc.layers.layers[k].canvas,mut draft)
+    s.preview_active = ok
+}
+
+priv fn fx_other_finish(mut s: AppState,apply: bool) {
+    s.file_mode = .None
+    s.preview_active = false
+    s.needs_composite = true
+    if !apply { s.status = "Filter cancelled"; return }
+    if s.other_dialog.kind == .FilterGallery {
+        let shown = false
+        for e in s.matrix_editor.art { if e.visible { shown = true; break } }
+        if !shown { s.file_mode = .OtherFilter; s.status = "Show at least one effect"; return }
+    }
+    if fx_editor_kind(s.other_dialog.kind) && s.doc.fx_target() is .Some(k) { fx_matrix_commit(mut s,k); return }
+    let item = if fx_editor_kind(s.other_dialog.kind) { fx_matrix_item(s) } else { fx_other_item(s.other_dialog) }
+    if item.kind == .Offset && item.shift_x == 0 && item.shift_y == 0 {
+        s.status = "No offset"
+        return
+    }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if item.kind == .ColorToAlpha { before.matte = .Some(s.doc.background_color) }
+    if !fx_detail_apply(mut s.doc,item) { s.status = "Filter unavailable"; return }
+    if item.kind == .Crystallize { s.doc.last_crystal = item.params.radius }
+    s.history.record(move before)
+    s.last_filter = .Some(move item)
+    s.status = "${os_filter_name(s.other_dialog.kind)} applied"
+}
+
+priv fn fx_other_key(mut s: AppState,key: i32,mods: u16) {
+    if s.other_dialog.kind == .FilterGallery && s.matrix_editor.art_picker >= 0 { art_pick_key(mut s,key); return }
+    if key == SDLK_ESCAPE || key == SDLK_RETURN { fx_other_finish(mut s,key == SDLK_RETURN); return }
+    if fx_editor_kind(s.other_dialog.kind) {
+        if key == SDLK_SPACE { s.other_dialog.preview = !s.other_dialog.preview; s.other_dialog.pending = true }
+        else { fx_matrix_key(mut s,key,mods) }
+        return
+    }
+    let q = s.other_dialog
+    let offset = q.kind == .Offset
+    let step = if key == SDLK_LEFT || key == SDLK_DOWN { -1i32 } else { 1i32 }
+    let fine = (mods&KMOD_SHIFT) != 0u16
+    let v = if !offset { q.tenths } else if q.field == 0 { q.x } else { q.y }
+    if key == SDLK_SPACE { q.preview = !q.preview }
+    else if key == SDLK_TAB && offset {
+        q.field = 1-q.field
+        q.replace = true
+        q.negative = false
+        s.other_dialog = q
+        return
+    } else if key == SDLK_LEFT || key == SDLK_RIGHT {
+        let count = if offset { 3 } else { 2 }
+        q.mode = (q.mode+step+count)%count
+        q.replace = true
+        q.decimal = false
+        if !offset && q.mode == 0 { v = std.num.max(10,v) }
+    } else if key == SDLK_UP || key == SDLK_DOWN {
+        let unit = if offset { if fine { 10 } else { 1 } } else if fine { 1 } else { 10 }
+        v = fx_other_distance(v.to_f64()+(unit*step).to_f64())
+        if !offset { v = std.num.max(if q.mode == 1 { 2 } else { 10 },v) }
+        q.replace = true
+        q.negative = false
+        q.decimal = false
+    } else if key == SDLK_MINUS && offset {
+        if q.replace { v = 0 }
+        q.negative = if v == 0 { !q.negative } else { v > 0 }
+        v = fx_other_distance(-v.to_f64())
+        q.replace = false
+    } else if key == 46 && !offset {
+        if q.replace { v = 0 }
+        q.decimal = true
+        q.replace = false
+    } else if key == SDLK_BACKSPACE {
+        v = if offset { v/10 } else if q.decimal { v/10*10 } else { v/100*10 }
+        q.replace = false
+        q.decimal = false
+    } else if key >= SDLK_0 && key < SDLK_0+10 {
+        let digit = key-SDLK_0
+        if q.replace { v = 0; q.negative = false }
+        q.replace = false
+        if offset {
+            let sign = if v < 0 || q.negative { -1 } else { 1 }
+            v = fx_other_distance(v.to_f64()*10.0+(digit*sign).to_f64())
+        } else if q.decimal { v = v/10*10+digit; q.replace = true; q.decimal = false }
+        else { v = v*10+digit*10 }
+    } else { return }
+    if !offset { q.tenths = std.num.min(5000,v) }
+    else if q.field == 0 { q.x = v }
+    else { q.y = v }
+    q.pending = true
+    s.other_dialog = q
+}
+
+priv fn fx_other_click(mut s: AppState,mx: i32,my: i32,mods: u16) {
+    let x = mx-tone_left(s)
+    let y = my-tone_top(s)
+    if fx_editor_kind(s.other_dialog.kind) { fx_matrix_click(mut s,x,y,mods); return }
+    if x < 0 || x >= 312 || y < 0 || y >= 320 { return }
+    if y >= 270 && y < 302 {
+        if x >= 208 { fx_other_finish(mut s,true) }
+        else if x >= 114 { fx_other_finish(mut s,false) }
+        else { s.other_dialog = FxOtherDialog { kind:s.other_dialog.kind } }
+    } else if y >= 60 && y < 144 {
+        let field = (y-60)/42
+        if field == 1 && s.other_dialog.kind != .Offset { return }
+        s.other_dialog.field = field
+        s.other_dialog.replace = true
+        s.other_dialog.decimal = false
+        s.other_dialog.negative = false
+        if x >= 222 { fx_other_key(mut s,if x < 258 { SDLK_DOWN } else { SDLK_UP },mods) }
+    } else if y >= 150 && y < 184 { fx_other_key(mut s,if x < 156 { SDLK_LEFT } else { SDLK_RIGHT },mods) }
+    else if y >= 193 && y < 222 { fx_other_key(mut s,SDLK_SPACE,mods) }
+}
+
+priv fn fx_other_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    if fx_editor_kind(s.other_dialog.kind) { fx_matrix_draw(s); return }
+    let q = s.other_dialog
+    let x = tone_left(s)
+    let y = tone_top(s)
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let blue = 0xff65c2ffu32
+    let offset = q.kind == .Offset
+    sdl_fill_rect(ren,x+4,y+5,312,320,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,320,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,320,0xff686b75u32)
+    sdl_draw_text(ren,s.font,os_filter_name(q.kind),x+18,y+15,fg)
+    for i in 0i32..2i32 {
+        if i == 1 && !offset { break }
+        let label = if !offset { "Radius (px)" } else if i == 0 { "Horizontal" } else { "Vertical" }
+        let value = if i == 0 { q.x } else { q.y }
+        let text = if !offset { if q.decimal { "${q.tenths/10}." } else { std.json.encode(q.tenths.to_f64()/10.0) } }
+            else if q.field == i && q.negative && value == 0 { "-0" } else { "$value" }
+        let top = y+60+i*42
+        sdl_draw_text(ren,s.font,label,x+18,top+6,fg)
+        sdl_fill_rect(ren,x+102,top,116,32,if q.field == i && q.replace { 0xff24577au32 } else { 0xff1d1f26u32 })
+        sdl_draw_rect(ren,x+102,top,116,32,if i == q.field { blue } else { fg })
+        sdl_draw_text(ren,s.font,text,x+108,top+6,fg)
+        sdl_draw_text(ren,s.font,"-       +",x+236,top+6,blue)
+    }
+    if !offset { sdl_draw_text(ren,s.font,if q.mode == 0 { "Range: 1 to 500 px" } else { "Range: 0.2 to 500 px" },x+18,y+109,fg) }
+    sdl_draw_rect(ren,x+16,y+150,280,32,0xff757985u32)
+    sdl_draw_text(ren,s.font,"<",x+28,y+157,blue)
+    sdl_draw_text(ren,s.font,fx_other_mode(q.kind,q.mode),x+78,y+157,fg)
+    sdl_draw_text(ren,s.font,">",x+272,y+157,blue)
+    sdl_draw_text(ren,s.font,if q.preview { "[x] Preview" } else { "[ ] Preview" },x+18,y+198,fg)
+    sdl_draw_text(ren,s.font,"Type a value or use arrow keys",x+18,y+231,0xffc2c8d2u32)
+    for i in 0i32..3i32 {
+        let left = x+16+i*96
+        sdl_fill_rect(ren,left,y+270,88,32,if i == 2 { 0xff186399u32 } else { 0xff414149u32 })
+        sdl_draw_text(ren,s.font,if i == 0 { "Reset" } else if i == 1 { "Cancel" } else { "Apply" },left+18,y+277,fg)
+    }
+}

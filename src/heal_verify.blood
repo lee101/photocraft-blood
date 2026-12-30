@@ -1,0 +1,91 @@
+namespace openshopblood
+
+// Independent row-major reference for checking the staggered sweep.
+priv fn heal_serial(w: u64,h: u64,mask: [bool],mut v: Vec<f32>) {
+    for pass in 0u64..30u64 {
+        let peak = 0.0f32
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let i = y*w+x
+                if !mask[i] { continue }
+                let sum = 0.0f32
+                let count = 0.0f32
+                if x > 0u64 { sum += v[i-1u64]; count += 1.0f32 }
+                if x+1u64 < w { sum += v[i+1u64]; count += 1.0f32 }
+                if y > 0u64 { sum += v[i-w]; count += 1.0f32 }
+                if y+1u64 < h { sum += v[i+w]; count += 1.0f32 }
+                let delta = 1.7f32*(sum/count-v[i])
+                v[i] += delta
+                peak = std.num.max(peak,std.f32.abs(delta))
+            }
+        }
+        if pass%3u64 == 2u64 && peak < 0.00002f32 { break }
+    }
+}
+
+test "three staggered sweeps reproduce serial updates on holes and free edges" {
+    for w in [1u64,2u64,5u64,31u64,67u64] {
+        for h in [1u64,3u64,18u64,35u64] {
+            if w*h <= 1u64 { continue }
+            let mask = Vec.filled(w*h,false)
+            let a = Vec.filled(w*h,0.0f32)
+            for i in 0u64..a.len() {
+                mask[i] = (i*43u64)%97u64 > 12u64
+                a[i] = ((i*3u64)%17u64).to_f32()/17.0f32-0.5f32
+            }
+            let b = a.clone()
+            heal_serial(w,h,mask,mut a)
+            heal_relax(w,h,mask,mut b,true)
+            assert a == b
+        }
+    }
+}
+
+test "membrane interpolates between boundaries and preserves fully unconstrained texture" {
+    let v: Vec<f32> = [0.0f32,0.0f32,0.0f32,0.0f32,1.0f32]
+    let mask: Vec<bool> = [false,true,true,true,false]
+    heal_membrane(5u64,1u64,mask,mut v,0)
+    for i in 0u64..5u64 { assert std.f32.abs(v[i]-0.25f32*i.to_f32()) < 0.0001f32 }
+    let zeros = Vec.filled(120u64,0.0f32)
+    let full = Vec.filled(120u64,true)
+    heal_membrane(12u64,10u64,full,mut zeros,0)
+    for value in zeros { assert value == 0.0f32 }
+}
+
+test "Healing Brush rejects invalid phase and missing sources without painting" {
+    let .Some(d) = Document.new(120,75,0xff423322u32) else { assert false }
+    let book = CloneBook {}
+    let c = InkPaint { op: "paint.healingBrush",points: [[14.0,21.0]] }
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    c.stamp.sourceMode = .Some("pattern")
+    c.stamp.phase = .Some([1.0])
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    c.stamp.phase = .None
+    c.stamp.pattern = .Some("missing pattern")
+    assert stamp_batch(mut book,BatchTabs {},mut d,c).is_none()
+    assert !d.dirty
+}
+
+priv fn run_healing_benchmark() -> bool needs { std.sys.Stdio } {
+    let w = 602u64
+    let mask = Vec.filled(w*w,false)
+    let baseline = Vec.filled(w*w,0.0f32)
+    for i in 0u64..baseline.len() {
+        let x = (i%w).to_i32()-301
+        let y = (i/w).to_i32()-301
+        mask[i] = x*x+y*y < 90000
+        baseline[i] = ((i*157u64)%255u64).to_f32()/255.0f32
+    }
+    let fast = baseline.clone()
+    let start = std.perf.now_ns()
+    heal_serial(w,w,mask,mut baseline)
+    let mid = std.perf.now_ns()
+    heal_relax(w,w,mask,mut fast,true)
+    let end = std.perf.now_ns()
+    if fast != baseline { return false }
+    let serial = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let together = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "600px Healing Brush relaxation, identical floats: serial $serial ms, staggered $together ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { _ => return false }
+    true
+}

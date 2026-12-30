@@ -1,0 +1,62 @@
+namespace openshopblood
+
+// Fit the control bounds, not only the anchors. The kernel is centered in
+// a square of side 2*ceil(radius)+1, preserving the path's aspect ratio.
+priv fn fx_shape_coverage(raw: str,size: i32) -> Option<Vec<f32>> {
+    if raw.len() > TYPE_MAX_BYTES { return .None }
+    let json = std.json.decode<std.json.Value>(raw) catch { std.json.Bad { .. } => return .None }
+    let vm = vm_parse(json)?
+    let left = 1e20f64
+    let top = 1e20f64
+    let right = -1e20f64
+    let bottom = -1e20f64
+    for sub in vm.contours {
+        for k in sub.knots {
+            for p in [k.anchor,k.incoming,k.outgoing] {
+                left = std.num.min(left,p.x)
+                top = std.num.min(top,p.y)
+                right = std.num.max(right,p.x)
+                bottom = std.num.max(bottom,p.y)
+            }
+        }
+    }
+    if left > right || top > bottom { return .None }
+    let w = std.num.max(1e-9f64,right-left)
+    let h = std.num.max(1e-9f64,bottom-top)
+    let scale = size.to_f64()/std.num.max(w,h)
+    let dx = (size.to_f64()-w*scale)*0.5-left*scale
+    let dy = (size.to_f64()-h*scale)*0.5-top*scale
+    for sub in mut vm.contours {
+        for k in mut sub.knots {
+            k.anchor = xform_pt(k.anchor,scale,0.0,0.0,scale,dx,dy)
+            k.incoming = xform_pt(k.incoming,scale,0.0,0.0,scale,dx,dy)
+            k.outgoing = xform_pt(k.outgoing,scale,0.0,0.0,scale,dx,dy)
+        }
+    }
+    vm_coverage(vm,size,size,false)
+}
+
+priv fn fx_custom_spans(raw: str,r: i32) -> Option<Vec<FxShapeSpan>> {
+    let side = 2*r+1
+    let mask = fx_shape_coverage(raw,side)?
+    let spans: Vec<FxShapeSpan> = []
+    let limit = std.num.max(65536u64,side.to_u64()*64u64)
+    for dy in -r..=r {
+        // Custom convolution reverses the offsets, so a point of light
+        // reproduces the chosen path rather than its reflection.
+        let last = (r-dy)*side+side-1
+        let i = 0i32
+        while i < side {
+            let start = i
+            let weight = mask[(last-i).to_u64()]
+            i += 1
+            while i < side && mask[(last-i).to_u64()] == weight { i += 1 }
+            if weight > 0.0f32 {
+                if spans.len() >= limit { return .None }
+                spans.push(FxShapeSpan { dy,start,end:i,weight:weight.to_f64() })
+            }
+        }
+    }
+    if spans.is_empty() { return .None }
+    .Some(move spans)
+}

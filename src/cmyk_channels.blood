@@ -1,0 +1,52 @@
+namespace openshopblood
+
+// PhotoCraft samples selections through its working RGB space, unlike Split.
+priv fn cmyk_channel(d: Document,part: i32,mut mask: Vec<u8>) -> Option<()> {
+    if mask.len() != d.channels.cmyk.len() || part > 3 { return .None }
+    if press_stack(d.layers) {
+        let plane = CalcPlane { press: true }
+        if !press_source(d,mut plane,part,-1,true,false,false) { return .None }
+        for k in 0u64..mask.len() { mask[k] = ink_byte8(plane.mono[k]) }
+        return .Some(())
+    }
+    let display = coated_table(true)?
+    if !cmyk_matches(d,display) { return .None }
+    let separate = coated_table(false)?
+    let prev = 0u32
+    let value = 0u8
+    for k in 0u64..mask.len() {
+        let p = d.channels.cmyk[k]
+        if k == 0u64 || p != prev {
+            let rgb = coated_rgb(display,ramp_rgba(~p))
+            let ink = coated_inks(separate,rgb)
+            if part >= 0 { value = ink_byte8(1.0f32-ink[part.to_u64()]) }
+            else {
+                let color = coated_rgb(display,ink)
+                value = ink_byte8(openshopblood.palette_math.gray(color[0],color[1],color[2]))
+            }
+            prev = p
+        }
+        mask[k] = value
+    }
+    .Some(())
+}
+
+priv fn cmyk_screen(d: Document,mut shown: Vec<u32>) {
+    if shown.is_empty() { shown = d.composite.pixels.clone() }
+    if shown.len() != d.channels.cmyk.len() { return }
+    let bits = d.channels.eyes
+    let shifts = [16u32,8u32,0u32,24u32]
+    if component_single(bits) {
+        let shift = shifts[component_first(bits).to_u64()]
+        for k in 0u64..shown.len() {
+            shown[k] = openshopblood.channel_math.gray_pixel((d.channels.cmyk[k]>>shift)&255u32)
+        }
+        return
+    }
+    let .Some(table) = coated_table(true) else { return }
+    let paper = 0u32
+    for i in 0i32..4i32 {
+        if (bits&component_bit(i)) == 0u32 { paper |= 255u32<<shifts[i.to_u64()] }
+    }
+    cmyk_render(d.channels.cmyk,mut shown,table,paper)
+}

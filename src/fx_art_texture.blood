@@ -1,0 +1,230 @@
+namespace openshopblood
+
+priv fn texture_peak(p: [f32; 4]) -> f32 {
+    std.num.max(p[0],std.num.max(p[1],p[2]))
+}
+
+priv fn texture_grain(e: ArtEffect,p: [f32; 4],x: i32,y: i32,fg: [f32; 4],bg: [f32; 4]) -> [f32; 4] {
+    let it = e.a.to_f32()/100.0f32
+    let kind = e.c.to_i32()
+    let u = x.to_f32()
+    let v = y.to_f32()
+    let out = p
+    if kind == 1 {
+        for k in 0u64..3u64 {
+            let r = std.f32.sqrt(-2.0f32*std.f32.ln(1.0f32-fx_hash01(x,y,k,218u32)))
+            out[k] += r*art_cos(fx_hash01(x,y,k,219u32))*(it*0.1875f32)
+        }
+    } else if kind == 2 {
+        if fx_hash01(x,y,3u64,211u32) < it { out = bg }
+    } else if kind == 4 {
+        let delta = (fx_hash01(x,y,4u64,211u32)-0.5f32)*it*0.5f32
+        for k in 0u64..3u64 { out[k] = (p[k]-0.5f32)*(1.0f32+it*2.0f32)+0.5f32+delta }
+    } else if kind == 5 {
+        for k in 0u64..3u64 { out[k] += (sketch_noise(u/3.0f32,v/3.0f32,213u32+k.to_u32())-0.5f32)*it }
+    } else if kind == 6 {
+        let mid = (texture_peak(p)+std.num.min(p[0],std.num.min(p[1],p[2])))/2.0f32
+        let share = 0.08f32+0.92f32*art_clamp((mid-0.25f32)*2.0f32)
+        out = if fx_hash01(x,y,5u64,211u32) < share { bg } else { fg }
+    } else if kind == 9 {
+        if fx_hash01(x,y,6u64,211u32) < it*0.1f32 { out = sketch_mix(p,fg,0.85f32) }
+    } else if kind == 0 {
+        for k in 0u64..3u64 { out[k] += (fx_hash01(x,y,k,211u32)-0.5f32)*it }
+    } else {
+        let delta = if kind == 3 { (sketch_noise(u/2.0f32,v/2.0f32,212u32)-0.5f32)*it*1.2f32 }
+            else if kind == 7 { (sketch_noise(u/25.0f32,v,216u32)-0.5f32)*it }
+            else { (sketch_noise(u,v/25.0f32,217u32)-0.5f32)*it }
+        for k in 0u64..3u64 { out[k] += delta }
+    }
+    for k in 0u64..3u64 { out[k] = art_clamp(out[k]) }
+    let peak = texture_peak(out)
+    let target = art_clamp(openshopblood.fx_sketch_math.grain_target(peak,e.b.to_f32()/100.0f32))
+    if peak <= 0.0f32 { return [target; 4] }
+    for k in 0u64..3u64 { out[k] = out[k]/peak*target }
+    out
+}
+
+priv fn pane_size(s: f32) -> f32 {
+    openshopblood.fx_sketch_math.pane_size(s,std.num.max(0.0f32,s-32.0f32))
+}
+
+priv fn texture_site(cx: i32,cy: i32,cell: f32,seed: u32) -> [f32; 2] {
+    [openshopblood.fx_cells_math.position(0.0f32,cx.to_f32(),cell,fx_hash01(cx,cy,11u64,seed)),
+     openshopblood.fx_cells_math.position(0.0f32,cy.to_f32(),cell,fx_hash01(cx,cy,12u64,seed))]
+}
+
+priv fn texture_cells(x: f32,y: f32,cell: f32,seed: u32) -> [f32; 4] {
+    let cx = std.f32.floor(x/cell).to_i32()
+    let cy = std.f32.floor(y/cell).to_i32()
+    let near = 1.0e30f32
+    let second = near
+    let point = [x,y]
+    for j in cy-1..cy+2 {
+        for i in cx-1..cx+2 {
+            let q = texture_site(i,j,cell,seed)
+            let dx = q[0]-x
+            let dy = q[1]-y
+            let d = std.f32.sqrt(dx*dx+dy*dy)
+            if d < near {
+                second = near
+                near = d
+                point = q
+            } else if d < second { second = d }
+        }
+    }
+    [near,second,point[0],point[1]]
+}
+
+priv fn art_texture_at(src: [[f32; 4]],w: i32,h: i32,x: i32,y: i32) -> [f32; 4] {
+    let col = std.num.min(w-1,std.num.max(0,x))
+    let row = std.num.min(h-1,std.num.max(0,y))
+    src[(row*w+col).to_u64()]
+}
+
+priv fn pane_neighbor(p: [f32; 2],cx: i32,cy: i32,cell: f32) -> [f32; 3] {
+    let q = texture_site(cx,cy,cell,241u32)
+    let dx = q[0]-p[0]
+    let dy = q[1]-p[1]
+    [q[0],q[1],std.num.max(0.001f32,std.f32.sqrt(dx*dx+dy*dy))]
+}
+
+// A whole pane shares the same 24 bisectors. Preserve the original
+// division order rather than multiplying by a rounded reciprocal.
+priv fn pane_cache(e: ArtEffect,w: i32,h: i32,ox: i32,oy: i32,trim: i32) -> Vec<f32> {
+    let cell = pane_size(e.a.to_f32())
+    let left = fx_cell_key(ox+trim,0,cell)-1
+    let top = fx_cell_key(oy+trim,0,cell)-1
+    let cols = fx_cell_key(ox+w-trim-1,0,cell)+2-left
+    let rows = fx_cell_key(oy+h-trim-1,0,cell)+2-top
+    let out = Vec.filled((3+cols*rows*72).to_u64(),0.0f32)
+    out[0] = left.to_f32()
+    out[1] = top.to_f32()
+    out[2] = cols.to_f32()
+    let idx = 3u64
+    for y in top..top+rows {
+        for x in left..left+cols {
+            let p = texture_site(x,y,cell,241u32)
+            for j in y-2..y+3 {
+                for i in x-2..x+3 {
+                    if i == x && j == y { continue }
+                    let q = pane_neighbor(p,i,j,cell)
+                    for k in 0u64..3u64 { out[idx] = q[k]; idx += 1u64 }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn texture_pane(e: ArtEffect,src: [[f32; 4]],aux: [f32],w: i32,h: i32,x: f32,y: f32,ox: i32,oy: i32,frame: SelectionBounds,fg: [f32; 4]) -> [f32; 4] {
+    let cell = pane_size(e.a.to_f32())
+    let p = texture_cells(x,y,cell,241u32)
+    let cx = std.f32.floor(p[2]/cell).to_i32()
+    let cy = std.f32.floor(p[3]/cell).to_i32()
+    let edge = std.num.min(std.num.min(x-frame.x0.to_f32(),(frame.x1+1).to_f32()-x),
+        std.num.min(y-frame.y0.to_f32(),(frame.y1+1).to_f32()-y))
+    if edge <= 0.0f32 { edge = 1.0e30f32 }
+    let t = e.b.to_f32()
+    let border = t*(0.3f32+0.01f32*t)-0.1f32
+    if aux.is_empty() {
+        for j in cy-2..cy+3 {
+            for i in cx-2..cx+3 {
+                if i == cx && j == cy { continue }
+                let q = pane_neighbor([p[2],p[3]],i,j,cell)
+                let distance = openshopblood.fx_sketch_math.pane_distance(q[0]-x,q[1]-y,p[0],q[2])
+                edge = std.num.min(edge,std.num.max(0.0f32,distance))
+            }
+        }
+    } else {
+        let index = (cy-aux[1].to_i32())*aux[2].to_i32()+cx-aux[0].to_i32()
+        let start = 3u64+index.to_u64()*72u64
+        for k in 0u64..24u64 {
+            let i = start+3u64*k
+            let d = openshopblood.fx_sketch_math.pane_distance(aux[i]-x,aux[i+1u64]-y,p[0],aux[i+2u64])
+            edge = std.num.min(edge,std.num.max(0.0f32,d))
+        }
+    }
+    let amount = sketch_smooth(border+0.6f32,border-0.4f32,edge)
+    let col = art_texture_at(src,w,h,p[2].to_i32()-ox,p[3].to_i32()-oy)
+    let peak = texture_peak(col)
+    let mid = 128.0f32/255.0f32
+    let gain = if peak <= 0.0f32 { 1.0f32 } else { art_clamp(mid+1.25f32*(peak-mid))/peak }
+    let sx = x-(frame.x0+frame.x1+1).to_f32()/2.0f32
+    let sy = y-(frame.y0+frame.y1+1).to_f32()/2.0f32
+    let half = std.num.max(1.0f32,std.num.max(frame.x1-frame.x0+1,frame.y1-frame.y0+1).to_f32()/2.0f32)
+    let dn = std.num.min(1.0f32,std.f32.sqrt(sx*sx+sy*sy)/half)
+    let light = 1.0f32+e.c.to_f32()/10.0f32*0.6f32*(1.0f32-dn)
+    for k in 0u64..3u64 { col[k] = col[k]*gain*light }
+    sketch_mix(col,fg,amount)
+}
+
+priv fn texture_height(e: ArtEffect,x: f32,y: f32) -> f32 {
+    let a = e.a.to_f32()
+    if e.style == ART_CRAQUELURE {
+        let pair = texture_cells(x,y,a*1.3f32+1.0f32,201u32)
+        return 1.0f32-sketch_smooth(0.0f32,0.8f32+e.b.to_f32()/10.0f32*0.8f32,pair[1]-pair[0])
+    }
+    if e.style == ART_PATCHWORK {
+        let size = 3.0f32+a*1.5f32
+        let u = sketch_rem(x,size)
+        let v = sketch_rem(y,size)
+        let bevel = sketch_smooth(0.0f32,1.5f32,std.num.min(std.num.min(u,size-u),std.num.min(v,size-v)))
+        return fx_hash01(std.f32.floor(x/size).to_i32(),std.f32.floor(y/size).to_i32(),0u64,231u32)*bevel
+    }
+    let sx = x/a*0.7f32
+    let sy = y/a*0.7f32
+    let u = sketch_rem(x+(sketch_noise(sx,sy,221u32)-0.5f32)*a*0.3f32,a)
+    let v = sketch_rem(y+(sketch_noise(sx,sy,222u32)-0.5f32)*a*0.3f32,a)
+    std.num.min(std.num.min(u,a-u),std.num.min(v,a-v))
+}
+
+priv fn texture_cache(e: ArtEffect,w: i32,h: i32,ox: i32,oy: i32) -> Vec<f32> {
+    let heights = Vec.filled(((w+2)*(h+2)).to_u64(),0.0f32)
+    for y in -1..h+1 {
+        for x in -1..w+1 {
+            heights[((y+1)*(w+2)+x+1).to_u64()] = texture_height(e,(x+ox).to_f32()+0.5f32,(y+oy).to_f32()+0.5f32)
+        }
+    }
+    heights
+}
+
+priv fn texture_read(e: ArtEffect,aux: [f32],w: i32,x: i32,y: i32,ox: i32,oy: i32) -> f32 {
+    if aux.is_empty() { return texture_height(e,(x+ox).to_f32()+0.5f32,(y+oy).to_f32()+0.5f32) }
+    aux[((y+1)*(w+2)+x+1).to_u64()]
+}
+
+priv fn art_texture_pixel(e: ArtEffect,src: [[f32; 4]],aux: [f32],w: i32,h: i32,x: i32,y: i32,ox: i32,oy: i32,frame: SelectionBounds,fg: [f32; 4],bg: [f32; 4]) -> [f32; 4] {
+    let u = (x+ox).to_f32()+0.5f32
+    let v = (y+oy).to_f32()+0.5f32
+    if e.style == ART_STAINED_GLASS { return texture_pane(e,src,aux,w,h,u,v,ox,oy,frame,fg) }
+    let p = src[(y*w+x).to_u64()]
+    if e.style == ART_GRAIN { return texture_grain(e,p,x+ox,y+oy,fg,bg) }
+    let b = e.b.to_f32()
+    let c = e.c.to_f32()/10.0f32
+    if e.style == ART_CRAQUELURE {
+        let depth = b/10.0f32
+        let crack = texture_read(e,aux,w,x,y,ox,oy)
+        let gx = texture_read(e,aux,w,x+1,y,ox,oy)-crack
+        let gy = texture_read(e,aux,w,x,y+1,ox,oy)-crack
+        let f = sketch_shade(-gx,-gy,sketch_light(7),depth*2.0f32)
+        for k in 0u64..3u64 { p[k] = openshopblood.fx_sketch_math.crack_tone(p[k],c,depth,crack,f) }
+        return p
+    }
+    let lo = texture_read(e,aux,w,x-1,y-1,ox,oy)
+    let hi = texture_read(e,aux,w,x+1,y+1,ox,oy)
+    if e.style == ART_PATCHWORK {
+        let size = 3.0f32+e.a.to_f32()*1.5f32
+        let sx = ((std.f32.floor(u/size)+0.5f32)*size).to_i32()
+        let sy = ((std.f32.floor(v/size)+0.5f32)*size).to_i32()
+        let q = art_texture_at(src,w,h,sx-ox,sy-oy)
+        let light = 1.0f32+(lo-hi)*(b/25.0f32)*1.5f32
+        for k in 0u64..3u64 { q[k] *= light }
+        return q
+    }
+    let d = b*0.5f32
+    let grout = sketch_smooth(d+0.7f32,d-0.3f32,texture_read(e,aux,w,x,y,ox,oy))
+    let light = 1.0f32+(sketch_smooth(d,d+2.5f32,lo)-sketch_smooth(d,d+2.5f32,hi))*0.35f32
+    let gray = art_clamp(art_luma(p)*0.5f32+c*0.45f32)
+    for k in 0u64..3u64 { p[k] *= light }
+    sketch_mix(p,[gray; 4],grout)
+}

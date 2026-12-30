@@ -1,0 +1,26 @@
+namespace openshopblood
+
+priv fn test_ui_filter_transfer(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    if !s.doc.smart_copy(true) || !s.doc.fx_store(SmartFilters.new()) || !s.doc.select_layer(1) { return false }
+    let rr = layer_row_rect(s,0)
+    let x = s.layout.right_panel.x+88
+    let y = fx_top(s)
+    let prior = s.history.undo.len()
+    handle_mouse_down(mut s,x,y+44,KMOD_ALT)
+    handle_mouse_move(mut s,x,rr.y+12)
+    handle_mouse_up(mut s,x,rr.y+12)
+    let .Some(copy) = s.doc.layers.layers[2].smart else { return false }
+    if copy.fx.items.len() != 1u64 || !copy.fx.mask.is_empty() || fx_count(s) != 2 { return false }
+    handle_mouse_down(mut s,x,y+12,0u16)
+    handle_mouse_move(mut s,x,rr.y+12)
+    handle_mouse_up(mut s,x,rr.y+12)
+    if fx_count(s) != 0 || s.history.undo.len() != prior+2u64 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if fx_count(s) != 2 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if fx_count(s) != 0 || !s.doc.select_layer(2) { return false }
+    let .Some(stack) = s.doc.fx_stack() else { return false }
+    if stack.items.len() != 3u64 || stack.mask.is_empty() { return false }
+    render_frame(mut s)
+    capture_renderer_bmp(s,"test-artifacts/filter-transfer.bmp")
+}

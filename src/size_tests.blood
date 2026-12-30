@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "Size no-op, invalid anchor and oversized requests leave selection and pixels intact" {
+    let .Some(d) = Document.new(6,4,0xff33124bu32) else { assert false }
+    d.selection.select_rect(1,1,4,4,.Replace)
+    let cmd = SizeCommand { op: "image.canvasSize",anchor: "topleft",width: .Some(8.0) }
+    assert size_command(mut d,cmd).is_none()
+    cmd.anchor = "center"
+    cmd.width = .Some(6.0)
+    assert size_command(mut d,cmd).is_some()
+    cmd.op = "image.imageSize"
+    cmd.width = .Some(16384.0)
+    cmd.height = .Some(16384.0)
+    assert size_command(mut d,cmd).is_none()
+    assert d.selection.active && !d.dirty && d.width() == 6 && d.height() == 4
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff33124bu32
+}
+
+test "Canvas shrink keeps hidden raster data through PSD save and re-expansion" {
+    let .Some(d) = Document.new(17,12,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[0] = 0xff9cfa01u32
+    d.layers.layers[0].canvas.pixels[203] = 0xffbbaa55u32
+    let original = d.layers.layers[0].canvas.pixels.clone()
+    let cmd = SizeCommand { op: "image.canvasSize",width: .Some(7.0),height: .Some(4.0) }
+    assert size_command(mut d,cmd).is_some()
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(layers) = psd_decode_layers(bytes) else { assert false }
+    d.layers = move layers
+    cmd.width = .Some(17.0)
+    cmd.height = .Some(12.0)
+    assert size_command(mut d,cmd).is_some()
+    assert d.layers.layers[0].canvas.pixels == original
+}
+
+test "Image Size treats clear color as weightless and resamples mask despite nearest" {
+    let .Some(d) = Document.new(2,1,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels = [0x00ff0000u32,0xff0000ffu32]
+    assert d.layers.add_mask(0,0u8)
+    assert d.layers.set_mask_pixel(0,1,0,255u8)
+    let cmd = SizeCommand { op: "image.imageSize",width: .Some(3.0),height: .Some(1.0),resample: "nearest" }
+    assert size_command(mut d,cmd).is_some()
+    assert d.layers.layers[0].canvas.pixels[1] == 0xff0000ffu32
+    assert d.layers.layers[0].mask.pixels[1] == mask_color(128u8)
+}

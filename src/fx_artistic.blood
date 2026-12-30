@@ -1,0 +1,196 @@
+namespace openshopblood
+
+priv fn art_glow_color(e: ArtEffect) -> [f64; 4] {
+    art_rgba(e.glow,[0.0,0.62,1.0,1.0])
+}
+
+priv fn paint_neon(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,e: ArtEffect,fg: [f32; 4],bg: [f32; 4]) {
+    let glow = sketch_color(art_glow_color(e))
+    let size = e.a.to_f32()
+    for i in 0u64..rgb.len() {
+        rgb[i] = sketch_mix(fg,bg,l[i])
+        if size < 0.0f32 { l[i] = 1.0f32-l[i] }
+    }
+    art_blur(mut l,mut tmp,w,h,std.f32.abs(size)*0.6f32+0.5f32)
+    for i in 0u64..rgb.len() {
+        let amount = art_clamp(l[i]*1.2f32)*(e.b.to_f32()/50.0f32)*2.0f32
+        for k in 0u64..3u64 { rgb[i][k] = openshopblood.fx_sketch_math.neon(rgb[i][k],art_clamp(glow[k]*amount)) }
+    }
+}
+
+priv fn paint_poster(v: f32,levels: f32) -> f32 {
+    let steps = std.num.max(1.0f32,levels-1.0f32)
+    std.f64.round((art_clamp(v)*steps).to_f64()).to_f32()/steps
+}
+
+priv fn paint_peak(p: [f32; 4],target: f32) -> [f32; 4] {
+    let m = texture_peak(p)
+    if m <= 0.0f32 { return [target; 4] }
+    [p[0]/m*target,p[1]/m*target,p[2]/m*target,0.0f32]
+}
+
+priv fn paint_highlights(p: [f32; 4],before: f32,area: f32,intensity: f32) -> [f32; 4] {
+    let lift = art_clamp(openshopblood.fx_sketch_math.lift_fraction(before,area/20.0f32))*intensity/10.0f32
+    let own = texture_peak(p)
+    paint_peak(p,std.num.max(own,art_clamp(own+lift)))
+}
+
+priv fn paint_saturate(p: [f32; 4],gain: f32) -> [f32; 4] {
+    let l = art_luma(p)
+    sketch_mix([l; 4],p,gain)
+}
+
+priv fn paint_textured(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,ox: i32,oy: i32,e: ArtEffect,fast: bool) {
+    let pastel = e.style == ART_ROUGH_PASTELS
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    let texture = e
+    if pastel {
+        texture.sixth = ((e.sixth.to_i32()+4)%8).to_f64()
+        if a >= 1.0f32 {
+            let detail = (b-1.0f32)/19.0f32
+            let soft = rgb.clone()
+            brush_blur(mut soft,mut l,mut tmp,w,h,0.6f32+(1.0f32-detail)*1.2f32,0.0f32)
+            let length = 2.0f32+a
+            let unit = 0.7071067811865476f32
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y*w+x).to_u64()
+                    let u = (x+ox).to_f32()
+                    let v = (y+oy).to_f32()
+                    let fx = u+0.5f32
+                    let fy = v+0.5f32
+                    let lane = std.f32.floor((fx*unit+fy*unit)/1.5f32).to_i32()
+                    let off = fx_hash01(lane,0,0u64,51u32)*length
+                    let t = sketch_rem((fx*unit-fy*unit+off)/length,1.0f32)
+                    let shift = (0.5f32-t)*length*unit
+                    let p = distort_sample(soft,w,h,ox,oy,fx+shift,fy-shift)
+                    let n = openshopblood.fx_sketch_math.pastel_grain(sketch_stroke(u,v,-1.0f32,2.0f32+a*0.5f32,0.8f32,52u32),std.f32.abs(t-0.5f32))
+                    rgb[i] = sketch_mix(p,rgb[i],detail*0.6f32)
+                    for k in 0u64..3u64 { rgb[i][k] += n }
+                }
+            }
+        }
+    } else {
+        let orig = rgb.clone()
+        brush_blur(mut rgb,mut l,mut tmp,w,h,0.5f32+a*0.4f32,0.0f32)
+        for i in 0u64..rgb.len() { rgb[i] = paint_saturate(sketch_mix(orig[i],rgb[i],0.8f32),1.15f32) }
+        texture.fifth = (e.fifth.to_f32()*(0.5f32+b/40.0f32*1.5f32)).to_f64()
+    }
+    if texture.fifth == 0.0 { return }
+    sketch_slopes(mut l,w,h,ox,oy,texture,fast)
+    for i in 0u64..l.len() {
+        let gain = if pastel { 1.0f32+l[i]*(0.15f32+0.85f32*(1.0f32-art_clamp(art_luma(rgb[i])))) } else { l[i] }
+        for k in 0u64..3u64 { rgb[i][k] *= gain }
+    }
+}
+
+priv fn paint_prepare(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,ox: i32,oy: i32,e: ArtEffect,fast: bool,paper: [f32; 4]) {
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    let c = e.c.to_f32()
+    let id = e.style
+    if id == ART_ROUGH_PASTELS || id == ART_UNDERPAINTING {
+        paint_textured(mut rgb,mut l,mut tmp,w,h,ox,oy,e,fast)
+        return
+    }
+    let radius = paint_radius(e)
+    if radius > 0 { paint_kuwahara(mut rgb,mut l,mut tmp,w,h,radius,fast) }
+    if id == ART_PALETTE_KNIFE {
+        for p in mut rgb {
+            for k in 0u64..3u64 { p[k] = paint_poster(p[k],2.0f32+b*3.0f32)*0.5f32+p[k]*0.5f32 }
+        }
+        if c*0.5f32 >= 0.3f32 { brush_blur(mut rgb,mut l,mut tmp,w,h,c*0.5f32,0.0f32) }
+        return
+    }
+    if id == ART_DRY_BRUSH || id == ART_FRESCO {
+        brush_blur(mut rgb,mut l,mut tmp,w,h,1.0f32,if id == ART_FRESCO { 0.9f32 } else { 0.5f32 })
+    } else if id == ART_PAINT_DAUBS {
+        if c == 4.0f32 { brush_blur(mut rgb,mut l,mut tmp,w,h,1.5f32,0.0f32); return }
+        if b > 0.0f32 {
+            let wide = c == 3.0f32
+            brush_blur(mut rgb,mut l,mut tmp,w,h,if wide { 1.5f32 } else { 1.2f32 },b/40.0f32*(if wide { 4.0f32 } else { 2.5f32 }))
+        }
+        if c == 0.0f32 || c == 3.0f32 { return }
+    } else if id == ART_PLASTIC_WRAP {
+        art_blur(mut l,mut tmp,w,h,openshopblood.fx_sketch_math.plastic_sigma(c,b))
+    } else if id == ART_POSTER_EDGES {
+        art_blur(mut l,mut tmp,w,h,0.6f32+a*0.6f32)
+    } else if id == ART_SMUDGE_STICK {
+        brush_line(mut rgb,mut l,mut tmp,w,h,2,(a*1.5f32).to_i32())
+    }
+    if id == ART_FRESCO || id == ART_WATERCOLOR || (id == ART_PAINT_DAUBS && c == 5.0f32) {
+        for i in 0u64..l.len() { l[i] = art_luma(rgb[i]) }
+    }
+    let lv = lamp_norm(-0.45f32,-0.65f32,1.0f32)
+    let hv = lamp_norm(lv[0],lv[1],lv[2]+1.0f32)
+    let sheet = paper
+    for k in 0u64..3u64 { sheet[k] *= 0.7f32+0.3f32*c/50.0f32 }
+    let gradient = id == ART_COLORED_PENCIL || id == ART_FRESCO || id == ART_WATERCOLOR || id == ART_POSTER_EDGES || id == ART_PLASTIC_WRAP || (id == ART_PAINT_DAUBS && c == 5.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y*w+x).to_u64()
+            let u = (x+ox).to_f32()
+            let v = (y+oy).to_f32()
+            let p = rgb[i]
+            let g = if gradient { art_sobel(l,x,y,w,h) } else { [0.0f32; 2] }
+            let edge = std.f32.sqrt(g[0]*g[0]+g[1]*g[1])
+            if id == ART_COLORED_PENCIL {
+                let d = 1.0f32-l[i]
+                let length = 5.0f32+a*3.0f32
+                let width = 0.5f32+a*0.45f32
+                let h1 = sketch_stroke(u,v,1.0f32,length,width,11u32)
+                let h2 = sketch_stroke(u,v,-1.0f32,length,width,12u32)
+                let hatch = std.num.max(h1,h2*sketch_smooth(0.3f32,0.8f32,d))
+                let cov = art_clamp(openshopblood.fx_sketch_math.pencil_coverage(d,b/15.0f32,edge,hatch))
+                for k in 0u64..3u64 { p[k] *= 0.88f32 }
+                p = sketch_mix(sheet,p,cov)
+            } else if id == ART_FILM_GRAIN || id == ART_SMUDGE_STICK {
+                let before = texture_peak(p)
+                if id == ART_FILM_GRAIN {
+                    let n = fx_hash01(x+ox,y+oy,0u64,31u32)
+                    p = paint_peak(p,before+(n-before)*(a/20.0f32))
+                } else {
+                    for k in 0u64..3u64 { p[k] *= 0.8275f32 }
+                }
+                p = paint_highlights(p,before,b,c)
+            } else if id == ART_PLASTIC_WRAP {
+                let n = lamp_norm(-14.0f32*g[0],-14.0f32*g[1],1.0f32)
+                let tilt = 1.0f32-n[2]
+                let spec = std.f32.pow(std.num.max(0.0f32,lamp_dot(n,hv)),30.0f32)*sketch_smooth(0.01f32,0.12f32,tilt)+sketch_smooth(0.25f32,0.6f32,tilt)*0.25f32
+                for k in 0u64..3u64 { p[k] = p[k]*0.88f32+spec*(a/20.0f32)*1.3f32 }
+            } else if id == ART_POSTER_EDGES {
+                let ink = sketch_smooth(0.015f32,0.06f32,edge*(1.0f32+b/10.0f32*3.0f32))*(0.55f32+b/10.0f32*0.45f32)
+                for k in 0u64..3u64 { p[k] = paint_poster(p[k],c+2.0f32)*(1.0f32-ink) }
+            } else if id == ART_DRY_BRUSH || id == ART_FRESCO {
+                let n = (fx_hash01(x+ox,y+oy,0u64,21u32)-0.5f32)*(0.02f32+(c-1.0f32)*0.05f32)
+                for k in 0u64..3u64 {
+                    let val = paint_poster(p[k],3.0f32+b)*0.6f32+p[k]*0.4f32+n
+                    p[k] = if id == ART_DRY_BRUSH { val } else {
+                        std.f32.pow(art_clamp((val-0.5f32)*1.3f32+0.45f32),1.15f32)*(1.0f32-art_clamp(edge*2.5f32)*0.6f32)
+                    }
+                }
+            } else if id == ART_PAINT_DAUBS {
+                if c == 5.0f32 {
+                    let sparkle = art_clamp(edge*4.0f32)*sketch_smooth(0.75f32,0.95f32,fx_hash01(x+ox,y+oy,0u64,42u32))*0.8f32
+                    for k in 0u64..3u64 { p[k] += sparkle }
+                } else {
+                    let n = std.num.max(0.0f32,sketch_fbm(u/2.0f32,v/2.0f32,41u32)-0.5f32)
+                    for k in 0u64..3u64 { p[k] = if c == 1.0f32 { p[k]+n*0.35f32 } else { p[k]*(1.0f32-n*0.7f32) } }
+                }
+            } else if id == ART_SPONGE {
+                let sc = 1.5f32+c*0.5f32
+                let hole = sketch_smooth(0.58f32,0.75f32,sketch_fbm(u/sc,v/sc,61u32))
+                let strength = b/25.0f32
+                for k in 0u64..3u64 { p[k] = art_clamp((p[k]-0.5f32)*(1.0f32+strength*0.6f32)+0.5f32)*(1.0f32-hole*strength*0.4f32) }
+            } else if id == ART_WATERCOLOR {
+                let sh = b/10.0f32
+                let n = (sketch_fbm(u/3.0f32,v/3.0f32,71u32)-0.5f32)*((c-1.0f32)*0.04f32)
+                let gain = 1.0f32-art_clamp(edge*(3.0f32+sh*8.0f32))*0.6f32
+                p = paint_saturate(p,1.2f32)
+                for k in 0u64..3u64 { p[k] = std.f32.pow(art_clamp(p[k]*gain+n),1.1f32+sh*0.6f32) }
+            }
+            rgb[i] = p
+        }
+    }
+}

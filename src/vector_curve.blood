@@ -1,0 +1,10 @@
+namespace openshopblood.vector_curve
+
+pub fn axis(v_p0: f64, v_c1: f64, v_c2: f64, v_p1: f64, v_t: f64) -> f64 {
+    let v_mt = (1.0 - v_t)
+    let v_a = ((v_mt * v_mt) * v_mt)
+    let v_b = (((3.0 * v_mt) * v_mt) * v_t)
+    let v_c = (((3.0 * v_mt) * v_t) * v_t)
+    let v_d = ((v_t * v_t) * v_t)
+    ((((v_a * v_p0) + (v_b * v_c1)) + (v_c * v_c2)) + (v_d * v_p1))
+}

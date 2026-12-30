@@ -1,0 +1,72 @@
+namespace openshopblood
+
+priv fn photo_chroma(word: u32) -> f32 {
+    let v = word.to_i32()
+    if v >= 32768 { v -= 65536 }
+    (v.to_f32()/100.0f32+128.0f32)/255.0f32
+}
+
+priv fn photo_read(data: [u8],mut r: PsdCursor) -> Option<PhotoSettings> {
+    let p = PhotoSettings { version: psd_take(data,mut r,2u64).to_u16() }
+    let lin = [0.0f32; 3]
+    if p.version == 2u16 {
+        p.space = psd_take(data,mut r,2u64).to_u16()
+        let v = [0.0f32; 4]
+        for i in 0u64..4u64 {
+            p.components[i] = psd_take(data,mut r,2u64)
+            v[i] = p.components[i].to_f32()/65535.0f32
+        }
+        if p.space == 0u16 { p.color = [v[0],v[1],v[2]] }
+        else if p.space == 8u16 {
+            let g = 1.0f32-ramp_unit(p.components[0].to_f32()/10000.0f32)
+            p.color = [g,g,g]
+        } else if p.space == 7u16 {
+            lin = lab_linear_samples([ramp_unit(p.components[0].to_f32()/10000.0f32),photo_chroma(p.components[1]),photo_chroma(p.components[2])])
+        } else if p.space == 2u16 {
+            let table = coated_table(true)?
+            for i in 0u64..4u64 { v[i] = 1.0f32-v[i] }
+            p.color = coated_rgb(table,v)
+        } else { return .None }
+    } else if p.version == 3u16 {
+        let xyz = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            let word = psd_take(data,mut r,4u64)
+            if word > 65536u32 { return .None }
+            p.components[i] = word
+            xyz[i] = word.to_f32()/32768.0f32
+        }
+        let x = xyz[0]*0.96422f32
+        let y = xyz[1]
+        let z = xyz[2]*0.82521f32
+        lin = [openshopblood.lab_math.red(x,y,z),openshopblood.lab_math.green(x,y,z),openshopblood.lab_math.blue(x,y,z)]
+    } else { return .None }
+    if p.space == 7u16 || p.version == 3u16 {
+        for i in 0u64..3u64 { p.color[i] = photo_gamma(ramp_unit(lin[i])) }
+    }
+    p.density = ramp_unit(psd_take(data,mut r,4u64).to_f32()/100.0f32)
+    p.preserve = psd_take(data,mut r,1u64) != 0u32
+    if r.bad { return .None }
+    .Some(p)
+}
+
+priv fn photo_write(p: PhotoSettings,mut out: std.bytes.Bytes) {
+    out.push_str("8BIMphfl")
+    out.push_u32_be(20u32)
+    if p.version == 3u16 {
+        out.push_u16_be(3u16)
+        for i in 0u64..3u64 { out.push_u32_be(p.components[i]) }
+    } else {
+        out.push_u16_be(2u16)
+        if p.version == 2u16 {
+            out.push_u16_be(p.space)
+            for v in p.components { out.push_u16_be(v.to_u16()) }
+        } else {
+            out.push_u16_be(0u16)
+            for sample in p.color { out.push_u16_be((ramp_unit(sample)*65535.0f32+0.5f32).to_u16()) }
+            out.push_u16_be(0u16)
+        }
+    }
+    out.push_u32_be((p.density*100.0f32+0.5f32).to_u32())
+    out.push_u16_be(if p.preserve { 256u16 } else { 0u16 })
+    if p.version != 3u16 { out.push_u16_be(0u16) }
+}

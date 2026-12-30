@@ -1,0 +1,146 @@
+namespace openshopblood
+
+priv fn fx_shape_name(i: i32) -> str {
+    match i {
+        0 => "circle", 1 => "ring", 2 => "square", 3 => "diamond", 4 => "triangle",
+        5 => "hexagon", 6 => "star", 7 => "heart", 8 => "cross", _ => "",
+    }
+}
+
+priv fn fx_shape_id(name: str) -> Option<i32> {
+    for i in 0i32..9i32 { if fx_shape_name(i) == name { return .Some(i) } }
+    .None
+}
+
+@derive(Copy)
+priv struct FxShapeSpan {
+    dy: i32,
+    start: i32,
+    end: i32,
+    weight: f64 = 1.0,
+}
+
+priv fn fx_shape_hit(shape: i32,u: f32,v: f32,star: [[f32; 2]]) -> bool {
+    let x = std.num.max(u,-u)
+    let y = std.num.max(v,-v)
+    let d = u*u+v*v
+    if shape == 0 { return d <= 1.0f32 }
+    if shape == 1 { return d >= 0.36f32 && d <= 1.0f32 }
+    if shape == 2 { return true }
+    if shape == 3 { return x+y <= 1.0f32 }
+    if shape == 4 { return v <= 0.75f32 && x <= (v+1.0f32)/1.75f32 }
+    if shape == 5 {
+        let sector = std.f64.PI.to_f32()/3.0f32
+        // The pinned f32 atan2 returns the float immediately below pi
+        // on the negative axis. The left vertex falls outside the mask.
+        let angle = if v == 0.0f32 && u < 0.0f32 { 3.1415925f32 }
+            else { std.f64.atan2(v.to_f64(),u.to_f64()).to_f32() }
+        // Compute the remainder before narrowing. Dividing as f32 first
+        // can round pi / sector up and include the opposite boundary.
+        let s = sector.to_f64()
+        let rem = (angle.to_f64()-(angle.to_f64()/s).to_i32().to_f64()*s).to_f32()
+        let a = (if rem < 0.0f32 { rem+sector } else { rem })-sector/2.0f32
+        let edge = std.f64.cos((sector/2.0f32).to_f64()).to_f32()/std.f64.cos(a.to_f64()).to_f32()
+        return std.f64.sqrt(d.to_f64()).to_f32() <= edge
+    }
+    if shape == 6 {
+        let inside = false
+        let prev = star[9]
+        for pt in star {
+            if (pt[1] > v) != (prev[1] > v) && openshopblood.fx_blur_math.crossing(u,v,pt[0],pt[1],prev[0],prev[1]) {
+                inside = !inside
+            }
+            prev = pt
+        }
+        return inside
+    }
+    if shape == 7 { return openshopblood.fx_blur_math.heart(u,v) }
+    x <= 0.3f32 || y <= 0.3f32
+}
+
+priv fn fx_shape_spans(shape: i32,radius: f32,r: i32) -> Vec<FxShapeSpan> {
+    let star = Vec.filled(10u64,[0.0f32; 2])
+    if shape == 6 {
+        let pi = std.f64.PI.to_f32()
+        for i in 0u64..10u64 {
+            let scale = if i%2u64 == 0u64 { 1.0f32 } else { 0.42f32 }
+            let angle = (-pi/2.0f32+i.to_f32()*pi/5.0f32).to_f64()
+            star[i] = [scale*std.f64.cos(angle).to_f32(),scale*std.f64.sin(angle).to_f32()]
+        }
+    }
+    let spans: Vec<FxShapeSpan> = []
+    for dy in -r..=r {
+        let start = -1i32
+        for i in 0..=(2*r+1) {
+            let hit = i <= 2*r && fx_shape_hit(shape,(i-r).to_f32()/radius,dy.to_f32()/radius,star)
+            if hit && start < 0 { start = i }
+            if !hit && start >= 0 {
+                spans.push(FxShapeSpan { dy,start,end:i })
+                start = -1
+            }
+        }
+    }
+    spans
+}
+
+priv fn fx_shape_blur(src: [u32],mut c: Canvas,item: SmartFilter) -> bool {
+    let w = c.width
+    let h = c.height
+    let radius = fx_detail_radius(item).to_f32()
+    let r = std.f64.ceil(radius.to_f64()).to_i32()
+    let spans: Vec<FxShapeSpan> = []
+    if item.shape_path.is_empty() { spans = fx_shape_spans(item.shape,radius,r) }
+    else {
+        let .Some(custom) = fx_custom_spans(item.shape_path,r) else { return false }
+        spans = move custom
+    }
+    let count = 0.0f64
+    for span in spans { count += (span.end-span.start).to_f64()*span.weight }
+    // Accumulate a band of output rather than keeping a 2r+1 row halo.
+    // A source row's prefix table serves every span crossing the band.
+    let rows = std.num.min(h,std.num.max(1,262144/w))
+    let zero = [0.0f64; 4]
+    let sum = Vec.filled((w*rows).to_u64(),zero)
+    let prefix = Vec.filled((w+2*r+1).to_u64(),zero)
+    let top = 0
+    let cached = -1i32
+    while top < h {
+        let n = std.num.min(rows,h-top)
+        let first = 0u64
+        for y in -r..(n+r) {
+            let sy = std.num.max(0,std.num.min(h-1,top+y))
+            if cached != sy {
+                let acc = zero
+                for j in 0..(w+2*r) {
+                    let x = std.num.max(0,std.num.min(w-1,j-r))
+                    let p = fx_rgba(src[(sy*w+x).to_u64()])
+                    for k in 0u64..3u64 { acc[k] += (p[k]*p[3]).to_f64() }
+                    acc[3] += p[3].to_f64()
+                    prefix[(j+1).to_u64()] = acc
+                }
+                cached = sy
+            }
+            while first < spans.len() && spans[first].dy <= y-n { first += 1u64 }
+            let i = first
+            while i < spans.len() && spans[i].dy <= y {
+                let span = spans[i]
+                let at = ((y-span.dy)*w).to_u64()
+                let a = span.start.to_u64()
+                let b = span.end.to_u64()
+                for x in 0u64..w.to_u64() {
+                    for k in 0u64..4u64 { sum[at+x][k] += (prefix[x+b][k]-prefix[x+a][k])*span.weight }
+                }
+                i += 1u64
+            }
+        }
+        let dst = (top*w).to_u64()
+        for i in 0u64..(n*w).to_u64() {
+            let p = [0.0f32; 4]
+            for k in 0u64..4u64 { p[k] = (sum[i][k]/count).to_f32() }
+            c.pixels[dst+i] = size_pack(p,false)
+            sum[i] = zero
+        }
+        top += n
+    }
+    true
+}

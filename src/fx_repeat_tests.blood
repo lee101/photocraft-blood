@@ -1,0 +1,43 @@
+namespace openshopblood
+
+test "Last Filter redirects to the current or explicit layer, not the original" {
+    provide { std.sys.MemFs } {
+        let job = r#"{"width":12,"height":8,"background":4294967295,"commands":[
+            {"op":"add_layer","name":"Top"},{"op":"fill","color":4294967295},
+            {"op":"filter.other.colorToAlpha","layer":1,"color":"ffffff"},
+            {"op":"filter.lastFilter","color":"000000"}]}"#
+        let .Ok(d) = run_batch_script(job) else { assert false }
+        assert d.active_layer() == 1
+        assert d.layers.layers[0].canvas.pixels[0]>>24 == 0u32
+        assert d.layers.layers[1].canvas.pixels[0]>>24 == 0u32
+        let redirected = r#"{"width":12,"height":8,"background":4294967295,"commands":[
+            {"op":"add_layer","name":"Top"},{"op":"fill","color":4294967295},
+            {"op":"filter.other.colorToAlpha"},{"op":"filter.lastFilter","layer":1}]}"#
+        let .Ok(b) = run_batch_script(redirected) else { assert false }
+        assert b.active_layer() == 1 && b.layers.layers[0].canvas.pixels[0]>>24 == 0u32
+    }
+}
+
+test "Last Filter refuses empty history and bad repeat targets" {
+    provide { std.sys.MemFs } {
+        assert run_batch_script(r#"{"commands":[{"op":"filter.lastFilter"}]}"#) is .Err(_)
+        assert run_batch_script(r#"{"commands":[{"op":"filter.blur.average"},{"op":"filter.lastFilter","layer":99}]}"#) is .Err(_)
+        assert run_batch_script(r#"{"commands":[{"op":"filter.other.colorToAlpha"},{"op":"filter.lastFilter","target":"mask"}]}"#) is .Err(_)
+    }
+}
+
+test "Numeric Last Filter keeps its parameters and reads the new selection" {
+    provide { std.sys.MemFs } {
+        let script = r#"{"width":12,"height":8,"background":4294967295,"commands":[
+            {"op":"filter","value":1},{"op":"select_rect","x0":0,"y0":0,"x1":3,"y1":3},
+            {"op":"filter.lastFilter","value":2}]}"#
+        let .Ok(d) = run_batch_script(script) else { assert false }
+        assert d.composite.pixels[0] == 0xffffffffu32
+        assert d.composite.pixels[9] == 0xff000000u32
+    }
+}
+
+test "Filter feather preserves color when coverage changes" {
+    assert fx_fade_rgba(0x00ff0000u32,[0.0f32,1.0f32,0.0f32,1.0f32],128u8) == 0x8000ff00u32
+    assert fx_fade_rgba(0xff0000ffu32,[1.0f32,0.0f32,0.0f32,0.0f32],128u8) == 0x7f0000ffu32
+}

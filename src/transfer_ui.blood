@@ -1,0 +1,131 @@
+namespace openshopblood
+
+priv fn transfer_open(mut s: AppState,action: i32,mods: u16) {
+    s.channel_panel.transfer = action
+    s.channel_panel.invert = (mods&KMOD_ALT) != 0u16
+    s.channel_panel.start = 0
+    s.status = if action == 8 { "Load the target channel from another tab; Esc cancels" }
+        else { "Choose a destination tab; Esc cancels" }
+}
+
+priv fn transfer_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let rp = s.layout.right_panel
+    let x = rp.x
+    let w = rp.width
+    let ren = s.renderer
+    let mode = s.channel_panel.transfer
+    let title = if mode == 8 { "Load from" } else if mode == 9 { "Save selection to" } else { "Copy to" }
+    sdl_draw_text(ren,s.font,title,x+6,249,0xffeeeeeeu32)
+    sdl_draw_text(ren,s.font,"Cancel",x+w-61,249,0xff80c8ffu32)
+    let y = 268
+    if mode == 2 {
+        sdl_fill_rect(ren,x+2,y,w-4,26,0xff366088u32)
+        sdl_draw_text(ren,s.font,"New Gray document",x+8,y+4,0xffffffffu32)
+        y += 28
+    }
+    for i in s.channel_panel.start..s.tabs.len().to_i32() {
+        if y >= rp.y+rp.height { break }
+        let name = "Current tab"
+        let ok = false
+        if s.tabs[i.to_u64()] is .Some(t) {
+            name = tab_title(t.path,t.doc.dirty)
+            if t.path.is_empty() { name = "Untitled" }
+            ok = t.doc.width() == s.doc.width() && t.doc.height() == s.doc.height() && t.doc.palette.is_none()
+        }
+        let number = i+1
+        sdl_fill_rect(ren,x+2,y,w-4,26,0xff32333cu32)
+        sdl_draw_text(ren,s.font,"$number. $name",x+8,y+4,if ok { 0xffeeeeeeu32 } else { 0xff9696a4u32 })
+        y += 28
+    }
+}
+
+priv fn transfer_target(s: ChannelSet) -> Option<std.json.Value> {
+    if quick_on(s) { return .Some(.Str { value: "quickMask" }) }
+    if s.target >= 0 { return ch_index(s.target) }
+    if component_single(s.components) { return .Some(.Str { value: plane_name(s,component_first(s.components)) }) }
+    if s.inks || (s.components != 0u32 && s.components != color_bits(s)) { return .None }
+    .Some(.Str { value: "composite" })
+}
+
+priv fn transfer_commit(mut s: AppState,mut tab: EditorTab,index: i32,move c: ChannelCommand) -> bool {
+    if c.op == "select.loadSelection" {
+        c.channel = transfer_target(tab.doc.channels)
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return false }
+        before.selection = .Some(s.doc.selection.clone())
+        if transfer_between(mut s.doc,mut tab.doc,c,index).is_none() { return false }
+        s.history.record(move before)
+        s.needs_composite = true
+    } else {
+        let .Some(before) = Snapshot.from_layers(tab.doc.layers) else { return false }
+        before.channels_change = .Some(tab.doc.channels.clone())
+        if transfer_between(mut s.doc,mut tab.doc,c,index).is_none() { return false }
+        tab.history.record(move before)
+    }
+    true
+}
+
+priv fn transfer_click(mut s: AppState,y: i32) needs { Sdl } {
+    let action = s.channel_panel.transfer
+    s.channel_panel.transfer = 0
+    if y < 268 { s.status = "Transfer cancelled"; return }
+    let row = (y-268)/28
+    let c = ChannelCommand { op: "channel.duplicate",invert: s.channel_panel.invert }
+    if action == 2 {
+        c.channel = transfer_target(s.doc.channels)
+        if row == 0 {
+            let .Some(copy) = transfer_plane(mut s.doc,c,false) else { s.status = "Choose one channel or the composite"; return }
+            let .Some(doc) = transfer_gray(move copy) else { s.status = "Cannot create Gray document"; return }
+            let name = "Channel${s.next_tab_id}.psd"
+            if add_tab(mut s,move doc,name) { s.status = "Channel copied to new Gray document" }
+            return
+        }
+        row -= 1
+    } else if action == 8 { c.op = "select.loadSelection" }
+    else { c.op = "select.saveSelection" }
+    let i = s.channel_panel.start+row
+    if i == s.active_tab || i < 0 || i >= s.tabs.len().to_i32() { s.status = "Choose another tab"; return }
+    let .Some(tab) = std.mem.replace(mut s.tabs[i.to_u64()],.None) else { return }
+    let ok = transfer_commit(mut s,mut tab,i,move c)
+    s.tabs[i.to_u64()] = .Some(move tab)
+    let num = i+1
+    s.status = if !ok { "Check size, selection, target and channel limits" }
+        else if action == 8 { "Selection loaded from tab $num" }
+        else { "Channel added to tab $num; undo there" }
+}
+
+priv fn test_ui_transfer(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    let n = s.tabs.len().to_i32()
+    let .Some(dst) = Document.new(240,160,0xffcc8844u32) else { return false }
+    let .Some(src) = Document.new(240,160,0xff368299u32) else { return false }
+    if !add_tab(mut s,move dst,"Destination.psd") || !add_tab(mut s,move src,"Source.psd") { return false }
+    channel_panel_toggle(mut s)
+    let x = s.layout.right_panel.x
+    let w = s.layout.right_panel.width/4
+    handle_mouse_down(mut s,x+w+29,373,0u16)
+    handle_mouse_down(mut s,x+2*w+17,275,KMOD_SHIFT)
+    if s.channel_panel.transfer != 2 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/transfer.bmp") { return false }
+    handle_mouse_down(mut s,x+10,300+n*28,0u16)
+    if s.active_tab != n+1 || s.doc.channels.count() != 0 || !activate_tab(mut s,n) { return false }
+    if s.doc.channels.count() != 1 || !quick_uniform(s.doc.channels.items[0].coverage.mask,54u8) { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.channels.count() != 0 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.channels.count() != 1 { return false }
+    handle_mouse_down(mut s,x+15,321,KMOD_CTRL)
+    handle_mouse_down(mut s,x+15,273+(n+1)*28,0u16)
+    if !s.doc.selection.active || !quick_uniform(s.doc.selection.mask,54u8) { return false }
+    handle_mouse_down(mut s,x+w+17,321,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+15,273+(n+1)*28,0u16)
+    if !activate_tab(mut s,n+1) || s.doc.channels.count() != 1 || !quick_uniform(s.doc.channels.items[0].coverage.mask,54u8) { return false }
+    handle_mouse_down(mut s,x+2*w+17,275,KMOD_SHIFT)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.channel_panel.transfer != 0 { return false }
+    handle_mouse_down(mut s,x+2*w+17,275,KMOD_SHIFT | KMOD_ALT)
+    handle_mouse_down(mut s,x+15,275,0u16)
+    if !s.doc.channels.gray || s.doc.composite.pixels[0] != 0xffc9c9c9u32 { return false }
+    channel_panel_toggle(mut s)
+    for _i in 0..3 { close_tab(mut s,true) }
+    s.tabs.len().to_i32() == n
+}

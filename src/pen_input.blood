@@ -1,0 +1,126 @@
+namespace openshopblood
+
+priv struct PenInput {
+    raw_paper: Option<TipGrid> = .None,
+    paper: Option<TipGrid> = .None,
+    secondary: Option<TipGrid> = .None,
+    imported: str = "",
+    overrides: u32 = 0u32,
+    captured: bool = false,
+    diameter: i32 = 0,
+    spacing: f64 = 0.1,
+    aliased: bool = false,
+    smoothing: SmoothingOptions = SmoothingOptions {},
+    tick: u32 = 0u32,
+    stylus: StylusOptions = StylusOptions {},
+    pose: PoseOptions = PoseOptions {},
+    sample: Option<TipGrid> = .None,
+    wet: bool = false,
+    dual: DualOptions = DualOptions {},
+    color: ColorOptions = ColorOptions {},
+    scatter: ScatterOptions = ScatterOptions {},
+    surface: i32 = 0,
+    dynamics: i32 = 0,
+    mode: i32 = 0,
+    active: bool = false,
+    device: u64 = 0u64,
+    finger: u64 = 0u64,
+    pressure: f32 = 1.0f32,
+}
+
+priv fn pen_label(mode: i32) -> str {
+    match mode { 1 => "Size", 2 => "Opacity", 3 => "Size + opacity", _ => "Off" }
+}
+
+priv fn pen_dynamics(mode: i32) -> str {
+    match mode { 1 => "Pressure flow", 2 => "Size fade", 3 => "Opacity fade", 4 => "Size + flow jitter", _ => "Off" }
+}
+
+priv fn pen_apply(mut brush: PenAxes,mode: i32) {
+    if mode == 1 {
+        brush.transfer = DabTransfer { enabled: true,flow: DabControl { control: "penPressure" } }
+    } else if mode == 2 {
+        brush.shapeDynamics = DabShape { enabled: true,size: DabControl { control: "fade",fadeSteps: 64u32 } }
+    } else if mode == 3 {
+        brush.transfer = DabTransfer { enabled: true,opacity: DabControl { control: "fade",fadeSteps: 64u32 } }
+    } else if mode == 4 {
+        brush.shapeDynamics = DabShape { enabled: true,size: DabControl { jitter: 0.65 } }
+        brush.transfer = DabTransfer { enabled: true,flow: DabControl { jitter: 0.75 } }
+    }
+}
+
+priv fn pen_tool(s: AppState) -> bool {
+    (stamp_active(s) || ((s.tool == .Brush || s.tool == .Eraser) && s.brush_shape == .Round))
+        && rgb_brush_target(s.doc) && !mask_target(s)
+}
+
+priv fn pen_id(ev: [u8],offset: u64) -> u64 {
+    ev_u32(ev,offset).to_u64() | (ev_u32(ev,offset+4u64).to_u64()<<32)
+}
+
+priv fn pen_sample(layout: AppLayout,mx: i32,my: i32,force: f32) -> Vec<u8> {
+    let ev = Vec.filled(64u64,0u8)
+    let x = (mx.to_f32()+0.5f32)/layout.window_width.to_f32()
+    let y = (my.to_f32()+0.5f32)/layout.window_height.to_f32()
+    for j in 0u64..4u64 {
+        let shift = (8u64*j).to_u32()
+        ev[24u64+j] = ((x.to_bits()>>shift)&255u32).to_u8()
+        ev[28u64+j] = ((y.to_bits()>>shift)&255u32).to_u8()
+        ev[40u64+j] = ((force.to_bits()>>shift)&255u32).to_u8()
+    }
+    ev
+}
+
+priv fn pen_event(mut s: AppState,ev: [u8],et: u32) -> bool {
+    if block_active(s) { return false }
+    let pose_touch = (s.pen.stylus.enabled || s.pen.pose.turn == 1 || s.pen.pose.squeeze == 1) && (dual_tool(s) || mix_active(s))
+    let scatter_touch = s.pen.scatter.enabled && (s.pen.scatter.spread_axis == 1 || s.pen.scatter.count_axis == 1)
+    let color_touch = s.pen.color.mode != 0 && s.pen.color.axis == 1 && color_brush_tool(s)
+    let smudge_touch = s.tool == .Smudge && s.smudge_panel.pressure
+    if !smudge_touch && s.pen.mode == 0 && s.pen.dynamics != 1 && !scatter_touch && !color_touch && !pose_touch { return false }
+    if et == SDL_WINDOWEVENT && ev[12u64] == SDL_WINDOWEVENT_FOCUS_LOST && s.pen.active {
+        ink_drag_finish(mut s,false)
+        return true
+    }
+    if et == SDL_MOUSEMOTION || et == SDL_MOUSEBUTTONDOWN || et == SDL_MOUSEBUTTONUP {
+        if s.pen.active { return true }
+        // SDL may send the synthetic touch mouse-down before the finger event.
+        if et != SDL_MOUSEBUTTONDOWN || ev_u32(ev,12u64) != 0xffffffffu32 { return false }
+        if app_layout_screen_to_canvas(s.layout,ev_i32(ev,20u64),ev_i32(ev,24u64)).is_none() { return false }
+    } else if et != SDL_FINGERDOWN && et != SDL_FINGERMOTION && et != SDL_FINGERUP { return false }
+    if !s.pen.active {
+        if (!smudge_touch && !pen_tool(s) && !mix_active(s) && !color_touch && !pose_touch) || s.menu != .None || s.file_mode != .None || s.confirm_quit || s.confirm_close
+            || s.channel_panel.naming || s.channel_panel.transfer != 0 || s.space_down || s.navigating
+            || s.ink_drag.is_some() || s.typing.is_some() || s.smart_drag.is_some() || s.fx_stroke.is_some() { return false }
+        if et == SDL_MOUSEBUTTONDOWN { return true }
+        if et != SDL_FINGERDOWN { return false }
+    }
+    let device = pen_id(ev,8u64)
+    let finger = pen_id(ev,16u64)
+    if device == 0xffffffffffffffffu64 { return false }
+    if s.pen.active && (et == SDL_FINGERDOWN || device != s.pen.device || finger != s.pen.finger) { return true }
+    let x = std.f32.from_bits(ev_u32(ev,24u64))
+    let y = std.f32.from_bits(ev_u32(ev,28u64))
+    let force = std.f32.from_bits(ev_u32(ev,40u64))
+    if !(x >= 0.0f32 && x <= 1.0f32 && y >= 0.0f32 && y <= 1.0f32 && force >= 0.0f32 && force <= 1.0f32) {
+        if et == SDL_FINGERUP { ink_drag_finish(mut s,true) }
+        return true
+    }
+    let mx = std.num.min(s.layout.window_width-1,(x*s.layout.window_width.to_f32()).to_i32())
+    let my = std.num.min(s.layout.window_height-1,(y*s.layout.window_height.to_f32()).to_i32())
+    if et == SDL_FINGERDOWN {
+        let .Some(p) = app_layout_screen_to_canvas(s.layout,mx,my) else { return false }
+        s.pen.device = device
+        s.pen.finger = finger
+        s.pen.pressure = force
+        s.pen.active = true
+        ink_start(mut s,p.0,p.1)
+        if s.ink_drag.is_none() { s.pen.active = false }
+    } else {
+        let p = app_layout_screen_to_canvas_clamped(s.layout,mx,my)
+        s.pen.pressure = force
+        ink_continue(mut s,p.0,p.1)
+        if et == SDL_FINGERUP { ink_drag_finish(mut s,true) }
+    }
+    true
+}

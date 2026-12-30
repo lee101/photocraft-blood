@@ -1,0 +1,120 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct StampPanel {
+    tab: u64 = 0u64,
+    layer: i32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    ax: i32 = 0,
+    ay: i32 = 0,
+    paired: bool = false,
+    aligned: bool = true,
+    sample: i32 = 0,
+    mode: i32 = 0,
+    flip: bool = false,
+    angle: i32 = 0,
+    scale: i32 = 100,
+}
+
+priv fn stamp_layer_name(b: StampPanel) -> str {
+    if b.sample == 1 { "currentAndBelow" } else if b.sample == 2 { "all" } else { "current" }
+}
+
+priv fn stamp_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let b = s.stamp
+    let healing = s.tool == .HealingBrush
+    let count = if healing { 8 } else { 7 }
+    let tool = if healing { "Heal" } else { "Clone" }
+    for i in 0i32..count {
+        let label = match i {
+            0 => "$tool ${s.stamp_index+1}/5  ${pen_diameter(s)}px",
+            1 => "Aligned",
+            2 => if b.sample == 1 { "Current + Below" } else if b.sample == 2 { "All Layers" } else { "Current Layer" },
+            3 => if healing { heal_label(s.healing.mode) } else { fill_label(b.mode) },
+            7 => heal_source(s),
+            4 => "Flip Horizontal",
+            5 => "- Angle: ${b.angle} +",
+            _ => "- Scale: ${b.scale}% +",
+        }
+        let on = (i == 1 && (if healing { s.healing.aligned } else { b.aligned })) || (i == 7 && s.healing.pattern > 0) || (i == 4 && b.flip)
+        sdl_fill_rect(s.renderer,8+i*138,27,135,21,if on { 0xff28659bu32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,label,13+i*138,30,0xffeeeeeeu32)
+    }
+}
+
+priv fn stamp_click(mut b: StampPanel,x: i32,reverse: bool) {
+    if x < 8 { return }
+    let sign = if (x-8)%138 < 69 { -1 } else { 1 }
+    match (x-8)/138 {
+        1 => { b.aligned = !b.aligned; b.paired = false },
+        2 => { b.sample = (b.sample+if reverse { 2 } else { 1 })%3 },
+        3 => { b.mode = (b.mode+if reverse { BLEND_MODE_COUNT } else { 1 })%(BLEND_MODE_COUNT+1) },
+        4 => { b.flip = !b.flip },
+        5 => { b.angle = (b.angle+sign*15)%360 },
+        6 => { b.scale = std.num.min(400,std.num.max(10,b.scale+sign*10)) },
+        _ => {},
+    }
+}
+
+priv fn stamp_begin(mut s: AppState,x: i32,y: i32,alt: bool) -> bool {
+    if !rgb_brush_target(s.doc) || mask_target(s) || s.doc.active_layer() < 0 {
+        s.status = "Choose an RGB pixel layer"
+        return false
+    }
+    if alt {
+        s.stamp.tab = s.tab_id
+        s.stamp.layer = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.id
+        s.stamp.x = x
+        s.stamp.y = y
+        s.stamp.paired = false
+        s.status = "Clone source: $x, $y   |   Drag to paint"
+        return false
+    }
+    if s.tool == .HealingBrush && s.healing.pattern > 0 {
+        if s.healing.pattern > 7+s.doc.layers.patterns.len().to_i32() { s.healing.pattern = 0; return false }
+        return true
+    }
+    if s.stamp.tab != s.tab_id {
+        for entry in s.tabs {
+            if entry is .Some(t) && t.tab_id == s.stamp.tab { return true }
+        }
+        s.status = "Alt/Option-click a source in an open document first"
+        return false
+    }
+    true
+}
+
+priv fn stamp_command(mut c: InkPaint,b: StampPanel) {
+    c.op = "paint.cloneStamp"
+    c.mode = fill_label(b.mode)
+    c.brush.smoothing.enabled = false
+    c.brush.smoothing.catchUpOnEnd = false
+    c.flow = 1.0
+    c.stamp = StampParams { source: .Some([b.x.to_f64()+0.5,b.y.to_f64()+0.5]),aligned: b.aligned,
+        sampleLayer: stamp_layer_name(b),flipH: b.flip,rotation: b.angle.to_f64(),scale: [b.scale.to_f64(),b.scale.to_f64()] }
+    if b.sample != 2 { c.stamp.sourceLayer = .Some(b.layer) }
+    if b.aligned && b.paired { c.stamp.anchor = .Some([b.ax.to_f64()+0.5,b.ay.to_f64()+0.5]) }
+}
+
+priv fn stamp_marker(s: AppState) needs { Sdl } {
+    if s.stamp.tab != s.tab_id || (s.tool == .HealingBrush && s.healing.pattern > 0) { return }
+    let x = s.stamp.x
+    let y = s.stamp.y
+    if s.ink_drag is .Some(g) && !g.command.points.is_empty() {
+        let .Some(m) = stamp_map(g.command) else { return }
+        let p = g.command.points[g.command.points.len()-1u64]
+        let u = p[0]-m.ax
+        let v = p[1]-m.ay
+        x = std.f64.floor(m.sx+m.matrix[0]*u+m.matrix[1]*v).to_i32()
+        y = std.f64.floor(m.sy+m.matrix[2]*u+m.matrix[3]*v).to_i32()
+    }
+    if x < 0 || y < 0 || x >= s.doc.width() || y >= s.doc.height() { return }
+    let p = app_layout_canvas_to_screen(s.layout,x,y)
+    if !s.layout.viewport.contains(p.0,p.1) { return }
+    for u in 0i32..2 {
+        let color = if u == 0 { 0xff000000u32 } else { 0xffffffffu32 }
+        sdl_fill_rect(s.renderer,p.0-7,p.1-1+u,15,3-2*u,color)
+        sdl_fill_rect(s.renderer,p.0-1+u,p.1-7,3-2*u,15,color)
+    }
+}

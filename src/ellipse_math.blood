@@ -1,0 +1,13 @@
+namespace openshopblood.ellipse_math
+
+pub fn rim(v_radius: f32, v_distance: f32, v_gradient: f32) -> f32 {
+    if (v_gradient > 0.0) {
+        (0.5 + (((v_radius - v_distance) * v_distance) / v_gradient))
+    } else {
+        1.0
+    }
+}
+
+pub fn rotate(v_angle: f32, v_control: f32, v_signed: f32, v_jitter: f32) -> f32 {
+    (v_angle + (v_control + ((v_signed * v_jitter) * 180.0)))
+}

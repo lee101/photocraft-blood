@@ -1,0 +1,65 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct DualOptions {
+    mode: i32 = 0,
+    diameter: i32 = 65,
+    hardness: i32 = 60,
+    roundness: i32 = 100,
+    angle: i32 = 0,
+    spacing: i32 = 65,
+    scatter: i32 = 40,
+    count: i32 = 1,
+    both: bool = false,
+    flip: bool = false,
+}
+
+priv fn dual_tool(s: AppState) -> bool {
+    (stamp_active(s) || ((s.tool == .Brush || s.tool == .Eraser) && s.brush_shape == .Round)) && !mask_target(s)
+        && (rgb_brush_target(s.doc) || native_target(s.doc.channels) || component_active(s.doc.channels))
+}
+
+priv fn dual_name(mode: i32) -> str {
+    match mode {
+        1 => "multiply", 2 => "subtract", 3 => "darken", 4 => "overlay", 5 => "colorDodge",
+        6 => "colorBurn", 7 => "linearBurn", 8 => "hardMix", 9 => "linearHeight", 10 => "height",
+        _ => "off",
+    }
+}
+
+priv fn dual_settings(d: DualOptions) -> DualSettings {
+    if d.mode == 0 { return DualSettings {} }
+    // The primary command scales the secondary diameter from the 20 px preset.
+    DualSettings { enabled: true,mode: dual_name(d.mode),size: .Some(d.diameter.to_f64()/5.0),
+        hardness: d.hardness.to_f64()/100.0,roundness: d.roundness.to_f64()/100.0,angle: d.angle.to_f64(),
+        spacing: d.spacing.to_f64()/100.0,scatter: d.scatter.to_f64()/100.0,count: d.count.to_u32(),
+        bothAxes: d.both,flip: d.flip }
+}
+
+priv fn dual_label(d: DualOptions,row: i32) -> str {
+    match row {
+        0 => "Mode: ${dual_name(d.mode)}",
+        1 => "Diameter: ${d.diameter}% of primary",
+        2 => "Hardness: ${d.hardness}%",
+        3 => "Roundness: ${d.roundness}%",
+        4 => "Angle: ${d.angle} degrees",
+        5 => "Spacing: ${d.spacing}%",
+        6 => "Scatter: ${d.scatter}%",
+        7 => "Count: ${d.count}",
+        8 => if d.both { "Direction: Both axes" } else { "Direction: Perpendicular" },
+        _ => if d.flip { "Flip: On" } else { "Flip: Off" },
+    }
+}
+
+priv fn dual_change(mut d: DualOptions,row: i32,delta: i32,step: i32) {
+    if row == 0 { d.mode = (d.mode+11+delta)%11 }
+    if row == 1 { d.diameter = std.num.max(1,std.num.min(500,d.diameter+step)) }
+    if row == 2 { d.hardness = std.num.max(0,std.num.min(100,d.hardness+step)) }
+    if row == 3 { d.roundness = std.num.max(1,std.num.min(100,d.roundness+step)) }
+    if row == 4 { d.angle = (d.angle+540+step)%360-180 }
+    if row == 5 { d.spacing = std.num.max(1,std.num.min(1000,d.spacing+step)) }
+    if row == 6 { d.scatter = std.num.max(0,std.num.min(1000,d.scatter+step*5)) }
+    if row == 7 { d.count = std.num.max(1,std.num.min(16,d.count+delta)) }
+    if row == 8 { d.both = !d.both }
+    if row == 9 { d.flip = !d.flip }
+}

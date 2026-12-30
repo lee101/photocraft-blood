@@ -1,0 +1,52 @@
+namespace openshopblood
+
+priv fn test_ui_bright_layer(mut s: AppState,rgb: bool) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let old = s.doc.layers.layers[0].canvas.pixels[0]
+    if rgb {
+        // The default white document sits at a fixed point of the modern curve.
+        s.doc.layers.layers[0].canvas.pixels[0] = 0xff735abau32
+        if !s.doc.refresh_composite() { return false }
+    }
+    let pixels = s.doc.composite.pixels.clone()
+    let count = s.doc.layer_count()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    for i in 0..3 {
+        handle_mouse_down(mut s,55,12,0u16)
+        if rgb {
+            handle_mouse_down(mut s,90,515,0u16)
+            handle_mouse_down(mut s,90,if i == 0 { 418 } else { 82 },0u16)
+        } else { handle_mouse_down(mut s,90,if i == 0 { 706 } else { 274 },0u16) }
+        if s.file_mode != .PressTone || s.tone_dialog.kind != .BrightnessContrast || s.tone_dialog.pixel.is_some() { return false }
+        if i == 0 {
+            handle_mouse_down(mut s,x+220,y+105,0u16)
+            handle_mouse_up(mut s,x+220,y+105)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_LEFT,KMOD_SHIFT)
+        } else if i == 1 {
+            handle_mouse_down(mut s,x+32,y+390,0u16)
+            handle_mouse_up(mut s,x+32,y+390)
+        } else { handle_key(mut s,SDLK_l,0u16) }
+        render_frame(mut s)
+        if s.doc.layer_count() != count+1 { return false }
+        if i == 0 && s.doc.composite.pixels == pixels { return false }
+        handle_key(mut s,if i == 1 { SDLK_ESCAPE } else { SDLK_RETURN },0u16)
+        render_frame(mut s)
+        let p = s.doc.layers.layers[s.doc.active_layer().to_u64()].node.adjustment.bright
+        if p.legacy != (i == 2) || p.brightness != 75.0f32 || p.contrast != -10.0f32 { return false }
+    }
+    let file = if rgb { "test-artifacts/rgb-bright.psd" } else { "test-artifacts/ink-bright.psd" }
+    let .Ok(_) = s.doc.save(file) else { return false }
+    let .Ok(copy) = Document.open(file) else { return false }
+    if copy.layer_count() != count+1 || copy.composite.pixels != s.doc.composite.pixels { return false }
+    let p = copy.layers.layers[count.to_u64()].node.adjustment.bright
+    if !p.legacy || p.brightness != 75.0f32 || p.contrast != -10.0f32 { return false }
+    for _ in 0..2 { handle_key(mut s,SDLK_z,KMOD_CTRL); render_frame(mut s) }
+    if s.doc.layer_count() != count || s.doc.composite.pixels != pixels { return false }
+    if rgb {
+        s.doc.layers.layers[0].canvas.pixels[0] = old
+        s.history = HistoryStack.new(APP_MAX_HISTORY)
+        if !s.doc.refresh_composite() { return false }
+    }
+    true
+}

@@ -1,0 +1,13 @@
+namespace openshopblood.smoothing_math
+
+pub fn advance(v_start: f64, v_target: f64, v_fraction: f64) -> f64 {
+    (v_start + ((v_target - v_start) * v_fraction))
+}
+
+pub fn string_pull(v_distance: f64, v_length: f64) -> f64 {
+    ((v_distance - v_length) / v_distance)
+}
+
+pub fn speed_fraction(v_elapsed: f64, v_remainder: f64) -> f64 {
+    ((v_elapsed - v_remainder) / v_elapsed)
+}

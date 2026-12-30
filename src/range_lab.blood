@@ -1,0 +1,130 @@
+namespace openshopblood
+
+priv struct LabBox {
+    lo: [f32; 3] = [0.0f32,0.0f32,0.0f32],
+    hi: [f32; 3] = [0.0f32,0.0f32,0.0f32],
+    ready: bool = false,
+}
+
+priv fn range_decode(level: f32) -> f64 {
+    let x = level.to_f64()
+    let linear = if x < 0.04045 { x/12.92 } else { std.f64.pow((x+0.055)/1.055,2.4) }
+    linear.to_f32().to_f64()
+}
+
+priv fn range_xyz(v: f32) -> f32 {
+    if v > 216.0f32/24389.0f32 {
+        // Positive normalized XYZ only. Divide the biased exponent by three,
+        // then refine the cube root in double precision before Lab rounding.
+        let x = v.to_f64()
+        let y = std.f64.from_bits(x.to_bits()/3u64+(682u64<<52))
+        for step in 0i32..4i32 { y = (2.0*y+x/(y*y))/3.0 }
+        y.to_f32()
+    }
+    else { ((24389.0f32/27.0f32)*v+16.0f32)/116.0f32 }
+}
+
+priv fn range_ab(v: f32) -> f32 {
+    let a = ramp_unit((v+128.0f32)/255.0f32)*255.0f32-128.0f32
+    round_to_i32(a.to_f64()).to_f32()
+}
+
+priv fn range_lab(rgb: [f32; 3]) -> [f32; 3] {
+    range_linear_lab(range_decode(rgb[0]),range_decode(rgb[1]),range_decode(rgb[2]))
+}
+
+priv fn range_linear_lab(r: f64,g: f64,b: f64) -> [f32; 3] {
+    let x = range_xyz(openshopblood.range_math.x(r,g,b).to_f32()/0.9642f32)
+    let y = range_xyz(openshopblood.range_math.y(r,g,b).to_f32())
+    let z = range_xyz(openshopblood.range_math.z(r,g,b).to_f32()/0.8249f32)
+    let l = ramp_unit((116.0f32*y-16.0f32)/100.0f32)*100.0f32
+    [round_to_i32((l*2.55f32).to_f64()).to_f32()/2.55f32,range_ab(500.0f32*(x-y)),range_ab(200.0f32*(y-z))]
+}
+
+// A minus click trims each face separately. Its effect depends on the
+// range built by all earlier clicks, not just on the last positive point.
+priv fn range_sample(mut box: LabBox,lab: [f32; 3],remove: bool,fuzz: f32) {
+    if !box.ready { box.lo = lab; box.hi = lab; box.ready = true; return }
+    for k in 0u64..3u64 {
+        let m = lab[k]
+        let lo = box.lo[k]
+        let hi = box.hi[k]
+        if !remove {
+            box.lo[k] = std.num.min(lo,m)
+            box.hi[k] = std.num.max(hi,m)
+        } else if m > lo && m < hi {
+            if m-lo < hi-m { box.lo[k] = m } else { box.hi[k] = m }
+        } else {
+            let width = if k == 0u64 { fuzz/2.55f32 } else { fuzz*256.0f32/255.0f32/3.0f32 }
+            let step = width/5.0f32
+            if step <= 0.0f32 { continue }
+            let d = if m <= lo { lo-m } else { m-hi }
+            let n = std.f64.floor((d/step).to_f64()).to_f32()+1.0f32
+            if n > 5.0f32 { continue }
+            if m <= lo { box.lo[k] = std.num.min(hi,m+n*step) }
+            else { box.hi[k] = std.num.max(lo,m-n*step) }
+        }
+    }
+}
+
+priv fn range_curve(t: f32) -> f32 {
+    if t <= 0.5f32 { 1.0f32-2.0f32*t*t }
+    else if t < 1.0f32 { 2.0f32*(1.0f32-t)*(1.0f32-t) } else { 0.0f32 }
+}
+
+priv fn range_coverage(lab: [f32; 3],box: LabBox,fuzz: f32) -> f32 {
+    let d = 0.0f32
+    for k in 0u64..3u64 {
+        let a = box.lo[k]-lab[k]
+        let b = lab[k]-box.hi[k]
+        let out = std.num.max(0.0f32,std.num.max(a,b))
+        if k == 0u64 { out *= 2.55f32 }
+        else if fuzz > 0.0f32 {
+            if b > 0.0f32 { out = b+0.5f32 }
+            else if a > 0.0f32 { out = std.num.max(0.0f32,a-0.5f32) }
+            out *= 3.0f32
+        }
+        d = std.num.max(d,out)
+    }
+    if fuzz <= 0.0f32 { return if d < 0.5f32 { 1.0f32 } else { 0.0f32 } }
+    let value = range_curve(d/(fuzz*256.0f32/255.0f32))
+    std.num.min(255,(value*256.0f32).to_i32()).to_f32()/255.0f32
+}
+
+priv fn range_hue(rgb: [f32; 3],center: f32) -> f32 {
+    let r = rgb[0]
+    let g = rgb[1]
+    let b = rgb[2]
+    let mx = std.num.max(r,std.num.max(g,b))
+    let chroma = mx-std.num.min(r,std.num.min(g,b))
+    if chroma <= 0.0f32 { return 0.0f32 }
+    let h = if mx == r { (g-b)/chroma } else if mx == g { (b-r)/chroma+2.0f32 } else { (r-g)/chroma+4.0f32 }
+    if h < 0.0f32 { h += 6.0f32 }
+    let delta = h*60.0f32-center
+    if delta < 0.0f32 { delta += 360.0f32 }
+    ramp_unit(ramp_unit(1.0f32-std.num.min(delta,360.0f32-delta)/60.0f32)*chroma*(2.0f32-mx))
+}
+
+priv fn range_skin(rgb: [f32; 3],fuzz: f32) -> f32 {
+    let r = rgb[0]*255.0f32
+    let g = rgb[1]*255.0f32
+    let b = rgb[2]*255.0f32
+    let y = 0.299f32*r+0.587f32*g+0.114f32*b
+    let cb = 128.0f32-0.168736f32*r-0.331264f32*g+0.5f32*b-104.0f32
+    let cr = 128.0f32+0.5f32*r-0.418688f32*g-0.081312f32*b-158.0f32
+    let cos = 0.76604444f32
+    let sin = -0.6427876f32
+    let d = std.f64.hypot(((cos*cb+sin*cr)/22.0f32).to_f64(),((cos*cr-sin*cb)/14.0f32).to_f64()).to_f32()
+    let chroma = ramp_unit(1.0f32-(d-1.0f32)/std.num.max(0.001f32,fuzz/100.0f32))
+    chroma*ramp_unit((y-25.0f32)/30.0f32)*ramp_unit((250.0f32-y)/20.0f32)
+}
+
+priv fn range_tone(rgb: [f32; 3],lo: f32,hi: f32,fuzz: f32) -> f32 {
+    let tone = ramp_unit(0.3f32*rgb[0]+0.59f32*rgb[1]+0.11f32*rgb[2])*255.0f32
+    if tone >= lo-0.001f32 && tone <= hi+0.001f32 { return 1.0f32 }
+    let d = if tone < lo { lo-tone } else { tone-hi }
+    let width = fuzz/100.0f32*(if tone < lo { lo } else { 255.0f32-hi })
+    if d >= width { return 0.0f32 }
+    let u = 1.0f32-d/width
+    if u < 0.5f32 { 2.0f32*u*u } else { 1.0f32-2.0f32*(1.0f32-u)*(1.0f32-u) }
+}

@@ -1,0 +1,51 @@
+namespace openshopblood
+
+test "Cutout regions merge by shared border, break ties by raster id and retain mean color" {
+    let rgb = Vec.filled(81u64,[0.0f32; 4])
+    for y in 0u64..9u64 {
+        for x in 4u64..9u64 { rgb[y*9u64+x] = [1.0f32; 4] }
+    }
+    for y in 0u64..9u64 { rgb[y*9u64+4u64] = [0.5f32; 4] }
+    let e = art_new(ART_CUTOUT)
+    e.b = 0.0
+    let ids = Vec.filled(rgb.len(),-1i32)
+    let colors = cut_regions(rgb,9,9,e,mut ids)
+    assert colors.len() == 2u64 && ids[4] == 0 && ids[5] == 1
+    assert colors[0][0] == 0.1f32 && colors[1][0] == 1.0f32
+    e.b = 4.0
+    let all = cut_trace(rgb,9,9,e)
+    assert all.regions.len() == 1u64 && all.regions[0].color[0] == 0.5f32
+}
+
+test "Cutout traces closed islands and clips shared boundaries without changing alpha" {
+    let .Some(c) = Canvas.new(513,29) else { assert false }
+    for y in 0i32..29i32 {
+        for x in 0i32..513i32 {
+            let bright = x >= 245 && x < 268 && y >= 5 && y < 24
+            c.pixels[(y*513+x).to_u64()] = if bright { 0x80ffffffu32 } else { 0x40000000u32 }
+        }
+    }
+    let item = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    item.art = [art_new(ART_CUTOUT)]
+    art_render(mut c,item,[],.None,true)
+    for y in 8u64..21u64 {
+        for x in 250u64..262u64 { assert c.pixels[y*513u64+x] == 0x80ffffffu32 }
+    }
+    assert c.pixels[512] == 0x40000000u32 && c.pixels[0] == 0x40000000u32
+}
+
+test "Cutout preserves a single pixel and ignores a hidden tracing stage" {
+    let .Some(c) = Canvas.new(1,1) else { assert false }
+    c.pixels[0] = 0x40173bcau32
+    let item = fx_default(.FilterGallery,os_filter_default_params(.FilterGallery))
+    item.art = [art_new(ART_CUTOUT)]
+    art_render(mut c,item,[],.None,true)
+    assert c.pixels[0] == 0x40173bcau32
+    item.art[0].visible = false
+    item.art.push(art_new(ART_WATERCOLOR))
+    let a = c.clone()
+    art_render(mut a,item,[],.None,true)
+    item.art = [art_new(ART_WATERCOLOR)]
+    art_render(mut c,item,[],.None,true)
+    assert a.pixels == c.pixels
+}

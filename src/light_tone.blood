@@ -1,0 +1,129 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct LightSettings {
+    values: [f32; 6] = [0.0f32; 6],
+    original: bool = false,
+}
+
+priv struct LtTone {
+    width: u64 = 0u64,
+    height: u64 = 0u64,
+    scale: f32 = 1.0f32,
+    stride: u64 = 0u64,
+    exposure: Vec<f32> = [],
+    contrast: Vec<f32> = [],
+    highlights: LtMove = LtMove {},
+    shadows: LtMove = LtMove {},
+    whites: Vec<f32> = [],
+    blacks: Vec<f32> = [],
+    clip_white: bool = false,
+    clip_black: bool = false,
+}
+
+priv fn lt_map(mut cells: Vec<[f32; 4]>,row: [f32],channels: bool) {
+    for cell in mut cells {
+        if cell[3] <= 0.0f32 { continue }
+        let c = lt_curve([cell[0],cell[1],cell[2]],row,channels)
+        cell = [c[0],c[1],c[2],cell[3]]
+    }
+}
+
+priv fn lt_resolve(p: LightSettings,mut cells: Vec<[f32; 4]>,w: u64,h: u64,f: u64,stride: u64) -> LtTone {
+    let v = p.values
+    let t = LtTone { width: w,height: h,scale: 1.0f32/f.to_f32(),stride,clip_white: v[4] > 0.0f32,clip_black: v[5] < 0.0f32 }
+    if v[0] != 0.0f32 {
+        t.exposure = lt_interp(lt_data_exposures(),lt_data_curves(),v[0])
+        lt_map(mut cells,t.exposure,true)
+    }
+    if v[1] != 0.0f32 {
+        t.contrast = lt_contrast(v[1],lt_stats(cells))
+        lt_map(mut cells,t.contrast,true)
+    }
+    if v[2] != 0.0f32 { t.highlights = lt_moves(mut cells,w,h,f == 1u64,v[2],false) }
+    if v[3] != 0.0f32 { t.shadows = lt_moves(mut cells,w,h,f == 1u64,v[3],true) }
+    if v[4] != 0.0f32 {
+        t.whites = if t.clip_white { lt_whites(v[4],lt_stats(cells)) }
+            else { lt_interp(lt_data_whites_at(),lt_data_whites_down(),v[4]) }
+        if t.clip_black { lt_map(mut cells,t.whites,t.clip_white) }
+    }
+    if v[5] != 0.0f32 {
+        t.blacks = if t.clip_black { lt_blacks(v[5],lt_stats(cells)) }
+            else { lt_interp(lt_data_blacks_at(),lt_data_blacks(),v[5]) }
+    }
+    t
+}
+
+priv fn lt_shift(c: [f32; 3],m: LtMove,t: LtTone,k: u64,shadow: bool) -> [f32; 3] {
+    let d = 0.0f32
+    if m.b.is_empty() { d = m.a[k] }
+    else {
+        let x = ((k%t.stride).to_f32()+0.5f32)*t.scale-0.5f32
+        let y = ((k/t.stride).to_f32()+0.5f32)*t.scale-0.5f32
+        let a = lt_sample(m.a,t.width,t.height,x,y)
+        let b = lt_sample(m.b,t.width,t.height,x,y)
+        d = std.num.max(-6.0f32,std.num.min(6.0f32,a*lt_level(c)+b))
+    }
+    if shadow { d = lt_keep(d,lt_level(c)) }
+    lt_moved(c,d,m.color)
+}
+
+priv fn lt_linear(v: f32,table: [f32]) -> f32 {
+    if table.len == 256u64 {
+        let j = ink_byte8(v)
+        if v == j.to_f32()/255.0f32 { return table[j.to_u64()] }
+    }
+    photo_linear(v)
+}
+
+priv fn lt_pixel(base: [f32; 5],t: LtTone,k: u64,table: [f32]) -> [f32; 5] {
+    if base[4] <= 0.0f32 { return base }
+    let c = [lt_linear(base[0],table),lt_linear(base[1],table),lt_linear(base[2],table)]
+    if !t.exposure.is_empty() { c = lt_curve(c,t.exposure,true) }
+    if !t.contrast.is_empty() { c = lt_curve(c,t.contrast,true) }
+    if !t.highlights.a.is_empty() { c = lt_shift(c,t.highlights,t,k,false) }
+    if !t.shadows.a.is_empty() { c = lt_shift(c,t.shadows,t,k,true) }
+    if !t.whites.is_empty() { c = lt_curve(c,t.whites,t.clip_white) }
+    if !t.blacks.is_empty() { c = lt_curve(c,t.blacks,t.clip_black) }
+    [ramp_unit(photo_gamma(c[0])),ramp_unit(photo_gamma(c[1])),ramp_unit(photo_gamma(c[2])),base[3],base[4]]
+}
+
+priv fn lt_reads_image(p: LightSettings) -> bool {
+    let v = p.values
+    v[1] != 0.0f32 || v[2] != 0.0f32 || v[3] != 0.0f32 || v[4] > 0.0f32 || v[5] < 0.0f32
+}
+
+// Measure a bounded, alpha-weighted copy of the input, before this layer's mask.
+priv fn lt_measure(s: LayerStack,tree: PressTree,initial: [f32; 5],pixels: [u32],p: LightSettings) -> LtTone {
+    let width = s.width.to_u64()
+    let height = s.height.to_u64()
+    let f = (std.num.max(width,height)+383u64)/384u64
+    let w = (width+f-1u64)/f
+    let h = (height+f-1u64)/f
+    let cells: Vec<[f32; 4]> = []
+    if lt_reads_image(p) {
+        let blank: Vec<f32> = []
+        for j in 0u64..h {
+            for i in 0u64..w {
+                let sum = [0.0f64; 4]
+                for y in (j*f)..std.num.min(height,(j+1u64)*f) {
+                    for x in (i*f)..std.num.min(width,(i+1u64)*f) {
+                        let k = y*width+x
+                        let v = if pixels.len == 0u64 { press_scope(s,tree,s.layers.len(),k,initial,blank,blank) }
+                            else { let a = ramp_rgba(pixels[k]); [a[0],a[1],a[2],0.0f32,a[3]] }
+                        if v[4] <= 0.0f32 { continue }
+                        for u in 0u64..3u64 { sum[u] += lt_linear(v[u],tree.photo_decode).to_f64()*v[4].to_f64() }
+                        sum[3] += v[4].to_f64()
+                    }
+                }
+                let c = [0.0f32; 4]
+                if sum[3] > 0.0 {
+                    for u in 0u64..3u64 { c[u] = (sum[u]/sum[3]).to_f32() }
+                    c[3] = 1.0f32
+                }
+                cells.push(c)
+            }
+        }
+    }
+    lt_resolve(p,mut cells,w,h,f,width)
+}

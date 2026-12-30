@@ -1,0 +1,85 @@
+namespace openshopblood
+
+test "Linked Smart Object masks follow placement once, with unlinked masks fixed" {
+    let .Some(d) = Document.new(32, 20, 0u32) else { assert false }
+    let .Some(c) = Canvas.new(8, 8) else { assert false }
+    c.clear(0xff887766u32)
+    let .Ok(bytes) = encode_png(c, true, 0, true) else { assert false }
+    let q: Vec<f64> = [0.0, 0.0, 8.0, 0.0, 8.0, 8.0, 0.0, 8.0]
+    assert d.smart_place(bytes, "square.png", q)
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideAll" })
+    assert d.layers.set_mask_pixel(1, 2, 3, 255u8)
+    assert d.translate_active(5, 2)
+    assert d.composite.get_pixel(7, 5) == 0xff887766u32 && d.composite.get_pixel(12, 7) == 0u32
+    let large: Vec<f64> = [0.0, 0.0, 16.0, 0.0, 16.0, 16.0, 0.0, 16.0]
+    assert d.smart_transform(large)
+    assert d.layers.layers[1].mask.get_pixel(4,6) == mask_color(143u8)
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.linked", linked: .Some(false) })
+    assert d.translate_active(9, 0)
+    assert d.layers.layers[1].mask.get_pixel(4,6) == mask_color(143u8)
+    assert d.composite.get_pixel(13,6) == 0u32
+}
+
+test "Application bakes disabled coverage once, including all RGB8 alpha pairs" {
+    let .Some(d) = Document.new(256, 256, 0u32) else { assert false }
+    for p in 0u64..65536u64 { d.layers.layers[0].canvas.pixels[p] = (p.to_u32() << 24) | 0x4466aau32 }
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.fromTransparency" })
+    for p in 0u64..65536u64 {
+        assert d.layers.layers[0].mask.pixels[p] == mask_color((p % 256u64).to_u8())
+        assert d.layers.layers[0].canvas.pixels[p] == 0xff4466aau32
+        d.layers.layers[0].canvas.pixels[p] = ((p.to_u32() >> 8) << 24) | 0x4466aau32
+    }
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.enabled", enabled: .Some(false) })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.apply" })
+    assert !d.layers.layers[0].has_mask
+    for p in 0u64..65536u64 {
+        let a = (((p % 256u64) * (p / 256u64) + 127u64) / 255u64).to_u32()
+        assert d.layers.layers[0].canvas.pixels[p] == ((a << 24) | 0x4466aau32)
+    }
+}
+
+test "Linked masks move with raster, unlinked masks stay put and transfer without aliasing" {
+    let .Some(d) = Document.new(8, 4, 0u32) else { assert false }
+    assert d.layers.add("Pixels", 0xff112233u32) == 1
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideAll" })
+    assert d.layers.set_mask_pixel(1, 1, 0, 180u8)
+    assert d.translate_active(2, 0)
+    assert d.layers.layers[1].mask.pixels[3] == mask_color(180u8)
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.linked" })
+    assert d.translate_active(1, 0)
+    assert d.layers.layers[1].mask.pixels[3] == mask_color(180u8)
+    assert d.layers.add_group("Folder") == 2
+    let src = d.layers.layers[1].node.id
+    let dest = d.layers.layers[2].node.id
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.moveTo", layer: .Some(src), to: dest, copy: true })
+    assert !d.layers.layers[2].mask_linked && d.layers.layers[2].mask_default == 0u8
+    assert d.mask_paint(ScriptCommand { op: "invert_rgb" })
+    assert d.layers.layers[2].mask.pixels[3] == mask_color(75u8)
+    assert d.layers.layers[1].mask.pixels[3] == mask_color(180u8)
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.apply" })
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.moveTo", layer: .Some(src), to: dest })
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.moveTo", layer: .Some(src), to: dest, replace: true })
+    assert !d.layers.layers[1].has_mask && d.layers.layers[2].mask.pixels[3] == mask_color(180u8)
+    let .Some(bytes) = psd_encode_layers(d.layers, 0u32) else { assert false }
+    let .Some(loaded) = psd_decode_layers(bytes) else { assert false }
+    assert !loaded.layers[2].mask_linked && loaded.layers[2].mask.pixels[3] == mask_color(180u8)
+}
+
+test "Selection masks consume fractional coverage, unlock Background and honor inherited locks" {
+    let .Some(d) = Document.new(3, 1, 0xffffffffu32) else { assert false }
+    assert d.set_layer_locked(0, true)
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealSelection" })
+    assert d.layers.layers[0].locked && !d.layers.layers[0].has_mask
+    d.selection.select_all()
+    d.selection.mask[0] = 192u8
+    assert d.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideSelection" })
+    assert !d.selection.active && !d.layers.layers[0].locked && d.layers.layers[0].protection == 0u32
+    assert d.composite.pixels[0] >> 24 == 63u32 && d.composite.pixels[1] == 0u32
+    d.selection.select_rect(1, 0, 1, 0, .Replace)
+    assert d.mask_paint(ScriptCommand { op: "fill", color: 0xffffffffu32 })
+    assert d.layers.layers[0].mask.pixels[0] == mask_color(63u8) && d.layers.layers[0].mask.pixels[1] == 0xffffffffu32
+    assert d.layers.add_group("Parent") == 1 && d.layers.move_into(0, 1)
+    assert d.set_layer_locked(1, true) && d.select_layer(0)
+    assert !d.layer_mask_command(ScriptCommand { op: "layer.layerMask.delete" })
+    assert !d.mask_paint(ScriptCommand { op: "invert_rgb" })
+}

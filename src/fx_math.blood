@@ -1,0 +1,17 @@
+namespace openshopblood.fx_math
+
+pub fn coverage(v_a: f32, v_b: f32, v_weight: f32) -> f32 {
+    (v_a + ((v_b - v_a) * v_weight))
+}
+
+pub fn mix(v_base: f32, v_blend: f32, v_a: f32, v_b: f32, v_weight: f32) -> f32 {
+    (((v_base * v_a) * (1.0 - v_weight)) + ((v_blend * v_b) * v_weight))
+}
+
+pub fn over(v_base: f32, v_top: f32, v_blend: f32, v_a: f32, v_b: f32) -> f32 {
+    (((((1.0 - v_b) * v_a) * v_base) + (((1.0 - v_a) * v_b) * v_top)) + ((v_b * v_a) * v_blend))
+}
+
+pub fn slide(v_sum: f32, v_add: f32, v_remove: f32) -> f32 {
+    (v_sum + (v_add - v_remove))
+}

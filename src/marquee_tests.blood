@@ -1,0 +1,46 @@
+namespace openshopblood
+
+test "Marquee measures tiny ellipses before clipping" {
+    let .Some(s) = Selection.new(6,6) else { assert false }
+    let c = MarqueeCommand { x: -2,y: 1,width: 3,height: 3,ellipse: true }
+    marquee_apply(mut s,c)
+    assert s.mask[6] == 112u8 && s.mask[12] == 224u8 && s.mask[18] == 112u8
+    c.antiAlias = false
+    marquee_apply(mut s,c)
+    assert s.mask[6] == 0u8 && s.mask[12] == 255u8
+    c.x = 0
+    c.width = 1
+    marquee_apply(mut s,c)
+    assert !s.active
+    assert marquee_reply(s,c) == "{\"noPixels\":true}"
+}
+
+test "Marquee subtract before and after feathering uses distinct arithmetic" {
+    let .Some(s) = Selection.new(6,6) else { assert false }
+    let c = MarqueeCommand { x: 1,y: 1,width: 2,height: 2,ellipse: true }
+    marquee_apply(mut s,c)
+    assert s.mask[7] == 128u8
+    c.mode = "subtract"
+    marquee_apply(mut s,c)
+    assert s.mask[7] == 64u8
+    assert marquee_reply(s,c) == "{\"noPixelsAbove50Percent\":true}"
+    c.feather = 0.05f32
+    marquee_apply(mut s,c)
+    assert !s.active
+}
+
+test "Marquee row spans match individual samples at wide and tall aspect ratios" {
+    for width in [64i32,128,307,2048] {
+        for height in [2i32,3,4,61,1025] {
+            for aa in [true,false] {
+                let c = MarqueeCommand { x: -7,y: 0,width,height,ellipse: true,antiAlias: aa }
+                let e = marquee_ellipse(c)
+                let row = Vec.filled((width-7).to_u64(),0u8)
+                for y in [0i32,1,height/2,height-1] {
+                    marquee_row(mut row,e,c,0,width-7,y)
+                    for x in 0..(width-7) { assert row[x.to_u64()] == marquee_level(e,c,x,y) }
+                }
+            }
+        }
+    }
+}

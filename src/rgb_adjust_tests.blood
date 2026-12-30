@@ -1,0 +1,31 @@
+namespace openshopblood
+
+test "RGB threshold uses weighted whole levels, includes the cutoff, and reuses only identical pixels" {
+    let .Some(d) = Document.new(6,1,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels = [0xff7f7f7fu32,0xff808080u32,0xff808080u32,0xffff0000u32,0xff00ff00u32,0xff0000ffu32]
+    let source = d.layers.layers[0].canvas.pixels.clone()
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.newAdjustmentLayer.threshold" }) == 1
+    let black = 0xff000000u32
+    let white = 0xffffffffu32
+    let expected: Vec<u32> = [black,white,white,black,white,black]
+    assert d.composite.pixels == expected
+    let direct = source.clone()
+    assert rgb_adjust_render(d.layers,mut direct,0u32,0,false)
+    assert direct == expected
+    assert press_adjust_edit(mut d,PressAdjust { op: "layer.setAdjustment",level: 77 }) == 1
+    assert d.composite.pixels[3] == black && d.layers.layers[0].canvas.pixels == source
+}
+
+test "RGB curves snap each channel before master and rebuild from history settings" {
+    let rows = tone_rows()
+    rows[0].rgb = true
+    rows[1].curve.points[1].y = 0.5f32
+    rows[0].curve.points[0].y = 1.0f32
+    rows[0].curve.points[1].y = 0.0f32
+    assert tone_prepare(mut rows,true)
+    assert ink_byte8(rows[1].table[4095]) == 127u8
+    assert ink_byte8(rows[2].table[4095]) == 0u8
+    let saved = tone_settings(rows)
+    assert saved[0].rgb && tone_prepare(mut saved,true)
+    assert saved[1].table == rows[1].table
+}

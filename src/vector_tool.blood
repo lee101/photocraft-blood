@@ -1,0 +1,342 @@
+namespace openshopblood
+
+pub struct VectorEditor {
+    pub shape_spec: Option<ShapeSpec>,
+    pub draft: VectorMask,
+    pub document_path: bool,
+    pub path_name: str,
+    pub operation: i32,
+    pub mode: i32,
+    pub start: PathPoint,
+    pub dragging: bool,
+    pub contour: u64,
+    pub knot: u64,
+    pub handle: i32,
+}
+
+pub fn VectorEditor.new() -> VectorEditor {
+    VectorEditor { shape_spec: .None, draft: VectorMask.new(), document_path: false, path_name: "", operation: 1, mode: 0, start: PathPoint { x: 0.0, y: 0.0 },
+        dragging: false, contour: 0u64, knot: 0u64, handle: 0 }
+}
+
+priv fn vm_knot(x: f64, y: f64, dx: f64, dy: f64) -> VectorKnot {
+    VectorKnot { anchor: PathPoint { x,y }, incoming: PathPoint { x: x-dx, y: y-dy },
+        outgoing: PathPoint { x: x+dx, y: y+dy }, smooth: dx != 0.0 || dy != 0.0 }
+}
+
+priv fn vm_shape(a: PathPoint, b: PathPoint, oval: bool) -> VectorContour {
+    let x = (a.x+b.x)*0.5
+    let y = (a.y+b.y)*0.5
+    let rx = std.f64.abs(x-a.x)
+    let ry = std.f64.abs(y-a.y)
+    let k = 0.5522847498307936
+    let knots: Vec<VectorKnot> = if oval {
+        [vm_knot(x,y-ry,k*rx,0.0),vm_knot(x+rx,y,0.0,k*ry),
+         vm_knot(x,y+ry,-k*rx,0.0),vm_knot(x-rx,y,0.0,-k*ry)]
+    } else {
+        [vm_knot(x-rx,y-ry,0.0,0.0),vm_knot(x+rx,y-ry,0.0,0.0),
+         vm_knot(x+rx,y+ry,0.0,0.0),vm_knot(x-rx,y+ry,0.0,0.0)]
+    }
+    VectorContour { knots, closed: true, op: 1 }
+}
+
+priv fn vm_available(s: AppState, row: i32) -> bool {
+    let i = s.doc.active_layer()
+    let l = s.doc.layers.layers[i.to_u64()]
+    if mask_locked(s.doc.layers,i) && !(i == 0 && l.protection == 5u32 && l.vector.is_none()) { return false }
+    if row < 2 { return l.vector.is_none() }
+    if row < 4 { return true }
+    if l.vector is .Some(vm) { return row != 4 || !vm.contours.is_empty() }
+    false
+}
+
+priv fn vm_dialog(s: AppState) needs { Sdl, std.Unsafe } {
+    let ren = s.renderer
+    let vm = s.doc.layers.layers[s.doc.active_layer().to_u64()].vector
+    let enabled = match vm { .Some(v) => v.enabled, .None => true }
+    let linked = match vm { .Some(v) => v.linked, .None => true }
+    let names: [str; 11] = ["Reveal All", "Hide All", if vm.is_none() { "Draw Rectangle" } else { "Replace with Rectangle" },
+        if vm.is_none() { "Draw Ellipse" } else { "Replace with Ellipse" }, "Edit Points", "Invert",
+        if enabled { "Disable" } else { "Enable" }, if linked { "Unlink" } else { "Link" },
+        "Properties...", "Rasterize to Layer Mask", "Delete Vector Mask"]
+    sdl_fill_rect(ren,52,54,238,391,0xff17181cu32)
+    sdl_fill_rect(ren,48,50,238,391,0xff30313au32)
+    sdl_draw_rect(ren,48,50,238,391,0xff666973u32)
+    sdl_draw_text(ren,s.font,"Vector Mask",63,62,0xffffffffu32)
+    sdl_draw_text(ren,s.font,"Esc",242,62,0xffb9c1cfu32)
+    for row in 0i32..11i32 {
+        let y = 90+row*31
+        let ok = vm_available(s,row)
+        sdl_fill_rect(ren,58,y,218,28,if ok { 0xff404654u32 } else { 0xff2b2c34u32 })
+        sdl_draw_text(ren,s.font,names[row.to_u64()],68,y+5,if ok { 0xfff4f6fau32 } else { 0xff878993u32 })
+    }
+}
+
+priv fn vm_click(mut s: AppState, x: i32, y: i32) {
+    s.file_mode = .None
+    if x < 58 || x >= 276 || y < 90 || y >= 431 || (y-90)%31 >= 28 { return }
+    let row = (y-90)/31
+    if !vm_available(s,row) { return }
+    let j = s.doc.active_layer().to_u64()
+    if row >= 2 && row <= 4 {
+        s.vector_editor = VectorEditor.new()
+        if s.doc.layers.layers[j].vector is .Some(vm) { s.vector_editor.draft = vm.clone() }
+        s.vector_editor.mode = row
+        s.file_mode = .VectorDraw
+        s.status = "Drag to draw or adjust the path"
+        return
+    }
+    if row == 8 {
+        let .Some(vm) = s.doc.layers.layers[j].vector else { return }
+        s.mask_dialog = MaskDialog.new(vm.properties,s.doc.dirty)
+        s.mask_dialog.vector = true
+        s.file_mode = .MaskProperties
+        return
+    }
+    let op = match row {
+        0 => "layer.vectorMask.revealAll", 1 => "layer.vectorMask.hideAll",
+        5 => "layer.vectorMask.edit", 6 => "layer.vectorMask.enabled",
+        7 => "layer.vectorMask.linked", 9 => "layer.rasterize.vectorMask", _ => "layer.vectorMask.delete"
+    }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.matte = .Some(s.doc.background_color)
+    if !s.doc.vector_command(ScriptCommand { op, invert: row == 5 }) { s.status = "Vector mask unavailable"; return }
+    s.history.record(move before)
+    s.needs_composite = true
+    s.status = "Vector mask updated"
+    if row == 9 { mask_select(mut s) }
+}
+
+priv fn vm_screen(s: AppState, p: PathPoint) -> (i32,i32) {
+    app_layout_canvas_to_screen(s.layout,p.x.to_i32(),p.y.to_i32())
+}
+
+priv fn vm_down(mut s: AppState, x: i32, y: i32) {
+    let .Some(p) = app_layout_screen_to_canvas(s.layout,x,y) else { return }
+    s.vector_editor.start = PathPoint { x: p.0.to_f64(), y: p.1.to_f64() }
+    if s.vector_editor.mode == 5 {
+        let i = s.vector_editor.contour
+        if i == s.vector_editor.draft.contours.len() {
+            if i >= 4096u64 { return }
+            let op = s.vector_editor.operation
+            s.vector_editor.draft.contours.push(VectorContour { knots: [], closed: false, op })
+        }
+        let n = s.vector_editor.draft.contours[i].knots.len()
+        if n >= 65535u64 { return }
+        if n >= 2u64 {
+            let a = vm_screen(s,s.vector_editor.draft.contours[i].knots[0].anchor)
+            if vm_norm((a.0-x).to_f64(),(a.1-y).to_f64()) < 8.0 {
+                s.vector_editor.draft.contours[i].closed = true
+                s.vector_editor.mode = 4
+                s.vector_editor.dragging = false
+                return
+            }
+        }
+        let a = s.vector_editor.start
+        s.vector_editor.draft.contours[i].knots.push(vm_knot(a.x,a.y,0.0,0.0))
+        s.vector_editor.knot = n
+        s.vector_editor.dragging = true
+        return
+    }
+    s.vector_editor.dragging = s.vector_editor.mode != 4
+    if s.vector_editor.dragging { return }
+    let best = 81.0
+    for i in 0u64..s.vector_editor.draft.contours.len() {
+        let sub = s.vector_editor.draft.contours[i]
+        for j in 0u64..sub.knots.len() {
+            let k = sub.knots[j]
+            let handle = 0i32
+            for q in [k.anchor,k.incoming,k.outgoing] {
+                let pt = vm_screen(s,q)
+                let dx = pt.0.to_f64()-x.to_f64()
+                let dy = pt.1.to_f64()-y.to_f64()
+                let dist = dx*dx+dy*dy
+                if dist < best {
+                    best = dist
+                    s.vector_editor.dragging = true
+                    s.vector_editor.contour = i
+                    s.vector_editor.knot = j
+                    s.vector_editor.handle = handle
+                }
+                handle += 1
+            }
+        }
+    }
+}
+
+priv fn vm_drag(mut s: AppState, x: i32, y: i32, finish: bool) {
+    if !s.vector_editor.dragging { return }
+    s.vector_editor.dragging = !finish
+    let pt = app_layout_screen_to_canvas_clamped(s.layout,x,y)
+    let p = PathPoint { x: pt.0.to_f64(), y: pt.1.to_f64() }
+    if s.vector_editor.mode != 4 {
+        let a = s.vector_editor.start
+        let i = s.vector_editor.contour
+        if s.vector_editor.mode == 5 {
+            let j = s.vector_editor.knot
+            s.vector_editor.draft.contours[i].knots[j] = vm_knot(a.x,a.y,p.x-a.x,p.y-a.y)
+            return
+        }
+        if p.x == a.x || p.y == a.y { return }
+        let shape = vm_shape(a,p,s.vector_editor.mode == 3)
+        shape.op = s.vector_editor.operation
+        if !s.vector_editor.document_path { s.vector_editor.draft.contours = [shape] }
+        else if i == s.vector_editor.draft.contours.len() { s.vector_editor.draft.contours.push(move shape) }
+        else { s.vector_editor.draft.contours[i] = shape }
+        if finish { s.vector_editor.mode = 4 }
+        return
+    }
+    let i = s.vector_editor.contour
+    let j = s.vector_editor.knot
+    let k = s.vector_editor.draft.contours[i].knots[j]
+    if s.vector_editor.handle == 0 {
+        let dx = p.x-k.anchor.x
+        let dy = p.y-k.anchor.y
+        k.anchor = p
+        k.incoming.x += dx
+        k.incoming.y += dy
+        k.outgoing.x += dx
+        k.outgoing.y += dy
+    } else {
+        if s.vector_editor.handle == 1 { k.incoming = p } else { k.outgoing = p }
+        k.smooth = false
+    }
+    s.vector_editor.draft.contours[i].knots[j] = k
+}
+
+priv fn vm_key(mut s: AppState, key: i32) {
+    if key == SDLK_ESCAPE { s.file_mode = .None; s.vector_editor = VectorEditor.new(); s.status = "Cancelled"; return }
+    if s.vector_editor.mode == 5 {
+        let i = s.vector_editor.contour
+        if i >= s.vector_editor.draft.contours.len() { return }
+        if key == SDLK_BACKSPACE {
+            let _ = s.vector_editor.draft.contours[i].knots.pop() catch { std.NotFound { .. } => return }
+            s.vector_editor.dragging = false
+            return
+        }
+        if s.vector_editor.draft.contours[i].knots.len() < 2u64 { return }
+    } else if s.vector_editor.mode != 4 { return }
+    if key != SDLK_RETURN { return }
+    if s.vector_editor.document_path {
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+        let name = s.vector_editor.path_name.clone()
+        let next = s.vector_editor.draft.clone()
+        if !paths_put(mut s.doc.layers.paths,name,move next) { s.status = "Path exceeds document limits"; return }
+        s.paths_panel.row = paths_find(s.doc.layers.paths,name)
+        s.vector_editor = VectorEditor.new()
+        s.file_mode = .None
+        s.history.record(move before)
+        s.doc.dirty = true
+        s.status = "Path saved in Select > Paths"
+        return
+    }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.matte = .Some(s.doc.background_color)
+    let i = s.doc.active_layer()
+    let next = s.vector_editor.draft.clone()
+    if s.vector_editor.shape_spec is .Some(old) {
+        let sh = outline_free(old)
+        if !shape_commit(mut s.doc,i,"",sh,move next) { s.status = "Cannot edit this shape"; return }
+        s.status = "Shape path updated"
+    } else {
+        if !vm_install(mut s.doc,i,move next) { s.status = "Path exceeds mask limits"; return }
+        s.status = "Vector mask applied"
+    }
+    s.file_mode = .None
+    s.vector_editor = VectorEditor.new()
+    s.history.record(move before)
+    s.doc.dirty = true
+    s.needs_composite = true
+}
+
+priv fn vm_overlay(s: AppState, path: VectorMask) needs { Sdl } {
+    let ren = s.renderer
+    let color = 0xff178cf5u32
+    for sub in path.contours {
+        let n = sub.knots.len()
+        for j in 0u64..n {
+            let k = sub.knots[j]
+            let a = vm_screen(s,k.anchor)
+            if s.file_mode == .Paths && n > 1u64 {
+                sdl_fill_rect(ren,a.0-1,a.1-1,3,3,color)
+            } else {
+                for q in [k.incoming,k.outgoing] {
+                    if q == k.anchor { continue }
+                    let b = vm_screen(s,q)
+                    sdl_fill_rect(ren,b.0-3,b.1-3,7,7,color)
+                    let _ = Sdl.render_draw_line(ren,a.0,a.1,b.0,b.1)
+                }
+                sdl_fill_rect(ren,a.0-5,a.1-5,11,11,0xffffffffu32)
+                sdl_draw_rect(ren,a.0-5,a.1-5,11,11,color)
+            }
+            if j+1u64 == n && !sub.closed { continue }
+            let next = sub.knots[(j+1u64)%n]
+            let last = a
+            let steps: i32 = if k.anchor == k.outgoing && next.incoming == next.anchor { 1 } else { 32 }
+            for r in 1..=steps {
+                let t = r.to_f64()/steps.to_f64()
+                let p = vm_screen(s,PathPoint {
+                    x: openshopblood.vector_curve.axis(k.anchor.x,k.outgoing.x,next.incoming.x,next.anchor.x,t),
+                    y: openshopblood.vector_curve.axis(k.anchor.y,k.outgoing.y,next.incoming.y,next.anchor.y,t) })
+                let _ = Sdl.render_draw_line(ren,last.0,last.1,p.0,p.1)
+                last = p
+            }
+        }
+    }
+}
+
+priv fn vm_ui_row(mut s: AppState, row: i32) needs { Sdl, std.sys.Fs } {
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,90,420,0u16)
+    handle_mouse_down(mut s,105,101+31*row,0u16)
+    handle_mouse_up(mut s,105,101+31*row)
+}
+
+priv fn test_ui_vector(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff193348u32)
+    if s.doc.layers.add("Sunset",0xffef8d69u32) != 1 { return false }
+    s.needs_composite = true
+    render_frame(mut s)
+    vm_ui_row(mut s,3)
+    if s.file_mode != .VectorDraw { return false }
+    let a = app_layout_canvas_to_screen(s.layout,110,90)
+    let b = app_layout_canvas_to_screen(s.layout,690,510)
+    let c = app_layout_canvas_to_screen(s.layout,400,90)
+    let d = app_layout_canvas_to_screen(s.layout,460,160)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,b.0,b.1)
+    handle_mouse_up(mut s,b.0,b.1)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(120,100) != 0xff193348u32 || s.doc.composite.get_pixel(400,110) != 0xffef8d69u32 { return false }
+    vm_ui_row(mut s,4)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/vector-mask.bmp") { return false }
+    handle_mouse_down(mut s,c.0,c.1,0u16)
+    handle_mouse_up(mut s,d.0,d.1)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(400,110) != 0xff193348u32 { return false }
+    vm_ui_row(mut s,8)
+    if s.file_mode != .MaskProperties || !s.mask_dialog.vector { return false }
+    handle_key(mut s,SDLK_HOME,0u16)
+    if s.doc.composite.get_pixel(120,100) != 0xffef8d69u32 { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.composite.get_pixel(120,100) != 0xff193348u32 { return false }
+    vm_ui_row(mut s,8)
+    handle_key(mut s,SDLK_TAB,0u16)
+    handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(old) = s.doc.layers.layers[1].vector else { return false }
+    if old.properties.feather != 0.0f32 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    let .Some(next) = s.doc.layers.layers[1].vector else { return false }
+    if next.properties.feather != 1.0f32 { return false }
+    vm_ui_row(mut s,9)
+    if !s.doc.layers.layers[1].has_mask || !s.doc.layers.layers[1].vector.is_none() { return false }
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

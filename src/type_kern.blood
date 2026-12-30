@@ -1,0 +1,88 @@
+namespace openshopblood
+
+// Bundled Inter faces share the same Latin, Greek and Cyrillic kern lookups.
+// Collect PairPos, MarkBasePos or MarkMarkPos, including extensions.
+priv fn font_position_tables(d: [u8],tag: u64,wanted: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(g) = font_table(d,"GPOS") else { return out }
+    let features = g+font16(d,g+6u64)
+    let list = g+font16(d,g+8u64)
+    let seen: Vec<u64> = []
+    for i in 0u64..font16(d,features) {
+        let p = features+2u64+i*6u64
+        if font32(d,p) != tag { continue }
+        let f = features+font16(d,p+4u64)
+        for j in 0u64..font16(d,f+2u64) {
+            let k = font16(d,f+4u64+2u64*j)
+            let duplicate = false
+            for n in seen { if n == k { duplicate = true } }
+            if duplicate { continue }
+            seen.push(k)
+            let lookup = list+font16(d,list+2u64+2u64*k)
+            let kind = font16(d,lookup)
+            for m in 0u64..font16(d,lookup+4u64) {
+                let sub = lookup+font16(d,lookup+6u64+2u64*m)
+                if kind == 9u64 && font16(d,sub+2u64) == wanted { sub += font32(d,sub+4u64) }
+                else if kind != wanted { continue }
+                if wanted != 2u64 {
+                    if font16(d,sub) == 1u64 { out.push(sub) }
+                    continue
+                }
+                if font16(d,sub+4u64) == 4u64 && font16(d,sub+6u64) == 0u64 { out.push(sub) }
+            }
+            if wanted == 2u64 { out.push(0u64) }
+        }
+    }
+    out
+}
+
+priv fn font_find(d: [u8],p: u64,n: u64,stride: u64,id: u64) -> u64 {
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo+hi)/2u64
+        if font16(d,p+mid*stride) <= id { lo = mid+1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn font_class(d: [u8],p: u64,id: u64,coverage: bool) -> Option<u64> {
+    let n = font16(d,p+2u64)
+    if font16(d,p) == 1u64 {
+        if coverage {
+            let i = font_find(d,p+4u64,n,2u64,id)
+            if i == 0u64 || font16(d,p+2u64+2u64*i) != id { return .None }
+            return .Some(i-1u64)
+        }
+        if id < n || id-n >= font16(d,p+4u64) { return .None }
+        return .Some(font16(d,p+6u64+2u64*(id-n)))
+    }
+    let j = font_find(d,p+4u64,n,6u64,id)
+    if j == 0u64 { return .None }
+    let r = p+4u64+6u64*(j-1u64)
+    if id > font16(d,r+2u64) { return .None }
+    .Some(font16(d,r+4u64)+(if coverage { id-font16(d,r) } else { 0u64 }))
+}
+
+priv fn font_kern(f: TypeFont,a: u64,b: u64) -> i32 {
+    let d = f.data
+    let total = 0
+    let skip = false
+    for p in f.kern {
+        if p == 0u64 { skip = false; continue }
+        if skip { continue }
+        let .Some(idx) = font_class(d,p+font16(d,p+2u64),a,true) else { continue }
+        if font16(d,p) == 1u64 {
+            let set = p+font16(d,p+10u64+idx*2u64)
+            let i = font_find(d,set+2u64,font16(d,set),4u64,b)
+            if i == 0u64 || font16(d,set+4u64*i-2u64) != b { continue }
+            total += signed16(d,set+4u64*i)
+        } else {
+            let l = font_class(d,p+font16(d,p+8u64),a,false) ?? 0u64
+            let r = font_class(d,p+font16(d,p+10u64),b,false) ?? 0u64
+            total += signed16(d,p+16u64+2u64*(l*font16(d,p+14u64)+r))
+        }
+        skip = true
+    }
+    total
+}

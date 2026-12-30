@@ -1,0 +1,23 @@
+namespace openshopblood.fx_keycolor_math
+
+pub fn remap(v_distance: f32, v_clear: f32, v_opaque: f32) -> f32 {
+    if (v_distance <= v_clear) {
+        0.0
+    } else if (v_distance >= v_opaque) {
+        1.0
+    } else {
+        ((v_distance - v_clear) / (v_opaque - v_clear))
+    }
+}
+
+pub fn unmix(v_pixel: f32, v_key: f32, v_opacity: f32) -> f32 {
+    if (v_opacity <= 0.0) {
+        v_key
+    } else {
+        (v_key + ((v_pixel - v_key) / v_opacity))
+    }
+}
+
+pub fn mix(v_src: f32, v_dst: f32, v_old_weight: f32, v_new_weight: f32, v_alpha: f32) -> f32 {
+    (((v_src * v_old_weight) + (v_dst * v_new_weight)) / v_alpha)
+}

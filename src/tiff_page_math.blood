@@ -1,0 +1,15 @@
+namespace openshopblood.tiff_page_math
+
+pub fn kind(v_new_kind: u64, v_old_kind: u64) -> u64 {
+    if ((v_new_kind & 4) != 0) {
+        2
+    } else if (((v_new_kind & 1) != 0) || (v_old_kind == 2)) {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn primary(v_child: bool, v_kind: u64, v_width: u64, v_height: u64) -> bool {
+    (((!v_child && (v_kind == 0)) && (v_width > 0)) && (v_height > 0))
+}

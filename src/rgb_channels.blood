@@ -1,0 +1,170 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct ComponentRef {
+    color: Option<std.json.Value> = .None,
+    colors: Option<Vec<i32>> = .None,
+    alpha: Option<i32> = .None,
+}
+
+priv fn component_name(i: i32) -> str {
+    if i == 0 { "Red" } else if i == 1 { "Green" } else { "Blue" }
+}
+
+priv fn plane_name(s: ChannelSet,i: i32) -> str {
+    if !s.cmyk.is_empty() { cmyk_name(i) } else if s.lab.is_empty() { component_name(i) } else { lab_name(i) }
+}
+
+priv fn lab_name(i: i32) -> str {
+    if i == 0 { "Lightness" } else if i == 1 { "a" } else { "b" }
+}
+
+priv fn component_index(value: Option<std.json.Value>) -> i32 {
+    named_plane(false,false,value)
+}
+
+priv fn plane_index(s: ChannelSet,value: Option<std.json.Value>) -> i32 {
+    named_plane(!s.lab.is_empty(),!s.cmyk.is_empty(),value)
+}
+
+priv fn named_plane(lab: bool,press: bool,value: Option<std.json.Value>) -> i32 {
+    let .Some(v) = value else { return -1 }
+    if v is .Str { value: name } {
+        let n = if press { 4i32 } else { 3i32 }
+        for i in 0i32..n {
+            let label = if press { cmyk_name(i) } else if lab { lab_name(i) } else { component_name(i) }
+            if name.len() != label.len() { continue }
+            let same = true
+            for j in 0u64..name.len() {
+                if ascii_lower(name.byte(j)) != ascii_lower(label.byte(j)) { same = false; break }
+            }
+            if same { return i }
+        }
+    }
+    -1
+}
+
+priv fn color_bits(s: ChannelSet) -> u32 {
+    if s.cmyk.is_empty() { 7u32 } else { 15u32 }
+}
+
+priv fn component_bit(i: i32) -> u32 { 1u32 << i.to_u32() }
+
+priv fn component_single(bits: u32) -> bool {
+    bits == 1u32 || bits == 2u32 || bits == 4u32 || bits == 8u32
+}
+
+priv fn component_active(s: ChannelSet) -> bool {
+    !s.inks && !quick_on(s) && s.components != 0u32
+}
+
+priv fn component_first(bits: u32) -> i32 {
+    if (bits&1u32) != 0u32 { 0 } else if (bits&2u32) != 0u32 { 1 } else if bits == 8u32 { 3 } else { 2 }
+}
+
+priv fn component_pick(mut s: ChannelSet,bits: u32) -> bool {
+    if s.gray && bits != 7u32 { return false }
+    if s.inks || quick_on(s) || bits == 0u32 || bits > color_bits(s) { return false }
+    channel_pick(mut s,-1)
+    if bits != color_bits(s) { s.components = bits; s.eyes = bits }
+    true
+}
+
+priv fn component_indices(indices: [i32]) -> u32 {
+    plane_indices(indices,false)
+}
+
+priv fn plane_indices(indices: [i32],press: bool) -> u32 {
+    if indices.len > 64u64 { return 0u32 }
+    let bits = 0u32
+    for i in indices {
+        if i < 0 || i > 3 || (i == 3 && !press) { return 0u32 }
+        bits |= component_bit(i)
+    }
+    bits
+}
+
+priv fn channel_target(mut d: Document,c: ChannelCommand) -> bool {
+    if d.palette.is_some() || quick_on(d.channels) { return false }
+    if c.colors is .Some(group) { return component_pick(mut d.channels,plane_indices(group,!d.channels.cmyk.is_empty())) }
+    let bits = 0u32
+    let alpha = -1i32
+    if c.channel is .Some(raw) {
+        let value = std.json.encode(raw)
+        if value.starts_with("{") {
+            let obj = std.json.decode<ComponentRef>(value) catch { _ => return false }
+            if obj.colors is .Some(group) { return component_pick(mut d.channels,plane_indices(group,!d.channels.cmyk.is_empty())) }
+            if obj.color is .Some(color) {
+                let i = plane_index(d.channels,obj.color)
+                if i < 0 { i = std.json.decode<i32>(std.json.encode(color)) catch { _ => return false } }
+                if i < 0 || i > 3 || (i == 3 && d.channels.cmyk.is_empty()) { return false }
+                bits = component_bit(i)
+            } else if obj.alpha is .Some(i) && i >= 0 && i < d.channels.count() { alpha = i }
+            else { return false }
+        } else if value == "\"composite\"" { bits = color_bits(d.channels) }
+        else {
+            let i = plane_index(d.channels,c.channel)
+            if i >= 0 && !d.channels.inks { bits = component_bit(i) }
+            else {
+                let .Some(j) = channel_lookup(d.channels,c.channel) else { return false }
+                alpha = j
+            }
+        }
+    } else { bits = color_bits(d.channels) }
+    if c.extend { return joint_extend(mut d,bits,alpha) }
+    if bits != 0u32 && !d.channels.inks { return component_pick(mut d.channels,bits) }
+    if bits != 0u32 && bits != 7u32 { return false }
+    channel_pick(mut d.channels,alpha)
+    true
+}
+
+priv fn component_visible(mut s: ChannelSet,bits: u32,visible: Option<bool>,toggle: bool) {
+    let on = visible ?? ((s.eyes&bits) != bits)
+    let next = if on { s.eyes | bits } else { s.eyes & (color_bits(s) ^ bits) }
+    if next == 0u32 {
+        let other = false
+        for j in 0..s.count() {
+            let ch = s.items[j.to_u64()]
+            if ch.shown && (!toggle || ch.kind != 2u8 || j == s.target) { other = true; break }
+        }
+        if !other { next = color_bits(s) }
+    }
+    s.eyes = next
+}
+
+priv fn component_screen(d: Document,mut shown: Vec<u32>) {
+    let bits = d.channels.eyes
+    if bits == 0u32 || bits == color_bits(d.channels) { return }
+    if !d.channels.cmyk.is_empty() { cmyk_screen(d,mut shown); return }
+    if shown.is_empty() { shown = d.composite.pixels.clone() }
+    if !d.channels.lab.is_empty() {
+        if d.channels.lab.len() != shown.len() { return }
+        let levels = lab_table(shown.len())
+        for k in 0u64..shown.len() {
+            let p = d.channels.lab[k]
+            if component_single(bits) {
+                let shift = (16-component_first(bits)*8).to_u32()
+                shown[k] = openshopblood.channel_math.gray_pixel((p>>shift)&255u32)
+            } else {
+                let out = p
+                if (bits&1u32) == 0u32 { out = (p&0xff00ffffu32) | 0x00800000u32 }
+                if (bits&2u32) == 0u32 { out = (p&0xffff00ffu32) | 0x00008000u32 }
+                if (bits&4u32) == 0u32 { out = (p&0xffffff00u32) | 0x00000080u32 }
+                shown[k] = lab_preview(out,levels)
+            }
+        }
+        return
+    }
+    if component_single(bits) {
+        let shift = (16-component_first(bits)*8).to_u32()
+        for p in mut shown {
+            p = (p & 0xff000000u32) | (((p>>shift)&255u32)*0x010101u32)
+        }
+    } else {
+        let keep = 0xff000000u32
+        for i in 0i32..3i32 {
+            if (bits&component_bit(i)) != 0u32 { keep |= 255u32<<(16-i*8).to_u32() }
+        }
+        for p in mut shown { p = p & keep }
+    }
+}

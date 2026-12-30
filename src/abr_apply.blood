@@ -1,0 +1,79 @@
+namespace openshopblood
+
+// The panels use integer steps. Keep the original continuous controls and
+// curves until the user explicitly applies a replacement section.
+priv fn abr_motion(mut c: InkPaint,pen: PenInput,preview: bool) -> bool {
+    if pen.imported.is_empty() { return true }
+    let b = std.json.decode<AbrMotion>(pen.imported) catch { _ => return false }
+    c.brush.size = .Some(b.size)
+    if pen.diameter > 0 || preview { c.size = if preview { std.num.min(44.0,b.size) } else { b.size } }
+    if (pen.overrides&128u32) == 0u32 { c.hardness = b.hardness }
+    if (pen.overrides&1u32) == 0u32 {
+        c.brush.roundness = b.roundness
+        c.brush.angle = b.angle
+        c.brush.flipX = b.flipX
+        c.brush.flipY = b.flipY
+        if pen.dynamics == 0 {
+            c.brush.shapeDynamics = std.mem.replace(mut b.shapeDynamics,DabShape {})
+        }
+    }
+    if (pen.overrides&2u32) == 0u32 {
+        c.brush.pose = std.mem.replace(mut b.pose,BrushPose {})
+    } else { stylus_apply(mut c.brush,pen.stylus) }
+    if (pen.overrides&4u32) == 0u32 { c.brush.scattering = std.mem.replace(mut b.scattering,DabScatter {}) }
+    if (pen.overrides&8u32) == 0u32 { c.brush.dualBrush = std.mem.replace(mut b.dualBrush,DualSettings {}) }
+    if (pen.overrides&16u32) == 0u32 && !c.erase { c.brush.colorDynamics = std.mem.replace(mut b.colorDynamics,DabColor {}) }
+    if (pen.overrides&32u32) == 0u32 { c.brush.texture = std.mem.replace(mut b.texture,GrainSettings {}) }
+    if pen.dynamics == 0 { c.brush.transfer = std.mem.replace(mut b.transfer,DabTransfer {}) }
+    c.brush.noise = b.noise
+    if preview {
+        c.brush.spacingEnabled = b.spacingEnabled
+        c.brush.wetEdges = b.wetEdges
+        c.brush.buildUp = b.buildUp
+        c.brush.smoothing = std.mem.replace(mut b.smoothing,StrokeSmoothing {})
+    }
+    if pen.captured {
+        if (pen.overrides&64u32) == 0u32 { c.opacity = .Some(b.opacity) }
+        if (pen.overrides&256u32) == 0u32 { c.flow = b.flow }
+    }
+    true
+}
+
+priv fn abr_percent(v: f64) -> i32 {
+    std.f64.round(100.0*v).to_i32()
+}
+
+priv fn abr_restore(mut s: AppState,mut pen: PenInput,mode: str) -> bool {
+    if pen.imported.is_empty() { return true }
+    let b = std.json.decode<AbrMotion>(pen.imported) catch { _ => return false }
+    if pen.paper.is_some() {
+        let .Some(tile) = std.mem.replace(mut pen.paper,.None) else { return false }
+        grain_shade(b.texture,mut tile.pixels)
+        pen.paper = .Some(move tile)
+    }
+    pen.smoothing.air = b.buildUp
+    pen.smoothing.speed = !b.spacingEnabled
+    pen.smoothing.hz = std.num.max(1,std.num.min(1000,std.f64.round(b.buildUpRate).to_i32()))
+    pen.wet = b.wetEdges
+    pen.pose.horizontal = if b.flipX { 1 } else { 0 }
+    pen.pose.vertical = if b.flipY { 1 } else { 0 }
+    let pose = b.pose
+    pen.stylus = StylusOptions { enabled: pose.enabled,pressure: abr_percent(pose.pressure),
+        tilt_x: std.f64.round(pose.tiltX).to_i32(),tilt_y: std.f64.round(pose.tiltY).to_i32(),
+        rotation: pose.rotation.to_i32(),force: pose.overridePressure,turn: pose.overrideRotation,
+        projection: b.shapeDynamics.brushProjection,scale: abr_percent(b.shapeDynamics.tiltScale),
+        tilt_axes: (if pose.overrideTiltX ?? false { 1i32 } else { 0i32 })+(if pose.overrideTiltY ?? false { 2i32 } else { 0i32 }) }
+    if b.scattering.enabled {
+        pen.scatter = ScatterOptions { enabled: true,both: b.scattering.bothAxes,count: b.scattering.count.to_i32(),
+            amount: abr_percent(std.num.min(10.0,b.scattering.scatter.jitter)),jitter: abr_percent(std.num.min(1.0,b.scattering.countJitter.jitter)) }
+    }
+    if pen.captured {
+        s.pigment.settings = b.mixer.clone()
+        s.rgb_brush_mode = blend_mode_to_i32(abr_blend(mode))
+        s.brush_opacity = abr_percent(b.opacity)
+        pen.mode = (if b.pressureSize { 1i32 } else { 0i32 })+(if b.pressureOpacity { 2i32 } else { 0i32 })
+        pen.smoothing.flow = abr_percent(b.flow)
+        pen.smoothing.amount = abr_percent(b.smoothing.amount)
+    }
+    true
+}

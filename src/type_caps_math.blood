@@ -1,0 +1,17 @@
+namespace openshopblood.type_caps_math
+
+pub fn upper_ascii(v_code: u32) -> u32 {
+    if ((v_code >= 97) && (v_code <= 122)) {
+        (v_code - 32)
+    } else {
+        v_code
+    }
+}
+
+pub fn scaled(v_size: f32, v_caps: u8, v_lower: bool) -> f32 {
+    if ((v_caps == 1) && v_lower) {
+        (v_size * 0.7)
+    } else {
+        v_size
+    }
+}

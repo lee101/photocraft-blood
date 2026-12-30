@@ -1,0 +1,93 @@
+namespace openshopblood
+
+priv fn test_ui_calc(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let n = s.tabs.len()
+    let .Some(src) = Document.new(240,160,0xff808040u32) else { return false }
+    let .Some(dst) = Document.new(240,160,0xff2080c0u32) else { return false }
+    if !add_tab(mut s,move src,"Original.psd") || !add_tab(mut s,move dst,"Artwork.psd") { return false }
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,15,12,0u16)
+    handle_mouse_down(mut s,40,253,0u16)
+    if s.file_mode != .Calculations || s.calc_panel.apply { return false }
+    handle_mouse_down(mut s,x+22,96,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+171,96,0u16)
+    handle_mouse_down(mut s,x+171,150,0u16)
+    handle_mouse_down(mut s,x+171,150,0u16)
+    render_frame(mut s)
+    if s.calc_picture.len() != 38400u64 || s.calc_picture[0] != 0xff404040u32 || s.calc_panel.pending
+        || !s.history.undo.is_empty() || s.doc.channels.count() != 0 || s.doc.dirty { return false }
+    handle_key(mut s,SDLK_p,KMOD_ALT)
+    render_frame(mut s)
+    if !s.calc_picture.is_empty() || s.doc.composite.pixels[0] != 0xff2080c0u32 { return false }
+    handle_mouse_down(mut s,x+191,51,0u16)
+    render_frame(mut s)
+    if s.calc_picture.is_empty() || s.calc_picture[0] != 0xff404040u32 { return false }
+    if !capture_renderer_bmp(s,"test-artifacts/calculations.bmp") { return false }
+    handle_mouse_down(mut s,x+190,418,0u16)
+    if s.file_mode != .None || s.doc.channels.target != 0 || !s.channel_panel.open
+        || !quick_uniform(s.doc.channels.items[0].coverage.mask,64u8) { return false }
+    if !s.calc_picture.is_empty() { return false }
+    calc_begin(mut s,true)
+    handle_mouse_down(mut s,x+174,96,0u16)
+    render_frame(mut s)
+    if s.calc_picture.is_empty() || s.calc_picture[0] != 0xff080808u32
+        || !quick_uniform(s.doc.channels.items[0].coverage.mask,64u8) { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if !s.calc_picture.is_empty() || s.history.undo.len() != 1u64 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.channels.count() != 0 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.channels.count() != 1 || s.doc.channels.target != 0 { return false }
+    channel_panel_toggle(mut s)
+    handle_mouse_down(mut s,15,12,0u16)
+    handle_mouse_down(mut s,40,225,0u16)
+    if s.file_mode != .Calculations || !s.calc_panel.apply { return false }
+    handle_mouse_down(mut s,x+171,96,0u16)
+    handle_mouse_down(mut s,x+123,260,0u16)
+    render_frame(mut s)
+    if !s.calc_panel.menu || !capture_renderer_bmp(s,"test-artifacts/calc-blends.bmp") { return false }
+    handle_mouse_down(mut s,x+123,51,0u16)
+    render_frame(mut s)
+    if s.calc_picture.is_empty() || s.calc_picture[0] != 0xff202020u32 || s.doc.composite.pixels[0] != 0xff2080c0u32
+        || s.doc.layers.layers[0].canvas.pixels[0] != 0xff2080c0u32 { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.layers.layers[0].canvas.pixels[0] != 0xff202020u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[0] != 0xff2080c0u32 { return false }
+    calc_begin(mut s,false)
+    handle_mouse_down(mut s,x+130,373,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if !s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.active { return false }
+    calc_begin(mut s,false)
+    handle_mouse_down(mut s,x+130,373,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if !s.doc.channels.inks || s.doc.channels.count() != 1 || !s.doc.dirty { return false }
+    channel_panel_toggle(mut s)
+    close_tab(mut s,true)
+    if s.doc.channels.inks || s.doc.channels.count() != 1 { return false }
+    calc_begin(mut s,true)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.file_mode != .None || s.doc.layers.layers[0].canvas.pixels[0] != 0xff2080c0u32 { return false }
+    let vm = VectorMask.new()
+    vm.contours.push(vm_shape(PathPoint { x: 41.0,y: 9.0 },PathPoint { x: 163.0,y: 123.0 },true))
+    vm.properties.feather = 3.0f32
+    vm.enabled = false
+    if !vm_install(mut s.doc,0,move vm) { return false }
+    calc_begin(mut s,false)
+    handle_mouse_down(mut s,x+84,92,0u16)
+    handle_mouse_down(mut s,x+178,92,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+178,92,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+178,255,0u16)
+    handle_mouse_down(mut s,x+178,51,0u16)
+    render_frame(mut s)
+    if s.calc_panel.rows[0].layer != 0 || s.calc_panel.rows[0].plane != 8 || s.calc_picture.len() != 38400u64
+        || s.calc_picture[0] != 0xff000000u32 || s.calc_picture[68*240+100] != 0xffffffffu32 { return false }
+    if !capture_renderer_bmp(s,"test-artifacts/calc-vector.bmp") { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.channels.count() != 1 || !s.calc_picture.is_empty() { return false }
+    close_tab(mut s,true)
+    close_tab(mut s,true)
+    s.tabs.len() == n
+}

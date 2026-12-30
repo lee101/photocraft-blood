@@ -1,0 +1,39 @@
+namespace openshopblood
+
+test "PSD mask edges survive duplicate, history, translate and canvas expansion" {
+    let .Some(d) = Document.new(5,4,0xffaa2288u32) else { assert false }
+    assert d.layers.add_mask(0,255u8)
+    d.layers.layers[0].spill = MaskSpill { x: -1i64,y: -1i64,w: 3i64,h: 2i64,bytes: [33u8,55u8,77u8,99u8,44u8,66u8] }
+    assert d.layers.set_mask_pixel(0,0,0,11u8)
+    let .Some(bytes) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(stack) = psd_decode_layers(bytes) else { assert false }
+    assert spill_sample(stack.layers[0],-1i64,-1i64) == 33u8
+    assert spill_sample(stack.layers[0],0i64,0i64) == 11u8
+    assert stack.duplicate(0,"copy") == 1
+    let .Some(snap) = Snapshot.from_layers(stack) else { assert false }
+    assert stack.remove_mask(1)
+    assert snap.apply(mut stack)
+    assert stack.resize_canvas(8,7,1,1,0u32)
+    assert stack.layers[1].mask.pixels[0] == mask_color(33u8)
+    assert stack.layers[1].mask.pixels[9] == mask_color(11u8)
+    assert stack.layers[1].spill.bytes.is_empty()
+    assert d.translate_mask(1,1)
+    assert d.layers.layers[0].mask.pixels[0] == mask_color(33u8)
+    assert d.layers.layers[0].mask.pixels[6] == mask_color(11u8)
+}
+
+test "Dither touches only stored mask tiles" {
+    let .Some(d) = Document.new(513,3,0xffffffffu32) else { assert false }
+    let l = d.layers.layers[0].clone()
+    l.node.adjustment = LayerAdjustment.default(.GradientMap)
+    l.gradient_map = gm_default()
+    l.gradient_map.dither = true
+    l.gradient_map.stops[1].rgb = [0.855f32,0.282f32,0.18f32]
+    gm_bake(mut l.gradient_map)
+    let src = Vec.filled(1539u64,mask_color(255u8))
+    src[512] = mask_color(0u8)
+    let .Some((pixels,fill,edge)) = pixel_mask_render(src,255u8,MaskSpill {},d.selection,l) else { assert false }
+    for x in 0u64..512u64 { assert pixels[x] == mask_color(fill) }
+    assert pixels[512] == mask_color(0u8)
+    assert edge.x == 512i64 && edge.w == 256i64
+}

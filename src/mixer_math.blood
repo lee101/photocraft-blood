@@ -1,0 +1,34 @@
+namespace openshopblood.mixer_math
+
+pub fn pickup_weight(v_w: f32) -> f32 {
+    let v_square = (v_w * v_w)
+    (v_square * (v_square * v_square))
+}
+
+pub fn pickup_log(v_wet: f32, v_mix: f32) -> f32 {
+    (((0.0 - 1.3) + (0.85 * v_mix)) - (1.26 * v_wet))
+}
+
+pub fn load_share(v_mixed: f32, v_power: f32) -> f32 {
+    (1.0 - (v_mixed * (1.0 - (0.39 * v_power))))
+}
+
+pub fn over(v_dst: f32, v_alpha: f32, v_src: f32, v_cover: f32, v_out_alpha: f32) -> f32 {
+    (((v_src * v_cover) + ((v_dst * v_alpha) * (1.0 - v_cover))) / v_out_alpha)
+}
+
+pub fn selected(v_dst: f32, v_alpha: f32, v_src: f32, v_sa: f32, v_k: f32, v_out_alpha: f32) -> f32 {
+    if (v_out_alpha > 0.0) {
+        ((((v_dst * v_alpha) * (1.0 - v_k)) + ((v_src * v_sa) * v_k)) / v_out_alpha)
+    } else {
+        ((v_dst * (1.0 - v_k)) + (v_src * v_k))
+    }
+}
+
+pub fn accumulate(v_sum: f32, v_value: f32, v_weight: f32, v_alpha: f32) -> f32 {
+    (v_sum + ((v_value * v_weight) * v_alpha))
+}
+
+pub fn carry(v_old: f32, v_sample: f32, v_step: f32) -> f32 {
+    (v_old + ((v_sample - v_old) * v_step))
+}

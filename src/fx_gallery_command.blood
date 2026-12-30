@@ -1,0 +1,129 @@
+namespace openshopblood
+
+@derive(Copy,std.Json)
+pub struct FxPin {
+    pub x: f64 = 0.5,
+    pub y: f64 = 0.5,
+    pub blur: f64 = 15.0,
+    pub radiusX: f64 = 0.35,
+    pub radiusY: f64 = 0.25,
+    pub angle: f64 = 0.0,
+    pub feather: f64 = 0.5,
+    pub roundness: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct FxGallery {
+    pub canvas_space: bool = false,
+    pub explicit: bool = false,
+    pub paths: Vec<FxPath> = [],
+    pub pins: Vec<FxPin> = [],
+    pub focus: f64 = 0.1,
+    pub transition: f64 = 0.15,
+}
+
+@derive(std.Json)
+priv struct FxFieldReply {
+    x: f64,
+    y: f64,
+    blur: f64,
+}
+
+priv fn fx_gallery_kind(f: OsFilter) -> bool {
+    f == .SpinBlur || f == .PathBlur || f == .FieldBlur || f == .IrisBlur || f == .TiltShift
+}
+
+priv fn fx_gallery_valid(item: SmartFilter) -> bool {
+    let g = item.gallery
+    if item.kind == .PathBlur { return fx_paths_valid(g) }
+    if !g.paths.is_empty() { return false }
+    if g.pins.is_empty() || g.pins.len() > 1024u64 { return false }
+    if item.kind == .TiltShift && g.pins.len() != 1u64 { return false }
+    if !(g.focus >= 0.0 && g.focus <= 1.0 && g.transition >= 0.01 && g.transition <= 1.0) { return false }
+    for p in g.pins {
+        if item.kind == .SpinBlur && p.blur > 360.0 { return false }
+        if !(p.blur >= 0.0 && p.blur <= 500.0 && p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0) { return false }
+        if !(p.radiusX >= 0.0 && p.radiusX <= 1.0 && p.radiusY >= 0.0 && p.radiusY <= 1.0 &&
+             p.feather >= 0.0 && p.feather <= 1.0 && p.roundness >= 0.0 && p.roundness <= 100.0) { return false }
+        let limit = if item.kind == .TiltShift { 90.0 } else if item.kind == .SpinBlur { 360.0 } else { 180.0 }
+        if !(p.angle >= -limit && p.angle <= limit) { return false }
+    }
+    true
+}
+
+priv fn fx_gallery_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if p.pinSpace is .Some(space) {
+        if space != "object" && space != "canvas" { return false }
+        item.gallery.canvas_space = space == "canvas"
+    }
+    if replace { item.gallery = FxGallery { canvas_space:item.gallery.canvas_space } }
+    if item.kind == .PathBlur { return fx_paths_update(mut item,p) }
+    if item.kind != .TiltShift && p.pins is .Some(pins) {
+        if pins.len() > 1024u64 { return false }
+        item.gallery.pins.clear()
+        for raw in pins {
+            let json = std.json.encode(raw)
+            if item.kind == .SpinBlur {
+                let p = std.json.decode<FxSpinPin>(json) catch { _ => continue }
+                item.gallery.pins.push(FxPin { x:p.x,y:p.y,radiusX:p.radiusX,radiusY:p.radiusY,
+                    angle:std.num.max(-360.0,std.num.min(360.0,p.angle)),blur:std.num.max(0.0,std.num.min(360.0,p.blurAngle)) })
+            } else {
+                let p = std.json.decode<FxPin>(json) catch { _ => continue }
+                item.gallery.pins.push(p)
+            }
+        }
+        item.gallery.explicit = !item.gallery.pins.is_empty()
+    }
+    if item.kind == .TiltShift {
+        item.gallery.focus = p.focus ?? item.gallery.focus
+        item.gallery.transition = p.transition ?? item.gallery.transition
+    }
+    if !item.gallery.explicit || item.kind == .TiltShift {
+        let pin = if item.gallery.pins.is_empty() {
+            if item.kind == .SpinBlur { FxPin { radiusX:0.3,radiusY:0.3 } } else { FxPin {} }
+        } else { item.gallery.pins[0] }
+        pin.x = p.centerX ?? pin.x
+        pin.y = p.centerY ?? pin.y
+        pin.blur = if item.kind == .SpinBlur { p.blurAngle ?? pin.blur } else { p.blur ?? pin.blur }
+        if item.kind == .SpinBlur && std.f64.abs(p.angle ?? 0.0) > 180.0 { return false }
+        pin.angle = p.angle ?? pin.angle
+        pin.radiusX = p.radiusX ?? pin.radiusX
+        pin.radiusY = p.radiusY ?? pin.radiusY
+        pin.feather = p.feather ?? pin.feather
+        pin.roundness = p.roundness ?? pin.roundness
+        if (item.kind == .IrisBlur || item.kind == .SpinBlur) && (pin.radiusX < 0.01 || pin.radiusY < 0.01) { return false }
+        item.gallery.pins.clear()
+        item.gallery.pins.push(pin)
+    }
+    if !fx_gallery_valid(item) { return false }
+    item.params.radius = type_round(item.gallery.pins[0].blur)
+    true
+}
+
+priv fn fx_gallery_reply(item: SmartFilter) -> str {
+    let g = item.gallery
+    if item.kind == .SpinBlur { return fx_spin_reply(g) }
+    if item.kind == .PathBlur { return fx_paths_reply(g) }
+    if item.kind == .TiltShift {
+        let pin = g.pins[0]
+        let x = std.json.encode(pin.x.to_f32().to_f64())
+        let y = std.json.encode(pin.y.to_f32().to_f64())
+        let blur = std.json.encode(pin.blur.to_f32().to_f64())
+        let angle = std.json.encode(pin.angle.to_f32().to_f64())
+        let focus = std.json.encode(g.focus.to_f32().to_f64())
+        let transition = std.json.encode(g.transition.to_f32().to_f64())
+        return "{\"filter\":\"tiltShift\",\"centerX\":$x,\"centerY\":$y,\"blur\":$blur,\"angle\":$angle,\"focus\":$focus,\"transition\":$transition}"
+    }
+    if item.kind == .FieldBlur {
+        let list: Vec<FxFieldReply> = []
+        for p in g.pins { list.push(FxFieldReply { x:p.x.to_f32().to_f64(),y:p.y.to_f32().to_f64(),blur:p.blur.to_f32().to_f64() }) }
+        return "{\"filter\":\"fieldBlur\",\"pins\":${std.json.encode(list)}}"
+    }
+    let list: Vec<FxPin> = []
+    for p in g.pins {
+        list.push(FxPin { x:p.x.to_f32().to_f64(),y:p.y.to_f32().to_f64(),blur:p.blur.to_f32().to_f64(),
+            radiusX:p.radiusX.to_f32().to_f64(),radiusY:p.radiusY.to_f32().to_f64(),angle:p.angle.to_f32().to_f64(),
+            feather:p.feather.to_f32().to_f64(),roundness:p.roundness.to_f32().to_f64() })
+    }
+    "{\"filter\":\"irisBlur\",\"pins\":${std.json.encode(list)}}"
+}

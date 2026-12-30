@@ -1,0 +1,48 @@
+namespace openshopblood
+
+priv fn abr_current(s: AppState) -> Option<AbrLibrary> {
+    let cmd = InkPaint { op: "paint.stroke",size: pen_diameter(s).to_f64(),erase: s.tool == .Eraser,
+        hardness: s.brush_hardness.to_f64()/100.0,opacity: .Some(s.brush_opacity.to_f64()/100.0) }
+    if !pen_settings(mut cmd,s) { return .None }
+    if cmd.brush.dualBrush.enabled {
+        let size = dual_size(cmd)
+        cmd.brush.dualBrush.size = .Some(size.to_f64())
+    }
+    cmd.brush.size = .Some(cmd.size)
+    cmd.brush.mixer = .Some(AbrMixer {})
+    let b = std.json.decode<AbrMotion>(std.json.encode(cmd.brush)) catch { _ => return .None }
+    if !s.pen.imported.is_empty() {
+        let original = std.json.decode<AbrMotion>(s.pen.imported) catch { _ => return .None }
+        b.mixer = original.mixer
+        b.protectTexture = original.protectTexture
+    }
+    if mix_active(s) { b.mixer = s.pigment.settings.clone(); cmd.flow = b.mixer.flow }
+    b.hardness = cmd.hardness
+    b.opacity = cmd.opacity ?? 1.0
+    b.spacing = cmd.spacing
+    b.flow = cmd.flow
+    b.pressureSize = s.pen.mode == 1 || s.pen.mode == 3
+    b.pressureOpacity = s.pen.mode == 2 || s.pen.mode == 3
+    let book = AbrLibrary {}
+    let mode = if s.rgb_brush_mode < BLEND_MODE_COUNT { blend_mode_from_i32(s.rgb_brush_mode) } else { BlendMode.Normal }
+    let p = AbrPreset { name: "OpenShop Brush",size: pen_diameter(s),spacing: b.spacing.to_f32(),
+        mode: if mode == .Dissolve { "Dslv" } else { bevel_mode_key(mode) },captured: true,settings: std.json.encode(b) }
+    if s.pen.sample is .Some(t) {
+        p.sample = .Some(0u64)
+        book.samples.push(TipGrid { w: t.w,h: t.h,pixels: t.pixels.clone() })
+    }
+    if b.dualBrush.enabled && (s.pen.overrides&8u32) == 0u32 && s.pen.secondary is .Some(t) {
+        p.secondary = .Some(book.samples.len())
+        book.samples.push(TipGrid { w: t.w,h: t.h,pixels: t.pixels.clone() })
+    }
+    if b.texture.enabled {
+        // The paint cache already includes contrast and brightness; export the original tile.
+        let g = if (s.pen.overrides&32u32) == 0u32 && s.pen.raw_paper is .Some(t) {
+            TipGrid { w: t.w,h: t.h,pixels: t.pixels.clone() }
+        } else { grain_procedural(b.texture.pattern.procedural)? }
+        p.pattern = .Some(0u64)
+        book.patterns.push(AbrPattern { name: "",id: "",reduction: 1.0f32,grid: move g })
+    }
+    book.presets.push(move p)
+    .Some(move book)
+}

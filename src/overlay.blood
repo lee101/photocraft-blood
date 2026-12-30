@@ -1,0 +1,447 @@
+namespace openshopblood
+
+pub struct OverlayEffect {
+    pub bevel: i32 = 0,
+    pub relief: Relief = Relief {},
+    pub curve: FxCurve = FxCurve {},
+    pub satin: bool = false,
+    pub invert: bool = false,
+    pub glow: i32 = 0,
+    pub precise: bool = false,
+    pub center: bool = false,
+    pub range: f32 = 0.5f32,
+    pub jitter: f32 = 0.0f32,
+    pub shadow: i32 = 0,
+    pub distance: f32 = 3.0f32,
+    pub angle: f32 = 120.0f32,
+    pub global: bool = true,
+    pub knock: bool = true,
+    pub aa: bool = false,
+    pub noise: f32 = 0.0f32,
+    pub spread: f32 = 0.0f32,
+    pub stroke: i32 = -1,
+    pub size: f32 = 1.0f32,
+    pub overprint: bool = false,
+    pub pattern: Option<PatternPlacement> = .None,
+    pub gradient: Option<Ramp> = .None,
+    pub color: u32 = 0xffff0000u32,
+    pub enabled: bool = true,
+    pub opacity: f32 = 1.0f32,
+    pub mode: BlendMode = .Normal,
+}
+
+pub struct LayerStyle {
+    pub reference: Option<[f64; 2]> = .None,
+    pub visible: bool = true,
+    pub items: Vec<OverlayEffect> = [],
+}
+
+pub fn LayerStyle.active(style: LayerStyle) -> bool {
+    if style.visible {
+        for c in style.items { if c.enabled { return true } }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct OverlayParams {
+    altitude: Option<f32> = .None,
+    size: Option<f32> = .None,
+    distance: Option<f32> = .None,
+    spread: f32 = 0.0f32,
+    choke: f32 = 0.0f32,
+    depth: f32 = 100.0f32,
+    direction: str = "up",
+    soften: f32 = 0.0f32,
+    glossContour: Option<std.json.Value> = .None,
+    glossAntiAlias: bool = false,
+    highlightBlend: str = "Screen",
+    highlightColor: Option<std.json.Value> = .None,
+    highlightOpacity: f32 = 50.0f32,
+    shadowBlend: str = "Multiply",
+    shadowColor: Option<std.json.Value> = .None,
+    shadowOpacity: f32 = 50.0f32,
+    contourName: Option<std.json.Value> = .None,
+    contourRange: f32 = 50.0f32,
+    contourAntiAlias: bool = false,
+    texture: str = "",
+    textureScale: f32 = 100.0f32,
+    textureDepth: f32 = 100.0f32,
+    textureLink: bool = true,
+    textureInvert: bool = false,
+    technique: str = "softer",
+    source: str = "edge",
+    range: f32 = 50.0f32,
+    jitter: f32 = 0.0f32,
+    noise: f32 = 0.0f32,
+    knocksOut: bool = true,
+    useGlobalLight: bool = true,
+    antiAlias: Option<bool> = .None,
+    invert: bool = true,
+    contour: Option<std.json.Value> = .None,
+    position: str = "inside",
+    fillType: str = "",
+    overprint: bool = false,
+    patternScale: f32 = 100.0f32,
+    pattern: str = "",
+    link: bool = true,
+    phaseX: f32 = 0.0f32,
+    phaseY: f32 = 0.0f32,
+    from: Option<std.json.Value> = .None,
+    to: Option<std.json.Value> = .None,
+    stops: Option<Vec<Vec<std.json.Value>>> = .None,
+    opacityStops: Option<Vec<Vec<f32>>> = .None,
+    angle: Option<f32> = .None,
+    scale: Option<f32> = .None,
+    offset: Option<Vec<f32>> = .None,
+    style: str = "",
+    method: str = "",
+    smoothness: Option<f32> = .None,
+    reverse: Option<bool> = .None,
+    align: Option<bool> = .None,
+    dither: Option<bool> = .None,
+    color: Option<std.json.Value> = .None,
+    opacity: Option<f32> = .None,
+    blend: str = "",
+    enabled: bool = true,
+}
+
+@derive(std.Json)
+priv struct OverlayEntry {
+    kind: str,
+    params: OverlayParams = OverlayParams {},
+}
+
+@derive(std.Json)
+priv struct OverlayCommand {
+    op: str,
+    layer: Option<i32> = .None,
+    add: bool = false,
+    visible: Option<bool> = .None,
+    index: Option<u64> = .None,
+    effect: Option<u64> = .None,
+    effectsVisible: Option<bool> = .None,
+    effects: Option<Vec<OverlayEntry>> = .None,
+    blendingOptions: Option<std.json.Value> = .None,
+    globalLight: Option<LightParams> = .None,
+    altitude: Option<f32> = .None,
+    size: Option<f32> = .None,
+    distance: Option<f32> = .None,
+    spread: f32 = 0.0f32,
+    choke: f32 = 0.0f32,
+    depth: f32 = 100.0f32,
+    direction: str = "up",
+    soften: f32 = 0.0f32,
+    glossContour: Option<std.json.Value> = .None,
+    glossAntiAlias: bool = false,
+    highlightBlend: str = "Screen",
+    highlightColor: Option<std.json.Value> = .None,
+    highlightOpacity: f32 = 50.0f32,
+    shadowBlend: str = "Multiply",
+    shadowColor: Option<std.json.Value> = .None,
+    shadowOpacity: f32 = 50.0f32,
+    contourName: Option<std.json.Value> = .None,
+    contourRange: f32 = 50.0f32,
+    contourAntiAlias: bool = false,
+    texture: str = "",
+    textureScale: f32 = 100.0f32,
+    textureDepth: f32 = 100.0f32,
+    textureLink: bool = true,
+    textureInvert: bool = false,
+    technique: str = "softer",
+    source: str = "edge",
+    range: f32 = 50.0f32,
+    jitter: f32 = 0.0f32,
+    noise: f32 = 0.0f32,
+    knocksOut: bool = true,
+    useGlobalLight: bool = true,
+    antiAlias: Option<bool> = .None,
+    invert: bool = true,
+    contour: Option<std.json.Value> = .None,
+    position: str = "inside",
+    fillType: str = "",
+    overprint: bool = false,
+    patternScale: f32 = 100.0f32,
+    pattern: str = "",
+    link: bool = true,
+    phaseX: f32 = 0.0f32,
+    phaseY: f32 = 0.0f32,
+    from: Option<std.json.Value> = .None,
+    to: Option<std.json.Value> = .None,
+    stops: Option<Vec<Vec<std.json.Value>>> = .None,
+    opacityStops: Option<Vec<Vec<f32>>> = .None,
+    angle: Option<f32> = .None,
+    scale: Option<f32> = .None,
+    offset: Option<Vec<f32>> = .None,
+    style: str = "",
+    method: str = "",
+    smoothness: Option<f32> = .None,
+    reverse: Option<bool> = .None,
+    align: Option<bool> = .None,
+    dither: Option<bool> = .None,
+    color: Option<std.json.Value> = .None,
+    opacity: Option<f32> = .None,
+    blend: str = "",
+    enabled: bool = true,
+}
+
+priv fn overlay_parse(p: OverlayParams,kind: str) -> Option<OverlayEffect> {
+    if kind == "bevelEmboss" { return bevel_parse(p) }
+    if kind == "innerGlow" || kind == "outerGlow" { return glow_parse(p,kind == "innerGlow") }
+    if kind == "satin" { return satin_parse(p) }
+    if kind == "innerShadow" || kind == "dropShadow" { return shadow_parse(p,kind == "innerShadow") }
+    let size = p.size ?? 1.0f32
+    let edge = kind == "stroke"
+    if !edge && kind != "colorOverlay" && kind != "gradientOverlay" && kind != "patternOverlay" { return .None }
+    let stroke = -1i32
+    if edge {
+        if size < 0.0f32 || size > 4096.0f32 { return .None }
+        if p.fillType != "" && p.fillType != "color" && p.fillType != "gradient" && p.fillType != "pattern" { return .None }
+        stroke = match p.position { "inside" => 0,"center" => 1,"outside" => 2,_ => return .None }
+    }
+    let gradient = kind == "gradientOverlay" || (edge && (p.fillType == "gradient" ||
+        (p.fillType == "" && (!p.from.is_none() || !p.stops.is_none()))))
+    let pattern = kind == "patternOverlay" || (edge && p.fillType == "pattern")
+    let c = fill_color(p.color,if edge { 0xff000000u32 } else { 0xffff0000u32 })?
+    let mode = paths_mode(if p.blend == "" { "Normal" } else { p.blend.clone() })?
+    if blend_mode_to_i32(mode) >= 26 { return .None }
+    let ramp: Option<Ramp> = if gradient { .Some(overlay_gradient(p,edge)?) } else { .None }
+    let texture: Option<PatternPlacement> = .None
+    if pattern {
+        if std.f64.abs(p.phaseX.to_f64()) > 1e7 || std.f64.abs(p.phaseY.to_f64()) > 1e7 { return .None }
+        let scale = std.num.min(10.0f32,std.num.max(0.01f32,(if edge { p.patternScale } else { p.scale ?? 100.0f32 })/100.0f32))
+        let id = if p.pattern.is_empty() { pat_builtin_name(0u64) } else { p.pattern.clone() }
+        texture = .Some(PatternPlacement { id: move id,scale,angle: if edge { 0.0f32 } else { p.angle ?? 0.0f32 },dx: p.phaseX,dy: p.phaseY,link: p.link })
+    }
+    .Some(OverlayEffect { stroke,size,overprint: p.overprint,pattern: move texture,gradient: move ramp,color: c | 0xff000000u32,mode,
+        opacity: ramp_unit((p.opacity ?? 100.0f32)/100.0f32),enabled: p.enabled })
+}
+
+priv fn overlay_remove(mut style: LayerStyle,index: u64) -> bool {
+    if index >= style.items.len() { return false }
+    let _ = style.items.remove(index) catch { std.NotFound { .. } => return false }
+    true
+}
+
+priv fn overlay_allowed(l: Layer) -> bool {
+    l.node.kind != .Group && l.node.kind != .Adjustment && (l.protection & 0x80000000u32) == 0u32 &&
+        (!l.locked || l.protection != 0u32)
+}
+
+priv fn overlay_command(mut d: Document,cmd: OverlayCommand) -> bool {
+    if cmd.op == "layer.layerStyle.globalLight" {
+        if d.layer_count() == 1 && d.layers.layers[0].name == "Background" && d.layers.layers[0].locked { return false }
+        d.layers.light = light_edit(d.layers.light,LightParams { angle: cmd.angle,altitude: cmd.altitude })
+        d.dirty = true
+        return true
+    }
+    let light = d.layers.light
+    let i = match cmd.layer { .Some(id) => mask_index(d.layers,id),.None => d.active_layer() }
+    if i < 0 || i >= d.layer_count() { return false }
+    let j = i.to_u64()
+    let style = d.layers.layers[j].style.clone()
+    if cmd.op == "layer.setEffectsVisible" {
+        if style.items.is_empty() { return false }
+        if cmd.index is .Some(k) {
+            if k >= style.items.len() { return false }
+            style.items[k].enabled = cmd.visible ?? !style.items[k].enabled
+        } else { style.visible = cmd.visible ?? !style.visible }
+    } else if !overlay_allowed(d.layers.layers[j]) { return false }
+    else if cmd.op == "layer.layerStyle.clear" {
+        if cmd.effect is .Some(k) {
+            if !overlay_remove(mut style,k) { return false }
+        } else {
+            style = LayerStyle {}
+            d.layers.layers[j].advanced = BlendOptions.new()
+            d.layers.layers[j].transparency_shapes = true
+            d.layers.layers[j].blend_mode = .Normal
+            d.layers.layers[j].fill_alpha = 255u8
+            d.layers.layers[j].opacity_percent = 100
+        }
+    } else if cmd.op == "layer.layerStyle.replace" {
+        if !cmd.blendingOptions.is_none() { return false }
+        if cmd.globalLight is .Some(params) { light = light_edit(light,params) }
+        let .Some(items) = cmd.effects else { return false }
+        if items.len() > 90u64 { return false }
+        style.visible = cmd.effectsVisible ?? style.visible
+        style.items.clear()
+        for item in items {
+            let .Some(c) = overlay_parse(item.params,item.kind) else { return false }
+            if !overlay_put(mut style,move c,true) { return false }
+        }
+    } else if cmd.op.starts_with("layer.layerStyle.") {
+        let params = OverlayParams { color: cmd.color.clone(),opacity: cmd.opacity,blend: cmd.blend.clone(),enabled: cmd.enabled,
+            altitude: cmd.altitude,depth: cmd.depth,direction: cmd.direction.clone(),soften: cmd.soften,
+            glossContour: cmd.glossContour.clone(),glossAntiAlias: cmd.glossAntiAlias,texture: cmd.texture.clone(),
+            textureScale: cmd.textureScale,textureDepth: cmd.textureDepth,textureLink: cmd.textureLink,textureInvert: cmd.textureInvert,
+            highlightBlend: cmd.highlightBlend.clone(),highlightColor: cmd.highlightColor.clone(),highlightOpacity: cmd.highlightOpacity,
+            shadowBlend: cmd.shadowBlend.clone(),shadowColor: cmd.shadowColor.clone(),shadowOpacity: cmd.shadowOpacity,
+            contourName: cmd.contourName.clone(),contourRange: cmd.contourRange,contourAntiAlias: cmd.contourAntiAlias,
+            technique: cmd.technique.clone(),source: cmd.source.clone(),range: cmd.range,jitter: cmd.jitter,
+            distance: cmd.distance,spread: cmd.spread,choke: cmd.choke,noise: cmd.noise,knocksOut: cmd.knocksOut,
+            useGlobalLight: cmd.useGlobalLight,antiAlias: cmd.antiAlias,invert: cmd.invert,contour: cmd.contour.clone(),
+            size: cmd.size,position: cmd.position.clone(),fillType: cmd.fillType.clone(),overprint: cmd.overprint,
+            patternScale: cmd.patternScale,pattern: cmd.pattern.clone(),link: cmd.link,phaseX: cmd.phaseX,phaseY: cmd.phaseY,
+            from: cmd.from.clone(),to: cmd.to.clone(),stops: cmd.stops.clone(),opacityStops: cmd.opacityStops.clone(),
+            angle: cmd.angle,scale: cmd.scale,offset: cmd.offset.clone(),style: cmd.style.clone(),method: cmd.method.clone(),
+            smoothness: cmd.smoothness,reverse: cmd.reverse,align: cmd.align,dither: cmd.dither }
+        let .Some(c) = overlay_parse(params,cmd.op[17u64..cmd.op.len()]) else { return false }
+        if !overlay_put(mut style,move c,cmd.add) { return false }
+    } else { return false }
+    if !overlay_resolve(mut d.layers,mut style) { return false }
+    d.layers.light = light
+    d.layers.layers[j].style = move style
+    d.dirty = true
+    true
+}
+
+priv fn overlay_premerge(l: Layer) -> bool {
+    if l.blend_mode == .Dissolve { return false }
+    if l.blend_mode != .Normal { return true }
+    for e in l.style.items {
+        if !e.enabled { continue }
+        if (e.bevel == 1 || (e.bevel == 5 && bevel_inside_only(l.style))) && (e.mode != .Normal || e.relief.dark_mode != .Normal) { return true }
+        if e.bevel == 0 && e.mode != .Normal && e.shadow != 2 && e.glow != 2 && e.stroke != 2 { return true }
+    }
+    false
+}
+
+// Effects paint relative to the layer shape. The body alone uses Fill;
+// the masked shape and layer opacity apply once to the whole result.
+priv fn overlay_pixel(l: Layer,original: u32,raw: u32,p: u64,pre: bool,plan: OverlayPlan,tiles: [PatternTile]) -> u32 {
+    let a = (raw >> 24).to_f64()/255.0
+    let outline = if p < plan.outline.len() { std.num.max(a,plan.outline[p].to_f64()) } else { a }
+    let shape = (if l.transparency_shapes { outline } else { 1.0 })*vm_combined(l,p).to_f64()
+    let op = l.opacity_percent.to_f64()/100.0
+    let weight = shape*op
+    let drops = plan.exterior_start < l.style.items.len()
+    let edges = plan.fields.count > 0u64 || drops || plan.bevel != 0
+    let back = original
+    if op == 0.0 { return back }
+    if drops { back = shadow_back(l,plan,p,shape,original) }
+    let high = 0.0f32
+    let low = 0.0f32
+    if plan.bevel != 0 {
+        let w = l.canvas.width.to_u64()
+        let x = (p%w).to_i32()-plan.relief_left
+        let y = (p/w).to_i32()-plan.relief_top
+        if x >= 0 && y >= 0 && x < plan.relief_width && y < plan.relief_height {
+            let at = (y*plan.relief_width+x).to_u64()
+            high = plan.high[at]
+            low = plan.low[at]
+        }
+    }
+    if shape == 0.0 && back == original && high == 0.0f32 && low == 0.0f32 {
+        let f = plan.fields
+        if (f.outer.is_empty() || f.outer[p] >= f.narrow_limit) &&
+            (f.exact.is_empty() || f.exact[p] >= f.wide_limit) { return back }
+    }
+    if weight == 1.0 && !edges {
+        let top = l.style.items[0]
+        if top.bevel == 0 && top.glow == 0 && !top.satin && top.shadow == 0 && top.gradient.is_none() && top.pattern.is_none() && top.enabled && top.mode == .Normal && top.opacity == 1.0f32 { return top.color }
+    }
+    let alpha = (if !l.transparency_shapes { a } else if outline > a { a/outline } else { 1.0 })*l.fill_alpha.to_f64()/255.0
+    let body = raw
+    if pre {
+        let src = if l.transparency_shapes { raw | 0xff000000u32 } else { raw }
+        let merged = if alpha == 0.0 { back } else { composite_fill_at(back,src,l.blend_mode,l.fill_alpha,p,l.canvas.width) }
+        body = node_straight_pixel(merged)
+        alpha = (merged >> 24).to_f64()/255.0
+    }
+    let rgb = [(body & 255u32).to_f64(),((body >> 8)&255u32).to_f64(),((body >> 16)&255u32).to_f64()]
+    let i = plan.exterior_start
+    let ramps = plan.ramps
+    let gi = ramps.len()
+    let ti = plan.textures.len()
+    while i > plan.bevel_count && weight > 0.0 {
+        i -= 1u64
+        let e = l.style.items[i]
+        if e.glow == 0 && !e.gradient.is_none() { gi -= 1u64 }
+        if !e.pattern.is_none() { ti -= 1u64 }
+        if !e.enabled || e.opacity <= 0.0f32 { continue }
+        let cov = 1.0f64
+        if e.shadow == 1 || e.satin {
+            cov = shadow_sample(plan,e,i,p,l.canvas.width.to_u64())
+            if cov <= 0.0 { continue }
+        }
+        let d = 0.0f32
+        if e.stroke >= 0 {
+            let width = edge_inside(e)
+            if width <= 0.0f32 || p >= plan.fields.inner.len() { continue }
+            d = plan.fields.inner[p]
+            cov = openshopblood.edge_math.band(width.to_f64(),d.to_f64())
+            if cov == 0.0 { continue }
+        }
+        let opacity = cov*e.opacity.to_f64()
+        let color = e.color
+        let sample = [0.0f32,0.0f32,0.0f32,1.0f32]
+        let solid = e.gradient.is_none() && e.pattern.is_none()
+        if solid && e.glow == 1 {
+            opacity *= glow_value(plan,e,i,p,l.canvas.width.to_u64()).to_f64()
+            if opacity <= 0.0 { continue }
+        } else if !solid {
+            let w = l.canvas.width.to_u64()
+            sample = if e.glow == 1 { glow_sample(plan,e,i,p,w,1.0f32) }
+                else { edge_sample(e,plan,tiles,gi,ti,p%w,p/w,d,false) }
+            opacity *= sample[3].to_f64()
+            if opacity <= 0.0 { continue }
+            if i == 0u64 && weight == 1.0 && opacity == 1.0 && e.mode == .Normal { return ramp_pack(sample) }
+            if e.mode != .Normal { color = ramp_pack(sample) | 0xff000000u32 }
+        }
+        if e.stroke >= 0 && e.mode == .Normal {
+            let kept = alpha*(1.0-cov)
+            let bg = if pre { std.num.max(0.0,cov-opacity) } else { 0.0 }
+            let total = kept+bg*(back >> 24).to_f64()/255.0+opacity
+            for k in 0u64..3u64 {
+                let shift = k.to_u32()*8u32
+                let src = if solid { ((color >> shift)&255u32).to_f64() } else { sample[2u64-k].to_f64()*255.0 }
+                rgb[k] = (rgb[k]*kept+bg*((back >> shift)&255u32).to_f64()+src*opacity)/total
+            }
+            alpha = std.num.min(1.0,total)
+            continue
+        }
+        let next = alpha+(1.0-alpha)*opacity
+        let blend = color
+        if e.mode != .Normal {
+            let dst = 0xff000000u32 | ((rgb[2]+0.5).to_u32() << 16) | ((rgb[1]+0.5).to_u32() << 8) | (rgb[0]+0.5).to_u32()
+            blend = blend_mode_composite(dst,color,e.mode)
+        }
+        for k in 0u64..3u64 {
+            let shift = k.to_u32()*8u32
+            let src = if solid { ((color >> shift)&255u32).to_f64() } else { sample[2u64-k].to_f64()*255.0 }
+            let mixed = if e.mode == .Normal { src } else { ((blend >> shift)&255u32).to_f64() }
+            rgb[k] = openshopblood.overlay_math.over(rgb[k],alpha,src,mixed,opacity)/next
+        }
+        alpha = next
+    }
+    let cover = if pre { 1.0 } else { alpha }
+    let outside = if edges { edge_exterior(l,plan,tiles,back,p,shape,alpha,pre,high,low) } else { [0.0f64,0.0,0.0,0.0] }
+    let result = 0u32
+    if plan.bevel != 5 && (high > 0.0f32 || low > 0.0f32) {
+        let c = l.style.items[0]
+        let paint = [rgb[0]*alpha,rgb[1]*alpha,rgb[2]*alpha,255.0*alpha]
+        if plan.bevel == 1 {
+            paint = bevel_paint(paint,c,high,low)
+            if !pre { cover = paint[3]/255.0 }
+        } else if plan.bevel == 2 { outside = bevel_paint(outside,c,high,low) }
+        for k in 0u64..4u64 { outside[k] = openshopblood.overlay_math.coverage(outside[k],paint[k],cover,shape) }
+        if plan.bevel >= 3 { outside = bevel_paint(outside,c,high,low) }
+        for k in 0u64..4u64 {
+            let shift = k.to_u32()*8u32
+            let prev = ((original >> shift)&255u32).to_f64()
+            result = result | (std.num.min(255.0,prev+(outside[k]-prev)*op+0.5).to_u32() << shift)
+        }
+        return result
+    }
+    for k in 0u64..4u64 {
+        let shift = k.to_u32()*8u32
+        let prev = ((original >> shift)&255u32).to_f64()
+        let paint = (if k == 3u64 { 255.0 } else { rgb[k] })*alpha
+        let v = if edges {
+            let work = openshopblood.overlay_math.coverage(outside[k],paint,cover,shape)
+            prev+(work-prev)*op
+        } else { openshopblood.overlay_math.coverage(prev,paint,cover,weight) }
+        result = result | ((std.num.min(255.0,v)+0.5).to_u32() << shift)
+    }
+    result
+}

@@ -1,0 +1,27 @@
+namespace openshopblood.fx_distort_math
+
+pub fn hermite(v_s: f32, v_p: f32, v_q: f32, v_a: f32, v_b: f32) -> f32 {
+    let v_s2 = (v_s * v_s)
+    let v_s3 = (v_s2 * v_s)
+    (((((((2.0 * v_s3) - (3.0 * v_s2)) + 1.0) * v_p) + (((v_s3 - (2.0 * v_s2)) + v_s) * v_a)) + (((0.0 - (2.0 * v_s3)) + (3.0 * v_s2)) * v_q)) + ((v_s3 - v_s2) * v_b))
+}
+
+pub fn shift(v_level: f32, v_scale: f32) -> f32 {
+    ((((v_level * 255.0) - 128.0) / 128.0) * ((v_scale / 100.0) * 128.0))
+}
+
+pub fn ripple(v_amount: f32, v_wave: f32, v_extent: f32, v_divisor: f32) -> f32 {
+    (((v_amount * v_wave) * v_extent) / v_divisor)
+}
+
+pub fn sphere_mix(v_radius: f32, v_weight: f32, v_target: f32) -> f32 {
+    (v_radius + (v_weight * (v_target - v_radius)))
+}
+
+pub fn pinch_scale(v_amount: f32, v_falloff: f32) -> f32 {
+    (1.0 + (v_amount * (0.795 * v_falloff)))
+}
+
+pub fn phase(v_x: i32, v_y: i32, v_n: i32, v_m: i32) -> i32 {
+    (((((v_x * v_n) + (v_y * v_m)) % 99) + 99) % 99)
+}

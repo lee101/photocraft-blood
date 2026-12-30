@@ -1,0 +1,202 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct FxGalleryPin {
+    x: f32, y: f32, sigma: f32, rx: f32, ry: f32,
+    sn: f32, cs: f32, exponent: f32, feather: f32,
+}
+
+priv fn fx_gallery_pin(p: FxPin,w: i32,h: i32) -> FxGalleryPin {
+    let short = std.num.min(w,h).to_f32()
+    let theta = (p.angle.to_f32()*(std.f64.PI.to_f32()/180.0f32)).to_f64()
+    FxGalleryPin { x:p.x.to_f32()*w.to_f32(),y:p.y.to_f32()*h.to_f32(),sigma:p.blur.to_f32()*0.6f32,
+        rx:std.num.max(0.001f32,p.radiusX.to_f32())*short,ry:std.num.max(0.001f32,p.radiusY.to_f32())*short,
+        sn:std.f64.sin(theta).to_f32(),cs:std.f64.cos(theta).to_f32(),
+        exponent:2.0f32+p.roundness.to_f32()/100.0f32*6.0f32,feather:std.num.min(0.999f32,p.feather.to_f32()) }
+}
+
+priv fn fx_gallery_ramp(a: f32,b: f32,d: f32) -> f32 {
+    if d <= a { return 0.0f32 }
+    if d >= b { return 1.0f32 }
+    openshopblood.fx_blur_math.smooth((d-a)/(b-a))
+}
+
+priv fn fx_gallery_sigma(kind: OsFilter,pins: [FxGalleryPin],x: f32,y: f32,short: f32,focus: f32,transition: f32) -> f32 {
+    let a = pins[0]
+    if kind == .TiltShift {
+        let d = (x-a.x)*a.sn+(y-a.y)*a.cs
+        return a.sigma*fx_gallery_ramp(focus,focus+transition,std.num.max(d,-d)/short)
+    }
+    if kind == .FieldBlur {
+        if pins.len == 1u64 { return a.sigma }
+        if pins.len == 2u64 {
+            let b = pins[1]
+            let dx = b.x-a.x
+            let dy = b.y-a.y
+            let t = if dx*dx+dy*dy == 0.0f32 { 0.5f32 }
+                else { openshopblood.fx_blur_math.along(x-a.x,y-a.y,dx,dy) }
+            return a.sigma+(b.sigma-a.sigma)*std.num.min(1.0f32,std.num.max(0.0f32,t))
+        }
+        let weights = 0.0f32
+        let sum = 0.0f32
+        for p in pins {
+            let w = openshopblood.fx_blur_math.field_weight(x-p.x,y-p.y)
+            weights += w
+            sum += w*p.sigma
+        }
+        return sum/weights
+    }
+    let sigma = 300.0f32
+    for p in pins {
+        let dx = x-p.x
+        let dy = y-p.y
+        let u = (dx*p.cs+dy*p.sn)/p.rx
+        let v = (-dx*p.sn+dy*p.cs)/p.ry
+        let ax = std.num.max(u,-u)
+        let ay = std.num.max(v,-v)
+        let d = 1.0f32
+        if ax < 1.0f32 && ay < 1.0f32 {
+            if p.exponent-2.0f32 < 0.001f32 { d = std.f64.sqrt((u*u+v*v).to_f64()).to_f32() }
+            else {
+                let m = p.exponent.to_f64()
+                let q = std.f64.pow(ax.to_f64(),m).to_f32()+std.f64.pow(ay.to_f64(),m).to_f32()
+                d = std.f64.pow(q.to_f64(),(1.0f32/p.exponent).to_f64()).to_f32()
+            }
+        }
+        sigma = std.num.min(sigma,p.sigma*fx_gallery_ramp(p.feather,1.0f32,d))
+        if sigma == 0.0f32 { break }
+    }
+    sigma
+}
+
+// Consume the repeated halo once. Accumulate in f64, narrowing after each
+// box as in fxutil::box_line_n, not after every add as in Gaussian Blur.
+priv fn fx_gallery_line(mut line: Vec<[f32; 4]>,mut tmp: Vec<[f32; 4]>,n: u64,radii: [u64],reach: u64) {
+    let length = n+2u64*reach
+    for r in radii {
+        if r == 0u64 { continue }
+        let width = 2u64*r+1u64
+        length -= width-1u64
+        let norm = 1.0/width.to_f64()
+        let sum = [0.0f64; 4]
+        for i in 0u64..width {
+            for k in 0u64..4u64 { sum[k] += line[i][k].to_f64() }
+        }
+        for i in 0u64..length {
+            for k in 0u64..4u64 { tmp[i][k] = (sum[k]*norm).to_f32() }
+            if i+1u64 < length {
+                for k in 0u64..4u64 { sum[k] += line[i+width][k].to_f64()-line[i][k].to_f64() }
+            }
+        }
+        std.mem.swap(mut line,mut tmp)
+    }
+}
+
+priv fn fx_gallery_weight(levels: [f32; 7],j: u64,s: f32,snap: bool) -> f32 {
+    let c = levels[j]
+    let w = 0.0f32
+    if j > 0u64 && s >= levels[j-1u64] && s <= c {
+        w = (s-levels[j-1u64])/(c-levels[j-1u64])
+    } else if j < 6u64 && s >= c && s <= levels[j+1u64] {
+        w = (levels[j+1u64]-s)/(levels[j+1u64]-c)
+    } else if j == 6u64 && s >= c { w = 1.0f32 }
+    if snap && w < 0.00001f32 { return 0.0f32 }
+    if snap && w > 1.0f32-0.00001f32 { return 1.0f32 }
+    w
+}
+
+priv fn fx_gallery_render(src: [u32],mut c: Canvas,item: SmartFilter,bounds: Option<SelectionBounds>) {
+    let w = c.width
+    let h = c.height
+    let box = bounds ?? SelectionBounds { x0:0,y0:0,x1:w-1,y1:h-1 }
+    if item.kind == .SpinBlur { fx_spin_render(src,mut c,item.gallery,box); return }
+    if item.kind == .PathBlur { fx_path_render(src,mut c,item.gallery,box,true); return }
+    let bw = box.x1-box.x0+1
+    let bh = box.y1-box.y0+1
+    let pins: Vec<FxGalleryPin> = []
+    let peak = 0.0f32
+    for pin in item.gallery.pins {
+        let p = fx_gallery_pin(pin,bw,bh)
+        p.x += box.x0.to_f32()
+        p.y += box.y0.to_f32()
+        pins.push(p)
+        peak = std.num.max(peak,p.sigma)
+    }
+    if peak < 0.3f32 {
+        for i in 0u64..src.len { c.pixels[i] = src[i] }
+        return
+    }
+    let levels = [0.0f32; 7]
+    for j in 1u64..7u64 { levels[j] = peak/(1u64<<(6u64-j)).to_f32() }
+    let short = std.num.min(bw,bh).to_f32()
+    let snap = item.kind == .FieldBlur
+    // Reuse a single transposed level and output accumulator per strip.
+    let strip = std.num.max(1,std.num.min(w,524288/h))
+    let size = (strip*h).to_u64()
+    let zero = [0.0f32; 4]
+    let sigma = Vec.filled(size,0.0f32)
+    let plane = Vec.filled(size,zero)
+    let acc = Vec.filled(size,zero)
+    let line = Vec.filled((std.num.max(strip,h)+1806).to_u64(),zero)
+    let tmp = Vec.filled(line.len(),zero)
+    let left = 0
+    while left < w {
+        let n = std.num.min(strip,w-left)
+        let used = [false; 7]
+        for x in 0..n {
+            for y in 0..h {
+                let at = (x*h+y).to_u64()
+                let s = fx_gallery_sigma(item.kind,pins,(left+x).to_f32()+0.5f32,y.to_f32()+0.5f32,short,
+                    item.gallery.focus.to_f32(),item.gallery.transition.to_f32())
+                sigma[at] = std.num.min(peak,s)
+                acc[at] = zero
+                for j in 0u64..7u64 {
+                    if !used[j] && fx_gallery_weight(levels,j,sigma[at],snap) > 0.0f32 { used[j] = true }
+                }
+            }
+        }
+        for j in 0u64..7u64 {
+            if !used[j] { continue }
+            let radii: Vec<u64> = []
+            let reach = 0i32
+            if levels[j] >= 0.3f32 {
+                radii = fx_box_radii(levels[j])
+                if radii[2] == 0u64 { radii[0] = 1u64 }
+                for r in radii { reach += r.to_i32() }
+            }
+            for y in 0..h {
+                let start = std.num.max(0,left-reach)
+                let end = std.num.min(w,left+n+reach)
+                for x in start..end {
+                    let p = fx_rgba(src[(y*w+x).to_u64()])
+                    for k in 0u64..3u64 { p[k] *= p[3] }
+                    line[(x-left+reach).to_u64()] = p
+                }
+                let lo = (start-left+reach).to_u64()
+                let hi = (end-left+reach).to_u64()
+                for i in 0u64..lo { line[i] = line[lo] }
+                for i in hi..(n+2*reach).to_u64() { line[i] = line[hi-1u64] }
+                fx_gallery_line(mut line,mut tmp,n.to_u64(),radii,reach.to_u64())
+                for x in 0..n { plane[(x*h+y).to_u64()] = line[x.to_u64()] }
+            }
+            for x in 0..n {
+                let base = (x*h).to_u64()
+                for i in 0u64..reach.to_u64() {
+                    line[i] = plane[base]
+                    line[(h+reach).to_u64()+i] = plane[base+h.to_u64()-1u64]
+                }
+                for y in 0u64..h.to_u64() { line[y+reach.to_u64()] = plane[base+y] }
+                fx_gallery_line(mut line,mut tmp,h.to_u64(),radii,reach.to_u64())
+                for y in 0u64..h.to_u64() {
+                    let weight = fx_gallery_weight(levels,j,sigma[base+y],snap)
+                    if weight <= 0.0f32 { continue }
+                    for k in 0u64..4u64 { acc[base+y][k] += line[y][k]*weight }
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..n { c.pixels[(y*w+left+x).to_u64()] = size_pack(acc[(x*h+y).to_u64()],false) }
+        }
+        left += n
+    }
+}

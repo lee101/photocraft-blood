@@ -1,0 +1,196 @@
+namespace openshopblood
+
+priv struct SmartAxis {
+    level: u64,
+    radius: f64,
+    blend: f64,
+}
+
+priv fn smart_axis(f: f64) -> SmartAxis {
+    if f >= 1.0 { return SmartAxis { level: 0u64,radius: 1.0,blend: 0.0 } }
+    let e = -std.f64.log2(f)
+    let level = std.f64.floor(e)
+    let part = e-level
+    SmartAxis { level: level.to_u64(),radius: std.f64.exp2(part),
+        blend: std.num.max(0.0,openshopblood.smart_size_math.fade(part)) }
+}
+
+priv fn smart_stretch(a: f64,b: f64,c: f64,d: f64) -> (f64,f64) {
+    let f = openshopblood.smart_size_math.spread(a,b,c,d)
+    let det = std.f64.abs(a*d-b*c)
+    let most = std.f64.sqrt((f+std.f64.sqrt(std.num.max(0.0,f*f-4.0*det*det)))*0.5)
+    (most,if most > 0.0 { det/most } else { 0.0 })
+}
+
+priv fn smart_factors(j: [f64; 4],affine: bool) -> (f64,f64) {
+    let fx = std.num.max(0.015625,std.num.min(1.0,vm_norm(j[0],j[2])))
+    let fy = std.num.max(0.015625,std.num.min(1.0,vm_norm(j[1],j[3])))
+    if affine && fx >= 0.999 { fx = 1.0 }
+    if affine && fy >= 0.999 { fy = 1.0 }
+    let (most,least) = smart_stretch(j[0],j[1],j[2],j[3])
+    let target = if most > 0.0 { std.num.min(0.5,std.f64.sqrt(least/most)) } else { 0.0 }
+    let (_,left) = smart_stretch(j[0]/fx,j[1]/fy,j[2]/fx,j[3]/fy)
+    if left < target {
+        fx = std.num.max(0.015625,fx*left/target)
+        fy = std.num.max(0.015625,fy*left/target)
+    }
+    (fx,fy)
+}
+
+priv fn smart_jacobian(m: [f64; 9],x: f64,y: f64,u: f64,v: f64) -> [f64; 4] {
+    let w = openshopblood.warp_place.affine(m[6],m[7],m[8],x,y)
+    [openshopblood.smart_size_math.derivative(m[0],u,m[6],w),
+        openshopblood.smart_size_math.derivative(m[1],u,m[7],w),
+        openshopblood.smart_size_math.derivative(m[3],v,m[6],w),
+        openshopblood.smart_size_math.derivative(m[4],v,m[7],w)]
+}
+
+priv fn smart_share(p: f64,extent: f64,limit: f64) -> f64 {
+    let half = 0.5*extent
+    if extent <= 1e-12 { return 0.0 }
+    std.num.min(1.0,std.num.max(0.0,(std.num.min(p+half,limit)-std.num.max(p-half,0.0))/extent))
+}
+
+priv struct SmartTaps {
+    at: [u64; 8] = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64],
+    weights: [f64; 8] = [0.0f64,0.0,0.0,0.0,0.0,0.0,0.0,0.0],
+    count: u64 = 0u64,
+}
+
+priv fn smart_taps(p: f64,r: f64,n: i32) -> SmartTaps {
+    let first = std.f64.floor(p-2.0*r).to_i64()+1i64
+    let last = std.f64.ceil(p+2.0*r).to_i64()
+    let taps = SmartTaps {}
+    let sum = 0.0
+    for j in first..last {
+        let i = taps.count
+        if i == 8u64 { break }
+        taps.at[i] = size_limit(j,0i64,n.to_i64()-1i64).to_u64()
+        taps.weights[i] = size_weight(std.f64.abs(p-j.to_f64())/r,-0.75,false)
+        sum += taps.weights[i]
+        taps.count += 1u64
+    }
+    for i in 0u64..taps.count { taps.weights[i] /= sum }
+    taps
+}
+
+priv fn smart_cubic(mut acc: [f64; 4],src: Canvas,x: SmartTaps,y: SmartTaps,weight: f64) {
+    for j in 0u64..y.count {
+        let row = y.at[j]*src.width.to_u64()
+        let s = [0.0f64,0.0,0.0,0.0]
+        for i in 0u64..x.count {
+            let c = warp_unpack(src.pixels[row+x.at[i]])
+            for k in 0u64..4u64 { s[k] += c[k]*x.weights[i] }
+        }
+        for k in 0u64..4u64 { acc[k] += s[k]*(y.weights[j]*weight) }
+    }
+}
+
+priv fn smart_pixel(c: [f64; 4],cover: f64) -> u32 {
+    if c[3] <= 0.0 { return 0u32 }
+    (warp_byte(c[3]*cover)<<24)|(warp_byte(c[2]/c[3])<<16)|(warp_byte(c[1]/c[3])<<8)|warp_byte(c[0]/c[3])
+}
+
+// Keep the intermediate 8-bit rounding between horizontal and vertical reductions.
+priv fn smart_reduce(src: Canvas,sx: f64,sy: f64) -> Option<Canvas> {
+    let b = size_canvas(src.width,src.height)
+    let plane = SizePlane { box: b,pixels: src.pixels.clone() }
+    if sx != 1.0 { plane = size_pass(plane,b,sx,1.0,.Cubic,sx,false,0u32,false)? }
+    if sy != 1.0 { plane = size_pass(plane,size_scale_box(b,sx,1.0),1.0,sy,.Cubic,sy,false,0u32,false)? }
+    let w = std.f64.ceil(src.width.to_f64()*sx).to_i32()
+    let h = std.f64.ceil(src.height.to_f64()*sy).to_i32()
+    if plane.box.x == 0i64 && plane.box.y == 0i64 && plane.box.right == w.to_i64() && plane.box.bottom == h.to_i64() { return .Some(Canvas { width:w,height:h,pixels:move plane.pixels }) }
+    let c = Canvas.new(w,h)?
+    for y in 0..h {
+        for x in 0..w { c.pixels[(y*w+x).to_u64()] = size_read(plane,x.to_i64(),y.to_i64(),0u32) }
+    }
+    .Some(move c)
+}
+
+priv fn smart_affine(src: Canvas,mut dst: Canvas,box: AppRect,inv: [f64; 9],sx: f64,sy: f64,cache: bool) {
+    let ex = (std.f64.abs(inv[0])+std.f64.abs(inv[1]))*sx/std.f64.abs(inv[8])
+    let ey = (std.f64.abs(inv[3])+std.f64.abs(inv[4]))*sy/std.f64.abs(inv[8])
+    if cache && inv[1] == 0.0 && inv[3] == 0.0 {
+        // Axis-aligned placements reuse the same Keys taps across rows.
+        let columns: Vec<SmartTaps> = []
+        let coverage: Vec<f64> = []
+        for x in box.x..(box.x+box.width) {
+            let u = (inv[0]*(x.to_f64()+0.5)+inv[2])*sx/inv[8]
+            columns.push(smart_taps(u-0.5,1.0,src.width))
+            coverage.push(smart_share(u,ex,src.width.to_f64()))
+        }
+        for y in box.y..(box.y+box.height) {
+            let v = (inv[4]*(y.to_f64()+0.5)+inv[5])*sy/inv[8]
+            let ty = smart_taps(v-0.5,1.0,src.height)
+            let cy = smart_share(v,ey,src.height.to_f64())
+            let base = (y*dst.width+box.x).to_u64()
+            for i in 0u64..columns.len() {
+                let c = [0.0f64,0.0,0.0,0.0]
+                smart_cubic(mut c,src,columns[i],ty,1.0)
+                dst.pixels[base+i] = smart_pixel(c,coverage[i]*cy)
+            }
+        }
+        return
+    }
+    for y in box.y..(box.y+box.height) {
+        for x in box.x..(box.x+box.width) {
+            let .Some(p) = warp_project(inv,x.to_f64()+0.5,y.to_f64()+0.5) else { continue }
+            let u = p.x*sx
+            let v = p.y*sy
+            if u < -0.5 || v < -0.5 || u > src.width.to_f64()+0.5 || v > src.height.to_f64()+0.5 { continue }
+            let cover = smart_share(u,ex,src.width.to_f64())*smart_share(v,ey,src.height.to_f64())
+            if cover <= 0.0 { continue }
+            let c = [0.0f64,0.0,0.0,0.0]
+            smart_cubic(mut c,src,smart_taps(u-0.5,1.0,src.width),smart_taps(v-0.5,1.0,src.height),1.0)
+            dst.pixels[(y*dst.width+x).to_u64()] = smart_pixel(c,cover)
+        }
+    }
+}
+
+// Build a reduced source only for octave pairs actually sampled by this placement.
+priv fn smart_perspective(src: Canvas,mut dst: Canvas,box: AppRect,m: [f64; 9],inv: [f64; 9]) -> bool {
+    let cells = Vec.filled(49u64,Canvas.empty())
+    let stored = 0u64
+    for y in box.y..(box.y+box.height) {
+        for x in box.x..(box.x+box.width) {
+            let px = x.to_f64()+0.5
+            let py = y.to_f64()+0.5
+            let .Some(p) = warp_project(inv,px,py) else { continue }
+            let j = smart_jacobian(inv,px,py,p.x,p.y)
+            let coverage = smart_share(p.x,std.f64.abs(j[0])+std.f64.abs(j[1]),src.width.to_f64())
+                *smart_share(p.y,std.f64.abs(j[2])+std.f64.abs(j[3]),src.height.to_f64())
+            if coverage <= 0.0 { continue }
+            let (fx,fy) = smart_factors(smart_jacobian(m,p.x,p.y,px,py),false)
+            let ax = smart_axis(fx)
+            let ay = smart_axis(fy)
+            let c = [0.0f64,0.0,0.0,0.0]
+            for a in 0u64..2u64 {
+                let wx = if a == 0u64 { 1.0-ax.blend } else { ax.blend }
+                if wx <= 0.0 { continue }
+                let sx = 1.0/(1u64<<(ax.level+a)).to_f64()
+                let rx = if a == 0u64 { ax.radius } else { 1.0 }
+                for b in 0u64..2u64 {
+                    let wy = if b == 0u64 { 1.0-ay.blend } else { ay.blend }
+                    if wy <= 0.0 { continue }
+                    let sy = 1.0/(1u64<<(ay.level+b)).to_f64()
+                    let ry = if b == 0u64 { ay.radius } else { 1.0 }
+                    let slot = (ax.level+a)*7u64+ay.level+b
+                    let tx = smart_taps(p.x*sx-0.5,rx,std.f64.ceil(src.width.to_f64()*sx).to_i32())
+                    let ty = smart_taps(p.y*sy-0.5,ry,std.f64.ceil(src.height.to_f64()*sy).to_i32())
+                    if slot == 0u64 { smart_cubic(mut c,src,tx,ty,wx*wy) }
+                    else {
+                        if cells[slot].width == 0 {
+                            let .Some(cell) = smart_reduce(src,sx,sy) else { return false }
+                            stored += cell.pixels.len()
+                            if stored > MAX_STACK_PIXELS { return false }
+                            cells[slot] = move cell
+                        }
+                        smart_cubic(mut c,cells[slot],tx,ty,wx*wy)
+                    }
+                }
+            }
+            dst.pixels[(y*dst.width+x).to_u64()] = smart_pixel(c,coverage)
+        }
+    }
+    true
+}

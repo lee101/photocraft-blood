@@ -1,0 +1,9 @@
+namespace openshopblood.jpeg_scale
+
+pub fn quality_percent(v_level: u64) -> u64 {
+    (1 + (((v_level * 99) + 6) / 12))
+}
+
+pub fn nearest_level(v_percent: u64) -> u64 {
+    ((((v_percent - 1) * 12) + 49) / 99)
+}

@@ -1,0 +1,9 @@
+namespace openshopblood.warp_place
+
+pub fn affine(v_a: f64, v_b: f64, v_t: f64, v_x: f64, v_y: f64) -> f64 {
+    (((v_a * v_x) + (v_b * v_y)) + v_t)
+}
+
+pub fn depth(v_d: f64, v_sx: f64, v_sy: f64) -> f64 {
+    (v_d * (v_sy / v_sx))
+}

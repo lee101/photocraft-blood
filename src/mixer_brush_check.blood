@@ -1,0 +1,167 @@
+namespace openshopblood
+
+priv fn test_mix_ui(mut s: AppState,x: i32,y: i32,a: i32,b: i32) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let old = std.mem.replace(mut s.pigment,MixerTool {})
+    let pen = std.mem.replace(mut s.pen,PenInput { diameter: 17 })
+    let fg = s.fg_rgb
+    s.fg_rgb = 0x164be3u32
+    handle_key(mut s,SDLK_x,KMOD_ALT)
+    if s.file_mode != .MixerBrush || s.mixer_panel.preview.is_empty() { return false }
+    let original = s.mixer_panel.preview.clone()
+    handle_key(mut s,SDLK_c,0u16)
+    if s.mixer_panel.preview == original { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.pigment.active || s.pigment.paint.cleaned { return false }
+    handle_key(mut s,SDLK_x,KMOD_ALT)
+    handle_key(mut s,SDLK_LEFT,KMOD_SHIFT)
+    let mid = s.layout.window_width/2
+    let top = s.layout.window_height/2-224
+    handle_mouse_down(mut s,mid+180,top+193,KMOD_SHIFT)
+    handle_key(mut s,SDLK_l,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/editor-ui-mixer-brush.bmp") { return false }
+    handle_mouse_down(mut s,mid+140,top+412,0u16)
+    if !mix_active(s) || s.pigment.settings.mix != 0.6 || s.pigment.settings.wet != 0.4 { return false }
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let mark = s.history.undo.len()
+    handle_mouse_down(mut s,x,y,0u16)
+    handle_mouse_move(mut s,a,b)
+    if s.doc.layers.layers[0].canvas.pixels == before { return false }
+    let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.history.undo.len() != mark || s.doc.layers.layers[0].canvas.pixels != before { return false }
+    handle_mouse_down(mut s,x,y,0u16)
+    handle_mouse_move(mut s,a,b)
+    handle_mouse_up(mut s,a,b)
+    if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    handle_mouse_down(mut s,x,y,KMOD_ALT)
+    if s.pigment.paint.spatial.is_none() || s.ink_drag.is_some() || s.doc.layers.layers[0].canvas.pixels != before { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    if mix_active(s) { return false }
+    s.pigment = move old
+    s.pen = move pen
+    s.fg_rgb = fg
+    true
+}
+
+priv fn test_native_mix_ui(mut s: AppState,mode: i32) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff939393u32) else { return false }
+    if mode == 0 { doc.channels.gray = true }
+    if (mode == 1 || mode == 4) && !lab_convert(mut doc,true) { return false }
+    if (mode == 2 || mode == 5) && !cmyk_convert(mut doc,true) { return false }
+    if !add_tab(mut s,move doc,"") { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    if mode >= 3 {
+        channel_panel_toggle(mut s)
+        if !component_pick(mut s.doc.channels,2u32) { return false }
+    }
+    let lab = s.doc.channels.lab.clone()
+    let press = s.doc.channels.cmyk.clone()
+    let old = std.mem.replace(mut s.pigment,MixerTool {})
+    let pen = std.mem.replace(mut s.pen,PenInput { diameter: 17 })
+    let fg = s.fg_rgb
+    s.fg_rgb = 0x164be3u32
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,if mode < 0 { 2 } else { 24 },40)
+    let b = app_layout_canvas_to_screen(s.layout,95,60)
+    handle_key(mut s,SDLK_x,KMOD_ALT)
+    if s.file_mode != .MixerBrush { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if !mix_active(s) { return false }
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let mark = s.history.undo.len()
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        if s.doc.layers.layers[0].canvas.pixels == before { return false }
+        if mode < 0 && size_sample(s.doc.layers.layers[0],-1i64,40i64) == 0u32 { return false }
+        if !lab.is_empty() && (lab == s.doc.channels.lab || !lab_valid(s.doc)) { return false }
+        if !press.is_empty() && press == s.doc.channels.cmyk { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,b.0,b.1)
+            if s.history.undo.len() != mark+1u64 { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if mode < 0 && !s.doc.layers.layers[0].extent.pixels.is_empty() { return false }
+        if s.doc.layers.layers[0].canvas.pixels != before || s.doc.channels.lab != lab || s.doc.channels.cmyk != press { return false }
+    }
+    handle_mouse_down(mut s,a.0,a.1,KMOD_ALT)
+    if s.pigment.paint.spatial.is_none() || s.ink_drag.is_some() || s.history.undo.len() != mark+1u64 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.history.undo.len() != mark || s.doc.layers.layers[0].canvas.pixels != before { return false }
+    if mode >= 3 { channel_panel_toggle(mut s) }
+    close_tab(mut s,true)
+    handle_key(mut s,SDLK_b,0u16)
+    s.pigment = move old
+    s.pen = move pen
+    s.fg_rgb = fg
+    true
+}
+
+priv fn mix_check_bytes(d: Document,mode: i32) -> Vec<u8> {
+    if mode == 0 { return d.channels.quick.mask.clone() }
+    if mode == 1 {
+        let values: Vec<u8> = []
+        for p in d.layers.layers[0].mask.pixels { values.push((p>>24).to_u8()) }
+        return values
+    }
+    d.channels.items[0].coverage.mask.clone()
+}
+
+priv fn test_mix_plane_ui(mut s: AppState,mode: i32) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff4396b9u32) else { return false }
+    if mode == 1 && !doc.layer_mask_command(ScriptCommand { op: "layer.layerMask.revealAll" }) { return false }
+    if mode == 4 && !ink_convert(mut doc) { return false }
+    if !add_tab(mut s,move doc,"") { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    if mode == 0 { handle_key(mut s,SDLK_q,0u16) }
+    else if mode == 1 { mask_select(mut s) }
+    else {
+        channel_panel_toggle(mut s)
+        if mode == 2 || mode == 3 {
+            let op = if mode == 2 { "channel.new" } else { "channel.newSpot" }
+            if channel_execute(mut s.doc,ChannelCommand { op,fill: "white" }).is_none() { return false }
+        }
+        channel_pick(mut s.doc.channels,0)
+    }
+    let old = std.mem.replace(mut s.pigment,MixerTool {})
+    let pen = std.mem.replace(mut s.pen,PenInput { diameter: 21 })
+    let fg = s.fg_rgb
+    s.fg_rgb = 0xa04b32u32
+    render_frame(mut s)
+    let a = app_layout_canvas_to_screen(s.layout,24,40)
+    let b = app_layout_canvas_to_screen(s.layout,110,65)
+    handle_key(mut s,SDLK_x,KMOD_ALT)
+    if s.file_mode != .MixerBrush { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if !mix_active(s) { return false }
+    let before = mix_check_bytes(s.doc,mode)
+    let pixels = s.doc.layers.layers[0].canvas.pixels.clone()
+    let mark = s.history.undo.len()
+    for pass in 0..2 {
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        handle_mouse_move(mut s,b.0,b.1)
+        if s.ink_drag.is_none() || before == mix_check_bytes(s.doc,mode) { return false }
+        if mode != 4 && pixels != s.doc.layers.layers[0].canvas.pixels { return false }
+        if mode == 4 && !ink_valid(s.doc) { return false }
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,b.0,b.1)
+            if s.history.undo.len() != mark+1u64 { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if mix_check_bytes(s.doc,mode) != before || pixels != s.doc.layers.layers[0].canvas.pixels { return false }
+    }
+    handle_mouse_down(mut s,a.0,a.1,KMOD_ALT)
+    if s.pigment.paint.spatial.is_none() || s.ink_drag.is_some() || s.history.undo.len() != mark+1u64 { return false }
+    if mode >= 2 { channel_panel_toggle(mut s) }
+    close_tab(mut s,true)
+    handle_key(mut s,SDLK_b,0u16)
+    s.pigment = move old
+    s.pen = move pen
+    s.fg_rgb = fg
+    true
+}

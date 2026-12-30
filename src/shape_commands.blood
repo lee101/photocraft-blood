@@ -1,0 +1,311 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct ShapeCommand {
+    useAlignedRendering: std.FieldPatch<bool> = .Unchanged,
+    op: str,
+    kind: str = "",
+    name: str = "",
+    layerName: str = "",
+    saved: bool = false,
+    layer: Option<i32> = .None,
+    addTo: Option<i32> = .None,
+    append: str = "",
+    subpath: Option<u64> = .None,
+    rect: Option<Vec<f64>> = .None,
+    radii: Option<std.json.Value> = .None,
+    radius: Option<f64> = .None,
+    sides: Option<i32> = .None,
+    starRatio: Option<f64> = .None,
+    fillsBox: Option<bool> = .None,
+    cornerRadius: Option<f64> = .None,
+    from: Option<Vec<f64>> = .None,
+    to: Option<Vec<f64>> = .None,
+    weight: Option<f64> = .None,
+    gradientStop: Option<RampEdit> = .None,
+    fill: std.FieldPatch<std.json.Value> = .Unchanged,
+    stroke: std.FieldPatch<std.json.Value> = .Unchanged,
+    path: Option<std.json.Value> = .None,
+    consumeWorkPath: bool = false,
+    @std.Json(rename: "move") delta: Option<Vec<f64>> = .None,
+    transform: Option<Vec<f64>> = .None,
+    tolerance: Option<f64> = .None,
+    simplifyTolerance: Option<f64> = .None,
+    arrowStart: Option<bool> = .None,
+    arrowEnd: Option<bool> = .None,
+    arrowWidth: Option<f64> = .None,
+    arrowLength: Option<f64> = .None,
+    arrowConcavity: Option<f64> = .None,
+}
+
+priv fn shape_label(sh: ShapeSpec) -> str {
+    match sh.kind {
+        .Free => "Shape",
+        .Ellipse => "Ellipse",
+        .Rect => if shape_rounded(sh) { "Rounded Rectangle" } else { "Rectangle" },
+        .Line => "Line",
+        .Polygon => if sh.ratio < 1.0 { "Star" } else { "Polygon" },
+        .Triangle => "Triangle",
+    }
+}
+
+priv fn shape_rounded(sh: ShapeSpec) -> bool {
+    for r in sh.radii { if r > 0.0 { return true } }
+    false
+}
+
+priv fn shape_params(old: ShapeSpec, cmd: ShapeCommand) -> Option<ShapeSpec> {
+    let sh = old.clone()
+    sh.kind = match cmd.kind {
+        "" => if old.kind == .Free { .Rect } else { old.kind },
+        "rect" | "rectangle" | "roundedRect" | "roundRect" => .Rect,
+        "ellipse" => .Ellipse, "triangle" => .Triangle,
+        "polygon" | "star" => .Polygon, "line" => .Line, _ => return .None,
+    }
+    if sh.kind != old.kind {
+        sh.radii = [0.0,0.0,0.0,0.0]
+        sh.ratio = 1.0
+        sh.radius = 0.0
+    }
+    if sh.kind == .Line {
+        if old.kind != .Line && (cmd.from.is_none() || cmd.to.is_none()) { return .None }
+        if cmd.from is .Some(a) { sh.a = vm_point(a)? }
+        if cmd.to is .Some(b) { sh.b = vm_point(b)? }
+        sh.weight = std.num.max(0.0,cmd.weight ?? sh.weight)
+        if arrow_params(cmd) {
+            arrow_defaults(mut sh)
+            sh.arrow_start = cmd.arrowStart ?? sh.arrow_start
+            sh.arrow_end = cmd.arrowEnd ?? sh.arrow_end
+            if cmd.arrowWidth is .Some(w) {
+                if w < 0.1 || w > 10000.0 { return .None }
+                sh.arrow_width = w
+            }
+            if cmd.arrowLength is .Some(l) {
+                if l < 0.1 || l > 50000.0 { return .None }
+                sh.arrow_length = l
+            }
+            if cmd.arrowConcavity is .Some(c) {
+                if c < -50.0 || c > 50.0 { return .None }
+                sh.concavity = round_to_i32(c).to_f64()
+            }
+        }
+    } else if cmd.rect is .Some(r) {
+        if r.len() != 4u64 { return .None }
+        sh.a = PathPoint { x: r[0], y: r[1] }
+        sh.b = PathPoint { x: r[0]+r[2], y: r[1]+r[3] }
+    } else if old.kind == .Free || old.kind == .Line { return .None }
+    if sh.kind == .Rect {
+        let radius = cmd.radius
+        if cmd.radii is .Some(raw) {
+            let json = std.json.encode(raw)
+            if json.starts_with("[") {
+                let values = std.json.decode<Vec<f64>>(json) catch { std.json.Bad { .. } => return .None }
+                if values.len() != 4u64 { return .None }
+                for i in 0u64..4u64 { sh.radii[i] = std.num.max(0.0,std.num.min(1000000.0,values[i])) }
+                radius = .None
+            } else { radius = .Some(std.json.decode<f64>(json) catch { std.json.Bad { .. } => return .None }) }
+        } else if radius.is_none() && !shape_rounded(sh) && (cmd.kind == "roundedRect" || cmd.kind == "roundRect") { radius = .Some(10.0) }
+        if radius is .Some(v) { for i in 0u64..4u64 { sh.radii[i] = std.num.max(0.0,std.num.min(1000000.0,v)) } }
+    }
+    if sh.kind == .Polygon {
+        if cmd.kind == "star" && sh.ratio >= 1.0 { sh.ratio = 0.5 }
+        if cmd.kind == "polygon" { sh.ratio = 1.0 }
+        sh.sides = std.num.max(3,std.num.min(100,cmd.sides ?? sh.sides))
+        sh.ratio = std.num.max(0.01,std.num.min(1.0,cmd.starRatio ?? sh.ratio))
+        sh.tight = cmd.fillsBox ?? sh.tight
+    }
+    if sh.kind == .Polygon || sh.kind == .Triangle { sh.radius = std.num.max(0.0,std.num.min(1000000.0,cmd.cornerRadius ?? sh.radius)) }
+    .Some(sh)
+}
+
+priv fn shape_rasterize(mut l: Layer) -> bool {
+    if l.node.kind != .Shape { return false }
+    let .Some(spec) = l.shape else { return false }
+    if !ol_baked(spec) && l.vector_pixels.len() != l.canvas.pixels.len() { return false }
+    for p in 0u64..l.vector_pixels.len() {
+        let c = l.canvas.pixels[p]
+        let a = ((c >> 24).to_f32()*vm_value(l,p)+0.5f32).to_u32()
+        l.canvas.pixels[p] = (a << 24) | (c & 0xffffffu32)
+    }
+    vm_clear(mut l)
+    l.shape = .None
+    l.node.kind = .Raster
+    true
+}
+
+priv fn shape_commit(mut d: Document, index: i32, name: str, sh: ShapeSpec, move vm: VectorMask) -> bool {
+    let n = d.layers.patterns.len()
+    let ok = texture_stage(mut d.layers,sh) && shape_store(mut d,index,name,sh,move vm)
+    if !ok { texture_unstage(mut d.layers,n) }
+    ok
+}
+
+priv fn shape_store(mut d: Document,index: i32,name: str,sh: ShapeSpec,move vm: VectorMask) -> bool {
+    shape_store_as(mut d,index,name,sh,move vm,false)
+}
+
+priv fn shape_store_as(mut d: Document,index: i32,name: str,sh: ShapeSpec,move vm: VectorMask,from_type: bool) -> bool {
+    if !path_valid(vm) || !shape_has_points(vm) || vm.inverted { return false }
+    let pixels: Vec<f32> = []
+    let painted: Vec<u32> = []
+    if ol_baked(sh) {
+        let .Some(rgba) = ol_render(sh,vm,d.width(),d.height(),d.layers.patterns) else { return false }
+        painted = move rgba
+    } else {
+        let .Some(area) = ol_area(sh,vm,d.width(),d.height()) else { return false }
+        pixels = move area
+    }
+    let i = index
+    if i < 0 {
+        if !stack_fits(d.layers,d.width(),d.height(),2u64) { return false }
+        let parent = d.layers.layers[d.active_layer().to_u64()].node.parent_id
+        i = d.layers.insert(d.active_layer()+1,if name.is_empty() { shape_label(sh) } else { name.clone() },sh.color)
+        if i < 0 { return false }
+        d.layers.layers[i.to_u64()].node.parent_id = parent
+    } else {
+        let expected = if from_type { LayerKind.Type } else { LayerKind.Shape }
+        if mask_locked(d.layers,i) || d.layers.layers[i.to_u64()].node.kind != expected { return false }
+        if from_type { d.layers.layers[i.to_u64()].extent = SizePlane {}; d.layers.layers[i.to_u64()].type_data = .None }
+        if !name.is_empty() { let _ = d.layers.rename(i,name) }
+        if painted.is_empty() { d.layers.layers[i.to_u64()].canvas.clear(sh.color) }
+    }
+    let j = i.to_u64()
+    if !painted.is_empty() { d.layers.layers[j].canvas.pixels = move painted }
+    d.layers.layers[j].node.kind = .Shape
+    let stored = sh.clone()
+    stored.masked_pattern = false
+    d.layers.layers[j].shape = .Some(move stored)
+    d.layers.layers[j].vector = .Some(move vm)
+    d.layers.layers[j].vector_pixels = pixels
+    d.dirty = true
+    true
+}
+
+priv fn shape_mutate(mut d: Document, cmd: ShapeCommand, fg: u32) -> bool {
+    let selection = cmd.op == "select.convertToShape"
+    let edit = cmd.op == "shape.edit"
+    let convert = cmd.op == "path.toShape"
+    let add = cmd.op == "shape.create" && !cmd.addTo.is_none()
+    if !selection && !convert && !edit && cmd.op != "shape.create" && cmd.op != "shape.rasterize" { return false }
+    let i = -1i32
+    let sh = shape_free(fg | 0xff000000u32)
+    let name = if convert { cmd.layerName.clone() } else { cmd.name.clone() }
+    if add || edit || cmd.op == "shape.rasterize" {
+        i = match (if add { cmd.addTo } else { cmd.layer }) { .Some(id) => mask_index(d.layers,id), .None => d.active_layer() }
+        if mask_locked(d.layers,i) { return false }
+        let .Some(old) = d.layers.layers[i.to_u64()].shape else { return false }
+        if cmd.op == "shape.rasterize" {
+            if !shape_rasterize(mut d.layers.layers[i.to_u64()]) { return false }
+            d.dirty = true
+            return true
+        }
+        if edit { sh = old.clone() }
+    }
+    let was_baked = ol_baked(sh)
+    if cmd.useAlignedRendering.is_clear() { return false }
+    if cmd.useAlignedRendering is .Set { value: aligned } { sh.aligned = aligned }
+    if cmd.stroke is .Set { value: raw } {
+        let .Some(style) = outline_edit(sh.stroke,raw,fg) else { return false }
+        sh.stroke = style
+    } else if cmd.stroke.is_clear() { sh.stroke = Outline {} }
+    if cmd.fill.is_clear() { sh.fill_on = false; sh.ramp = .None; sh.texture = .None }
+    if cmd.fill is .Set { value: fill } {
+        sh.fill_on = true
+        sh.texture = .None
+        if !fill.get_view("pattern").is_none() {
+            let .Some(pt) = shape_texture(fill) else { return false }
+            sh.texture = .Some(move pt)
+            sh.ramp = .None
+        } else if fill.get_view("gradient") is .Some(g) {
+            let .Some(ramp) = ramp_parse(g) else { return false }
+            sh.ramp = .Some(move ramp)
+        } else {
+            let .Some(c) = paths_color(PathCommand { op: "path.fill", color: .Some(fill.clone()) },fg,0xffffffu32) else { return false }
+            sh.color = c
+            sh.ramp = .None
+        }
+    }
+    if cmd.gradientStop is .Some(e) && (!edit || !ramp_edit(mut sh,e)) { return false }
+    let geometry = !cmd.kind.is_empty() || !cmd.rect.is_none() || !cmd.radii.is_none() || !cmd.radius.is_none() ||
+        !cmd.cornerRadius.is_none() || !cmd.sides.is_none() || !cmd.starRatio.is_none() || !cmd.fillsBox.is_none() ||
+        !cmd.from.is_none() || !cmd.to.is_none() || !cmd.weight.is_none() || arrow_params(cmd)
+    let consume = false
+    let vm = VectorMask.new()
+    if selection {
+        if !d.selection.active { return false }
+        let .Some(loops) = trace_loops(d.selection) else { return false }
+        let tolerance = cmd.tolerance ?? (cmd.simplifyTolerance ?? 2.0)
+        let .Some(traced) = shape_trace(loops,tolerance) else { return false }
+        vm = traced
+    } else if cmd.path is .Some(raw) {
+        if convert && !cmd.name.is_empty() { return false }
+        let .Some(path) = vm_parse(raw) else { return false }
+        vm = path
+        sh = outline_free(sh)
+        consume = convert && cmd.consumeWorkPath
+    } else if convert {
+        let .Some(path) = path_resolve(d.layers,cmd.name,cmd.saved,false) else { return false }
+        vm = path
+        consume = path_work(cmd.name)
+    } else if edit && !geometry {
+        if !was_baked && !ol_baked(sh) && cmd.delta.is_none() && cmd.transform.is_none() && cmd.append.is_empty() {
+            let j = i.to_u64()
+            d.layers.layers[j].canvas.clear(sh.color)
+            d.layers.layers[j].shape = .Some(sh)
+            if !name.is_empty() { let _ = d.layers.rename(i,name) }
+            d.dirty = true
+            return true
+        }
+        let .Some(old) = d.layers.layers[i.to_u64()].vector else { return false }
+        vm = old.clone()
+    } else {
+        let .Some(spec) = shape_params(sh,cmd) else { return false }
+        let .Some(parts) = shape_parts(spec) else { return false }
+        vm.contours = move parts
+        sh = spec
+    }
+    if convert {
+        let usable = false
+        for sub in vm.contours { if sub.knots.len() >= 2u64 { usable = true; break } }
+        if !usable { return false }
+    }
+    if add || (edit && !cmd.append.is_empty()) {
+        let .Some(op) = vm_operation(if cmd.append.is_empty() { "combine" } else { cmd.append.clone() }) else { return false }
+        if add {
+            let .Some(old) = d.layers.layers[i.to_u64()].vector else { return false }
+            let result = old.clone()
+            for sub in move vm.contours {
+                if sub.op != -1 { sub.op = op }
+                result.contours.push(move sub)
+            }
+            vm = result
+            let .Some(base) = d.layers.layers[i.to_u64()].shape else { return false }
+            sh = base.clone()
+            if cmd.useAlignedRendering is .Set { value: enabled } { sh.aligned = enabled }
+            name = ""
+        } else if cmd.subpath is .Some(k) {
+            if k >= vm.contours.len() { return false }
+            vm.contours[k].op = op
+        } else {
+            for k in 1u64..vm.contours.len() { vm.contours[k].op = op }
+        }
+        sh = outline_free(sh)
+    }
+    if cmd.transform is .Some(m) {
+        if !paths_transform(mut vm,PathCommand { op: "path.transform", matrix: .Some(m.clone()) }) { return false }
+        sh = shape_affine(sh,m)
+    }
+    if cmd.delta is .Some(p) {
+        let .Some(delta) = vm_point(p) else { return false }
+        if !paths_transform(mut vm,PathCommand { op: "path.transform", translateX: .Some(delta.x), translateY: .Some(delta.y) }) { return false }
+        sh.a = tr_add(sh.a,delta)
+        sh.b = tr_add(sh.b,delta)
+    }
+    if !shape_commit(mut d,i,name,sh,move vm) { return false }
+    if consume && paths_find(d.layers.paths,"") >= 0 { let _ = paths_manage(mut d.layers.paths,PathCommand { op: "path.delete" }) }
+    true
+}
+
+priv fn shape_command(mut d: Document, cmd: ShapeCommand, fg: u32) -> bool {
+    shape_mutate(mut d,cmd,fg) && d.refresh_composite()
+}

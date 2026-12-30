@@ -1,0 +1,44 @@
+namespace openshopblood
+
+test "Hue/Saturation remembers master and colorize independently" {
+    let p = HueSettings { master: [-84.0f32,56.0f32,20.0f32] }
+    hs_switch(mut p,true)
+    assert p.color == [276.0f32,56.0f32,20.0f32]
+    p.color = [235.0f32,51.0f32,-7.0f32]
+    hs_switch(mut p,false)
+    assert p.master == [-84.0f32,56.0f32,20.0f32]
+    hs_switch(mut p,true)
+    assert p.color == [235.0f32,51.0f32,-7.0f32]
+    let out = std.bytes.Bytes.with_capacity(112u64)
+    hs_write(p,mut out)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    assert bytes.len() == 112u64
+    let r = PsdCursor { pos: 12u64,end: bytes.len(),little: false,bad: false }
+    let .Some(back) = hs_read(bytes,mut r) else { assert false }
+    assert back.master == p.master && back.color == p.color && back.colorize
+}
+
+test "Hue range wrap, narrow hard edges and ink fade positions" {
+    let b = hs_bounds([315.0f32,345.0f32,15.0f32,45.0f32])
+    assert b == [-45.0f32,-15.0f32,15.0f32,45.0f32]
+    assert hs_coverage(b,359.0f32) == 1.0f32
+    assert hs_weight_at(b,330.0f32,false) == 0.5f32
+    assert hs_coverage(b,330.0f32) < 0.5f32
+    let narrow = [80.0f32,80.0f32,80.5f32,80.5f32]
+    assert hs_coverage(narrow,80.25f32) == 1.0f32
+    assert hs_coverage(narrow,81.0f32) == 0.0f32
+}
+
+test "Colorize table preserves every byte pair and intermediate blend lightness" {
+    let p = HueSettings { colorize: true,color: [241.0f32,72.0f32,17.0f32] }
+    let table = hs_tints(p)
+    let blank: Vec<[f32; 3]> = []
+    for a in 0u64..256u64 {
+        for b in a..256u64 {
+            let c = [a.to_f32()/255.0f32,b.to_f32()/255.0f32,a.to_f32()/255.0f32]
+            assert hs_color(c,p,table) == hs_color(c,p,blank)
+        }
+    }
+    let c = [0.173f32,0.572f32,0.329f32]
+    assert hs_color(c,p,table) == hs_color(c,p,blank)
+}

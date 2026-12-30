@@ -1,0 +1,17 @@
+namespace openshopblood.size_math
+
+pub fn center(v_o: f64, v_scale: f64) -> f64 {
+    (((v_o + 0.5) / v_scale) - 0.5)
+}
+
+pub fn keys_inner(v_x: f64, v_a: f64) -> f64 {
+    ((((((v_a + 2.0) * v_x) * v_x) * v_x) - (((v_a + 3.0) * v_x) * v_x)) + 1.0)
+}
+
+pub fn keys_outer(v_x: f64, v_a: f64) -> f64 {
+    (v_a * (((((v_x * v_x) * v_x) - ((5.0 * v_x) * v_x)) + (8.0 * v_x)) - 4.0))
+}
+
+pub fn accumulate(v_sum: f32, v_sample: f32, v_weight: f32) -> f32 {
+    (v_sum + (v_sample * v_weight))
+}

@@ -1,0 +1,81 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct DabColor {
+    enabled: bool = false,
+    perTip: bool = true,
+    fgBg: DabControl = DabControl {},
+    hueJitter: f64 = 0.0,
+    saturationJitter: f64 = 0.0,
+    brightnessJitter: f64 = 0.0,
+    purity: f64 = 0.0,
+}
+
+priv fn dab_hsv(rgb: [f32; 3]) -> [f32; 3] {
+    let peak = std.num.max(rgb[0],std.num.max(rgb[1],rgb[2]))
+    let d = peak-std.num.min(rgb[0],std.num.min(rgb[1],rgb[2]))
+    if d <= 0.0f32 { return [0.0f32,0.0f32,peak] }
+    let h = if peak == rgb[0] {
+        let red = (rgb[1]-rgb[2])/d
+        if red < 0.0f32 { red+6.0f32 } else { red }
+    } else if peak == rgb[1] { (rgb[2]-rgb[0])/d+2.0f32 }
+    else { (rgb[0]-rgb[1])/d+4.0f32 }
+    [h/6.0f32,d/peak,peak]
+}
+
+priv fn dab_rgb(h: f32,s: f32,v: f32) -> [f32; 3] {
+    let sector = (h-std.f32.floor(h))*6.0f32
+    let i = std.f32.floor(sector)
+    let f = sector-i
+    let p = v*(1.0f32-s)
+    let q = v*(1.0f32-s*f)
+    let t = v*(1.0f32-s*(1.0f32-f))
+    match i.to_i32() {
+        0 => [v,t,p], 1 => [q,v,p], 2 => [p,v,t],
+        3 => [p,q,v], 4 => [t,p,v], _ => [v,p,q],
+    }
+}
+
+priv fn dab_shift(seed: u64,index: u64,stream: u64,jitter: f64) -> f32 {
+    openshopblood.dab_math.signed(dab_random(seed,index,stream))*ramp_unit(jitter.to_f32())
+}
+
+priv fn dab_colors(d: DabColor,run: StrokeRun,seed: u64,fg: [f32; 4],bg: [f32; 4],lab: bool,press: bool,gray: bool) -> Option<Vec<[f32; 4]>> {
+    let axis = dab_axis(d.fgBg,true)?
+    let purity = std.num.max(-1.0f32,std.num.min(1.0f32,d.purity.to_f32()))
+    let colors: Vec<[f32; 4]> = []
+    let separate: Vec<f32> = if press { coated_table(false)? } else { [] }
+    for j in 0u64..run.centers.len() {
+        let step = air_step(run.air,if run.steps.is_empty() { j } else { run.steps[j] })
+        let pressure = if run.stylus.is_empty() { Stylus {} } else { run.stylus[j] }
+        let base = 1.0f32-dab_input(axis,step,pressure,false)
+        let t = ramp_unit(openshopblood.pigment_math.background(base,axis.jitter,dab_random(seed,j,11u64)))
+        let rgb = [0.0f32; 3]
+        for k in 0u64..3u64 { rgb[k] = fg[k]+(bg[k]-fg[k])*t }
+        let hsv = dab_hsv(rgb)
+        let hue = hsv[0]+dab_shift(seed,j,12u64,d.hueJitter)*0.5f32
+        let sat = ramp_unit(hsv[1]+dab_shift(seed,j,13u64,d.saturationJitter))
+        let value = ramp_unit(hsv[2]+dab_shift(seed,j,14u64,d.brightnessJitter))
+        let tint = dab_rgb(hue,openshopblood.pigment_math.purify(sat,purity),value)
+        // PhotoCraft accumulates native process channels, not a converted RGB result.
+        let native = [tint[0],tint[1],tint[2],0.0f32]
+        if press { native = coated_inks(separate,tint) }
+        else if lab {
+            let sample = lab_swatch(native)
+            native = [sample[0],sample[1],sample[2],0.0f32]
+        } else if gray { native[0] = openshopblood.palette_math.gray(tint[0],tint[1],tint[2]) }
+        colors.push(native)
+        if !d.perTip { break }
+    }
+    .Some(move colors)
+}
+
+// Keep premultiplied colour in the same 64x64 tile as coverage. A first
+// deposit replaces any pigment left in the scratch space by the previous tile.
+priv fn dab_deposit(mut pixels: Vec<[f32; 4]>,i: u64,old: f32,ceiling: f32,value: f32,next: f32,col: [f32; 4],channels: u64) {
+    let weight = openshopblood.pigment_math.weight(old,ceiling,value)
+    for k in 0u64..channels {
+        let under = if old > 0.0f32 { pixels[i][k]/old } else { 0.0f32 }
+        pixels[i][k] = openshopblood.pigment_math.deposit(under,col[k],weight,next)
+    }
+}

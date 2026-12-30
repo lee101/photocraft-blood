@@ -1,0 +1,52 @@
+namespace openshopblood
+
+test "Packed extrema keep independent high and low lanes" {
+    for i in 0u32..256u32 {
+        for j in 0u32..256u32 {
+            let a = i|((255u32-i)<<16)
+            let b = j|((255u32-j)<<16)
+            let expected = std.num.max(i,j)|((255u32-std.num.min(i,j))<<16)
+            assert openshopblood.fx_extreme_math.higher(a,b) == expected
+        }
+    }
+}
+
+test "Extrema match clipped scalar windows including incomplete final blocks" {
+    for w in [1i32,2i32,13i32,16i32] {
+        let .Some(c) = Canvas.new(w,9) else { assert false }
+        for i in 0u64..c.pixels.len() {
+            c.pixels[i] = if i%7u64 == 0u64 { 0x00ff00ffu32 } else { bench_lcg(bench_lcg(i.to_u32())) }
+        }
+        let slow = c.clone()
+        let fast = c.clone()
+        for r in [1i32,2i32,3i32,7i32,500i32] {
+            for disc in [false,true] {
+                for maximum in [false,true] {
+                    fx_extreme_direct(c,mut slow,r,disc,maximum)
+                    fx_extreme_render(c.pixels,mut fast,r,disc,maximum)
+                    assert slow.pixels == fast.pixels
+                }
+            }
+        }
+    }
+}
+
+test "Offset performs signed wide subtraction before wrapping" {
+    assert fx_shift_at(4,-2147483647-1,13,0) == 2
+    assert fx_shift_at(4,-2147483647-1,13,1) == 12
+    assert fx_shift_at(4,-2147483647-1,13,2) == -1
+    assert fx_shift_at(4,2147483647,13,0) == 7
+    assert fx_shift_at(4,2147483647,13,1) == 0
+    assert fx_shift_at(4,2147483647,13,2) == -1
+}
+
+test "Maximum retains old fractional square radii but clamps new ones" {
+    let item = fx_default(.Maximum,os_filter_default_params(.Maximum))
+    item.radius_px = .Some(0.25)
+    assert fx_other_update(mut item,FxDetailArgs {},false)
+    assert fx_detail_radius(item) == 0.25
+    assert fx_other_update(mut item,FxDetailArgs { radius:.Some(0.4) },false)
+    assert fx_detail_radius(item) == 1.0
+    assert fx_other_update(mut item,FxDetailArgs { radius:.Some(0.4),preserve:.Some("roundness") },true)
+    assert fx_detail_radius(item) == 0.4 && item.disc
+}

@@ -1,0 +1,72 @@
+namespace openshopblood
+
+priv fn fx_radial_sample(src: [u32],w: i32,h: i32,x: f32,y: f32) -> [f32; 4] {
+    let u = x-0.5f32
+    let v = y-0.5f32
+    let ix = std.f64.floor(u.to_f64()).to_i32()
+    let iy = std.f64.floor(v.to_f64()).to_i32()
+    let a = u-ix.to_f32()
+    let b = v-iy.to_f32()
+    let out = [0.0f32; 4]
+    for j in 0i32..4i32 {
+        let weight = (if j%2 == 0 { 1.0f32-a } else { a })*(if j < 2 { 1.0f32-b } else { b })
+        if weight <= 0.0f32 { continue }
+        let sx = std.num.max(0,std.num.min(w-1,ix+j%2))
+        let sy = std.num.max(0,std.num.min(h-1,iy+j/2))
+        let p = fx_rgba(src[(sy*w+sx).to_u64()])
+        for k in 0u64..3u64 { out[k] += p[k]*p[3]*weight }
+        out[3] += p[3]*weight
+    }
+    // Preserve the sampler's straight-alpha rounding before accumulation.
+    if out[3] > 0.0f32 {
+        for k in 0u64..3u64 { out[k] = out[k]/out[3]*out[3] }
+    }
+    out
+}
+
+priv fn fx_radial(src: [u32],mut c: Canvas,item: SmartFilter) {
+    let w = c.width
+    let h = c.height
+    let cx = w.to_f32()*item.center_x.to_f32()
+    let cy = h.to_f32()*item.center_y.to_f32()
+    let amount = fx_strength(item).to_f32()
+    let extent = if item.zoom { amount/200.0f32 } else { amount*(std.f64.PI/180.0).to_f32() }
+    let cap = if item.quality == 0 { 64i32 } else if item.quality == 1 { 256i32 } else { 4096i32 }
+    let limit = std.num.min(cap,1+((w+h).to_f32()*extent).to_i32())
+    // Bound Best-quality storage to 128 paths even at 4096 intervals.
+    let pitch = limit.to_u64()+1u64
+    let slots = std.num.min(128u64,pitch)
+    let tags = Vec.filled(slots,0u64)
+    let table = Vec.filled(slots*pitch,[0.0f32; 2])
+    for y in 0..h {
+        let dy = y.to_f32()+0.5f32-cy
+        for x in 0..w {
+            let dx = x.to_f32()+0.5f32-cx
+            let radius = std.f64.sqrt((dx*dx+dy*dy).to_f64()).to_f32()
+            let steps = std.f64.ceil((extent*radius).to_f64()).to_i32()
+            let n = std.num.min(limit,std.num.max(1,steps)).to_u64()
+            let slot = n%slots
+            let base = slot*pitch
+            if tags[slot] != n {
+                for i in 0u64..=n {
+                    if item.zoom {
+                        table[base+i] = [0.0f32,openshopblood.fx_blur_math.zoom(extent,i.to_f32(),n.to_f32())]
+                    } else {
+                        let t = openshopblood.fx_blur_math.spin(extent,i.to_f32(),n.to_f32()).to_f64()
+                        table[base+i] = [std.f64.sin(t).to_f32(),std.f64.cos(t).to_f32()]
+                    }
+                }
+                tags[slot] = n
+            }
+            let acc = [0.0f32; 4]
+            for i in 0u64..=n {
+                let tap = table[base+i]
+                let p = fx_radial_sample(src,w,h,cx+dx*tap[1]-dy*tap[0],cy+dx*tap[0]+dy*tap[1])
+                for k in 0u64..4u64 { acc[k] += p[k] }
+            }
+            let norm = 1.0f32/(n+1u64).to_f32()
+            for k in 0u64..4u64 { acc[k] *= norm }
+            c.pixels[(y*w+x).to_u64()] = size_pack(acc,false)
+        }
+    }
+}

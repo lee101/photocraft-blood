@@ -1,0 +1,131 @@
+namespace openshopblood
+
+priv fn wand_step(mut c: WandCommand,delta: i32) {
+    c.tolerance = std.num.min(255.0f32,std.num.max(0.0f32,c.tolerance+delta.to_f32()))
+}
+
+priv fn wand_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let c = s.wand
+    for k in 0i32..6i32 {
+        let x = 8+k*110
+        let label = match k {
+            0 => "-  Tol: ${c.tolerance.to_i32()}  +",
+            1 => if s.tool == .MagicErase { "- Op: ${s.magic_opacity}% +" } else if c.sampleSize == 1 { "Point sample" } else { "${c.sampleSize} x ${c.sampleSize}" },
+            2 => "Contiguous",
+            3 => "Anti-alias",
+            4 => "All layers",
+            _ => if s.tool == .MagicErase { "Magic Eraser" } else { match c.mode { "add" => "Add", "subtract" => "Subtract", "intersect" => "Intersect",_ => "Replace" } },
+        }
+        let on = match k { 2 => c.contiguous,3 => c.antiAlias,4 => c.sampleAllLayers,_ => false }
+        sdl_fill_rect(s.renderer,x,27,107,21,if on { 0xff28659bu32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,label,x+5,30,0xffeeeeeeu32)
+    }
+}
+
+priv fn wand_option_click(mut s: AppState,mx: i32,mods: u16) {
+    if mx < 8 || mx >= 668 { return }
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    let k = (mx-8)/110
+    if k == 0 {
+        let step = if shift { 10i32 } else { 1i32 }
+        wand_step(mut s.wand,if mx < 63 { -step } else { step })
+    } else if k == 1 && s.tool == .MagicErase {
+        let step = if shift { 10i32 } else { 1i32 }
+        s.magic_opacity = std.num.max(1,std.num.min(100,s.magic_opacity+(if mx < 173 { -step } else { step })))
+    } else if k == 1 {
+        let sizes = [1i32,3i32,5i32,11i32,31i32,51i32,101i32]
+        for i in 0u64..7u64 {
+            if sizes[i] == s.wand.sampleSize { s.wand.sampleSize = sizes[(i+(if shift { 6u64 } else { 1u64 }))%7u64]; break }
+        }
+    } else if k == 2 { s.wand.contiguous = !s.wand.contiguous }
+    else if k == 3 { s.wand.antiAlias = !s.wand.antiAlias }
+    else if k == 4 { s.wand.sampleAllLayers = !s.wand.sampleAllLayers }
+    else if s.tool == .Wand {
+        let modes = ["replace","add","subtract","intersect"]
+        for i in 0u64..4u64 {
+            if modes[i] == s.wand.mode { s.wand.mode = modes[(i+(if shift { 3u64 } else { 1u64 }))%4u64].clone(); break }
+        }
+    }
+    if s.tool == .MagicErase { s.status = "Magic Eraser: Shift adjusts values by 10"; return }
+    s.status = "Wand: Shift adds, Alt subtracts, Shift+Alt intersects"
+}
+
+priv fn magic_click(mut s: AppState,x: i32,y: i32) {
+    if mask_target(s) || quick_on(s.doc.channels) || s.doc.channels.target >= 0 {
+        s.status = "Magic Eraser requires a pixel layer or color channels"
+        return
+    }
+    let c = MagicEraseCommand { x: x.to_f64(),y: y.to_f64(),opacity: s.magic_opacity.to_f32(),
+        contiguous: s.wand.contiguous,antiAlias: s.wand.antiAlias,tolerance: s.wand.tolerance,sampleAllLayers: s.wand.sampleAllLayers }
+    if c.sampleAllLayers && s.needs_composite && !s.doc.refresh_composite() { s.status = "Cannot sample layers"; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot save undo"; return }
+    if !s.doc.channels.cmyk.is_empty() || !s.doc.channels.lab.is_empty() { before.channels_change = .Some(s.doc.channels.clone()) }
+    let .Some(reply) = magic_erase(mut s.doc,c,s.bg_rgb) else { s.status = "Cannot magic erase this target"; return }
+    if !reply.erased { s.status = "No matching pixels inside selection"; return }
+    s.history.record(move before)
+    s.doc.dirty = true
+    s.needs_composite = true
+    s.status = "Magic Eraser"
+}
+
+priv fn wand_click(mut s: AppState,x: i32,y: i32,mods: u16) {
+    let cmd = s.wand.clone()
+    cmd.x = x.to_f64()
+    cmd.y = y.to_f64()
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    let alt = (mods & KMOD_ALT) != 0u16
+    if shift || alt { cmd.mode = if shift && alt { "intersect" } else if shift { "add" } else { "subtract" } }
+    let result = s.doc.selection.clone()
+    if !wand_selection(s.doc,mut result,cmd) { s.status = "Cannot sample group. Choose All layers."; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot save undo"; return }
+    before.selection = .Some(std.mem.replace(mut s.doc.selection,move result))
+    s.history.record(move before)
+    s.status = if s.doc.selection.active { "Magic Wand   |   Shift: add   Alt: subtract   Shift+Alt: intersect" } else { "Deselected" }
+}
+
+priv fn test_ui_wand(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let previous = s.tool
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff162138u32)
+    for x in [60i32,320i32] {
+        s.doc.layers.layers[0].canvas.draw_rect_filled(x,90,x+180,350,0xffb86820u32)
+    }
+    if !s.doc.refresh_composite() { return false }
+    handle_key(mut s,SDLK_w,0u16)
+    handle_key(mut s,SDLK_LEFTBRACKET,KMOD_SHIFT)
+    handle_mouse_down(mut s,145,33,0u16)
+    if s.wand.tolerance != 22.0f32 || s.wand.sampleSize != 3 { return false }
+    let a = app_layout_canvas_to_screen(s.layout,100,150)
+    let b = app_layout_canvas_to_screen(s.layout,390,150)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    if !s.doc.selection.active || s.doc.selection.coverage(100,150) != 255u8 || s.doc.selection.coverage(390,150) != 0u8 { return false }
+    handle_mouse_down(mut s,b.0,b.1,KMOD_SHIFT)
+    if s.doc.selection.coverage(390,150) != 255u8 || s.doc.selection.coverage(100,150) != 255u8 { return false }
+    handle_mouse_down(mut s,b.0,b.1,KMOD_ALT)
+    if s.doc.selection.coverage(390,150) != 0u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.coverage(390,150) != 255u8 { return false }
+    handle_mouse_down(mut s,260,33,0u16)
+    handle_mouse_down(mut s,480,33,0u16)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    if s.wand.contiguous || !s.wand.sampleAllLayers || s.doc.selection.coverage(390,150) != 255u8 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/selection-wand.bmp") { return false }
+    handle_key(mut s,SDLK_e,KMOD_ALT)
+    handle_mouse_down(mut s,145,33,KMOD_SHIFT)
+    if s.magic_opacity != 90 || s.tool != .MagicErase { return false }
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    let k = (150*s.doc.width()+390).to_u64()
+    let p = s.doc.layers.layers[0].canvas.pixels[k]
+    if p>>24 != 25u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[k] != 0xffb86820u32 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[k] != p { return false }
+    s.magic_opacity = 100
+    close_tab(mut s,true)
+    s.wand = WandCommand {}
+    s.tool = previous
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

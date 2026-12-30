@@ -1,0 +1,94 @@
+namespace openshopblood
+
+struct InkProfile {
+    face: i32 = -1,
+    glyph: u64 = 0u64,
+    left: Vec<f32> = [],
+    right: Vec<f32> = [],
+}
+
+priv fn optical_edge(mut p: InkProfile,units: f32,a: PathPoint,b: PathPoint) {
+    let y0 = a.y.to_f32()
+    let y1 = b.y.to_f32()
+    if y0 == y1 { return }
+    let x0 = a.x.to_f32()
+    let x1 = b.x.to_f32()
+    for j in 6u64..48u64 {
+        let y = openshopblood.type_optical_math.sample(j.to_f32())*units
+        if (y0 <= y && y < y1) || (y1 <= y && y < y0) {
+            let x = x0+(x1-x0)*(y-y0)/(y1-y0)
+            p.left[j] = std.num.min(p.left[j],x)
+            p.right[j] = std.num.max(p.right[j],x)
+        }
+    }
+}
+
+priv fn optical_profile(f: TypeFont,glyph: u64) -> InkProfile {
+    let path = Path.new()
+    let p = InkProfile { face: f.face,glyph,left: Vec.filled(48u64,1e9f32),right: Vec.filled(48u64,-1e9f32) }
+    if !font_outline(f,glyph,0,0,0,1.0,mut path) { return p }
+    let a = pt_zero()
+    let origin = a
+    let units = f.units.to_f32()
+    for s in path.segments {
+        if s.verb == .Move { a = s.p0; origin = a }
+        else if s.verb == .Quadratic {
+            let prev = a
+            for i in 1..=8 {
+                let u = i.to_f32()/8.0f32
+                let b = PathPoint {
+                    x: openshopblood.type_optical_math.quad(a.x.to_f32(),s.p0.x.to_f32(),s.p1.x.to_f32(),u).to_f64(),
+                    y: openshopblood.type_optical_math.quad(a.y.to_f32(),s.p0.y.to_f32(),s.p1.y.to_f32(),u).to_f64(),
+                }
+                optical_edge(mut p,units,prev,b)
+                prev = b
+            }
+            a = s.p1
+        } else {
+            let b = if s.verb == .Close { origin } else { s.p0 }
+            optical_edge(mut p,units,a,b)
+            a = b
+        }
+    }
+    let advance = f.advance(glyph).to_f32()
+    for j in 6u64..48u64 {
+        if p.left[j] < 1e9f32 {
+            p.left[j] = p.left[j]/units
+            p.right[j] = advance-p.right[j]/units
+        }
+    }
+    p
+}
+
+priv fn optical_features(a: InkProfile,b: InkProfile) -> Option<(f32,f32)> {
+    let gap = 1e9f32
+    let count = 0u64
+    for j in 6u64..48u64 {
+        if a.left[j] == 1e9f32 || b.left[j] == 1e9f32 { continue }
+        gap = std.num.min(gap,a.right[j]+b.left[j])
+        count += 1u64
+    }
+    if count == 0u64 { return .None }
+    let excess = 0.0f32
+    for j in 6u64..48u64 {
+        if a.left[j] < 1e9f32 && b.left[j] < 1e9f32 {
+            excess += std.num.min(0.04f32,a.right[j]+b.left[j]-gap)
+        }
+    }
+    .Some((gap,excess/count.to_f32()))
+}
+
+// Separate slots for reference profiles and both sides of a colliding pair.
+priv fn optical_pair(mut profiles: Vec<InkProfile>,f: TypeFont,a: u64,b: u64,size: f32) -> f32 {
+    let ref_slot = 257u64+f.face.to_u64()
+    let i = a%256u64
+    let j = if i == b%256u64 && a != b { 256u64 } else { b%256u64 }
+    while profiles.len() <= ref_slot { profiles.push(InkProfile {}) }
+    if profiles[ref_slot].face < 0 { profiles[ref_slot] = optical_profile(f,f.glyph(111u32)) }
+    if profiles[i].face != f.face || profiles[i].glyph != a { profiles[i] = optical_profile(f,a) }
+    if profiles[j].face != f.face || profiles[j].glyph != b { profiles[j] = optical_profile(f,b) }
+    let .Some(pair) = optical_features(profiles[i],profiles[j]) else { return 0.0f32 }
+    let .Some(base) = optical_features(profiles[ref_slot],profiles[ref_slot]) else { return 0.0f32 }
+    let pt = std.num.min(95.0f32,std.num.max(15.0f32,size))
+    openshopblood.type_optical_math.adjustment(pair.0,pair.1,base.0,base.1)+11.0f32*std.f32.ln(95.0f32/pt)
+}

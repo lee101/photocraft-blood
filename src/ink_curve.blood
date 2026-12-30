@@ -1,0 +1,112 @@
+namespace openshopblood
+
+priv fn ink_handle(a: PathPoint,b: PathPoint,p: PathPoint,len: f64) -> PathPoint {
+    let h0 = std.f64.sqrt(vm_norm(b.x-a.x,b.y-a.y))
+    let h1 = std.f64.sqrt(vm_norm(p.x-b.x,p.y-b.y))
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    let v = PathPoint { x: dx/h0-(p.x-a.x)/(h0+h1)+(p.x-b.x)/h1,y: dy/h0-(p.y-a.y)/(h0+h1)+(p.y-b.y)/h1 }
+    let scale = std.f64.sqrt(len)/3.0
+    let limit = 0.5*std.num.min(h0*h0,h1*h1)
+    let m = vm_norm(v.x,v.y)
+    if m*scale > limit { scale = limit/m }
+    PathPoint { x: v.x*scale,y: v.y*scale }
+}
+
+priv fn ink_turn(a: PathPoint,b: PathPoint,p: PathPoint) -> i32 {
+    let cross = (b.x-a.x)*(p.y-b.y)-(b.y-a.y)*(p.x-b.x)
+    if std.f64.abs(cross) <= 1e-9*vm_norm(b.x-a.x,b.y-a.y)*vm_norm(p.x-b.x,p.y-b.y) { return 0 }
+    if cross > 0.0 { 1 } else { -1 }
+}
+
+// Pointer samples: centripetal corner interpolation with a natural
+// end. With smoothing active, the first chord and turn reversals stay straight.
+priv fn ink_curve(path: Vec<PathPoint>,smooth: f64,motion: MotionPath,axes: [Stylus],mut pressure: Vec<Stylus>) -> Option<Vec<PathPoint>> {
+    let n = path.len()
+    if (n < 3u64 && motion.holds.is_empty()) || smooth < 0.0 {
+        for v in axes { pressure.push(v) }
+        return .Some(path.clone())
+    }
+    if axes.len > 0u64 { pressure.push(axes[0]) }
+    let out: Vec<PathPoint> = [path[0]]
+    let last = 0i32
+    let flip: bool = false
+    let seen_turn = false
+    let velocity = PathPoint { x: 0.0,y: 0.0 }
+    let prev: f64 = 0.0
+    let parked = 0u64
+    for i in 1u64..=n {
+        while parked < motion.holds.len() && motion.holds[parked].after == i {
+            let q = motion.holds[parked].point
+            out.push(q.at)
+            pressure.push(q.pen)
+            parked += 1u64
+        }
+        if i == n { break }
+        if out.len() > 500000u64 { return .None }
+        let a = path[i-1u64]
+        let b = path[i]
+        let dx = b.x-a.x
+        let dy = b.y-a.y
+        let len = vm_norm(dx,dy)
+        if len <= 1e-9 {
+            out.push(b)
+            if axes.len > 0u64 { pressure.push(axes[i]) }
+            continue
+        }
+        let h = std.f64.sqrt(len)
+        if motion.gap > 0.0 && axes[i].time-axes[i-1u64].time > motion.gap {
+            out.push(b)
+            pressure.push(axes[i])
+            velocity = PathPoint { x: dx/h,y: dy/h }
+            prev = len
+            continue
+        }
+        let end = motion.ends[i] || i+1u64 == n || vm_norm(path[i+1u64].x-b.x,path[i+1u64].y-b.y) <= 1e-9
+        let first = !seen_turn
+        if !end {
+            seen_turn = true
+            let turn = ink_turn(a,b,path[i+1u64])
+            flip = last*turn < 0
+            last = turn
+        }
+        if smooth > 0.0 && (first || flip) {
+            out.push(b)
+            if axes.len > 0u64 { pressure.push(axes[i]) }
+            velocity = PathPoint { x: dx/h,y: dy/h }
+            prev = len
+            continue
+        }
+        let start = PathPoint { x: velocity.x*h/3.0,y: velocity.y*h/3.0 }
+        let m = vm_norm(start.x,start.y)
+        let limit = std.num.min(prev,len)*0.5
+        if m > limit { start.x *= limit/m; start.y *= limit/m }
+        let stop = if end { PathPoint { x: (dx-start.x)*0.5,y: (dy-start.y)*0.5 } } else { ink_handle(a,b,path[i+1u64],len) }
+        if prev == 0.0 { start = PathPoint { x: (dx-stop.x)*0.5,y: (dy-stop.y)*0.5 } }
+        let x = a.x+start.x
+        let y = a.y+start.y
+        let u = b.x-stop.x
+        let v = b.y-stop.y
+        let bend = std.num.max(std.f64.abs(start.x*dy-start.y*dx),std.f64.abs(stop.x*dy-stop.y*dx))/len
+        if bend > 0.05 {
+            let reach = vm_norm(start.x,start.y)+vm_norm(u-x,v-y)+vm_norm(stop.x,stop.y)
+            let steps = std.num.min(64,std.f64.ceil(reach/2.0).to_i32())
+            for j in 1..steps {
+                let f = j.to_f64()/steps.to_f64()
+                let g = 1.0-f
+                if axes.len > 0u64 {
+                    let sample = stylus_lerp(axes[i-1u64],axes[i],f.to_f32(),true)
+                    sample.time = openshopblood.smoothing_math.advance(axes[i-1u64].time,axes[i].time,f)
+                    pressure.push(sample)
+                }
+                out.push(PathPoint { x: g*g*g*a.x+3.0*g*g*f*x+3.0*g*f*f*u+f*f*f*b.x,
+                    y: g*g*g*a.y+3.0*g*g*f*y+3.0*g*f*f*v+f*f*f*b.y })
+            }
+        }
+        out.push(b)
+        if axes.len > 0u64 { pressure.push(axes[i]) }
+        velocity = PathPoint { x: stop.x*3.0/h,y: stop.y*3.0/h }
+        prev = len
+    }
+    .Some(move out)
+}

@@ -1,0 +1,18 @@
+namespace openshopblood.shadow_math
+
+pub fn box_sample(v_sum: f64, v_left: f64, v_right: f64, v_end: f64, v_width: f64) -> f64 {
+    ((v_sum + (v_end * (v_left + v_right))) / v_width)
+}
+
+pub fn scatter(v_v: f64, v_amount: f64, v_n: f64) -> f64 {
+    if (v_v <= 0.0) {
+        return 0.0
+    }
+    if (v_v >= 0.95) {
+        return (v_v * (1.0 + (((v_n - 0.5) * 2.0) * v_amount)))
+    }
+    if (v_n < ((v_amount * (1.0 - v_v)) * (0.22 + (0.024 / v_v)))) {
+        return 0.0
+    }
+    (v_v * (1.0 + ((2.0 * v_amount) * v_n)))
+}

@@ -1,0 +1,33 @@
+namespace openshopblood
+
+@derive(Copy,std.Json)
+pub struct FxDenoise {
+    pub strength: f64 = 6.0,
+    pub preserveDetails: f64 = 60.0,
+    pub reduceColorNoise: f64 = 45.0,
+    pub sharpenDetails: f64 = 25.0,
+    pub removeJpegArtifact: bool = false,
+}
+
+priv fn fx_denoise_valid(p: FxDenoise) -> bool {
+    p.strength >= 0.0 && p.strength <= 10.0 && p.preserveDetails >= 0.0 && p.preserveDetails <= 100.0 &&
+    p.reduceColorNoise >= 0.0 && p.reduceColorNoise <= 100.0 && p.sharpenDetails >= 0.0 && p.sharpenDetails <= 100.0
+}
+
+priv fn fx_denoise_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    let v = if replace { FxDenoise {} } else { item.denoise }
+    item.denoise = FxDenoise { strength:std.num.max(0.0,std.num.min(10.0,p.strength ?? v.strength)),
+        preserveDetails:std.num.min(100.0,p.preserveDetails ?? v.preserveDetails),
+        reduceColorNoise:std.num.max(0.0,p.reduceColorNoise ?? v.reduceColorNoise),sharpenDetails:p.sharpenDetails ?? v.sharpenDetails,
+        removeJpegArtifact:p.removeJpegArtifact ?? v.removeJpegArtifact }
+    fx_valid(item)
+}
+
+priv fn fx_denoise_reply(p: FxDenoise) -> str {
+    let strength = fx_distort_num(p.strength)
+    let keep = fx_distort_num(p.preserveDetails)
+    let color = fx_distort_num(p.reduceColorNoise)
+    let sharp = fx_distort_num(p.sharpenDetails)
+    let jpeg = p.removeJpegArtifact
+    "{\"filter\":\"reduceNoise\",\"strength\":$strength,\"preserveDetails\":$keep,\"reduceColorNoise\":$color,\"sharpenDetails\":$sharp,\"removeJpegArtifact\":$jpeg}"
+}

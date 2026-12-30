@@ -1,0 +1,13 @@
+namespace openshopblood.style_math
+
+pub fn resize_factor(v_horizontal: f64, v_vertical: f64) -> f64 {
+    ((v_horizontal + v_vertical) / 2.0)
+}
+
+pub fn reference(v_value: f64, v_scale: f64, v_translation: f64) -> f64 {
+    ((v_value * v_scale) + v_translation)
+}
+
+pub fn half_up(v_value: f64, v_percent: f64) -> f64 {
+    (((v_value * v_percent) / 100.0) + 0.5)
+}

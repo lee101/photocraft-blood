@@ -1,0 +1,75 @@
+namespace openshopblood
+
+priv fn edge_end(style: LayerStyle) -> u64 {
+    let i = overlay_start(style,1)
+    while i < style.items.len() && style.items[i].stroke >= 0 { i += 1u64 }
+    i
+}
+
+// PhotoCraft's measured 20px Shape Burst profiles, sampled from a band's border.
+priv fn edge_burst(e: OverlayEffect,d: f32,outer: bool) -> f32 {
+    let run = [0i32,2,6,16,27,39,53,66,79,93,106,121,136,152,168,184,200,215,230,243]
+    let center = [0i32,1,5,14,24,36,48,60,74,86]
+    let x = if e.stroke == 1 { e.size*0.5f32-d } else if outer { e.size-d } else { d }
+    let at = std.num.max(0.0f32,x/std.num.max(e.size,0.001f32)*20.0f32-0.5f32)
+    let i = std.num.min(if e.stroke == 1 { 8u64 } else { 18u64 },at.to_u64())
+    let lo = if e.stroke == 1 { center[i] } else { run[i] }
+    let hi = if e.stroke == 1 { center[i+1u64] } else { run[i+1u64] }
+    ramp_unit((lo.to_f32()+(hi-lo).to_f32()*(at-i.to_f32()))/255.0f32)
+}
+
+priv fn edge_sample(e: OverlayEffect,plan: OverlayPlan,tiles: [PatternTile],gi: u64,ti: u64,x: u64,y: u64,d: f32,outer: bool) -> [f32; 4] {
+    if !e.pattern.is_none() { return overlay_sample(plan.textures[ti],tiles,x,y) }
+    if e.gradient.is_none() { return ramp_rgba(e.color) }
+    let ramp = plan.ramps[gi]
+    if ramp.g.style == 5 {
+        let t = edge_burst(e,d-0.5f32,outer)
+        return ramp_at(ramp.g,if ramp.g.reverse { 1.0f32-t } else { t },if ramp.g.dither { ramp_noise(x,y) } else { 0.0f32 })
+    }
+    if ramp.axis.is_empty() { return ramp_sample(ramp.g,ramp.frame,x,y) }
+    if std.f64.abs(ramp.frame.c) < 1e-12 { ramp.axis[y] } else { ramp.axis[x] }
+}
+
+// Exterior strokes all blend with the original backdrop. Higher instances
+// reserve their share first, including when the paint itself has transparency.
+priv fn edge_exterior(l: Layer,plan: OverlayPlan,tiles: [PatternTile],back: u32,p: u64,shape: f64,alpha: f64,pre: bool,high: f32,low: f32) -> [f64; 4] {
+    let base = [(back&255u32).to_f64(),((back>>8)&255u32).to_f64(),((back>>16)&255u32).to_f64(),(back>>24).to_f64()]
+    let out = base
+    let fields = plan.fields
+    if fields.outer.is_empty() && fields.exact.is_empty() { return out }
+    let fraction = if pre { 1.0 } else { openshopblood.edge_math.outside_share(shape,shape*alpha) }
+    if fraction <= 0.0 { return out }
+    let w = l.canvas.width.to_u64()
+    let geometry = 0.0f64
+    let remaining = 1.0f64
+    let gi = 0u64
+    let ti = 0u64
+    for i in plan.bevel_count..(fields.count+plan.bevel_count) {
+        let e = l.style.items[i]
+        let g = gi
+        let t = ti
+        if !e.gradient.is_none() { gi += 1u64 }
+        if !e.pattern.is_none() { ti += 1u64 }
+        let width = edge_outside(e)
+        if !e.enabled || width <= 0.0f32 || (plan.bevel != 5 && e.opacity <= 0.0f32) { continue }
+        let d = if width >= 20.0f32 { fields.exact[p] } else { fields.outer[p] }
+        let band = openshopblood.edge_math.band(width.to_f64(),d.to_f64())*fraction
+        geometry = std.num.max(geometry,band)
+        let share = band*remaining*e.opacity.to_f64()
+        if share <= 0.0 { continue }
+        remaining -= share
+        let paint = edge_sample(e,plan,tiles,g,t,p%w,p/w,d,true)
+        let blended = if e.mode == .Normal { 0u32 } else { blend_mode_composite(back,ramp_pack(paint)|0xff000000u32,e.mode) }
+        let amount = share*paint[3].to_f64()
+        for k in 0u64..3u64 {
+            let color = if e.mode == .Normal { paint[2u64-k].to_f64()*255.0 } else { ((blended>>(k.to_u32()*8u32))&255u32).to_f64() }
+            out[k] += (color-base[k])*amount
+        }
+        out[3] += (255.0-base[3])*amount
+        if remaining <= 0.0 { break }
+    }
+    if plan.bevel == 5 {
+        return bevel_band_paint(base,out,std.num.max(geometry,1.0-remaining),l.style.items[0],high,low)
+    }
+    out
+}

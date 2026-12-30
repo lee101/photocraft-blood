@@ -1,0 +1,32 @@
+namespace openshopblood.sponge_math
+
+pub fn grey(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.299 * v_r) + (0.587 * v_g)) + (0.114 * v_b))
+}
+
+pub fn shadow(v_lo: f32, v_mid: f32, v_chroma: f32) -> f32 {
+    let v_tail = if (v_lo > 0.125) {
+        (v_lo - 0.125)
+    } else {
+        0.0
+    }
+    let v_raw = ((v_tail / 12.0) + ((v_mid - v_lo) * 0.025))
+    let v_cap = if (v_raw < (v_chroma / 6.0)) {
+        v_raw
+    } else {
+        (v_chroma / 6.0)
+    }
+    if (v_cap < v_lo) {
+        return v_cap
+    }
+    v_lo
+}
+
+pub fn affine(v_change: f32, v_steps: f32) -> f32 {
+    let v_second = (((v_steps - 1.0) * (v_steps - 2.0)) / 6.0)
+    (v_steps * (1.0 + (v_change * ((0.5 * (v_steps - 1.0)) + (v_change * v_second)))))
+}
+
+pub fn chroma(v_sample: f32, v_k: f32) -> f32 {
+    (((((v_sample * 255.0) - 128.0) * (1.0 - (0.2 * v_k))) + 128.0) / 255.0)
+}

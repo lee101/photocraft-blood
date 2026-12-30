@@ -1,0 +1,91 @@
+namespace openshopblood
+
+priv fn layer_warp_begin(mut s: AppState) {
+    let cmd = OutlineCommand {}
+    let .Some(i) = warp_target(s.doc,cmd) else { s.status = "Choose an unlocked raster, type or Smart Object layer"; return }
+    if s.doc.layers.layers[i].type_data is .Some(t) {
+        outline_reset(mut s,SelectionBounds { x0: 0,y0: 0,x1: s.doc.width()-1,y1: s.doc.height()-1 },true)
+        s.outline_editor.text_mode = true
+        s.outline_editor.style = 1
+        if t.warp is .Some(w) {
+            s.outline_editor.style = warp_kind(w.style) ?? 1
+            s.outline_editor.text_bend = w.value.to_f64()
+            s.outline_editor.text_h = w.horizontal_distortion.to_f64()
+            s.outline_editor.text_v = w.vertical_distortion.to_f64()
+            s.outline_editor.vertical = !w.horizontal
+        }
+        type_warp_refresh(mut s)
+        return
+    }
+    let .Some(b) = warp_frame(s.doc,i,cmd) else { s.status = "No pixels to warp"; return }
+    outline_reset(mut s,b,true)
+    if s.outline_editor.smart && smart_warp_reopen(mut s,i) { return }
+    outline_warp_key(mut s,SDLK_w,true)
+}
+
+priv fn layer_warp_preview(mut s: AppState,b: SelectionBounds,g: WarpGrid,spec: WarpSpec) -> bool {
+    let .Some(i) = warp_target(s.doc,OutlineCommand {}) else { return false }
+    let .Some(change) = warp_edit(s.doc,i,b,g,s.outline_editor.filter,spec) else { return false }
+    warp_show_preview(mut s,move change)
+}
+
+priv fn warp_show_preview(mut s: AppState,move change: WarpEdit) -> bool {
+    if !s.preview_canvas.is_valid() || s.preview_canvas.width != s.doc.width() || s.preview_canvas.height != s.doc.height() {
+        let .Some(canvas) = Canvas.new(s.doc.width(),s.doc.height()) else { return false }
+        s.preview_canvas = move canvas
+    }
+    warp_swap(mut s.doc,mut change)
+    s.preview_active = s.doc.layers.composite_checked(mut s.preview_canvas,s.doc.background_color)
+    warp_swap(mut s.doc,mut change)
+    if !s.preview_active { return false }
+    if change.selection is .Some(sel) { s.outline_editor.preview = sel.clone() }
+    s.outline_editor.layer_preview = .Some(move change)
+    true
+}
+
+priv fn layer_warp_finish(mut s: AppState,apply: bool) {
+    if apply && s.outline_editor.changed {
+        let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot save undo"; return }
+        let .Some(change) = std.mem.replace(mut s.outline_editor.layer_preview,.None) else { return }
+        warp_swap(mut s.doc,mut change)
+        before.selection = std.mem.replace(mut change.selection,.None)
+        s.history.record(move before)
+        s.doc.dirty = true
+        s.status = "Warp applied"
+    } else { s.status = "Layer unchanged" }
+    s.outline_editor = OutlineEditor {}
+    s.file_mode = .None
+    s.preview_active = false
+    s.needs_composite = true
+}
+
+priv fn test_ui_layer_warp(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    s.doc.selection.deselect()
+    s.doc.layers.layers[0].canvas.clear(0u32)
+    s.doc.layers.layers[0].canvas.draw_rect_filled(124,96,440,294,0xffdf8844u32)
+    s.doc.layers.layers[0].canvas.draw_rect_filled(155,130,399,195,0xff284866u32)
+    let orig = s.doc.layers.layers[0].canvas.checksum_fnv1a()
+    handle_mouse_down(mut s,58,12,0u16)
+    handle_mouse_down(mut s,68,489,0u16)
+    if s.file_mode != .SelectionTransform || s.outline_editor.style != 17 { return false }
+    let p = outline_screen(s,0u64)
+    handle_mouse_down(mut s,p.0,p.1,0u16)
+    handle_mouse_up(mut s,p.0+93,p.1+84)
+    if !s.preview_active || s.doc.layers.layers[0].canvas.checksum_fnv1a() != orig { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/warp-layer.bmp") { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.preview_active || s.doc.layers.layers[0].canvas.checksum_fnv1a() != orig { return false }
+    marquee_apply(mut s.doc.selection,MarqueeCommand { x: 132,y: 100,width: 230,height: 170,ellipse: true })
+    let old = s.doc.selection.mask.clone()
+    layer_warp_begin(mut s)
+    handle_key(mut s,SDLK_w,0u16)
+    if !s.preview_active || s.outline_editor.style != 1 { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    let changed = s.doc.layers.layers[0].canvas.checksum_fnv1a()
+    if changed == orig || old == s.doc.selection.mask { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.checksum_fnv1a() != orig || old != s.doc.selection.mask { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    s.doc.layers.layers[0].canvas.checksum_fnv1a() == changed && old != s.doc.selection.mask
+}

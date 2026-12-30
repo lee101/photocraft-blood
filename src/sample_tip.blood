@@ -1,0 +1,205 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct SampleInput {
+    sampled: GrainBitmap,
+}
+
+priv struct TipGrid {
+    w: i32,
+    h: i32,
+    pixels: Vec<f32>,
+}
+
+priv struct TipPyramid {
+    levels: Vec<TipGrid> = [],
+    measured: bool = false,
+}
+
+priv fn tip_read(t: TipGrid,x: i32,y: i32) -> f32 {
+    if x < 0 || y < 0 || x >= t.w || y >= t.h { return 0.0f32 }
+    t.pixels[(y*t.w+x).to_u64()]
+}
+
+priv fn tip_down(t: TipGrid,tent: bool,first: bool) -> TipGrid {
+    let w = if tent && !first { t.w/2+1 } else { (t.w+1)/2 }
+    let h = if tent { t.h/2+1 } else { (t.h+1)/2 }
+    let out = TipGrid { w,h,pixels: [] }
+    if tent {
+        // The measured binary filter is separable and zero padded, even on a singleton axis.
+        let rows = TipGrid { w,h: t.h,pixels: [] }
+        for y in 0..t.h {
+            for i in 0..w {
+                let x = 2*i
+                rows.pixels.push(openshopblood.sample_tip_math.tent(tip_read(t,x-1,y),tip_read(t,x,y),tip_read(t,x+1,y)))
+            }
+        }
+        for j in 0..h {
+            let y = 2*j
+            for x in 0..w {
+                out.pixels.push(openshopblood.sample_tip_math.tent(tip_read(rows,x,y-1),tip_read(rows,x,y),tip_read(rows,x,y+1)))
+            }
+        }
+    } else {
+        for j in 0..h {
+            for i in 0..w {
+                let sum = 0.0f32
+                let count = 0.0f32
+                for y in (2*j)..std.num.min(t.h,2*j+2) {
+                    for x in (2*i)..std.num.min(t.w,2*i+2) {
+                        sum += tip_read(t,x,y)
+                        count += 1.0f32
+                    }
+                }
+                out.pixels.push(sum/count)
+            }
+        }
+    }
+    move out
+}
+
+priv fn tip_prepare(b: PenAxes,secondary: bool) -> Option<TipPyramid> {
+    let d = b.dualBrush
+    let t = TipPyramid {}
+    let value = if secondary { d.tip } else { b.tip }
+    let .Some(input) = value else { return .Some(move t) }
+    let raw = std.json.encode(input)
+    if raw == "\"round\"" { return .Some(move t) }
+    let spec = std.json.decode<SampleInput>(raw) catch { _ => return .None }
+    let tile = spec.sampled
+    let data = grain_bitmap(tile)?
+    .Some(tip_build(b,secondary,TipGrid { w: tile.width.to_i32(),h: tile.height.to_i32(),pixels: move data }))
+}
+
+priv fn tip_static(b: PenAxes) -> bool {
+    let shape = b.shapeDynamics
+    !b.aliased && !b.dualBrush.enabled && b.angle == 0.0 && b.roundness >= 1.0 && !pose_varied(shape) && !b.flipX && !b.flipY
+        && !b.pressureSize && !(shape.enabled && (shape.size.jitter != 0.0 || shape.size.control != "off"))
+}
+
+priv fn tip_build(b: PenAxes,secondary: bool,move source: TipGrid) -> TipPyramid {
+    let t = TipPyramid { measured: !secondary && tip_static(b) }
+    if t.measured {
+        for v in source.pixels { if v != 0.0f32 && v != 1.0f32 { t.measured = false; break } }
+    }
+    t.levels.push(move source)
+    loop {
+        let first = t.levels.len() == 1u64
+        let end = if t.measured && !first { 2 } else { 1 }
+        let grid = t.levels[t.levels.len()-1u64]
+        if grid.w <= end && grid.h <= end { break }
+        let next = tip_down(grid,t.measured,first)
+        t.levels.push(move next)
+    }
+    move t
+}
+
+priv fn tip_linear(t: TipGrid,x: f32,y: f32) -> f32 {
+    let i = std.f32.floor(x).to_i32()
+    let j = std.f32.floor(y).to_i32()
+    openshopblood.sample_tip_math.interpolate(tip_read(t,i,j),tip_read(t,i+1,j),tip_read(t,i,j+1),tip_read(t,i+1,j+1),x-i.to_f32(),y-j.to_f32())
+}
+
+@derive(Copy)
+priv struct SampleMap {
+    pose: TipPose = TipPose {},
+    reduced: bool = false,
+    level: u64 = 0u64,
+    step: f32 = 1.0f32,
+    k: f32 = 1.0f32,
+    blend: f32 = 0.0f32,
+    ratio: f32 = 1.0f32,
+    hx: f32 = 0.0f32,
+    hy: f32 = 0.0f32,
+    x0: f32 = 0.0f32,
+    y0: f32 = 0.0f32,
+    x1: f32 = 0.0f32,
+    y1: f32 = 0.0f32,
+}
+
+priv fn tip_map(t: TipPyramid,r: f32,pose: TipPose) -> SampleMap {
+    let m = SampleMap { pose }
+    if t.levels.is_empty() { return m }
+    let w = t.levels[0].w
+    let h = t.levels[0].h
+    let side = std.num.max(w,h).to_f32()
+    let size = 2.0f32*r
+    m.reduced = t.measured && size < side
+    m.ratio = std.num.min(1.0f32,std.num.max(pose.ratio,0.5f32/r))
+    let base_ratio = m.ratio
+    m.ratio *= pose.height
+    m.step = side/(if m.reduced { std.f32.floor(size+0.5f32) } else { size })
+    let ratio = if m.reduced { m.step } else { side/std.num.max(1.0f32,size*std.num.min(1.0f32,std.num.max(0.25f32,m.ratio))) }
+    let scale = 1.0f32
+    while scale*2.0f32 <= ratio && m.level+1u64 < t.levels.len() {
+        scale *= 2.0f32
+        m.level += 1u64
+    }
+    if m.reduced {
+        m.k = 1.0f32/scale
+        if m.level+1u64 < t.levels.len() { m.blend = ramp_unit(2.0f32-2.0f32*scale/m.step) }
+        m.hx = (w/2).to_f32()
+        m.hy = (h/2).to_f32()
+        let extra = if m.level == 0u64 { 0.0f32 } else { 1.0f32 }
+        let x = -m.hx/m.step-1.0f32
+        let y = -m.hy/m.step-1.0f32
+        m.x0 = x+0.001f32
+        m.x1 = x+1.0f32+(w+w%2).to_f32()/m.step+extra-0.001f32
+        m.y0 = y+0.001f32
+        m.y1 = y+1.0f32+h.to_f32()/m.step+extra-0.001f32
+        if h%2 != 0 {
+            let half = h.to_f32()/m.step*0.5f32+0.5f32
+            m.y0 = -half-(if m.level < 2u64 { -0.001f32 } else { 0.02f32 })
+            m.y1 = half+match m.level { 0u64 => -0.12f32,1u64 => -0.001f32,_ => 0.02f32 }
+        }
+        return m
+    }
+    m.hx = if t.measured { (w/2).to_f32()+0.5f32 } else { w.to_f32()*0.5f32 }
+    m.hy = if t.measured { (h/2).to_f32()+0.5f32 } else { h.to_f32()*0.5f32 }
+    let reach = r*1.41421356f32
+    if t.measured && (w%2 == 0 || h%2 == 0) { reach = std.num.max(reach,(std.num.max(m.hx,m.hy)+0.5f32)*(size/side)) }
+    let pad = std.f32.ceil(reach*pose.height)+1.0f32
+    if pose.skew > 0.0f32 { m.x1 = pad; m.y1 = pad; return m }
+    let u = (m.hx+1.0f32)/m.step
+    let v = (m.hy+1.0f32)*base_ratio*pose.height/m.step
+    let cs = std.num.max(m.pose.cs,-m.pose.cs)
+    let sn = std.num.max(m.pose.sn,-m.pose.sn)
+    m.x1 = std.num.min(pad,std.f32.ceil(u*cs+v*sn)+2.0f32)
+    m.y1 = std.num.min(pad,std.f32.ceil(u*sn+v*cs)+2.0f32)
+    m
+}
+
+priv fn tip_box(m: SampleMap,p: PathPoint) -> [i32; 4] {
+    if m.reduced {
+        return [std.f64.floor(p.x+m.x0.to_f64()).to_i32(),std.f64.floor(p.y+m.y0.to_f64()).to_i32(),
+            std.f64.ceil(p.x+m.x1.to_f64()).to_i32(),std.f64.ceil(p.y+m.y1.to_f64()).to_i32()]
+    }
+    let x = std.f64.floor(p.x).to_i32()
+    let y = std.f64.floor(p.y).to_i32()
+    [x-m.x1.to_i32(),y-m.y1.to_i32(),x+m.x1.to_i32()+1,y+m.y1.to_i32()+1]
+}
+
+priv fn tip_value(t: TipPyramid,m: SampleMap,x: f32,y: f32,flip: bool) -> f32 {
+    if m.reduced {
+        if x <= m.x0 || x >= m.x1 || y <= m.y0 || y >= m.y1 { return 0.0f32 }
+        let u = (x*m.step+m.hx)*m.k
+        let v = (y*m.step+m.hy)*m.k
+        let a = tip_linear(t.levels[m.level],u,v)
+        if m.blend == 0.0f32 { return a }
+        return a+(tip_linear(t.levels[m.level+1u64],u*0.5f32,v*0.5f32)-a)*m.blend
+    }
+    let offset = if m.pose.skew > 0.0f32 { pen_offset(m.pose,x,y) } else { [x,y] }
+    let u = (offset[0]*m.pose.cs-offset[1]*m.pose.sn)*(if flip { -m.pose.fx } else { m.pose.fx })
+    let v = (-offset[0]*m.pose.sn-offset[1]*m.pose.cs)*m.pose.fy
+    let px = u*m.step+m.hx
+    let py = -(v/m.ratio)*m.step+m.hy
+    let w = t.levels[0].w.to_f32()
+    let h = t.levels[0].h.to_f32()
+    if px < -1.0f32 || py < -1.0f32 || px >= w+1.0f32 || py >= h+1.0f32 { return 0.0f32 }
+    let grid = t.levels[m.level]
+    tip_linear(grid,px/w*grid.w.to_f32()-0.5f32,py/h*grid.h.to_f32()-0.5f32)
+}
+
+priv fn sample_pad(tip: StrokeTip) -> i32 {
+    std.f32.ceil(2.0f32*tip.radius).to_i32()+4
+}

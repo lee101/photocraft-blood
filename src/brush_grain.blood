@@ -1,0 +1,52 @@
+namespace openshopblood
+
+priv fn grain_at(g: BrushGrain,x: i32,y: i32) -> f32 {
+    let w = g.width
+    if g.scale == 1.0f32 && x >= 0 && y >= 0 { return g.data[(y.to_u64()%g.height)*w+x.to_u64()%w] }
+    let fx = (x.to_f32()+0.5f32)/g.scale-0.5f32
+    let fy = (y.to_f32()+0.5f32)/g.scale-0.5f32
+    let x0 = std.f32.floor(fx)
+    let y0 = std.f32.floor(fy)
+    let tx = fx-x0
+    let ty = fy-y0
+    let l = pat_wrap(x0.to_i64(),w.to_i64())
+    let r = pat_wrap((x0+1.0f32).to_i64(),w.to_i64())
+    let a = pat_wrap(y0.to_i64(),g.height.to_i64())*w
+    let b = pat_wrap((y0+1.0f32).to_i64(),g.height.to_i64())*w
+    let top = g.data[a+l]+(g.data[a+r]-g.data[a+l])*tx
+    let bottom = g.data[b+l]+(g.data[b+r]-g.data[b+l])*tx
+    top+(bottom-top)*ty
+}
+
+priv fn grain_mix(g: BrushGrain,v: f32,t: f32,d: f32) -> f32 {
+    if v <= 0.0f32 { return 0.0f32 }
+    let result = match g.mode {
+        0 => v*(1.0f32-d+d*t),
+        1 => v-d*t,
+        2 => std.num.min(v,1.0f32-d+d*t),
+        3 => openshopblood.grain_math.overlay(v,t,d),
+        4 => {
+            let texture = if g.hard { t } else { t*(1.0f32-(1.0f32-v)/32.0f32) }
+            v/std.num.max(0.001f32,1.0f32-d*texture)
+        },
+        5 => 1.0f32-(1.0f32-v)/std.num.max(0.001f32,1.0f32-d+d*t),
+        6 => v+(std.num.max(0.0f32,v+t-1.0f32)-v)*d,
+        7 => {
+            let low = 1.0f32/255.0f32
+            let high = 64.0f32/255.0f32
+            let mixed = if g.hard || v >= 1.0f32 || t <= low {
+                if v+t > 1.0f32 { 1.0f32 } else { 0.0f32 }
+            } else if t < high {
+                let width = (t-low)/(high-low)
+                let threshold = 1.0f32-t
+                threshold+4.0f32*(v-threshold)/width
+            } else { 4.0f32*v-3.0f32*(1.0f32-t) }
+            v+(ramp_unit(mixed)-v)*d
+        },
+        _ => {
+            let reach = 12.0f32*std.f32.round(d*255.0f32)/255.0f32*v
+            if g.mode == 8 && reach < 1.0f32 { reach*(1.0f32-t) } else { reach-t }
+        },
+    }
+    ramp_unit(result)
+}

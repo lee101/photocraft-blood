@@ -1,0 +1,70 @@
+namespace openshopblood
+
+// Continue on the Clone Stamp test image with its brush settings.
+priv fn test_healing_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let a = app_layout_canvas_to_screen(s.layout,46,58)
+    let b = app_layout_canvas_to_screen(s.layout,59,64)
+    let c = app_layout_canvas_to_screen(s.layout,119,69)
+    let e = app_layout_canvas_to_screen(s.layout,157,74)
+    let t = app_layout_toolbar_button(s.layout,27)
+    handle_mouse_down(mut s,t.x+3,t.y+3,0u16)
+    if s.tool != .HealingBrush || s.healing.aligned { return false }
+    handle_mouse_down(mut s,a.0,a.1,KMOD_ALT)
+    handle_mouse_down(mut s,b.0,b.1,0u16)
+    handle_mouse_move(mut s,c.0,c.1)
+    if s.ink_drag.is_none() || s.doc.layers.layers[0].canvas.pixels == before { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.doc.layers.layers[0].canvas.pixels != before || s.stamp.paired { return false }
+    handle_key(mut s,SDLK_b,0u16)
+    handle_key(mut s,SDLK_j,0u16)
+    if s.tool != .HealingBrush { return false }
+    for pass in 0i32..4 {
+        if pass == 1 || pass == 2 { handle_mouse_down(mut s,440,34,0u16) }
+        if pass == 3 {
+            for _ in 0..2 { handle_mouse_down(mut s,440,34,KMOD_SHIFT) }
+            for _ in 0..5 { handle_mouse_down(mut s,994,34,0u16) }
+            if heal_source(s) != "Bricks" { return false }
+        }
+        handle_mouse_down(mut s,b.0,b.1,0u16)
+        handle_mouse_move(mut s,c.0,c.1)
+        handle_mouse_move(mut s,e.0,e.1)
+        if s.ink_drag.is_none() { return false }
+        let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if pass == 0 {
+            let .Ok(_) = s.doc.save("test-artifacts/heal-preview.psd") else { return false }
+            render_frame(mut s)
+            if !capture_renderer_bmp(s,"test-artifacts/editor-ui-heal.bmp") { return false }
+        }
+        handle_mouse_up(mut s,e.0,e.1)
+        let result = s.doc.layers.layers[0].canvas.pixels.clone()
+        if result == before || (result == preview) != (pass == 1) || s.stamp.paired { return false }
+        let .Ok(_) = s.doc.save("test-artifacts/heal-$pass.psd") else { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if before != s.doc.layers.layers[0].canvas.pixels { return false }
+        handle_key(mut s,SDLK_y,KMOD_CTRL)
+        if result != s.doc.layers.layers[0].canvas.pixels { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+    }
+    s.healing.pattern = 0
+    let seam = app_layout_canvas_to_screen(s.layout,68,58)
+    handle_mouse_down(mut s,seam.0,seam.1,KMOD_ALT)
+    handle_mouse_down(mut s,160,34,0u16)
+    if !s.healing.aligned { return false }
+    let .Some(other) = Document.new(190,125,0xffa49c95u32) else { return false }
+    if !add_tab(mut s,move other,"") { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/heal-target.psd") else { return false }
+    let dest = app_layout_canvas_to_screen(s.layout,110,68)
+    handle_mouse_down(mut s,dest.0,dest.1,0u16)
+    if s.ink_drag.is_none() { return false }
+    handle_mouse_up(mut s,dest.0,dest.1)
+    if !s.stamp.paired { return false }
+    let changed = false
+    for px in s.doc.layers.layers[0].canvas.pixels { if px != 0xffa49c95u32 { changed = true; break } }
+    if !changed { return false }
+    let .Ok(_) = s.doc.save("test-artifacts/heal-4.psd") else { return false }
+    close_tab(mut s,true)
+    s.healing = HealPanel {}
+    s.stamp = StampPanel {}
+    s.doc.layers.layers[0].canvas.pixels == before
+}

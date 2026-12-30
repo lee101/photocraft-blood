@@ -1,0 +1,51 @@
+namespace openshopblood
+
+priv fn test_block_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff135799u32) else { return false }
+    if !add_tab(mut s,move doc,"") { return false }
+    let old = std.mem.replace(mut s.pen,PenInput { diameter: 97,mode: 3,dynamics: 1,wet: true })
+    let opacity = s.brush_opacity
+    s.brush_opacity = 0
+    handle_key(mut s,SDLK_e,KMOD_SHIFT)
+    if !block_active(s) { return false }
+    render_frame(mut s)
+    let original = s.doc.layers.layers[0].canvas.pixels.clone()
+    let center = 80u64*240u64+120u64
+    for pass in 0..2 {
+        s.zoom = if pass == 0 { 1.0 } else { 2.0 }
+        app_layout_view(mut s.layout,s.zoom,0,0)
+        let a = app_layout_canvas_to_screen(s.layout,120,80)
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        if s.ink_drag.is_none() || s.doc.layers.layers[0].canvas.pixels[center]>>24 != 0u32 { return false }
+        let count = 0i32
+        for p in s.doc.layers.layers[0].canvas.pixels { if p>>24 == 0u32 { count += 1 } }
+        if count != (if pass == 0 { 256 } else { 64 }) { return false }
+        handle_mouse_move(mut s,a.0+40,a.1+11)
+        if pass == 0 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,a.0+40,a.1+11)
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if s.doc.layers.layers[0].canvas.pixels != original { return false }
+    }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.layers.layers[0].canvas.pixels[center]>>24 != 0u32 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.layer_mask_command(ScriptCommand { op: "layer.layerMask.hideAll" }) { return false }
+    mask_select(mut s)
+    handle_key(mut s,SDLK_e,KMOD_SHIFT)
+    let a = app_layout_canvas_to_screen(s.layout,120,80)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,a.0+26,a.1)
+    handle_mouse_up(mut s,a.0+26,a.1)
+    if s.doc.layers.layers[0].mask.pixels[center]>>24 != 255u32 || s.doc.layers.layers[0].canvas.pixels != original { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[0].mask.pixels[center]>>24 != 0u32 { return false }
+    handle_key(mut s,SDLK_e,0u16)
+    if block_active(s) { return false }
+    s.brush_opacity = opacity
+    s.pen = move old
+    close_tab(mut s,true)
+    handle_key(mut s,SDLK_b,0u16)
+    true
+}

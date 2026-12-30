@@ -1,0 +1,114 @@
+namespace openshopblood
+
+priv fn fx_relief_light(p: u32) -> f32 {
+    let rgb = fx_rgba(p)
+    openshopblood.fx_pixel_math.luma(rgb[0],rgb[1],rgb[2])
+}
+
+priv fn fx_emboss(src: [u32],mut c: Canvas,item: SmartFilter) {
+    let angle = (fx_relief_angle(item).to_f32()*0.017453292519943295f32).to_f64()
+    let h = fx_detail_radius(item).to_f32()
+    let dx = std.f64.round((std.f64.cos(angle).to_f32()*h).to_f64()).to_i32()
+    let dy = std.f64.round((-std.f64.sin(angle).to_f32()*h).to_f64()).to_i32()
+    let scale = fx_strength(item).to_f32()/100.0f32
+    for y in 0..c.height {
+        let plus = fx_edge_index(y+dy,0,c.height-1,false)*c.width
+        let minus = fx_edge_index(y-dy,0,c.height-1,false)*c.width
+        for x in 0..c.width {
+            let a = fx_relief_light(src[(plus+fx_edge_index(x+dx,0,c.width-1,false)).to_u64()])
+            let b = fx_relief_light(src[(minus+fx_edge_index(x-dx,0,c.width-1,false)).to_u64()])
+            let gray = ink_byte8(openshopblood.fx_stylize_math.relief(a,b,scale)).to_u32()
+            let at = (y*c.width+x).to_u64()
+            c.pixels[at] = (src[at]&0xff000000u32)|(gray*65793u32)
+        }
+    }
+}
+
+priv fn fx_edge_band(a: u32,b: u32,c: u32,shift: u32) -> i32 {
+    openshopblood.fx_stylize_math.band(((a>>shift)&255u32).to_i32(),((b>>shift)&255u32).to_i32(),((c>>shift)&255u32).to_i32())
+}
+
+priv fn fx_find_edges(src: [u32],mut c: Canvas) {
+    fx_find_edges_selected(src,mut c,[])
+}
+
+priv fn fx_find_edges_selected(src: [u32],mut c: Canvas,mask: [u8]) {
+    let w = c.width
+    for y in 0..c.height {
+        let top = std.num.max(0,y-1)*w
+        let mid = y*w
+        let bottom = std.num.min(c.height-1,y+1)*w
+        let tl = src[top.to_u64()]
+        let ml = src[mid.to_u64()]
+        let bl = src[bottom.to_u64()]
+        let tc = tl
+        let mc = ml
+        let bc = bl
+        for x in 0..w {
+            let right = std.num.min(x+1,w-1)
+            let tr = src[(top+right).to_u64()]
+            let mr = src[(mid+right).to_u64()]
+            let br = src[(bottom+right).to_u64()]
+            let out = mc&0xff000000u32
+            // Work in byte levels: a squared integer magnitude cannot
+            // land exactly on a half-level. Saturated edges need no sqrt.
+            for s in [16u32,8u32,0u32] {
+                let gx = fx_edge_band(tr,mr,br,s)-fx_edge_band(tl,ml,bl,s)
+                let gy = fx_edge_band(bl,bc,br,s)-fx_edge_band(tl,tc,tr,s)
+                let e = openshopblood.fx_stylize_math.energy(gx,gy)
+                if !mask.is_empty() && mask[(mid+x).to_u64()] != 255u8 {
+                    let k = mask[(mid+x).to_u64()].to_f32()/255.0f32
+                    let v = ((mc>>s)&255u32).to_f32()
+                    let edge = std.num.max(0.0f32,255.0f32-std.f32.sqrt(e.to_f32()))
+                    out |= (v+(edge-v)*k+0.5f32).to_u32()<<s
+                } else if e < 65025 {
+                    let level = (std.f32.sqrt(e.to_f32())+0.5f32).to_u32()
+                    out |= (255u32-level)<<s
+                }
+            }
+            c.pixels[(mid+x).to_u64()] = out
+            tl = tc; ml = mc; bl = bc
+            tc = tr; mc = mr; bc = br
+        }
+    }
+}
+
+priv fn fx_contour(src: [u32],mut c: Canvas,item: SmartFilter,b: SelectionBounds) {
+    let t = item.threshold.to_f32()/255.0f32
+    let upper = item.edge_mode == 1
+    let tolerance = 0.00002f32
+    let limit = if upper { t+tolerance } else { t-tolerance }
+    // Precompute which side of the threshold each stored level is on.
+    let high = [false; 256]
+    for i in 0u64..256u64 {
+        let value = i.to_f32()/255.0f32
+        high[i] = if upper { value > limit } else { value >= limit }
+    }
+    // A selection limits writes, not which adjacent pixels are visible.
+    for y in b.y0..=b.y1 {
+        let top = std.num.max(y-1,0)*c.width
+        let bottom = std.num.min(y+1,c.height-1)*c.width
+        let row = y*c.width
+        for x in b.x0..=b.x1 {
+            let at = (row+x).to_u64()
+            let p = src[at]
+            let adjacent = [src[(row+std.num.max(x-1,0)).to_u64()],src[(row+std.num.min(x+1,c.width-1)).to_u64()],
+                src[(top+x).to_u64()],src[(bottom+x).to_u64()]]
+            let out = p|0xffffffu32
+            for s in [16u32,8u32,0u32] {
+                let own = ((p>>s)&255u32).to_u64()
+                let white = upper && own == 255u64
+                if !white && high[own] == upper { continue }
+                for q in adjacent {
+                    if q>>24 == 0u32 { continue }
+                    let v = ((q>>s)&255u32).to_u64()
+                    if (white && v < 255u64) || (high[own] != upper && high[v] == upper) {
+                        out ^= 255u32<<s
+                        break
+                    }
+                }
+            }
+            c.pixels[at] = out
+        }
+    }
+}

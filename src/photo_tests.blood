@@ -1,0 +1,52 @@
+namespace openshopblood
+
+test "Photo Filter defaults, edits and invalid presets" {
+    let p = PhotoSettings { version: 3u16 }
+    assert p.color == range_color(photo_preset(0u64))
+    assert !photo_update(mut p,PressAdjust { op: "",filter: .Some("other") })
+    assert p.version == 3u16
+    assert photo_update(mut p,PressAdjust { op: "",filter: .Some("sepia"),density: .Some(140.0f32),preserveLuminosity: .Some(false) })
+    assert p.version == 0u16 && p.color == range_color(photo_preset(14u64))
+    assert p.density == 1.0f32 && !p.preserve
+}
+
+test "Photo Filter bounds XYZ and rejects truncated records" {
+    let data = [0u8,3,0,0,60,188,0,0,46,253,0,0,0,0,0,0,0,60,1,0]
+    let r = PsdCursor { pos: 0u64,end: 20u64,little: false,bad: false }
+    let .Some(p) = photo_read(data,mut r) else { assert false }
+    assert p.version == 3u16 && p.preserve && ink_byte8(p.color[0]) == 236u8
+    r.pos = 0u64
+    r.end = 18u64
+    assert photo_read(data,mut r) is .None
+    r.pos = 0u64
+    r.end = 20u64
+    r.bad = false
+    data[3] = 2u8
+    assert photo_read(data,mut r) is .None
+}
+
+test "Photo Filter transfers match the pinned macOS f32 ramps" {
+    // Weighted bit sums over all normalized u16 samples, including both toes.
+    let decode = 0u64
+    let encode = 0u64
+    for i in 0u64..65536u64 {
+        let v = i.to_f32()/65535.0f32
+        decode += (i+1u64)*photo_linear(v).to_bits().to_u64()
+        encode += (i+1u64)*photo_gamma(v).to_bits().to_u64()
+    }
+    assert decode == 2258510527294990436u64
+    assert encode == 2281140952829991251u64
+    assert photo_linear(2904.0f32/65535.0f32).to_bits() == 0x3b61ac5fu32
+    assert photo_gamma(927.0f32/65535.0f32).to_bits() == 0x3dfdcc91u32
+}
+
+test "Photo Filter table matches direct decode on bytes and fractional channels" {
+    let table = photo_table()
+    let direct: Vec<f32> = []
+    let m = photo_matrix(PhotoSettings {})
+    for i in 0u64..256u64 {
+        let c = [i.to_f32()/255.0f32,0.3067f32,0.7f32,0.0f32,0.35f32]
+        let v = photo_content(c,m,true,table)
+        assert v == photo_content(c,m,true,direct) && v[4] == c[4]
+    }
+}

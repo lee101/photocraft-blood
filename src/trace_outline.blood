@@ -1,0 +1,227 @@
+namespace openshopblood
+
+priv fn tr_next(i: u64, n: u64, forward: bool) -> u64 {
+    if forward { if i+1u64 == n { 0u64 } else { i+1u64 } }
+    else if i == 0u64 { n-1u64 } else { i-1u64 }
+}
+
+priv fn tr_walk(lp: [PathPoint], start: u64, window: f64, forward: bool) -> PathPoint {
+    let i = start
+    let acc = 0.0
+    for _step in 0u64..std.num.min(lp.len,256u64) {
+        let next = tr_next(i,lp.len,forward)
+        let d = tr_len(tr_sub(lp[next],lp[i]))
+        if acc+d >= window { return mix_pt(lp[i],lp[next],(window-acc)/std.num.max(1e-12,d)) }
+        acc += d
+        i = next
+    }
+    lp[i]
+}
+
+priv fn tr_bend(lp: [PathPoint], i: u64, window: f64) -> f64 {
+    let before = tr_norm(tr_sub(lp[i],tr_walk(lp,i,window,false)))
+    let after = tr_norm(tr_sub(tr_walk(lp,i,window,true),lp[i]))
+    tr_dot(before,after)
+}
+
+priv fn tr_angle(cosine: f64) -> f64 { std.f64.acos(std.num.max(-1.0,std.num.min(1.0,cosine))) }
+
+priv fn tr_corners(lp: [PathPoint], window: f64) -> Vec<u64> {
+    let turn: Vec<f64> = []
+    let corners: Vec<u64> = []
+    let threshold = if window <= 1.5 { 0.5000000000000001 } else { 0.766044443118978 }
+    for i in 0u64..lp.len { turn.push(tr_bend(lp,i,window)) }
+    let budget = std.num.max(1024u64,64u64*lp.len)
+    for i in 0u64..lp.len {
+        if budget == 0u64 { break }
+        if turn[i] >= threshold { continue }
+        let best = true
+        for forward in [true,false] {
+            let j = i
+            let acc = 0.0
+            for _step in 0u64..std.num.min(lp.len,256u64) {
+                if budget == 0u64 || !best || acc >= window { break }
+                let next = tr_next(j,lp.len,forward)
+                acc += tr_len(tr_sub(lp[next],lp[j]))
+                j = next
+                budget -= 1u64
+                if i == j { break }
+                if turn[j] < turn[i] || (!forward && turn[j] == turn[i]) { best = false }
+            }
+        }
+        if best && (window <= 1.5 || tr_angle(tr_bend(lp,i,window*0.5)) >= 0.7*tr_angle(turn[i])) { corners.push(i) }
+    }
+    corners
+}
+
+priv fn tr_top(lp: [PathPoint]) -> u64 {
+    let y = lp[0].y
+    for p in lp { y = std.num.min(y,p.y) }
+    let start = 0u64
+    while lp[start].y > y+1e-6 { start += 1u64 }
+    let after = 0u64
+    while start+after < lp.len && lp[start+after].y <= y+1e-6 { after += 1u64 }
+    let before = 0u64
+    if start == 0u64 {
+        while before < lp.len && lp[lp.len-before-1u64].y <= y+1e-6 { before += 1u64 }
+    }
+    (start+lp.len-before+(before+after)/2u64)%lp.len
+}
+
+priv fn tr_round(p: PathPoint) -> PathPoint {
+    PathPoint { x: std.f64.floor(p.x+0.5), y: std.f64.floor(p.y+0.5) }
+}
+
+priv fn tr_smooth(mut segs: Vec<TraceCurve>, most: f64) -> bool {
+    let last = segs.len()-1u64
+    let leave = tr_sub(segs[0].b,segs[0].a)
+    let arrive = tr_sub(segs[last].d,segs[last].c)
+    let along = tr_norm(tr_add(tr_norm(leave),tr_norm(arrive)))
+    if tr_len(along) > 0.0 {
+        for h in [leave,arrive] {
+            if tr_len(tr_sub(tr_mul(along,tr_len(h)),h))*4.0/9.0 > most { return false }
+        }
+        segs[0].b = tr_add(segs[0].a,tr_mul(along,tr_len(leave)))
+        segs[last].c = tr_sub(segs[last].d,tr_mul(along,tr_len(arrive)))
+    }
+    true
+}
+
+priv fn tr_cross(p: PathPoint, q: PathPoint) -> f64 { p.x*q.y-q.x*p.y }
+
+priv fn tr_area(segs: [TraceCurve]) -> f64 {
+    let area = 0.0
+    let prev = segs[0].a
+    for seg in segs {
+        for i in 0i32..8i32 {
+            let p = tr_eval(seg,i.to_f64()/8.0)
+            area += tr_cross(prev,p)
+            prev = p
+        }
+    }
+    area+tr_cross(prev,segs[0].a)
+}
+
+priv fn tr_polygon(grid: [PathPoint]) -> VectorContour {
+    let pts: Vec<PathPoint> = []
+    for p in grid {
+        if pts.is_empty() || pts[pts.len()-1u64] != p { pts.push(p) }
+    }
+    let n = pts.len()
+    if n > 1u64 && pts[0] == pts[n-1u64] { n -= 1u64 }
+    let knots: Vec<VectorKnot> = []
+    for i in 0u64..n {
+        let a = tr_sub(pts[i],pts[tr_next(i,n,false)])
+        let b = tr_sub(pts[tr_next(i,n,true)],pts[i])
+        if tr_cross(a,b) != 0.0 || tr_dot(a,b) < 0.0 { knots.push(vm_knot(pts[i].x,pts[i].y,0.0,0.0)) }
+    }
+    VectorContour { knots, closed: true, op: 1 }
+}
+
+priv fn tr_close(segs: [TraceCurve], corners: [bool]) -> Option<VectorContour> {
+    let knots: Vec<VectorKnot> = []
+    let dropped = false
+    let last = pt_zero()
+    for i in 0u64..segs.len {
+        let s = segs[i]
+        if s.a == s.d { dropped = dropped || corners[i]; continue }
+        knots.push(VectorKnot { anchor: s.a, incoming: last, outgoing: s.b, smooth: !corners[i] && !dropped })
+        last = s.c
+        dropped = false
+    }
+    if knots.len() < 2u64 { return .None }
+    if dropped { knots[0].smooth = false }
+    knots[0].incoming = last
+    .Some(VectorContour { knots, closed: true, op: 1 })
+}
+
+priv fn tr_fit_window(lp: [PathPoint], grid: [PathPoint], area: f64, hard: bool, tol: f64, window: f64, move ends: Vec<u64>) -> Option<VectorContour> {
+    let has_corners = !ends.is_empty()
+    let at: Vec<PathPoint> = []
+    if !has_corners {
+        let top = tr_top(lp)
+        ends.push(top)
+        at.push(tr_round(lp[top]))
+    } else {
+        for i in ends {
+            let a = tr_walk(lp,i,window,false)
+            let b = tr_walk(lp,i,window,true)
+            let prev = grid[tr_next(i,lp.len,false)]
+            let next = grid[i]
+            let left = tr_len(tr_sub(prev,a))+tr_len(tr_sub(prev,b))
+            let right = tr_len(tr_sub(next,a))+tr_len(tr_sub(next,b))
+            at.push(if right > left { next } else { prev })
+        }
+    }
+    let fit_tol = std.num.max(tol*0.5,if hard { 0.6 } else { 0.05 })
+    let straight = std.num.max(tol*0.5,0.75)
+    let segs: Vec<TraceCurve> = []
+    let corners: Vec<bool> = []
+    let run: Vec<PathPoint> = []
+    for k in 0u64..ends.len() {
+        let start = ends[k]
+        let next = tr_next(k,ends.len(),true)
+        let end = ends[next]
+        let a = at[k]
+        let b = at[next]
+        let steps = if end > start { end-start } else { lp.len-start+end }
+        let line = has_corners
+        run.clear()
+        for j in 0u64..=steps {
+            let p = lp[(start+j)%lp.len]
+            if line && dist_seg(p,a,b) > straight { line = false }
+            run.push(p)
+        }
+        let before = segs.len()
+        if line { segs.push(TraceCurve { a, b: a, c: b, d: b }) }
+        else {
+            tr_run(run,fit_tol,mut segs)
+            for i in before..segs.len() {
+                let s = segs[i]
+                let p = if i == before { a } else { tr_round(s.a) }
+                let q = if i+1u64 == segs.len() { b } else { tr_round(s.d) }
+                segs[i] = TraceCurve { a: p, b: tr_add(s.b,tr_sub(p,s.a)), c: tr_add(s.c,tr_sub(q,s.d)), d: q }
+            }
+        }
+        for i in before..segs.len() { corners.push(i == before && has_corners) }
+    }
+    if segs.is_empty() { return .None }
+    if !has_corners { corners[0] = !tr_smooth(mut segs,std.num.max(0.5,tol*0.5)) }
+    if std.f64.abs(tr_area(segs)-area) > std.f64.abs(area)*0.25 { return .None }
+    tr_close(segs,corners)
+}
+
+priv fn trace_fit_outline(lp: [PathPoint], tol: f64) -> VectorContour {
+    let grid: Vec<PathPoint> = []
+    let perimeter = 0.0
+    let hard = true
+    for i in 0u64..lp.len {
+        let a = lp[i]
+        let b = lp[tr_next(i,lp.len,true)]
+        grid.push(tr_round(tr_mul(tr_add(a,b),0.5)))
+        perimeter += tr_len(tr_sub(b,a))
+        if 2.0*a.x != std.f64.floor(2.0*a.x) || 2.0*a.y != std.f64.floor(2.0*a.y) { hard = false }
+    }
+    let area = 0.0
+    for i in 0u64..grid.len() { area += tr_cross(grid[i],grid[tr_next(i,grid.len(),true)]) }
+    let best = tr_polygon(grid)
+    let fitted = false
+    let tried_smooth = false
+    let window = std.num.max(1.5,std.num.min(2.0*tol,perimeter/8.0))
+    while true {
+        let ends = tr_corners(lp,window)
+        // With no corners the start, tolerance and fitted run are independent of the search window.
+        if !ends.is_empty() || !tried_smooth {
+            if ends.is_empty() { tried_smooth = true }
+            if tr_fit_window(lp,grid,area,hard,tol,window,move ends) is .Some(path) {
+                if path.knots.len() < best.knots.len() || (!fitted && path.knots.len() == best.knots.len()) {
+                    best = path
+                    fitted = true
+                }
+            }
+        }
+        if window <= 1.5 { break }
+        window = std.num.max(1.5,window*0.5)
+    }
+    best
+}

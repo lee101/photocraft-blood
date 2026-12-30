@@ -1,0 +1,362 @@
+namespace openshopblood
+
+pub const FX_LIMIT: u64 = 64u64
+
+pub struct SmartFilter {
+    pub relief_angle: Option<f64> = .None,
+    pub flare: FxFlare = FxFlare {},
+    pub lamps: FxLighting = FxLighting {},
+    pub art: Vec<ArtEffect> = [],
+    pub key_color: FxKeyColor = FxKeyColor {},
+    pub denoise: FxDenoise = FxDenoise {},
+    pub relight: FxRelight = FxRelight {},
+    pub oil: FxOil = FxOil {},
+    pub extrude: FxExtrude = FxExtrude {},
+    pub ink: [f64; 4] = [0.0,0.0,0.0,1.0],
+    pub paper: [f64; 4] = [1.0; 4],
+    pub pattern_mode: i32 = 0,
+    pub from_left: bool = false,
+    pub mezzo: i32 = 0,
+    pub screen: [f64; 4] = [108.0,162.0,90.0,45.0],
+    pub field: FxField = FxField {},
+    pub matrix: FxMatrix = FxMatrix {},
+    pub disc: bool = false,
+    pub shift_x: i32 = 0,
+    pub shift_y: i32 = 0,
+    pub gaussian_noise: bool = false,
+    pub monochromatic: bool = false,
+    pub wave: FxWave = FxWave {},
+    pub distort: FxDistort = FxDistort {},
+    pub map_data: FxMap = FxMap {},
+    pub kind: OsFilter,
+    pub params: OsFilterParams,
+    pub radius_px: Option<f64> = .None,
+    pub zoom: bool = false,
+    pub shape: i32 = 0,
+    pub gallery: FxGallery = FxGallery {},
+    pub lens: FxLens = FxLens {},
+    pub depth_plane: Vec<u8> = [],
+    pub shape_path: str = "",
+    pub edge_mode: i32 = 0,
+    pub quality: i32 = 1,
+    pub explicit_center: bool = false,
+    pub center_x: f64 = 0.5,
+    pub center_y: f64 = 0.5,
+    pub reduce_noise: f64 = 10.0,
+    pub threshold: f64 = 0.0,
+    pub strength: Option<f64> = .None,
+    pub visible: bool,
+    pub opacity: f64,
+    pub mode: BlendMode,
+}
+
+pub struct SmartFilters {
+    pub items: Vec<SmartFilter>,
+    pub enabled: bool,
+    pub mask_enabled: bool,
+    pub mask: Vec<u8>,
+}
+
+pub fn SmartFilters.new() -> SmartFilters {
+    SmartFilters { items: [], enabled: true, mask_enabled: true, mask: [] }
+}
+
+pub fn fx_class(f: OsFilter) -> str {
+    match f {
+        .GaussianBlur => "GsnB", .BoxBlur => "boxblur", .MotionBlur => "MtnB",
+        .Clouds => "Clds", .DifferenceClouds => "DfrC", .Fibers => "Fbrs", .LensFlare => "LnsF", .Relight => "OBrL", .ReduceNoise => "OBdn", .ColorToAlpha => "OBca", .FilterGallery => "GEfc", .LightingEffects => "OBLE",
+        .Crystallize => "Crst", .Diffuse => "Dfs ", .Wind => "Wnd ", .Tiles => "Tls ", .Extrude => "Extr", .OilPaint => "OBop", .Mezzotint => "Mztn", .Pointillize => "Pntl",
+        .Fragment => "Frgm", .Facet => "Fct ", .ColorHalftone => "ClrH",
+        .DeInterlace => "OBdi", .NtscColors => "NTSC",
+        .Custom => "Cstm", .HsbHsl => "OBhs",
+        .Minimum => "Mnm ", .Maximum => "Mxm ", .Offset => "Ofst",
+        .Median => "Mdn ", .DustScratches => "DstS", .Despeckle => "Dspc", .HighPass => "HghP", .Pixelate => "Msc ",
+        .UnsharpMask => "UnsM", .Emboss => "Embs", .TraceContour => "TrcC", .FindEdges => "FndE",
+        .ZigZag => "ZgZg", .Shear => "OBsh", .Displace => "Dspl",
+        .Twirl => "Twrl", .Pinch => "Pnch", .Spherize => "Sphr", .PolarCoordinates => "Plr ", .Ripple => "Rple", .Wave => "Wave",
+        .TiltShift => "OBts", .IrisBlur => "OBir", .FieldBlur => "OBfb", .PathBlur => "OBpb", .SpinBlur => "OBsp",
+        .LensBlur => "OBlb", .ShapeBlur => "OBsb", .SmartBlur => "SmrB", .Average => "Avrg", .Blur => "Blr ", .BlurMore => "BlrM",
+        .RadialBlur => "RdlB", .SurfaceBlur => "surfaceBlur",
+        .SmartSharpen => "smartSharpen", .Sharpen => "Shrp", .SharpenMore => "ShrM", .SharpenEdges => "ShrE", .Solarize => "Slrz", .Invert => "Invr",
+        .AddNoise => "AdNs",
+        _ => "",
+    }
+}
+
+pub fn fx_id(f: OsFilter) -> u32 {
+    if f == .BoxBlur { return 840u32 }
+    if f == .SmartSharpen { return 1131u32 }
+    if f == .SurfaceBlur { return 1135u32 }
+    let k = fx_class(f)
+    if k.len() != 4u64 { return 0u32 }
+    openshopblood.fx_code.code(k.byte(0u64).to_u64(), k.byte(1u64).to_u64(), k.byte(2u64).to_u64(), k.byte(3u64).to_u64()).to_u32()
+}
+
+pub fn fx_valid(item: SmartFilter) -> bool {
+    let p = item.params
+    if !std.f64.is_finite(item.opacity) || item.opacity < 0.0 || item.opacity > 100.0 || blend_mode_to_i32(item.mode) > 25 || fx_class(item.kind).is_empty() { return false }
+    if p.angle_degrees < -360 || p.angle_degrees > 360 || p.amount_percent < 0 || p.amount_percent > 500 { return false }
+    match item.kind {
+        .Emboss | .TraceContour => fx_style_valid(item),
+        .Custom | .HsbHsl => fx_matrix_valid(item.matrix),
+        .Minimum | .Maximum => std.f64.is_finite(item.radius_px ?? p.radius.to_f64()),
+        .Offset => item.edge_mode >= 0 && item.edge_mode <= 2,
+        .Median | .DustScratches => std.f64.is_finite(item.radius_px ?? p.radius.to_f64()) &&
+            item.threshold >= 0.0 && item.threshold <= 255.0,
+        .Clouds | .DifferenceClouds => true,
+        .Fibers => fx_detail_radius(item) >= 1.0 && fx_detail_radius(item) <= 64.0 && fx_strength(item) >= 1.0 && fx_strength(item) <= 64.0,
+        .LensFlare => fx_flare_valid(item.flare),
+        .LightingEffects => fx_lighting_valid(item.lamps),
+        .FilterGallery => art_valid(item.art),
+        .ColorToAlpha => fx_key_valid(item.key_color),
+        .ReduceNoise => fx_denoise_valid(item.denoise),
+        .Relight => fx_relight_valid(item.relight),
+        .OilPaint => fx_oil_valid(item.oil),
+        .Extrude => fx_detail_radius(item) >= 2.0 && fx_detail_radius(item) <= 255.0 &&
+            fx_strength(item) >= 1.0 && fx_strength(item) <= 255.0,
+        .Tiles => item.pattern_mode >= 0 && item.pattern_mode <= 3 && p.levels >= 1 && p.levels <= 99 &&
+            fx_strength(item) >= 1.0 && fx_strength(item) <= 99.0,
+        .Diffuse => item.pattern_mode >= 0 && item.pattern_mode < 4,
+        .Wind => item.pattern_mode >= 0 && item.pattern_mode < 3,
+        .Mezzotint => item.mezzo >= 0 && item.mezzo < 10,
+        .Crystallize | .Pointillize => fx_detail_radius(item) >= 3.0 && fx_detail_radius(item) <= 300.0,
+        .ColorHalftone => fx_screen_valid(item),
+        .Fragment | .Facet | .DeInterlace | .NtscColors | .Despeckle => true,
+        .Pixelate => fx_detail_radius(item) >= 2.0 && fx_detail_radius(item) <= 200.0,
+        .MotionBlur => fx_detail_radius(item) >= 1.0 && fx_detail_radius(item) <= 2000.0,
+        .GaussianBlur => fx_detail_radius(item) >= 0.1 && fx_detail_radius(item) <= 1000.0,
+        .BoxBlur => fx_detail_radius(item) >= 1.0 && fx_detail_radius(item) <= 2000.0,
+        .RadialBlur => fx_strength(item) >= 1.0 && fx_strength(item) <= 100.0 && item.quality >= 0 && item.quality <= 2
+            && item.center_x >= 0.0 && item.center_x <= 1.0 && item.center_y >= 0.0 && item.center_y <= 1.0,
+        .TiltShift | .IrisBlur | .FieldBlur | .PathBlur | .SpinBlur => fx_gallery_valid(item),
+        .ZigZag | .Shear | .Twirl | .Pinch | .Spherize | .PolarCoordinates | .Ripple | .Displace | .Wave => fx_distort_valid(item),
+        .LensBlur => fx_lens_valid(item),
+        .ShapeBlur => fx_detail_radius(item) >= 5.0 && fx_detail_radius(item) <= 1000.0 && item.shape >= 0 && item.shape <= 8,
+        .SmartBlur => fx_detail_radius(item) >= 0.1 && fx_detail_radius(item) <= 100.0
+            && item.threshold >= 0.1 && item.threshold <= 100.0 && item.quality >= 0 && item.quality <= 2
+            && item.edge_mode >= 0 && item.edge_mode <= 2,
+        .SurfaceBlur => fx_detail_radius(item) >= 1.0 && fx_detail_radius(item) <= 100.0 && item.threshold >= 2.0 && item.threshold <= 255.0,
+        .SmartSharpen => fx_detail_radius(item) >= 0.1 && fx_detail_radius(item) <= 64.0
+            && fx_strength(item) >= 1.0 && fx_strength(item) <= 500.0
+            && item.reduce_noise >= 0.0 && item.reduce_noise <= 100.0,
+        .HighPass | .UnsharpMask => {
+            let radius = fx_detail_radius(item)
+            radius >= 0.1 && radius <= 1000.0 && fx_strength(item) >= 0.0 && fx_strength(item) <= 500.0 && item.threshold >= 0.0 && item.threshold <= 255.0
+        },
+        .AddNoise => std.f64.is_finite(item.strength ?? p.amount_percent.to_f64()),
+        _ => true,
+    }
+}
+
+pub fn SmartFilters.apply(fx: SmartFilters, mut c: Canvas) -> bool {
+    if !fx.enabled || fx.items.is_empty() { return true }
+    // Resolve against the placed image, before any earlier filter spreads alpha.
+    let placed: Option<SelectionBounds> = .None
+    for item in fx.items {
+        if item.visible && (item.kind == .LensFlare || fx_texture_kind(item.kind) || (fx_gallery_kind(item.kind) && !item.gallery.canvas_space)) {
+            placed = warp_content_bounds(c,0u32,24u32)
+            break
+        }
+    }
+    let rank_input = false
+    let clear_hidden = true
+    for item in fx.items {
+        if !item.visible || item.opacity == 0.0 { continue }
+        if !fx_valid(item) { return false }
+        // A rank stage can write straight RGB even where the quantized
+        // alpha is zero. Preserve that input for a following rank stage.
+        let rank = item.kind == .Median || item.kind == .DustScratches
+        if (!rank_input && rank) || (clear_hidden && (item.kind == .FilterGallery || item.kind == .Solarize || item.kind == .ReduceNoise || item.kind == .LightingEffects || item.kind == .Emboss || item.kind == .FindEdges || fx_pattern_kind(item.kind) || item.kind == .Facet || item.kind == .ColorHalftone || item.kind == .Average)) || item.kind == .SmartBlur || item.kind == .SpinBlur {
+            for pixel in mut c.pixels {
+                if pixel>>24 == 0u32 { pixel = 0u32 }
+            }
+        }
+        // Placed pixels and Invert produce transparent black upstream.
+        // Later straight-channel stages may intentionally retain hidden RGB.
+        clear_hidden = item.kind == .Invert
+        rank_input = rank
+        let detail = fx_is_detail(item.kind)
+        let blend = item.opacity != 100.0 || item.mode != .Normal
+        let original: Vec<u32> = if blend || (detail && item.kind != .Average && !fx_in_place(item.kind)) { c.pixels.clone() } else { [] }
+        if item.kind == .Relight {
+            let area = SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+            fx_relight_render(original,mut c,item.relight,area,area,1024)
+        } else if item.kind == .LensFlare {
+            let frame = placed ?? SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+            fx_flare_render(mut c,item.flare,frame,128)
+        } else if fx_texture_kind(item.kind) {
+            let canvas = SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+            // Difference Clouds follows coverage spread by an earlier filter,
+            // but the noise origin stays at the pre-filter placement.
+            let area = if item.kind == .DifferenceClouds { warp_content_bounds(c,0u32,24u32) ?? canvas }
+                else { placed ?? canvas }
+            fx_render_texture(mut c,item,area,placed,true)
+        } else if fx_gallery_kind(item.kind) && !item.gallery.canvas_space {
+            fx_gallery_render(original,mut c,item,placed)
+        } else if detail { if !fx_detail_render(original,mut c,item) { return false } }
+        else if !c.apply_filter(item.kind,item.params) { return false }
+        if blend {
+            // Coverage-changing filters use source-over for the whole stage,
+            // including pixels whose individual alpha happened to stay equal.
+            let over = false
+            if item.mode != .Normal {
+                for k in 0u64..original.len() {
+                    if original[k]>>24 != c.pixels[k]>>24 { over = true; break }
+                }
+            }
+            let weight = (item.opacity/100.0).to_f32()
+            for k in 0u64..original.len() {
+                c.pixels[k] = fx_weighted(original[k],c.pixels[k],item.mode,weight,over)
+            }
+        }
+    }
+    true
+}
+
+pub fn SmartFilters.render(fx: SmartFilters, mut plane: Canvas) -> bool {
+    if !fx.enabled || fx.items.is_empty() { return true }
+    if fx.mask.is_empty() || !fx.mask_enabled { return fx.apply(mut plane) }
+    if fx.mask.len() != plane.pixels.len() { return false }
+    let base = plane.pixels.clone()
+    if !fx.apply(mut plane) { return false }
+    for k in 0u64..base.len() {
+        plane.pixels[k] = fx_mask_pixel(base[k],plane.pixels[k],fx.mask[k],false)
+    }
+    true
+}
+
+pub fn SmartFilters.resized(fx: SmartFilters, old_w: i32, old_h: i32, w: i32, h: i32, sx: f64, sy: f64, dx: i32, dy: i32) -> SmartFilters {
+    if fx.mask.is_empty() { return fx.clone() }
+    let result = SmartFilters { items: fx.items.clone(), enabled: fx.enabled, mask_enabled: fx.mask_enabled, mask: Vec.filled(w.to_u64() * h.to_u64(), 255u8) }
+    for y in 0i32..h {
+        let oy = std.f64.floor(((y - dy).to_f64() + 0.5) / sy).to_i32()
+        if oy < 0 || oy >= old_h { continue }
+        for x in 0i32..w {
+            let ox = std.f64.floor(((x - dx).to_f64() + 0.5) / sx).to_i32()
+            if ox >= 0 && ox < old_w {
+                result.mask[(y*w+x).to_u64()] = fx.mask[(oy*old_w+ox).to_u64()]
+            }
+        }
+    }
+    result
+}
+
+pub fn Document.fx_target(d: Document) -> Option<u64> {
+    let i = d.active_layer()
+    if i < 0 || i >= d.layer_count() { return .None }
+    let l = d.layers.layers[i.to_u64()]
+    if l.locked || l.node.kind != .Smart || l.smart.is_none() { return .None }
+    .Some(i.to_u64())
+}
+
+pub fn Document.fx_stack(d: Document) -> Option<SmartFilters> {
+    let i = d.fx_target()?
+    let .Some(obj) = d.layers.layers[i].smart else { return .None }
+    .Some(obj.fx.clone())
+}
+
+pub fn Document.fx_store(mut d: Document, move fx: SmartFilters) -> bool {
+    let .Some(i) = d.fx_target() else { return false }
+    if mask_locked(d.layers,i.to_i32()) { return false }
+    let .Some(next) = fx_prepare(d,i,move fx) else { return false }
+    fx_publish(mut d,[move next])
+}
+
+priv fn fx_mask_size(d: Document) -> u64 {
+    d.width().to_u64() * d.height().to_u64()
+}
+
+pub fn Document.fx_add(mut d: Document, f: OsFilter, p: OsFilterParams) -> bool {
+    let .Some(fx) = d.fx_stack() else { return false }
+    let params = if f == .Sharpen || f == .SharpenMore || f == .Solarize { os_filter_default_params(f) } else { p }
+    let item = fx_default(f,params)
+    if !fx_valid(item) || fx.items.len() >= FX_LIMIT { return false }
+    if d.selection.active && fx.mask.is_empty() { fx.mask = d.selection.mask.clone() }
+    fx.items.push(item)
+    d.fx_store(move fx)
+}
+
+pub fn SmartFilters.reorder(mut fx: SmartFilters, from: u64, dest: u64) -> bool {
+    if from >= fx.items.len() || dest >= fx.items.len() { return false }
+    let j = from
+    while j != dest {
+        let next = if j < dest { j + 1u64 } else { j - 1u64 }
+        fx.items.swap(j, next)
+        j = next
+    }
+    true
+}
+
+pub fn SmartFilters.drop_at(mut fx: SmartFilters, index: u64) -> bool {
+    if index >= fx.items.len() { return false }
+    let _ = fx.items.remove(index) catch { std.NotFound { .. } => return false }
+    if fx.items.is_empty() { fx.mask.clear(); fx.enabled = true; fx.mask_enabled = true }
+    true
+}
+
+pub fn Document.fx_mask_command(mut d: Document, cmd: ScriptCommand) -> bool {
+    let .Some(fx) = d.fx_stack() else { return false }
+    if fx.items.is_empty() { return false }
+    if fx.mask.is_empty() { fx.mask = Vec.filled(fx_mask_size(d), 255u8) }
+    let .Some(c) = Canvas.new(d.width(), d.height()) else { return false }
+    for i in 0u64..fx.mask.len() { c.pixels[i] = 0xff000000u32 | fx.mask[i].to_u32() * 65793u32 }
+    if cmd.op == "brush" {
+        if cmd.radius < 1 || cmd.radius > 64 { return false }
+        for x in [cmd.x0, cmd.x1] { if x < 0 || x >= d.width() { return false } }
+        for y in [cmd.y0, cmd.y1] { if y < 0 || y >= d.height() { return false } }
+        c.draw_line(cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.radius, cmd.color)
+    } else if cmd.op == "fill" {
+        c.clear(cmd.color)
+    } else if cmd.op == "filter" {
+        let .Some(kind) = os_filter_from_i32(cmd.value) else { return false }
+        if fx_matrix_kind(kind) { return false }
+        let p = os_filter_default_params(kind)
+        if !c.apply_filter(kind, OsFilterParams { radius: cmd.radius, amount_percent: cmd.amount, ..p }) { return false }
+    } else { return false }
+    for i in 0u64..fx.mask.len() {
+        let a = if d.selection.active { d.selection.mask[i].to_u32() } else { 255u32 }
+        fx.mask[i] = ((fx_luma(c.pixels[i]).to_u32() * a + fx.mask[i].to_u32() * (255u32 - a) + 127u32) / 255u32).to_u8()
+    }
+    d.fx_store(move fx)
+}
+
+pub fn Document.fx_command(mut d: Document, cmd: ScriptCommand) -> bool {
+    let .Some(fx) = d.fx_stack() else { return false }
+    if fx.items.is_empty() { return false }
+    if cmd.op == "layer.smartFilter.clear" { return d.fx_store(SmartFilters.new()) }
+    if cmd.op == "layer.smartFilter.stack" { fx.enabled = cmd.value != 0 }
+    else if cmd.op == "layer.smartFilter.maskEnabled" { fx.mask_enabled = cmd.value != 0 }
+    else if cmd.op == "layer.smartFilter.maskFill" {
+        if cmd.value < 0 || cmd.value > 255 { return false }
+        fx.mask = Vec.filled(fx_mask_size(d), cmd.value.to_u8())
+    } else {
+        if cmd.index < 0 || cmd.to < 0 { return false }
+        let i = cmd.index.to_u64()
+        if i >= fx.items.len() { return false }
+        if cmd.op == "layer.smartFilter.visibility" { fx.items[i].visible = cmd.value != 0 }
+        else if cmd.op == "layer.smartFilter.setParams" {
+            if cmd.fx_radius is .Some(v) {
+                if !fx_has_radius(fx.items[i].kind) { return false }
+                fx.items[i].params.radius = v
+                if fx.items[i].kind == .LensBlur { fx.items[i].lens.radius = v.to_f64() }
+                fx.items[i].radius_px = .None
+            }
+            if cmd.fx_amount is .Some(v) {
+                if !fx_has_amount(fx.items[i].kind) { return false }
+                fx.items[i].params.amount_percent = v
+                fx.items[i].strength = .None
+            }
+            if cmd.angle is .Some(v) {
+                if fx.items[i].kind != .MotionBlur && fx.items[i].kind != .Emboss { return false }
+                fx.items[i].params.angle_degrees = v
+                fx.items[i].relief_angle = .None
+            }
+            if cmd.opacity is .Some(v) { fx.items[i].opacity = v.to_f64() }
+            if cmd.blend is .Some(v) {
+                if v < 0 || v > 25 { return false }
+                fx.items[i].mode = blend_mode_from_i32(v)
+            }
+        } else { return false }
+    }
+    d.fx_store(move fx)
+}

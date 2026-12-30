@@ -1,0 +1,149 @@
+namespace openshopblood
+
+priv fn fx_default(kind: OsFilter,params: OsFilterParams) -> SmartFilter {
+    let initial = if fx_cloud_kind(kind) && params.seed == 0u32 { OsFilterParams { seed:fx_new_cloud_seed(),..params } } else { params }
+    let gallery = FxGallery {}
+    if kind == .PathBlur { gallery.paths.push(FxPath { speed:params.radius.to_f64() }) }
+    else if kind == .SpinBlur { gallery.pins.push(FxPin { blur:params.radius.to_f64(),radiusX:0.3,radiusY:0.3 }) }
+    else if fx_gallery_kind(kind) { gallery.pins.push(FxPin { blur:params.radius.to_f64() }) }
+    let distort = FxDistort {}
+    if fx_distort_kind(kind) && kind != .Displace { distort.amount = params.amount_percent.to_f64() }
+    if kind == .Shear { distort.wrap = true }
+    let art: Vec<ArtEffect> = []
+    if kind == .FilterGallery { art.push(ArtEffect {}) }
+    SmartFilter { kind,art:move art,params:initial,gallery,distort,matrix:fx_matrix_default(kind),lens:FxLens { radius:params.radius.to_f64() },visible:true,opacity:100.0,mode:.Normal,quality:if kind == .SmartBlur { 2 } else { 1 },
+        threshold:if kind == .TraceContour { params.levels.to_f64() } else if kind == .SharpenEdges { 6.0 } else if kind == .SmartBlur { 25.0 } else if kind == .SurfaceBlur { 15.0 } else { 0.0 } }
+}
+
+priv fn fx_is_detail(f: OsFilter) -> bool {
+    f == .FilterGallery || f == .ColorToAlpha || f == .LensFlare || fx_texture_kind(f) || f == .LightingEffects || f == .ReduceNoise || f == .Relight || f == .OilPaint || fx_style_editor(f) || f == .Solarize || f == .FindEdges || fx_pattern_kind(f) || f == .Fragment || f == .Facet || f == .ColorHalftone || f == .Pixelate ||
+    f == .DeInterlace || f == .NtscColors || fx_matrix_kind(f) || fx_extreme_kind(f) || f == .Offset || f == .AddNoise || f == .Median || f == .DustScratches || f == .Despeckle || fx_distort_kind(f) || fx_gallery_kind(f) || f == .LensBlur || f == .ShapeBlur || f == .BoxBlur || f == .GaussianBlur || f == .SmartBlur || f == .Average || f == .Blur || f == .BlurMore ||
+        f == .MotionBlur || f == .UnsharpMask || f == .Sharpen || f == .SharpenMore || f == .SharpenEdges ||
+        f == .SmartSharpen || f == .HighPass || f == .RadialBlur || f == .SurfaceBlur
+}
+
+priv fn fx_in_place(f: OsFilter) -> bool {
+    f == .FilterGallery || f == .ColorToAlpha || f == .LensFlare || fx_texture_kind(f) || f == .Solarize || f == .Mezzotint || f == .Pixelate || f == .DeInterlace || f == .NtscColors || f == .HsbHsl
+}
+
+priv fn fx_detail_render(src: [u32],mut c: Canvas,item: SmartFilter) -> bool {
+    if item.kind == .FilterGallery { art_render(mut c,item,[],.None,true) }
+    else if item.kind == .Emboss { fx_emboss(src,mut c,item) }
+    else if item.kind == .FindEdges { fx_find_edges(src,mut c) }
+    else if item.kind == .Solarize { c.filter_solarize(127) }
+    else if item.kind == .LensFlare {
+        fx_flare_render(mut c,item.flare,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 },128)
+    }
+    else if fx_texture_kind(item.kind) {
+        fx_render_texture(mut c,item,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 },.None,true)
+    }
+    else if item.kind == .LightingEffects {
+        fx_lighting_render(src,mut c,item.lamps,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 })
+    }
+    else if item.kind == .ColorToAlpha {
+        fx_key_render(mut c,item.key_color,false,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 },[],true)
+    }
+    else if item.kind == .ReduceNoise {
+        fx_denoise_render(src,mut c,item.denoise,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 },[],false)
+    }
+    else if item.kind == .Relight {
+        let b = SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+        fx_relight_render(src,mut c,item.relight,b,b,1024)
+    }
+    else if item.kind == .OilPaint {
+        fx_oil_render(src,mut c,item.oil,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 })
+    }
+    else if item.kind == .Extrude {
+        fx_extrude(src,mut c,item,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 },true)
+    }
+    else if item.kind == .Tiles {
+        fx_tiles(src,mut c,item,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 })
+    }
+    else if fx_wind_kind(item.kind) {
+        fx_wind(src,mut c,item,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 })
+    }
+    else if item.kind == .TraceContour {
+        let b = SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+        fx_contour(src,mut c,item,b)
+    }
+    else if fx_cell_kind(item.kind) {
+        let b = SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+        fx_cells_render(src,mut c,item,b,true)
+    }
+    else if item.kind == .Mezzotint { fx_mezzo_render(mut c,item) }
+    else if item.kind == .Fragment { fx_fragment(src,mut c) }
+    else if item.kind == .Facet { fx_facet(src,mut c,true) }
+    else if item.kind == .Pixelate { c.filter_pixelate(item.params.radius) }
+    else if item.kind == .ColorHalftone {
+        let b = SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }
+        fx_halftone(src,mut c,item,b)
+    }
+    else if item.kind == .DeInterlace { fx_deinterlace(mut c,item.field,.None) }
+    else if item.kind == .NtscColors { fx_ntsc(mut c,true) }
+    else if item.kind == .Custom { fx_custom_render(src,mut c,item.matrix,true) }
+    else if item.kind == .HsbHsl { fx_hsb_render(mut c,item.matrix) }
+    else if fx_extreme_kind(item.kind) {
+        let v = fx_detail_radius(item).to_f32().to_f64()
+        let r = if item.disc { std.f64.floor(v).to_i32() } else { std.f64.round(v).to_i32() }
+        fx_extreme_render(src,mut c,r,item.disc,item.kind == .Maximum)
+    }
+    else if item.kind == .Offset { fx_offset_render(src,mut c,item,SelectionBounds { x0:0,y0:0,x1:c.width-1,y1:c.height-1 }) }
+    else if item.kind == .Average { fx_average(mut c,[]) }
+    else if item.kind == .BoxBlur || item.kind == .GaussianBlur {
+        fx_blur(src,mut c,fx_detail_radius(item).to_f32(),item.kind == .GaussianBlur)
+    }
+    else if fx_distort_kind(item.kind) { fx_distort_render(src,mut c,item,.None) }
+    else if fx_gallery_kind(item.kind) { fx_gallery_render(src,mut c,item,.None) }
+    else if item.kind == .LensBlur { return fx_lens_render(src,mut c,item) }
+    else if item.kind == .ShapeBlur { return fx_shape_blur(src,mut c,item) }
+    else if item.kind == .SmartBlur { fx_smart_blur(src,mut c,item) }
+    else if item.kind == .Blur || item.kind == .BlurMore { fx_fixed_blur(src,mut c,item.kind == .BlurMore) }
+    else if item.kind == .RadialBlur { fx_radial(src,mut c,item) }
+    else if item.kind == .AddNoise { fx_noise_render(mut c,item) }
+    else if item.kind == .Median || item.kind == .DustScratches {
+        let r = std.f64.round(fx_detail_radius(item).to_f32().to_f64()).to_i32()
+        fx_rank_render(src,mut c,r,item.kind == .DustScratches,item.threshold.to_f32())
+    }
+    else if item.kind == .Despeckle {
+        let fixed = fx_default(.SurfaceBlur,os_filter_default_params(.SurfaceBlur))
+        fixed.params.radius = 2
+        fixed.threshold = 12.0
+        fx_surface(src,mut c,fixed)
+    }
+    else if item.kind == .SurfaceBlur { fx_surface(src,mut c,item) }
+    else if item.kind == .MotionBlur { fx_motion_apply(src,mut c,item) }
+    else { fx_detail(src,mut c,item) }
+    true
+}
+
+priv fn fx_quality(q: i32) -> str {
+    if q == 0 { "draft" } else if q == 1 { "good" } else { "best" }
+}
+
+priv fn fx_radial_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool) -> bool {
+    if replace {
+        item.params = os_filter_default_params(.RadialBlur)
+        item.strength = .None
+        item.zoom = false
+        item.quality = 1
+        item.explicit_center = false
+        item.center_x = 0.5
+        item.center_y = 0.5
+    }
+    if p.amount is .Some(v) {
+        if !std.f64.is_finite(v) || v < 1.0 || v > 100.0 { return false }
+        item.params.amount_percent = type_round(v)
+        item.strength = .Some(v)
+    }
+    if p.method is .Some(method) {
+        if method != "spin" && method != "zoom" { return false }
+        item.zoom = method == "zoom"
+    }
+    if p.quality is .Some(q) {
+        if q != "draft" && q != "good" && q != "best" { return false }
+        item.quality = if q == "draft" { 0 } else if q == "good" { 1 } else { 2 }
+    }
+    if p.centerX is .Some(x) { item.center_x = x; item.explicit_center = true }
+    if p.centerY is .Some(y) { item.center_y = y; item.explicit_center = true }
+    fx_valid(item)
+}

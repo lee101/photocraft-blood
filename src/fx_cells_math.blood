@@ -1,0 +1,17 @@
+namespace openshopblood.fx_cells_math
+
+pub fn position(v_origin: f32, v_key: f32, v_cell: f32, v_jitter: f32) -> f32 {
+    (v_origin + (((v_key + 0.1) + (0.8 * v_jitter)) * v_cell))
+}
+
+pub fn radius(v_cell: f32, v_noise: f32) -> f32 {
+    (v_cell * (0.45 + (0.35 * v_noise)))
+}
+
+pub fn brightness(v_noise: f32) -> f32 {
+    ((v_noise - 0.5) * 0.08)
+}
+
+pub fn grain(v_fine: f32, v_coarse: f32) -> f32 {
+    ((0.5 * v_fine) + (0.5 * v_coarse))
+}

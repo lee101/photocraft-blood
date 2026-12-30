@@ -1,0 +1,96 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct BrushPose {
+    enabled: bool = false,
+    pressure: f64 = 1.0,
+    tiltX: f64 = 0.0,
+    tiltY: f64 = 0.0,
+    rotation: f64 = 0.0,
+    overridePressure: bool = false,
+    overrideTilt: bool = false,
+    overrideTiltX: Option<bool> = .None,
+    overrideTiltY: Option<bool> = .None,
+    overrideRotation: bool = false,
+}
+
+@derive(Copy)
+priv struct Stylus {
+    rotated: bool = false,
+    time: f64 = 0.0,
+    force: f32 = 1.0f32,
+    x: f32 = 0.0f32,
+    y: f32 = 0.0f32,
+    rotation: f32 = 0.0f32,
+    wheel: f32 = 1.0f32,
+}
+
+priv fn stylus_same(a: Stylus,b: Stylus) -> bool {
+    a.force == b.force && a.x == b.x && a.y == b.y && a.rotation == b.rotation && a.wheel == b.wheel
+}
+
+priv fn stylus_read(point: [f64],pose: BrushPose) -> Option<Stylus> {
+    let p = Stylus {}
+    let pen = point.len >= 3u64
+    if pen { p.force = ramp_unit(point[2].to_f32()) }
+    if point.len >= 4u64 { p.x = point[3].to_f32() }
+    if point.len >= 5u64 { p.y = point[4].to_f32() }
+    if point.len >= 6u64 { p.rotation = point[5].to_f32() }
+    if point.len >= 7u64 { p.time = point[6] }
+    if point.len >= 8u64 { p.wheel = point[7].to_f32() }
+    if point.len >= 9u64 {
+        if point[8] != 0.0 && point[8] != 1.0 { return .None }
+        pen = point[8] == 1.0
+    }
+    if point.len >= 10u64 && point[9] != -1.0 && point[9] != 0.0 && point[9] != 1.0 { return .None }
+    p.rotated = if point.len >= 10u64 { point[9] == 1.0 || (point[9] == -1.0 && p.rotation != 0.0f32) }
+        else { point.len >= 6u64 && (pen || p.rotation != 0.0f32) }
+    if pose.enabled {
+        let missing = !pen && p.x == 0.0f32 && p.y == 0.0f32
+        if missing || (pose.overrideTiltX ?? pose.overrideTilt) { p.x = pose.tiltX.to_f32() }
+        if missing || (pose.overrideTiltY ?? pose.overrideTilt) { p.y = pose.tiltY.to_f32() }
+        if pose.overrideRotation || (!pen && p.rotation == 0.0f32) { p.rotation = pose.rotation.to_f32(); p.rotated = true }
+        if pose.overridePressure || !pen { p.force = ramp_unit(pose.pressure.to_f32()) }
+    }
+    .Some(p)
+}
+
+priv fn barrel(v: f32) -> f32 {
+    v-360.0f32*std.f32.floor(v/360.0f32)
+}
+
+// Smoothing and curved segments turn along the short arc. Spacing within
+// one chord interpolates its endpoints numerically, even across zero.
+priv fn stylus_lerp(a: Stylus,b: Stylus,f: f32,arc: bool) -> Stylus {
+    let angle = if arc { barrel(a.rotation+(barrel(b.rotation-a.rotation+540.0f32)-180.0f32)*f) }
+        else { openshopblood.stylus_math.lerp(a.rotation,b.rotation,f) }
+    Stylus { rotated: if f <= 0.0f32 { a.rotated } else { b.rotated },rotation: angle,force: openshopblood.stylus_math.lerp(a.force,b.force,f),
+        x: openshopblood.stylus_math.lerp(a.x,b.x,f),y: openshopblood.stylus_math.lerp(a.y,b.y,f),
+        wheel: openshopblood.stylus_math.lerp(a.wheel,b.wheel,f) }
+}
+
+priv fn stylus_axis(c: str) -> i32 {
+    match c { "penTilt" => 1, "rotation" => 2, "stylusWheel" => 3, _ => 0 }
+}
+
+priv fn stylus_turn(c: str,p: Stylus) -> f32 {
+    match c {
+        "penPressure" => 360.0f32*p.force,
+        "rotation" => p.rotation,
+        "stylusWheel" => 360.0f32*ramp_unit(p.wheel),
+        "penTilt" => if p.x == 0.0f32 && p.y == 0.0f32 { 0.0f32 } else {
+            std.f64.atan2(-p.y.to_f64(),p.x.to_f64()).to_f32()*57.29578f32+90.0f32
+        },
+        _ => 0.0f32,
+    }
+}
+
+priv fn stylus_active(b: PenAxes) -> bool {
+    let s = b.shapeDynamics
+    (s.enabled && (s.brushProjection || stylus_axis(s.angle.control) != 0 || stylus_axis(s.size.control) != 0
+        || stylus_axis(s.roundness.control) != 0)) || (b.transfer.enabled &&
+        (stylus_axis(b.transfer.opacity.control) != 0 || stylus_axis(b.transfer.flow.control) != 0))
+        || (b.colorDynamics.enabled && stylus_axis(b.colorDynamics.fgBg.control) != 0)
+        || (b.scattering.enabled && (stylus_axis(b.scattering.countJitter.control) != 0 || stylus_axis(b.scattering.scatter.control) != 0))
+        || (b.texture.enabled && stylus_axis(b.texture.depthJitter.control) != 0)
+}

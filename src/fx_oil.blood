@@ -1,0 +1,211 @@
+namespace openshopblood
+
+priv fn fx_oil_mean(p: [f32; 4]) -> f32 {
+    (p[0]+p[1]+p[2])/3.0f32
+}
+
+priv fn fx_oil_blur(mut data: Vec<[f32; 4]>,w: i32,h: i32,sigma: f32) {
+    if sigma < 0.3f32 { return }
+    let radii = fx_box_radii(sigma)
+    if radii[2] == 0u64 { radii[0] = 1u64 }
+    let pitch = std.num.max(w,h).to_u64()
+    let line = Vec.filled(pitch,[0.0f32; 4])
+    let tmp = Vec.filled(pitch,[0.0f32; 4])
+    for vertical in [false,true] {
+        let n = if vertical { h } else { w }
+        let runs = if vertical { w } else { h }
+        let stride = if vertical { w } else { 1 }
+        for j in 0..runs {
+            let base = if vertical { j } else { j*w }
+            for i in 0..n { line[i.to_u64()] = data[(base+i*stride).to_u64()] }
+            for radius in radii {
+                if radius == 0u64 { continue }
+                let r = radius.to_i32()
+                let norm = 1.0/(2*r+1).to_f64()
+                let sum = [0.0f64; 4]
+                for x in -r..r+1 {
+                    let p = line[std.num.max(x,0).to_u64()]
+                    for k in 0u64..4u64 { sum[k] += p[k].to_f64() }
+                }
+                for i in 0..n {
+                    let a = line[std.num.max(0,i-r).to_u64()]
+                    let b = line[std.num.min(n-1,i+r+1).to_u64()]
+                    for k in 0u64..4u64 {
+                        tmp[i.to_u64()][k] = (sum[k]*norm).to_f32()
+                        sum[k] += b[k].to_f64()-a[k].to_f64()
+                    }
+                }
+                std.mem.swap(mut line,mut tmp)
+            }
+            for i in 0..n { data[(base+i*stride).to_u64()] = line[i.to_u64()] }
+        }
+    }
+}
+
+priv fn fx_oil_tensor(p: [[f32; 4]],w: i32,h: i32) -> Vec<[f32; 4]> {
+    let lum: Vec<f32> = []
+    for v in p { lum.push(fx_oil_mean(v)) }
+    let field = Vec.filled((w*h).to_u64(),[0.0f32; 4])
+    let step = w.to_u64()
+    for y in 1..h-1 {
+        for x in 1..w-1 {
+            let i = (y*w+x).to_u64()
+            let a = i-step
+            let b = i+step
+            let gx = (lum[a+1u64]+2.0f32*lum[i+1u64]+lum[b+1u64])-(lum[a-1u64]+2.0f32*lum[i-1u64]+lum[b-1u64])
+            let gy = (lum[b-1u64]+2.0f32*lum[b]+lum[b+1u64])-(lum[a-1u64]+2.0f32*lum[a]+lum[a+1u64])
+            field[i] = [gx*gx,gx*gy,gy*gy,0.0f32]
+        }
+    }
+    move field
+}
+
+priv fn fx_oil_flow(mut p: Vec<[f32; 4]>,w: i32,h: i32,sigma: f32,clean: f32) -> Vec<[f32; 4]> {
+    let field = fx_oil_tensor(p,w,h)
+    fx_oil_blur(mut field,w,h,sigma)
+    let smooth: Vec<[f32; 4]> = []
+    if clean >= 0.3f32 {
+        smooth = p.clone()
+        fx_oil_blur(mut smooth,w,h,clean)
+    }
+    for i in 0u64..field.len() {
+        let e = field[i][0]
+        let f = field[i][1]
+        let g = field[i][2]
+        let eigen = 0.5f32*(e+g+std.f32.sqrt(openshopblood.fx_oil_math.discriminant(e,f,g)))
+        if !smooth.is_empty() {
+            let mix = std.num.max(0.0f32,std.num.min(1.0f32,openshopblood.fx_oil_math.mixed(e,g,eigen)))
+            for k in 0u64..4u64 { p[i][k] += (smooth[i][k]-p[i][k])*mix }
+        }
+        let tx = if e >= g { -f } else { eigen-e }
+        let ty = if e >= g { eigen-g } else { -f }
+        let m = std.f32.sqrt(tx*tx+ty*ty)
+        if m < 0.000001f32 || eigen-(e+g-eigen) < 0.000001f32 {
+            tx = 0.70710677f32
+            ty = tx
+        } else { tx /= m; ty /= m }
+        field[i] = [tx,ty,0.0f32,0.0f32]
+    }
+    move field
+}
+
+priv fn fx_oil_sample(p: [[f32; 4]],w: i32,x: f32,y: f32,weight: f32,mut acc: [f32; 4]) {
+    // The padded window exceeds the full stroke reach by at least four pixels.
+    let ix = x.to_i32()
+    let iy = y.to_i32()
+    let ax = x-ix.to_f32()
+    let ay = y-iy.to_f32()
+    let a = (1.0f32-ax)*(1.0f32-ay)*weight
+    let b = ax*(1.0f32-ay)*weight
+    let c = (1.0f32-ax)*ay*weight
+    let d = ax*ay*weight
+    let i = (iy*w+ix).to_u64()
+    let j = i+w.to_u64()
+    for k in 0u64..4u64 {
+        acc[k] += p[i][k]*a+p[i+1u64][k]*b+p[j][k]*c+p[j+1u64][k]*d
+    }
+}
+
+priv fn fx_oil_strokes(p: [[f32; 4]],field: [[f32; 4]],w: i32,b: SelectionBounds,pad: i32,
+    len: f32,detail: f32,lit: bool,mut colors: Vec<[f32; 4]>,mut relief: Vec<f32>) {
+    let step = std.num.max(1.0f32,len/10.0f32)
+    let steps = std.f64.ceil((len/step).to_f64()).to_i32()
+    let weights: Vec<f32> = []
+    for k in 1..steps+1 { weights.push(1.0f32-k.to_f32()/(steps+1).to_f32()) }
+    let norm = 1.0f32
+    for _dir in 0..2 { for v in weights { norm += v } }
+    let rim = if lit { 1 } else { 0 }
+    for y in b.y0-rim..b.y1+rim+1 {
+        for x in b.x0-rim..b.x1+rim+1 {
+            let dx = x-b.x0+pad
+            let dy = y-b.y0+pad
+            let acc = p[(dy*w+dx).to_u64()]
+            let noise = if lit { fx_hash01(x,y,71u64,0u32) } else { 0.0f32 }
+            for dir in [1.0f32,-1.0f32] {
+                let qx = dx.to_f32()
+                let qy = dy.to_f32()
+                let px = 0.0f32
+                let py = 0.0f32
+                let ix = dx
+                let iy = dy
+                for k in 0..steps {
+                    let tangent = field[(iy*w+ix).to_u64()]
+                    let tx = tangent[0]
+                    let ty = tangent[1]
+                    if k == 0 { tx *= dir; ty *= dir }
+                    else if tx*px+ty*py < 0.0f32 { tx = -tx; ty = -ty }
+                    px = tx
+                    py = ty
+                    qx += step*tx
+                    qy += step*ty
+                    let weight = weights[k.to_u64()]
+                    fx_oil_sample(p,w,qx,qy,weight,mut acc)
+                    ix = (qx.to_f64()+0.5).to_i32()
+                    iy = (qy.to_f64()+0.5).to_i32()
+                    if lit { noise += weight*fx_hash01(b.x0-pad+ix,b.y0-pad+iy,71u64,0u32) }
+                }
+            }
+            for k in 0u64..4u64 { acc[k] /= norm }
+            if lit { relief.push(openshopblood.fx_oil_math.relief(fx_oil_mean(acc),noise/norm-0.5f32,detail)) }
+            colors.push(acc)
+        }
+    }
+}
+
+priv fn fx_oil_tile(src: [u32],mut c: Canvas,b: SelectionBounds,v: FxOil,lit: bool) {
+    let sigma = openshopblood.fx_oil_math.sigma(v.scale.to_f32(),v.cleanliness.to_f32())
+    let clean = v.cleanliness.to_f32()*0.4f32
+    let len = openshopblood.fx_oil_math.length(v.stylization.to_f32())
+    let pad = std.f64.ceil((len+3.0f32*std.num.max(sigma,clean)+4.0f32).to_f64()).to_i32()+1
+    let w = b.x1-b.x0+1+2*pad
+    let h = b.y1-b.y0+1+2*pad
+    let p: Vec<[f32; 4]> = []
+    for y in b.y0-pad..b.y1+pad+1 {
+        let row = fx_edge_index(y,0,c.height-1,false)*c.width
+        for x in b.x0-pad..b.x1+pad+1 {
+            let rgb = fx_rgba(src[(row+fx_edge_index(x,0,c.width-1,false)).to_u64()])
+            for k in 0u64..3u64 { rgb[k] *= rgb[3] }
+            p.push(rgb)
+        }
+    }
+    let field = fx_oil_flow(mut p,w,h,sigma,clean)
+    let colors: Vec<[f32; 4]> = []
+    let relief: Vec<f32> = []
+    fx_oil_strokes(p,field,w,b,pad,len,v.bristleDetail.to_f32(),lit,mut colors,mut relief)
+    let angle = (v.angle.to_f32()*0.017453292519943295f32).to_f64()
+    let lc = if lit { std.f64.cos(angle).to_f32() } else { 0.0f32 }
+    let ls = if lit { std.f64.sin(angle).to_f32() } else { 0.0f32 }
+    let shine = v.shine.to_f32()/10.0f32
+    let rim = if lit { 1 } else { 0 }
+    let stride = (b.x1-b.x0+1+2*rim).to_u64()
+    for y in b.y0..b.y1+1 {
+        for x in b.x0..b.x1+1 {
+            let i = (y-b.y0+rim).to_u64()*stride+(x-b.x0+rim).to_u64()
+            let rgb = colors[i]
+            for k in 0u64..3u64 { rgb[k] = if rgb[3] > 0.0000001f32 { rgb[k]/rgb[3] } else { 0.0f32 } }
+            if lit {
+                let gx = relief[i+1u64]-relief[i-1u64]
+                let gy = relief[i+stride]-relief[i-stride]
+                let slope = -(gx*lc-gy*ls)*shine
+                let lift = fx_oil_mean(rgb)*slope/std.f32.sqrt(1.0f32+slope*slope)
+                for k in 0u64..3u64 { rgb[k] += lift }
+            }
+            let at = (y*c.width+x).to_u64()
+            rgb[3] = (src[at]>>24).to_f32()/255.0f32
+            c.pixels[at] = fx_straight_pack(rgb)
+        }
+    }
+}
+
+priv fn fx_oil_render(src: [u32],mut c: Canvas,v: FxOil,b: SelectionBounds) {
+    let y = b.y0
+    while y <= b.y1 {
+        let x = b.x0
+        while x <= b.x1 {
+            let tile = SelectionBounds { x0:x,y0:y,x1:std.num.min(b.x1,x+255),y1:std.num.min(b.y1,y+255) }
+            fx_oil_tile(src,mut c,tile,v,v.lighting && v.shine.to_f32() > 0.0f32)
+            x += 256
+        }
+        y += 256
+    }
+}

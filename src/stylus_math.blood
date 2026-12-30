@@ -1,0 +1,13 @@
+namespace openshopblood.stylus_math
+
+pub fn stretch(v_scale: f32, v_tilt: f32) -> f32 {
+    (1.0 + ((v_scale * v_tilt) / 90.0))
+}
+
+pub fn projection(v_x: f32, v_y: f32, v_cosine: f32, v_sine: f32, v_factor: f32) -> f32 {
+    (((v_x * v_cosine) - (v_y * v_sine)) * v_factor)
+}
+
+pub fn lerp(v_a: f32, v_b: f32, v_f: f32) -> f32 {
+    (v_a + ((v_b - v_a) * v_f))
+}

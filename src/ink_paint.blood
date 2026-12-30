@@ -1,0 +1,1089 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct InkTarget {
+    channel: i32,
+}
+
+@derive(std.Json)
+priv struct PenPoint {
+    tiltX: f64 = 0.0,
+    tiltY: f64 = 0.0,
+    rotation: Option<f64> = .None,
+    rotationPresent: Option<bool> = .None,
+    wheel: f64 = 1.0,
+    time: f64 = 0.0,
+    pressurePresent: Option<bool> = .None,
+    x: f64,
+    y: f64,
+    pressure: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct PenAxes {
+    mixer: Option<AbrMixer> = .None,
+    aliased: bool = false,
+    buildUp: bool = false,
+    buildUpRate: f64 = 10.0,
+    smoothing: StrokeSmoothing = StrokeSmoothing {},
+    spacingEnabled: bool = true,
+    pose: BrushPose = BrushPose {},
+    tip: Option<std.json.Value> = .None,
+    roundness: f64 = 1.0,
+    angle: f64 = 0.0,
+    flipX: bool = false,
+    flipY: bool = false,
+    size: Option<f64> = .None,
+    wetEdges: bool = false,
+    dualBrush: DualSettings = DualSettings {},
+    colorDynamics: DabColor = DabColor {},
+    scattering: DabScatter = DabScatter {},
+    transfer: DabTransfer = DabTransfer {},
+    shapeDynamics: DabShape = DabShape {},
+    noise: bool = false,
+    texture: GrainSettings = GrainSettings {},
+    pressureSize: bool = false,
+    pressureOpacity: bool = false,
+}
+
+@derive(std.Json)
+priv struct InkPaint {
+    stamp: StampParams = StampParams {},
+    zoom: f64 = 1.0,
+    op: str,
+    color: Option<std.json.Value> = .None,
+    colorCmyk: Option<Vec<f64>> = .None,
+    target: Option<std.json.Value> = .None,
+    contents: str = "color",
+    mode: str = "normal",
+    strength: f32 = 50.0f32,
+    fingerPainting: bool = false,
+    protectDetail: bool = true,
+    sampleAllLayers: bool = false,
+    exposure: f32 = 50.0f32,
+    protectTones: bool = true,
+    range: str = "midtones",
+    altSwap: bool = false,
+    vibrance: bool = true,
+    opacity: Option<f64> = .None,
+    preserveTransparency: bool = false,
+    points: Vec<Vec<f64>> = [],
+    brush: PenAxes = PenAxes {},
+    size: f64 = 20.0,
+    hardness: f64 = 1.0,
+    spacing: f64 = 0.1,
+    flow: f64 = 1.0,
+    erase: bool = false,
+    block: bool = false,
+    displayScale: f64 = 1.0,
+    autoErase: bool = false,
+    autoEraseBackground: Option<bool> = .None,
+    fill: bool = false,
+    seed: Option<u64> = .None,
+    smoothing: Option<std.json.Value> = .None,
+}
+
+priv fn ink_parse(raw: std.json.Value) -> Option<InkPaint> {
+    let .Object { keys,values } = raw else { return .None }
+    let sampling = false
+    let retouch = false
+    for i in 0u64..keys.len() {
+        if keys[i] == "op" && values[i] is .Str { value: op } {
+            sampling = op == "paint.mixerLoad"
+            retouch = retouch_op(op) || stamp_op(op)
+        }
+    }
+    let meta = "{"
+    let points = ""
+    for i in 0u64..keys.len() {
+        if retouch && keys[i] == "brush" { continue }
+        if sampling && keys[i] == "size" { continue }
+        if keys[i] == "points" {
+            points = std.json.encode(values[i])
+            continue
+        }
+        if keys[i] == "brush" {
+            let .Object { keys: nested,values: settings } = values[i] else { return .None }
+            for j in 0u64..nested.len() {
+                let key = nested[j]
+                if key != "hardness" && key != "size" && key != "spacing" && key != "opacity" && key != "flow" { continue }
+                let overridden = false
+                for k in 0u64..keys.len() { if keys[k] == key { overridden = true; break } }
+                if !overridden {
+                    if meta.len() > 1u64 { meta.push(",") }
+                    meta.push(std.json.encode(key))
+                    meta.push(":")
+                    meta.push(std.json.encode(settings[j]))
+                }
+            }
+        }
+        if meta.len() > 1u64 { meta.push(",") }
+        meta.push(std.json.encode(keys[i]))
+        meta.push(":")
+        meta.push(std.json.encode(values[i]))
+    }
+    meta.push("}")
+    let c = std.json.decode<InkPaint>(meta) catch { _ => return .None }
+    if retouch && !retouch_prepare(mut c,meta) { return .None }
+    if stamp_op(c.op) {
+        if c.op == "paint.healingBrush" && !preset_has(raw,"aligned") { c.stamp.aligned = false }
+        for key in ["scale","rotation","flipH","flipV"] {
+            if preset_field(raw,key) is .Some(v) && std.json.encode(v) != "null" { c.stamp.explicit = true }
+        }
+    }
+    if c.block && c.op != "paint.pencil" { return .None }
+    if c.op == "paint.pencil" && !pencil_prepare(mut c) { return .None }
+    if c.op == "paint.mixerBrush" { c.flow = std.num.max(0.0,std.num.min(1.0,c.flow)) }
+    if c.op == "brush.mixer.sample" { c.flow = 1.0 }
+    if retouch || c.op == "paint.stroke" || c.op == "paint.pencil" || c.op == "paint.mixerBrush" || (c.op == "paint.backgroundEraser" || c.op == "paint.colorReplacement") || c.op == "brush.mixer.sample" {
+        if c.seed.is_none() { c.seed = .Some(ink_seed(points)) }
+        if points.contains("{") {
+            let samples = std.json.decode<Vec<std.json.Value>>(points) catch { _ => return .None }
+            if samples.len() > 65536u64 { return .None }
+            for sample in samples {
+                let body = std.json.encode(sample)
+                if body.starts_with("{") {
+                    let p = std.json.decode<PenPoint>(body) catch { _ => return .None }
+                    let present = p.pressurePresent ?? p.pressure.is_some()
+                    let rotated = p.rotationPresent ?? (p.rotation.is_some() && !(p.pressurePresent == .Some(false) && p.rotation == .Some(0.0)))
+                    c.points.push([p.x,p.y,p.pressure ?? 1.0,p.tiltX,p.tiltY,p.rotation ?? 0.0,p.time,p.wheel,
+                        if present { 1.0 } else { 0.0 },if rotated { 1.0 } else { 0.0 }])
+                } else {
+                    let p = std.json.decode<Vec<f64>>(body) catch { _ => return .None }
+                    c.points.push(move p)
+                }
+            }
+        } else {
+            c.points = std.json.decode<Vec<Vec<f64>>>(points) catch { _ => return .None }
+        }
+    }
+    .Some(move c)
+}
+
+priv fn native_target(s: ChannelSet) -> bool {
+    (s.gray || ((!s.lab.is_empty() || !s.cmyk.is_empty()) && s.components == 0u32)) && s.target < 0 && !quick_on(s)
+}
+
+// Gray fills use D50 luminance with the sRGB transfer curve. Brushes
+// mix unrounded device tone before quantizing the painted pixel.
+priv fn gray_fill(c: [f32; 4]) -> f32 {
+    let y = openshopblood.range_math.y(range_decode(c[0]),range_decode(c[1]),range_decode(c[2]))
+    let v = if y < 0.0031308 { 12.92*y } else { 1.055*std.f64.pow(y,1.0/2.4)-0.055 }
+    v.to_f32()
+}
+
+priv fn gray_dab(p: u32,tone: f32,amount: f32,noise: f32,locked: bool,erase: bool) -> u32 {
+    let a = (p>>24).to_f32()/255.0f32
+    let old = (p&255u32).to_f32()/255.0f32
+    if erase && !locked {
+        return (p&0xffffffu32)|(stroke_quantize(a*(1.0f32-amount),noise)<<24)
+    }
+    let alpha = if locked { a } else { amount+a*(1.0f32-amount) }
+    if alpha <= 0.0f32 { return p }
+    let value = if locked { old+(tone-old)*amount }
+        else { openshopblood.tiff_gray_math.over(old,tone,a,amount,alpha) }
+    (stroke_quantize(alpha,noise)<<24)|(stroke_quantize(value,noise)*0x010101u32)
+}
+
+priv fn gray_fill_layer(mut c: Canvas,sel: Selection,src: f32,opacity: f32,mode: BlendMode,locked: bool) {
+    for k in 0u64..c.pixels.len() {
+        let old = c.pixels[k]
+        let amount = if sel.active { opacity*(sel.mask[k].to_f32()/255.0f32) } else { opacity }
+        let a = (old>>24).to_f32()/255.0f32
+        if amount <= 0.0f32 || (locked && a == 0.0f32) { continue }
+        let dst = (old&255u32).to_f32()/255.0f32
+        let merged = ink_mix(mode,dst,src,amount)
+        let alpha = if locked { a } else { a+(1.0f32-a)*amount }
+        let gray = if locked || a == 1.0f32 { merged } else { (merged*a+src*amount*(1.0f32-a))/alpha }
+        c.pixels[k] = (ink_byte8(alpha).to_u32()<<24)|(ink_byte8(gray).to_u32()*0x010101u32)
+    }
+}
+
+priv fn channel_gray(p: u32,spot: bool,inks: bool) -> f32 {
+    if inks { return ink_gray(p,spot) }
+    let c = ramp_rgba(p)
+    let v = (0.30*c[0].to_f64()+0.59*c[1].to_f64()+0.11*c[2].to_f64())*255.0
+    let n = v.to_i32()
+    let half = n.to_f64()+0.5
+    if v > half || (v == half && n%2 != 0) { n += 1 }
+    n.to_f32()/255.0f32
+}
+
+priv fn quick_tone(p: u32,inks: bool) -> f32 {
+    if inks { return ink_byte8(ink_gray(p,true)).to_f32()/255.0f32 }
+    channel_gray(p,false,false)
+}
+
+priv fn ink_gray(p: u32,spot: bool) -> f32 {
+    let c = ramp_rgba(p)
+    if !spot { return openshopblood.palette_math.gray(c[0],c[1],c[2]) }
+    let y = openshopblood.range_math.y(range_decode(c[0]),range_decode(c[1]),range_decode(c[2]))
+    std.f64.pow(y,1.0/1.732).to_f32()
+}
+
+priv fn ink_blend(mode: BlendMode,d: f32,s: f32) -> f32 {
+    match mode {
+        .Multiply => d*s,
+        .Screen => openshopblood.ink_math.screen(d,s),
+        .Exclusion => openshopblood.ink_math.exclusion(d,s),
+        .Difference => if d > s { d-s } else { s-d },
+        .Darken => std.num.min(d,s),
+        .Lighten => std.num.max(d,s),
+        .Overlay => if d <= 0.5f32 { 2.0f32*d*s } else { 1.0f32-2.0f32*(1.0f32-d)*(1.0f32-s) },
+        .HardLight => if s <= 0.5f32 { 2.0f32*d*s } else { 1.0f32-2.0f32*(1.0f32-d)*(1.0f32-s) },
+        _ => s,
+    }
+}
+
+priv fn ink_mix(mode: BlendMode,d: f32,s: f32,amount: f32) -> f32 {
+    if fill_special(mode) && amount < 1.0f32 { return fill_channel(mode,d,s,amount) }
+    openshopblood.ink_math.mix(d,ink_blend(mode,d,s),amount)
+}
+
+priv fn ink_fill_sample(old: u8,tone: [f32; 3],amount: f32,spot: bool,mode: BlendMode,single: bool) -> u8 {
+    if amount <= 0.0f32 { return old }
+    let invert = spot && mode != .Normal
+    let d = (if invert { 255u8-old } else { old }).to_f32()/255.0f32
+    let rgb = tone
+    for j in 0u64..3u64 {
+        let src = if spot && !invert { 1.0f32-tone[j] } else { tone[j] }
+        rgb[j] = ink_mix(mode,d,src,amount)
+    }
+    let v = openshopblood.palette_math.gray(rgb[0],rgb[1],rgb[2])
+    let b = if single && amount == 0.5f32 { (v*255.0f32+0.4999f32).to_u8() } else { ink_byte8(v) }
+    if invert { 255u8-b } else { b }
+}
+
+priv fn ink_fill_plane(mut mask: Vec<u8>,spot: bool,sel: Selection,tone: [f32; 3],opacity: f32,mode: BlendMode,single: bool) {
+    let lut: Vec<u8> = []
+    for i in 0i32..256i32 { lut.push(ink_fill_sample(i.to_u8(),tone,opacity,spot,mode,single)) }
+    for i in 0u64..mask.len() {
+        let clip = if sel.active { sel.mask[i] } else { 255u8 }
+        if clip == 0u8 { continue }
+        let old = mask[i]
+        mask[i] = if clip == 255u8 { lut[old.to_u64()] }
+            else { ink_fill_sample(old,tone,opacity*(clip.to_f32()/255.0f32),spot,mode,false) }
+    }
+}
+
+priv fn ink_color_bits(d: Document,key: str,value: std.json.Value) -> Option<u32> {
+    let bits = 0u32
+    if d.channels.inks { return .None }
+    let body = std.json.encode(value)
+    if key == "color" {
+        let i = std.json.decode<i32>(body) catch { _ => return .None }
+        if i < 0 || i > 3 || (i == 3 && d.channels.cmyk.is_empty()) { return .None }
+        bits = component_bit(i)
+    } else {
+        let indices = std.json.decode<Vec<i32>>(body) catch { _ => return .None }
+        bits = plane_indices(indices,!d.channels.cmyk.is_empty())
+        if bits == 0u32 { return .None }
+    }
+    .Some(bits)
+}
+
+priv fn ink_paint(mut d: Document,c: InkPaint,fg: u32,bg: u32) -> Option<str> {
+    let quick = quick_on(d.channels)
+    if quick && d.channels.quick.mask.len() != d.selection.mask.len() { return .None }
+    if !quick && d.channels.inks && !ink_valid(d) { return .None }
+    if c.preserveTransparency && (c.op != "edit.fill" || c.target.is_some()) { return .None }
+    let index = d.channels.target
+    let bits = if component_active(d.channels) { d.channels.components } else { 0u32 }
+    if c.target is .Some(target) {
+        if target is .Str { value: name } && name == "mask" { return paint_layer_mask(mut d,c,fg,bg) }
+        let raw = std.json.encode(target)
+        if quick {
+            if raw != "\"quickMask\"" { return .None }
+        } else if raw == "\"pixels\"" && !d.channels.inks {
+            bits = color_bits(d.channels)
+            index = -1
+        } else {
+            let .Object { keys,values } = target else { return .None }
+            if keys.len() != 1u64 { return .None }
+            if keys[0] == "color" || keys[0] == "colors" {
+                bits = ink_color_bits(d,keys[0],values[0])?
+                index = -1
+            } else {
+                let ref = std.json.decode<InkTarget>(raw) catch { _ => return .None }
+                index = ref.channel
+                if index < 0 { return .None }
+                bits = 0u32
+            }
+        }
+    }
+    if d.channels.gray && bits != 0u32 && bits != 7u32 { return .None }
+    if !quick && !d.channels.lab.is_empty() && index < 0 && !lab_valid(d) { return .None }
+    if !quick && !d.channels.inks && index < 0 && bits == 0u32 { bits = color_bits(d.channels) }
+    let component = bits != 0u32
+    let press = component && !d.channels.cmyk.is_empty()
+    if index < -1 || index >= d.channels.count() { return .None }
+    if (c.op == "paint.stroke" || c.op == "paint.pencil") && (c.fill || (!quick && !component && index < 0 && !d.channels.all_inks && !c.erase)) { return .None }
+    let spot = !quick && !component && (index < 0 || d.channels.items[index.to_u64()].kind == 2u8)
+    let color = paths_color(PathCommand { op: "path.fill",color: c.color.clone(),contents: c.contents.clone() },fg,bg)?
+    let auto = c.op == "paint.pencil" && c.autoErase && !c.erase
+    let background = false
+    if auto {
+        if !component || c.points.is_empty() || c.points[0].len() < 2u64 { return .None }
+        let j = component_layer(d)?
+        let x = std.f64.floor(c.points[0][0])
+        let y = std.f64.floor(c.points[0][1])
+        if std.f64.abs(x) > 2000000.0 || std.f64.abs(y) > 2000000.0 { return .None }
+        background = if c.autoEraseBackground is .Some(force) { force } else { pencil_background(d,j,x.to_i64(),y.to_i64(),bits,color)? }
+        if background { color = bg | 0xff000000u32 }
+    }
+    let tone = if c.contents == "gray" { 128.0f32/255.0f32 } else { channel_gray(if c.erase { bg | 0xff000000u32 } else { color },spot,d.channels.inks && !quick) }
+    if quick && (c.op == "paint.stroke" || c.op == "paint.pencil") { tone = quick_tone(if c.erase { bg | 0xff000000u32 } else { color },d.channels.inks) }
+    if c.op == "paint.pencil" && !c.erase && !component && !d.channels.inks &&
+        (d.channels.gray || !d.channels.lab.is_empty() || !d.channels.cmyk.is_empty()) { tone = ink_gray(color,true) }
+    let lab = component && !d.channels.lab.is_empty()
+    let composite = c.op == "edit.fill" && bits == 7u32 && !d.channels.gray && !lab && !press && !quick && !d.channels.inks
+    if c.preserveTransparency && !composite { return .None }
+    let behind = composite && rgb_fill_name(c.mode,"behind")
+    let clear = composite && rgb_fill_name(c.mode,"clear")
+    let mode = if c.op == "paint.stroke" || c.op == "paint.pencil" || behind || clear { BlendMode.Normal }
+        else if composite { rgb_fill_mode(c.mode)? }
+        else if (lab || press) && c.mode == "dissolve" { BlendMode.Dissolve } else { paths_mode(c.mode)? }
+    let reply = ""
+    if c.op == "edit.fill" {
+        let simple = mode == .Normal || mode == .Multiply || mode == .Screen || mode == .Darken || mode == .Lighten
+            || mode == .Difference || mode == .Exclusion || mode == .Overlay || mode == .HardLight
+        if !lab && !press && !composite && !simple { return .None }
+        let rgba = ramp_rgba(color)
+        let rgb = if spot { [tone,tone,tone] } else { [rgba[0],rgba[1],rgba[2]] }
+        if component && d.channels.gray {
+            let level = gray_fill(rgba)
+            rgb = [level,level,level]
+        }
+        if quick && !d.channels.inks {
+            let level = openshopblood.channel_math.quick_gray((color>>16)&255u32,(color>>8)&255u32,color&255u32).to_f32()/255.0f32
+            rgb = [level,level,level]
+        }
+        let alpha = (color >> 24).to_f32()/255.0f32
+        let percent = std.num.max(0.0,std.num.min(100.0,c.opacity ?? 100.0))
+        if mode == .Dissolve { percent = round_to_i32(percent).to_f64() }
+        let opacity = (percent/100.0).to_f32()*alpha
+        if component && d.channels.gray {
+            let j = component_layer(d)?
+            let locked = stroke_lock(d.layers,j.to_i32())?
+            gray_fill_layer(mut d.layers.layers[j].canvas,d.selection,rgb[0],opacity,mode,locked)
+        } else if component {
+            let j = component_layer(d)?
+            if (press || lab) && !working_fill_mode(mode,press) { return .None }
+            if press {
+                cmyk_fill(mut d,bits,rgba,opacity,mode,c.colorCmyk)?
+            } else if lab {
+                lab_fill(mut d,bits,rgba,opacity,mode)
+            } else {
+                let write_alpha = composite && !c.preserveTransparency && !stroke_lock(d.layers,j.to_i32())?
+                if behind || clear {
+                    if !write_alpha { return .None }
+                    rgb_alpha_fill(mut d.layers.layers[j].canvas,d.selection,rgba,(percent/100.0).to_f32(),clear)
+                } else if !simple || (composite && mode == .Difference && alpha != 1.0f32) {
+                    rgb_blend_fill(mut d.layers.layers[j].canvas,d.selection,rgba,(percent/100.0).to_f32(),mode,write_alpha)
+                } else {
+                    component_fill(mut d.layers.layers[j].canvas.pixels,bits,d.selection,rgb,opacity,mode,write_alpha)
+                }
+            }
+        } else if quick {
+            ink_fill_plane(mut d.channels.quick.mask,false,d.selection,rgb,opacity,mode,true)
+        } else {
+            for j in 0..d.channels.count() {
+                if index == j || (index < 0 && d.channels.items[j.to_u64()].kind == 2u8) {
+                    let is_spot = d.channels.items[j.to_u64()].kind == 2u8
+                    ink_fill_plane(mut d.channels.items[j.to_u64()].coverage.mask,is_spot,d.selection,rgb,opacity,mode,index >= 0)
+                }
+            }
+        }
+        let contents = c.contents
+        reply = "{\"contents\":\"$contents\"}"
+    } else {
+        let touched: Vec<u64> = []
+        let swatch = if c.erase { bg | 0xff000000u32 } else { color }
+        let device = cmyk_brush(press,swatch)?
+        if press && !press_paint_ok(d,device.display) { return .None }
+        reply = ink_brush(mut d,c,index,tone,swatch,bits,mut touched,device,bg)?
+        if auto {
+            let head = reply[0u64..reply.len()-1u64]
+            reply = "$head,\"autoEraseBackground\":${std.json.encode(background)}}"
+        }
+    }
+    d.dirty = true
+    if !quick && d.channels.inks && c.op == "edit.fill" && !ink_preview(d.channels,mut d.layers.layers[0].canvas) { return .None }
+    .Some(reply)
+}
+
+priv fn ink_centers(c: InkPaint) -> Option<StrokeRun> {
+    ink_placement(c,c.brush.tip is .Some(input) && !(input is .Str))
+}
+
+priv fn ink_placement(c: InkPaint,sampled: bool) -> Option<StrokeRun> {
+    if c.points.is_empty() || c.points.len() > 65536u64 { return .None }
+    if c.block { return block_run(c) }
+    if c.size < 0.5 || c.size > 5000.0
+        || c.spacing < 0.01 || c.spacing > 10.0 || c.hardness < 0.0 || c.hardness > 1.0 || c.flow < 0.0 || c.flow > 1.0 { return .None }
+    let sampled_tool = c.op == "paint.backgroundEraser" || c.op == "paint.colorReplacement"
+    let track = sampled_tool || retouch_op(c.op) || c.op == "paint.mixerBrush" || c.op == "brush.mixer.sample"
+    let smooth = if sampled_tool || stamp_op(c.op) { -1.0f64 } else { smoothing_amount(c)? }
+    let size = dab_axis(c.brush.shapeDynamics.size,c.brush.shapeDynamics.enabled)?
+    let varied = size.sensor != 0 || c.brush.pressureSize || size.fade || size.pressure || size.jitter > 0.0f32
+    let sizes: Vec<f32> = []
+    let sc = c.brush.scattering
+    let perpendicular = sc.enabled && !sc.bothAxes && sc.scatter.jitter > 0.0
+    let normals: Vec<[f64; 2]> = []
+    let sd = c.brush.shapeDynamics
+    let follow = sd.enabled && (sd.angle.control == "direction" || sd.angle.control == "initialDirection")
+    let directions: Vec<f32> = []
+    let initial = 0.0f32
+    let oriented = false
+    let air = c.brush.buildUp
+    let interval = air_interval(c.brush)
+    let time_acc = 0.0f64
+    let normal = [0.0f64,1.0f64]
+    let heading = 0.0f32
+    let dynamic = track || air || !c.brush.spacingEnabled || stylus_active(c.brush) || (sd.enabled && (sd.angle.control == "penPressure" || sd.roundness.control == "penPressure")) || varied || c.brush.pressureOpacity
+        || (c.brush.colorDynamics.enabled && c.brush.colorDynamics.fgBg.control == "penPressure")
+        || (sc.enabled && (sc.scatter.control == "penPressure" || sc.countJitter.control == "penPressure"))
+        || (c.brush.transfer.enabled && (c.brush.transfer.flow.control == "penPressure" || c.brush.transfer.opacity.control == "penPressure"))
+        || c.brush.texture.depthJitter.control == "penPressure"
+    let speed_acc = 0.0f64
+    let interpolated: Vec<Stylus> = []
+    let pressures: Vec<Stylus> = []
+    let next = 0.0f64
+    let out: Vec<PathPoint> = []
+    let last = PathPoint { x: 0.0,y: 0.0 }
+    let path = motion_path(c,smooth,dynamic)?
+    let curve = ink_curve(path.points,if smooth > 0.0 && c.brush.smoothing.pulledString { -1.0 } else { smooth },path,path.axes,mut interpolated)?
+    // Once a monotone Size Fade reaches zero there are no more dabs to bin.
+    let taper = size.fade && size.minimum == 0.0f32 && !c.brush.pressureSize
+    let pencil = c.op == "paint.pencil"
+    let floor_size = if pencil && !sampled && c.hardness >= 1.0 && (c.brush.pressureSize || size.pressure) {
+        std.num.min(1.0f32,std.num.min(3.0f32,std.f32.ceil(c.size.to_f32()*0.5f32))/c.size.to_f32())
+    } else { 0.0f32 }
+    let grid = (pencil || c.brush.aliased) && c.size.to_f32()*c.spacing.to_f32() <= 1.0f32
+    let offset = if (c.size+0.5).to_i32()%2 == 0 { 0.0 } else { 0.5 }
+    let step = ink_pitch(c,1.0f32,sampled,Stylus {})
+    let distance = 0.0f64
+    let travel: Vec<f32> = []
+    let clocked: Vec<bool> = []
+    for i in 0u64..curve.len() {
+        let p = curve[i]
+        if out.is_empty() {
+            out.push(p)
+            if track { travel.push(0.0f32); if air { travel.push(0.0f32); clocked.push(false); clocked.push(false) } }
+            if follow { directions.push(0.0f32) }
+            if perpendicular {
+                normal = if curve.len() > 1u64 { scatter_normal(curve[1].x-p.x,curve[1].y-p.y) } else { [0.0f64,1.0f64] }
+                normals.push(normal)
+            }
+            if dynamic { pressures.push(interpolated[0]) }
+            if varied {
+                let factor = std.num.max(floor_size,dab_size(size,0u64,interpolated[0],c.brush.pressureSize))
+                sizes.push(factor)
+                if taper && factor <= 0.0f32 { break }
+                next = ink_pitch(c,factor,sampled,interpolated[0])
+            } else { next = step }
+            if air {
+                out.push(p)
+                pressures.push(interpolated[0])
+                if varied {
+                    let first = sizes[0]
+                    sizes.push(first)
+                }
+                if follow { directions.push(0.0f32) }
+                if perpendicular { normals.push(normal) }
+            }
+        }
+        else {
+            let len = vm_norm(p.x-last.x,p.y-last.y)
+            let dt = if c.brush.spacingEnabled && !air { 0.0f64 } else { interpolated[i].time-interpolated[i-1u64].time }
+            let speed = !c.brush.spacingEnabled && dt > 0.0 && len > 1e-9
+            let count = 0i32
+            let limit = if speed { std.f64.ceil(len/0.5).to_i32() } else { 0i32 }
+            if speed { speed_acc += dt }
+            if perpendicular && len > 1e-9 && (air || speed || next <= len+1e-9) { normal = scatter_normal(p.x-last.x,p.y-last.y) }
+            if follow && len > 1e-9 { heading = std.f64.atan2(last.y-p.y,p.x-last.x).to_f32()*57.29578f32 }
+            if follow && !oriented && len > 1e-9 {
+                initial = heading
+                oriented = true
+                if i == 1u64 {
+                    directions[0] = heading
+                    if air { directions[1] = heading }
+                }
+            }
+            // Distance deposits precede clock deposits and alone advance pitch.
+            let stalled = air && dt > interval*512.0
+            let ticks = 0i32
+            if grid && !speed && !air {
+                let start = out.len()
+                if !stroke_grid(mut out,last,p,offset,500000u64) { return .None }
+                if !dynamic && !perpendicular && !follow { last = p; continue }
+                let steep = std.f64.abs(p.y-last.y) > std.f64.abs(p.x-last.x)*(1.0+1e-9)
+                let first = if steep { last.y } else { last.x }
+                let end = if steep { p.y } else { p.x }
+                let count = std.f64.abs(stroke_cell(end,offset)-stroke_cell(first,offset)).to_u64()
+                for j in start..out.len() {
+                    if follow { directions.push(if sd.angle.control == "direction" { heading } else { initial }) }
+                    if perpendicular { normals.push(normal) }
+                    if dynamic {
+                        // A turn can bridge the previous cell to the first new one.
+                        let bridge = j == start && out.len()-start > count && j+1u64 < out.len()
+                        let q = out[if bridge { j+1u64 } else { j }]
+                        let f = openshopblood.pencil_math.progress(if steep { q.y } else { q.x },first,end-first)
+                        if track { travel.push((distance+f*len).to_f32()) }
+                        let pressure = stylus_lerp(interpolated[i-1u64],interpolated[i],ramp_unit(f.to_f32()),false)
+                        if bridge { pressure = stylus_lerp(pressures[j-1u64],pressure,0.5f32,false) }
+                        pressures.push(pressure)
+                        if varied { sizes.push(std.num.max(floor_size,dab_size(size,j,pressure,c.brush.pressureSize))) }
+                    }
+                }
+                distance += len
+                last = p
+                continue
+            }
+            if air && dt > 0.0 { time_acc = if stalled { 0.0 } else { time_acc+dt } }
+            loop {
+                let timed = len <= 1e-9 || (if speed { speed_acc < 8.0 || count >= limit } else { next > len+1e-9 })
+                if timed {
+                    if !air || dt <= 0.0 || ticks >= 512 { break }
+                    if stalled {
+                        if ticks > 0 { break }
+                    } else {
+                        if time_acc < interval { break }
+                        time_acc -= interval
+                    }
+                    ticks += 1
+                } else if speed {
+                    speed_acc -= 8.0
+                    count += 1
+                }
+                // Color Replacement leaves the final distance step open until travel resumes.
+                if c.op == "paint.colorReplacement" && !timed && !speed && next > len-1.0/256.0 {
+                    let f = std.num.min(1.0,next/len)
+                    let hx = last.x+(p.x-last.x)*f
+                    let hy = last.y+(p.y-last.y)*f
+                    let held = true
+                    for j in (i+1u64)..curve.len() {
+                        let dx = curve[j].x-hx
+                        let dy = curve[j].y-hy
+                        if dx*dx+dy*dy > 1.0/65536.0 { held = false; break }
+                    }
+                    if held { next += step; break }
+                }
+                let fraction = if timed { openshopblood.airbrush_math.fraction(dt,time_acc) }
+                    else if speed { std.num.max(0.0,std.num.min(1.0,openshopblood.smoothing_math.speed_fraction(dt,speed_acc))) }
+                    else { std.num.min(1.0,next/len) }
+                if follow {
+                    let dir = if sd.angle.control == "direction" { heading } else { initial }
+                    directions.push(dir)
+                }
+                if perpendicular { normals.push(normal) }
+                if out.len() >= 500000u64 { return .None }
+                if track { travel.push((distance+fraction*len).to_f32()); if air { clocked.push(timed) } }
+                out.push(if timed && stalled { p } else { PathPoint { x: last.x+(p.x-last.x)*fraction,y: last.y+(p.y-last.y)*fraction } })
+                if dynamic {
+                    let f = fraction.to_f32()
+                    let pressure = if timed && stalled { interpolated[i] } else { stylus_lerp(interpolated[i-1u64],interpolated[i],f,false) }
+                    pressures.push(pressure)
+                    if varied {
+                        let factor = std.num.max(floor_size,dab_size(size,air_step(air,sizes.len()),pressure,c.brush.pressureSize))
+                        sizes.push(factor)
+                        if taper && factor <= 0.0f32 { break }
+                        if !timed && !speed { next += ink_pitch(c,factor,sampled,pressure) }
+                    } else if !timed && !speed { next += step }
+                } else { next += step }
+            }
+            if taper && sizes[sizes.len()-1u64] <= 0.0f32 { break }
+            distance += len
+            if speed {
+                if count >= limit { speed_acc -= std.f64.floor(speed_acc/8.0)*8.0 }
+            } else if len > 1e-9 { next -= len }
+        }
+        last = p
+    }
+    let run = StrokeRun { ticks: move clocked,travel: move travel,air: air,lagging: path.lagging,directions: move directions,centers: move out,pencil: pencil,stylus: move pressures,sizes: move sizes,size_axis: move size,unsmoothed: smooth <= 0.0 }
+    if c.brush.dualBrush.enabled { run.secondary = dual_centers(c,curve)? }
+    if sc.enabled && !scatter_run(c,mut run,normals) { return .None }
+    .Some(move run)
+}
+
+priv fn ink_pitch(c: InkPaint,pressure: f32,sampled: bool,pen: Stylus) -> f64 {
+    let diameter = std.num.max(1.0f32,c.size.to_f32()*pressure)
+    let ratio = std.num.max(0.01f32,ramp_unit(c.brush.roundness.to_f32()))
+    let height = tilt_height(c.brush,pen,sampled)
+    ratio = if c.brush.spacingEnabled { std.num.min(1.0f32,ratio*height) } else { 1.0f32 }
+    let minimum = if height == 1.0f32 && !sampled && !(c.brush.shapeDynamics.enabled && c.brush.shapeDynamics.brushProjection) && c.size <= 1.0 { 1.0 } else { 0.5 }
+    std.num.max(minimum,(c.spacing.to_f32()*(diameter*ratio)).to_f64())
+}
+
+@overflow(wrap)
+priv fn ink_seed(text: str) -> u64 {
+    let h = 0xCBF29CE484222325u64
+    for i in 0u64..text.len() { h = (h ^ text.byte(i).to_u64())*0x100000001B3u64 }
+    stroke_mix64(h)
+}
+
+priv fn ink_brush(mut d: Document,c: InkPaint,index: i32,tone: f32,swatch: u32,bits: u32,mut touched: Vec<u64>,device: CmykBrush,bg: u32) -> Option<str> {
+    let run = ink_centers(c)?
+    let dirty: Vec<bool> = []
+    let grain = grain_prepare(c)?
+    let replay = BrushReplay {}
+    let reply = ink_brush_run(mut d,c,index,tone,swatch,bits,mut touched,device,run,dirty,grain,bg,mut replay)?
+    .Some(spacing_reply(c,run,!grain.primary.levels.is_empty(),move reply))
+}
+
+priv fn ink_brush_run(mut d: Document,c: InkPaint,index: i32,tone: f32,swatch: u32,bits: u32,mut touched: Vec<u64>,device: CmykBrush,run: StrokeRun,dirty: [bool],grain: BrushGrain,bg: u32,mut replay: BrushReplay) -> Option<str> {
+    let tabs: Vec<Option<Document>> = []
+    let editor: Vec<Option<EditorTab>> = []
+    ink_brush_source(mut d,c,index,tone,swatch,bits,mut touched,device,run,dirty,grain,bg,mut replay,tabs,editor,-1)
+}
+
+priv fn ink_brush_source(mut d: Document,c: InkPaint,index: i32,tone: f32,swatch: u32,bits: u32,mut touched: Vec<u64>,device: CmykBrush,run: StrokeRun,dirty: [bool],grain: BrushGrain,bg: u32,mut replay: BrushReplay,tabs: [Option<Document>],editor: [Option<EditorTab>],other: i32) -> Option<str> {
+    let quick = quick_on(d.channels)
+    if c.brush.buildUp && !quick && d.channels.inks && index < 0 { return .None }
+    if quick && d.channels.quick.mask.len() != d.selection.mask.len() { return .None }
+    let component = bits != 0u32
+    let press = component && !d.channels.cmyk.is_empty()
+    let layer = if component { component_layer(d)? } else { 0u64 }
+    let pixel_mask = c.target is .Some(v) && std.json.encode(v) == "\"mask\""
+    let stacked = press && !d.layers.layers[layer].process.is_empty()
+    let locked = if stacked || (component && !press) { stroke_lock(d.layers,d.active_layer())? } else { false }
+    let joint = if component && bits == d.channels.components && (bits != 7u32 || c.target.is_none()) { d.channels.joint } else { -1 }
+    if joint >= 0 && (joint >= d.channels.count() || layer != 0u64 || d.channels.items[joint.to_u64()].kind == 2u8
+        || d.channels.items[joint.to_u64()].coverage.mask.len() != d.selection.mask.len()) { return .None }
+    let alpha_tone = if c.erase { 1.0f32 } else { 0.0f32 }
+    let rgb = ramp_rgba(swatch)
+    let lab = component && !d.channels.lab.is_empty()
+    let full_rgb = bits == 7u32 && !press && !lab && !d.channels.gray
+    let behind = full_rgb && rgb_fill_name(c.mode,"behind")
+    let clear = full_rgb && rgb_fill_name(c.mode,"clear")
+    if (behind || clear) && (locked || c.erase) && c.op != "paint.cloneStamp" { return .None }
+    let healing = c.op == "paint.healingBrush"
+    let solve = healing && c.mode != "replace"
+    let dots: Vec<HealDot> = []
+    let mode = if (healing && !solve) || behind || clear || c.mode == "normal" { BlendMode.Normal }
+        else if full_rgb { rgb_fill_mode(c.mode)? } else { paths_mode(c.mode)? }
+    if mode != .Normal && (!full_rgb || c.erase) { return .None }
+    if c.op == "paint.cloneStamp" && behind && locked { return .Some("{\"damage\":[0,0,0,0]}") }
+    let levels: Vec<u32> = []
+    let pencil_single = run.pencil && !c.block && !c.erase && component_single(bits)
+    let press_color = device.inks
+    if press && pencil_single {
+        let ink = 1.0f32-ink_byte8(ink_gray(swatch,true)).to_f32()/255.0f32
+        press_color = [ink; 4]
+    }
+    let paint = if lab && pencil_single { [tone,tone,tone] } else if lab { lab_swatch(rgb) } else if d.channels.gray {
+        let level = if run.pencil && !c.erase { ink_gray(swatch,true) } else { openshopblood.palette_math.gray(rgb[0],rgb[1],rgb[2]) }
+        [level,level,level]
+    } else if component_single(bits) && !c.block { [tone,tone,tone] } else { [rgb[0],rgb[1],rgb[2]] }
+    let gray = openshopblood.palette_math.gray(tone,tone,tone)
+    let seed = c.seed ?? ink_seed(std.json.encode(c.points))
+    let opacity = (c.opacity ?? 1.0).to_f32()
+    if opacity < 0.0f32 || opacity > 1.0f32 { return .None }
+    let tip = stroke_tip(PathCommand { op: "paint.stroke",size: c.size,hardness: c.hardness },false)
+    let w = d.width()
+    let h = d.height()
+    let sampled = !grain.primary.levels.is_empty()
+    tip.pose = tip_pose(c.brush.angle.to_f32(),c.brush.roundness.to_f32(),c.brush.flipX,c.brush.flipY)
+    if c.erase && c.brush.buildUp && !sampled { air_eraser(mut tip) }
+    if c.block { tip.pad = block_pad(c.size) }
+    else if run.pencil || (grain.aliased && !sampled) { pencil_profile(mut tip,!stamp_op(c.op) && !press && !lab && !d.channels.gray && component && c.brush.angle == 0.0 && c.brush.roundness >= 1.0) }
+    if sampled { tip.pad = sample_pad(tip) }
+    tip.pad = projected_pad(c.brush,tip.pad)
+    let side = 2*tip.pad+1
+    if run.centers.len()*std.num.min(w,side).to_u64()*std.num.min(h,side).to_u64() > 500000000u64 { return .None }
+    let cols = (w+63)/64
+    let bins: Vec<Vec<u32>> = []
+    for _ in 0..(cols*((h+63)/64)) { bins.push([]) }
+    let active: Vec<u64> = []
+    let reprint = !quick && d.channels.inks
+    let gain: Vec<f32> = if reprint { ink_gain() } else { [] }
+    let strip = Vec.filled(if reprint { 64u64 } else { 0u64 },[1.0f32,1.0f32,1.0f32])
+    let cloning = stamp_op(c.op)
+    let source = if cloning { stamp_map(c)? } else { StampMap {} }
+    if cloning {
+        if !full_rgb || c.erase || clear || (source.layers != 0 && !mix_layers_ok(d)) { return .None }
+        if heal_patterned(c) {
+            if !heal_pattern(d,c,mut source) { return .None }
+        } else if other >= 0 {
+            let n = other.to_u64()
+            if n < tabs.len && tabs[n] is .Some(ext) { source.layer = stamp_external(ext,source,c.stamp)? }
+            else if n < editor.len && editor[n] is .Some(tab) { source.layer = stamp_external(tab.doc,source,c.stamp)? }
+            else { return .None }
+        } else if source.layers == 0 && c.stamp.sourceLayer is .Some(id) {
+            for j in 0u64..d.layers.layers.len() {
+                let l = d.layers.layers[j]
+                if l.node.id == id && l.node.kind == .Raster && l.canvas.is_valid() { source.layer = j.to_i32(); break }
+            }
+            if source.layer < 0 { return .None }
+        }
+        if !solve && other < 0 && replay.frozen.is_empty() { for _ in 0u64..bins.len() { replay.frozen.push([]) } }
+    }
+    let colored = !cloning && c.brush.colorDynamics.enabled && component && !c.erase && !clear
+    let channels = if press { 4u64 } else if d.channels.gray { 1u64 } else { 3u64 }
+    let colors: Vec<[f32; 4]> = []
+    if colored {
+        let fg = if !lab && !press && component_single(bits) { [tone,tone,tone,rgb[3]] } else { rgb }
+        colors = dab_colors(c.brush.colorDynamics,run,seed,fg,ramp_rgba(bg),lab,press,d.channels.gray)?
+    }
+    let dual = c.brush.dualBrush
+    let second = dual_tip(c)
+    let mask = if dual.enabled { mask_mode(dual.mode)? } else { 0i32 }
+    let stamp = dual_stamp(c,second)
+    let bitmap = !grain.secondary.levels.is_empty()
+    if bitmap { second.pad = sample_pad(second) }
+    let mapping = tip_map(grain.secondary,second.radius,tip_pose(dual.angle.to_f32(),dual.roundness.to_f32(),false,false))
+    let measured = !bitmap && dual.roundness >= 1.0 && !dual.flip && !(dual.bothAxes && dual.count > 1u32)
+    let secondary = Vec.filled(if dual.enabled { 4096u64 } else { 0u64 },0.0f32)
+    let extra: Vec<Vec<u32>> = []
+    if dual.enabled {
+        let span = second.pad*2+1
+        if run.secondary.len()*std.num.min(w,span).to_u64()*std.num.min(h,span).to_u64() > 500000000u64 { return .None }
+        for _ in 0u64..bins.len() { extra.push([]) }
+        let unused: Vec<u64> = []
+        let constant: Vec<StrokeTip> = []
+        stroke_bin(mut extra,mut unused,run.secondary,w,h,second.pad,constant)
+    }
+    let tone_curve = !sampled && c.brush.wetEdges && wet_measured(c,run,mode,behind,clear)
+    let wet = c.brush.wetEdges && !tone_curve
+    let scratch = DabTile { channels,wet: Vec.filled(if wet { 4096u64 } else { 0u64 },0.0f32),
+        pigments: Vec.filled(if colored { 4096u64 } else { 0u64 },[0.0f32; 4]) }
+    let coverage = Vec.filled(4096u64,0.0f32)
+    let samples = Vec.filled(if grain.per_tip { 4096u64 } else { 0u64 },0.0f32)
+    let profiles: Vec<StrokeTip> = []
+    let shape = run.size_axis
+    let tr = c.brush.transfer
+    let alpha = dab_axis(tr.opacity,tr.enabled)?
+    if c.brush.pressureOpacity {
+        alpha.fade = false
+        alpha.pressure = false
+        alpha.sensor = 0
+        alpha.minimum = 0.0f32
+    }
+    let flow = dab_axis(tr.flow,tr.enabled && !run.pencil)?
+    let depth = dab_axis(c.brush.texture.depthJitter,grain.per_tip)?
+    let controls: Vec<[f32; 3]> = []
+    let posing = pose_varied(c.brush.shapeDynamics)
+    let axis = dab_axis(c.brush.shapeDynamics.roundness,posing)?
+    if !run.sizes.is_empty() || posing {
+        let fine = !c.brush.buildUp && c.erase && !locked && c.hardness >= 1.0 && c.flow >= 1.0 && opacity >= 1.0f32
+            && !tr.enabled && !c.brush.pressureOpacity && run.unsmoothed && (c.brush.pressureSize || shape.pressure)
+        for j in 0u64..run.centers.len() {
+            let p = if run.stylus.is_empty() { Stylus {} } else { run.stylus[j] }
+            let factor = if run.sizes.is_empty() { 1.0f32 } else { run.sizes[j] }
+            let scale = dab_scale(shape,seed,j)
+            let profile = pressure_profile(c.size.to_f32(),c.hardness.to_f32(),factor,scale,!sampled && fine && p.force < 1.0f32,
+                tip.pose.ratio < 1.0f32 || axis.sensor != 0 || axis.jitter > 0.0f32 || axis.pressure || axis.fade || c.brush.wetEdges || dual.enabled || c.brush.scattering.enabled || grain.noise || grain.width != 0u64 || shape.jitter > 0.0f32)
+            profile.pose = if posing { dab_pose(c.brush,axis,run,seed,j,p) } else { tip.pose }
+            if posing || shape.sensor == 1 {
+                let diameter = c.size.to_f32()*factor*scale
+                project_pose(mut profile.pose,c.brush,p,sampled,std.num.max(0.00001f32,diameter))
+            }
+            if !sampled && profile.mode == 2 && c.brush.shapeDynamics.enabled && c.brush.shapeDynamics.brushProjection {
+                profile.mode = 3
+                let reach = std.num.max(profile.radius,profile.core+2.6f32*profile.shoulder)+0.75f32
+                profile.reach2 = reach*reach
+            }
+            if sampled { profile.pad = sample_pad(profile) }
+            if profile.pose.height > 1.0f32 {
+                profile.pad = std.f32.ceil(profile.pad.to_f32()*profile.pose.height).to_i32()
+                if !sampled {
+                    let span = tall_bounds(profile)
+                    profile.damage = std.num.max(span[0],span[1])
+                }
+            }
+            if shape.fade && shape.minimum == 0.0f32 && factor <= 0.0f32 { profile.damage = -1 }
+            if c.erase && c.brush.buildUp && !sampled { air_eraser(mut profile) }
+            if run.pencil || (grain.aliased && !sampled) { pencil_profile(mut profile,false) }
+            profiles.push(profile)
+        }
+    }
+    // A small jittered dab need not activate the nominal brush's neighbouring tiles.
+    stroke_bin(mut bins,mut active,run.centers,w,h,tip.pad,profiles)
+    // Counter-based streams must use the global dab index, never the tile's local order.
+    if tr.enabled || (grain.per_tip && (depth.sensor != 0 || depth.pressure || depth.fade || depth.jitter > 0.0f32)) {
+        for j in 0u64..run.centers.len() {
+            let p = if run.stylus.is_empty() { Stylus {} } else { run.stylus[j] }
+            let step = air_step(run.air,if run.steps.is_empty() { j } else { run.steps[j] })
+            controls.push([dab_factor(alpha,seed,j,step,p,9u64),dab_factor(flow,seed,j,step,p,10u64),dab_factor(depth,seed,j,step,p,15u64)])
+        }
+    }
+    let edge = BrushEdge {}
+    let base = bins.len()
+    let clip = [0i32,0,w,h]
+    if stacked || (component && !press && !lab && !d.channels.gray) {
+        if replay.clip[2] == 0 { replay.clip = brush_clip(d.layers.layers[layer].extent,w,h) }
+        clip = replay.clip
+        if cloning {
+            let margin = std.num.max(tip.pad,tip.damage)+2
+            for p in run.centers {
+                let x = std.f64.floor(p.x).to_i32()
+                let y = std.f64.floor(p.y).to_i32()
+                clip[0] = std.num.min(clip[0],x-margin)
+                clip[1] = std.num.min(clip[1],y-margin)
+                clip[2] = std.num.max(clip[2],x+margin+1)
+                clip[3] = std.num.max(clip[3],y+margin+1)
+            }
+            if (clip[2]-clip[0]).to_u64()*(clip[3]-clip[1]).to_u64() > 268435456u64 { return .None }
+        }
+        if clip[0] < 0 || clip[1] < 0 || clip[2] > w || clip[3] > h {
+            let span = clip[2]-clip[0]
+            let rows = clip[3]-clip[1]
+            if run.centers.len()*std.num.min(span,side).to_u64()*std.num.min(rows,side).to_u64() > 500000000u64 { return .None }
+            let second_side = 2*second.pad+1
+            if dual.enabled && run.secondary.len()*std.num.min(span,second_side).to_u64()*std.num.min(rows,second_side).to_u64() > 500000000u64 { return .None }
+            let strips = [[clip[0],clip[1],clip[2],0],[clip[0],h,clip[2],clip[3]],[clip[0],0,0,h],[w,0,clip[2],h]]
+            for a in strips {
+                if !brush_strip(mut edge,mut bins,mut extra,run,tip.pad,profiles,dual.enabled,second.pad,a[0],a[1],a[2],a[3]) { return .None }
+            }
+        }
+    }
+    for t in 0u64..(active.len()+edge.tiles.len()) {
+        let outside = t >= active.len()
+        let tile = if outside { edge.tiles[t-active.len()] } else { active[t] }
+        if !outside && dirty.len != 0u64 && !dirty[tile] { continue }
+        let ox = (tile.to_i32()%cols)*64
+        let oy = (tile.to_i32()/cols)*64
+        let ex = std.num.min(w,ox+64)
+        let ey = std.num.min(h,oy+64)
+        if outside {
+            let rect = edge.bounds[tile-base]
+            ox = rect[0]
+            oy = rect[1]
+            ex = rect[2]
+            ey = rect[3]
+        }
+        if cloning && !solve && other < 0 && !outside { stamp_freeze(d,layer,mut replay.frozen,tile,ox,oy,ex,ey) }
+        // Scaled texture coordinates depend on the canvas, not the dab.
+        if grain.per_tip {
+            for y in oy..ey {
+                for x in ox..ex { samples[((y-oy)*64+x-ox).to_u64()] = grain_at(grain,x,y) }
+            }
+        }
+        if dual.enabled {
+            for i in extra[tile] {
+                let p = run.secondary[i.to_u64()]
+                if bitmap {
+                    let mirrored = dual.flip && dab_random(seed^0xD0A1u64,i.to_u64(),18u64) < 0.5f32
+                    let bounds = tip_box(mapping,p)
+                    for y in std.num.max(oy,bounds[1])..std.num.min(ey,bounds[3]) {
+                        let dy = y.to_f32()+0.5f32-p.y.to_f32()
+                        for x in std.num.max(ox,bounds[0])..std.num.min(ex,bounds[2]) {
+                            let k = ((y-oy)*64+x-ox).to_u64()
+                            if secondary[k] >= 1.0f32 { continue }
+                            let v = tip_value(grain.secondary,mapping,x.to_f32()+0.5f32-p.x.to_f32(),dy,mirrored)
+                            secondary[k] = openshopblood.ink_math.transfer(secondary[k],v,1.0f32)
+                        }
+                    }
+                } else if stamp.ratio < 1.0f32 { dual_stamp_at(mut secondary,ox,oy,ex,ey,p,stamp) }
+                else { stroke_dab(mut secondary,ox,oy,ex,ey,p,second) }
+            }
+        }
+        if c.block { block_tile(mut coverage,run.blocks,bins[tile],ox,oy,ex,ey) }
+        else {
+            for i in bins[tile] {
+                let j = i.to_u64()
+                let profile = if profiles.is_empty() { tip } else { profiles[j] }
+                if profile.damage < 0 { continue }
+                let ceiling = if c.brush.pressureOpacity { run.stylus[j].force } else { profile.strength }
+                let rate = c.flow.to_f32()
+                let level = grain.depth
+                if !controls.is_empty() {
+                    ceiling *= controls[j][0]
+                    rate *= controls[j][1]
+                    level *= controls[j][2]
+                }
+                let col = if colored { colors[if c.brush.colorDynamics.perTip { j } else { 0u64 }] } else { [0.0f32; 4] }
+                stroke_dab_flow(mut coverage,ox,oy,ex,ey,run.centers[j],profile,rate,ceiling,grain,samples,level,mut scratch,col)
+            }
+        }
+        for y in oy..ey {
+            for x in ox..ex {
+                let slot = ((y-oy)*64+x-ox).to_u64()
+                let k = if outside { 0u64 } else { (y*w+x).to_u64() }
+                let raw = coverage[slot]
+                let value = raw
+                if tone_curve { value = openshopblood.wet_math.tone(raw) }
+                if wet {
+                    let t = ramp_unit((1.0f32-scratch.wet[slot]-0.5f32)/0.5f32)
+                    value = openshopblood.wet_math.gain(raw,t)
+                    scratch.wet[slot] = 0.0f32
+                }
+                if dual.enabled {
+                    value = dual_mask(mask,value,secondary[slot],measured)
+                    secondary[slot] = 0.0f32
+                }
+                if value > 0.0f32 && grain.width != 0u64 && !grain.per_tip {
+                    value = grain_mix(grain,value,grain_at(grain,x,y),grain.depth)
+                }
+                let amount = value*opacity
+                coverage[slot] = 0.0f32
+                if solve {
+                    if !outside && value > 0.0f32 {
+                        let color = stamp_texture(d,layer,replay.frozen,source,x,y,tabs,editor,other)
+                        if color[3] > 0.0f32 {
+                            if dots.len() >= 8388608u64 { return .None }
+                            dots.push(HealDot { x,y,amount,color })
+                        }
+                    }
+                    continue
+                }
+                if d.selection.active { amount *= if outside { mix_edge_weight(d.selection,x,y) } else { d.selection.mask[k].to_f32()/255.0f32 } }
+                if amount <= 0.0f32 { continue }
+                let key = (spill_coord(x.to_i64()).to_u64()<<32)|spill_coord(y.to_i64()).to_u64()
+                let noise = if run.pencil || grain.aliased { 0.5f32 } else { stroke_hash_key(key,seed^0x646974686572u64) }
+                if component {
+                    let sample = paint
+                    let inks = press_color
+                    if colored {
+                        if press {
+                            for channel in 0u64..4u64 { inks[channel] = scratch.pigments[slot][channel]/raw }
+                        } else {
+                            for channel in 0u64..channels { sample[channel] = scratch.pigments[slot][channel]/raw }
+                        }
+                    }
+                    if outside && stacked {
+                        let old = press_edge(d.layers.layers[layer],x.to_i64(),y.to_i64())
+                        let out = press_dab_sample(old[0],old[1],d.layers.layers[layer].process_alpha,bits,inks,amount,noise,locked,c.erase)
+                        if out[0] != old[0] || out[1] != old[1] {
+                            if edge.changes.len() >= 8388608u64 { return .None }
+                            edge.changes.push(BrushChange { x,y,value: out })
+                        }
+                        continue
+                    }
+                    if stacked {
+                        press_dab(mut d.layers.layers[layer],k,bits,device,inks,amount,noise,locked,c.erase)
+                    } else if press {
+                        let p = d.channels.cmyk[k]
+                        let out = cmyk_stroke(p,bits,inks,amount,noise)
+                        if out != p {
+                            d.channels.cmyk[k] = out
+                            d.layers.layers[layer].canvas.pixels[k] = coated_display(device.display,out)
+                        }
+                    } else if lab {
+                        let p = d.channels.lab[k]
+                        let out = color_dab(p,bits,sample,amount,noise,locked,c.erase)
+                        if out != p {
+                            d.channels.lab[k] = out
+                            d.layers.layers[layer].canvas.pixels[k] = lab_preview(out,levels)
+                        }
+                    } else if d.channels.gray {
+                        let p = d.layers.layers[layer].canvas.pixels[k]
+                        d.layers.layers[layer].canvas.pixels[k] = gray_dab(p,sample[0],amount,noise,locked,c.erase)
+                    } else {
+                        let p = if outside { size_read(d.layers.layers[layer].extent,x.to_i64(),y.to_i64(),0u32) }
+                            else { d.layers.layers[layer].canvas.pixels[k] }
+                        if !cloning && mode == .Dissolve {
+                            if stroke_hash_key(key,seed) >= amount { continue }
+                            amount = 1.0f32
+                        }
+                        let src = [sample[0],sample[1],sample[2],rgb[3]]
+                        let out = if cloning {
+                            let paint = stamp_texture(d,layer,replay.frozen,source,x,y,tabs,editor,other)
+                            stamp_blend(p,paint,amount,mode,locked,behind)
+                        } else if bits != 7u32 { color_dab(p,bits,sample,amount,noise,locked,c.erase) }
+                            else if behind || (mode != .Normal && mode != .Dissolve) {
+                            rgb_blend_dab(p,src,amount,noise,mode,locked,behind)
+                        } else { stroke_over(p,src,amount,noise,locked,c.erase || clear) }
+                        if outside {
+                            if out != p {
+                                if edge.changes.len() >= 8388608u64 { return .None }
+                                edge.changes.push(BrushChange { x,y,value: [out,0u32] })
+                            }
+                            continue
+                        }
+                        d.layers.layers[layer].canvas.pixels[k] = out
+                    }
+                    // The second target shares coverage and dither but uses
+                    // the default black/white pair, not the RGB swatch.
+                    if joint >= 0 {
+                        let j = joint.to_u64()
+                        let old = d.channels.items[j].coverage.mask[k].to_f32()/255.0f32
+                        let next = openshopblood.channel_math.stroke(old,alpha_tone,amount,noise)
+                        d.channels.items[j].coverage.mask[k] = ink_byte8(next)
+                    }
+                    continue
+                }
+                if pixel_mask {
+                    let j = d.active_layer().to_u64()
+                    let old = (d.layers.layers[j].mask.pixels[k]>>24).to_f32()/255.0f32
+                    let value = openshopblood.channel_math.stroke(old,gray,amount,noise)
+                    d.layers.layers[j].mask.pixels[k] = mask_color(ink_byte8(value))
+                    continue
+                }
+                if quick {
+                    let old = d.channels.quick.mask[k].to_f32()/255.0f32
+                    let value = openshopblood.channel_math.stroke(old,gray,amount,noise)
+                    d.channels.quick.mask[k] = ink_byte8(value)
+                    continue
+                }
+                for j in 0..d.channels.count() {
+                    let u = j.to_u64()
+                    let spot = d.channels.items[u].kind == 2u8
+                    if index != j && !(index < 0 && spot) { continue }
+                    let density = c.erase && index < 0 && spot
+                    let flip = if spot && !density { 255u8 } else { 0u8 }
+                    let old = (d.channels.items[u].coverage.mask[k] ^ flip).to_f32()/255.0f32
+                    let value = openshopblood.channel_math.stroke(old,if density { 1.0f32-gray } else { gray },amount,noise)
+                    d.channels.items[u].coverage.mask[k] = ink_byte8(value) ^ flip
+                }
+            }
+            if reprint && !ink_span(d.channels,mut d.layers.layers[0].canvas,false,false,gain,mut strip,(y*w+ox).to_u64(),(ex-ox).to_u64()) { return .None }
+        }
+    }
+    if solve && !heal_apply(mut d,layer,mut dots,source,mode,locked,tabs,editor,other) { return .None }
+    if !brush_apply_edge(mut d.layers,layer,stacked,edge.changes) { return .None }
+    replay.previous = move edge.changes
+    touched = move active
+    let x0 = 2000000i32
+    let y0 = 2000000i32
+    let x1 = -2000000i32
+    let y1 = -2000000i32
+    for i in 0u64..run.centers.len() {
+        let p = run.centers[i]
+        let pad = if profiles.is_empty() { tip.damage } else { profiles[i].damage }
+        if pad < 0 { continue }
+        let profile = if profiles.is_empty() { tip } else { profiles[i] }
+        if c.block || sampled || profile.pose.height > 1.0f32 {
+            let bounds = if c.block { run.blocks[i] } else if sampled { tip_box(tip_map(grain.primary,profile.radius,profile.pose),p) } else {
+                let span = tall_bounds(profile)
+                let cx = std.f64.floor(p.x).to_i32()
+                let cy = std.f64.floor(p.y).to_i32()
+                [cx-span[0],cy-span[1],cx+span[0]+1,cy+span[1]+1]
+            }
+            if bounds[2] <= clip[0] || bounds[3] <= clip[1] || bounds[0] >= clip[2] || bounds[1] >= clip[3] { continue }
+            x0 = std.num.min(x0,bounds[0])
+            y0 = std.num.min(y0,bounds[1])
+            x1 = std.num.max(x1,bounds[2])
+            y1 = std.num.max(y1,bounds[3])
+            continue
+        }
+        let x = std.f64.floor(p.x.to_f32().to_f64()).to_i32()
+        let y = std.f64.floor(p.y.to_f32().to_f64()).to_i32()
+        if x+pad < clip[0] || y+pad < clip[1] || x-pad >= clip[2] || y-pad >= clip[3] { continue }
+        x0 = std.num.min(x0,x-pad)
+        y0 = std.num.min(y0,y-pad)
+        x1 = std.num.max(x1,x+pad+1)
+        y1 = std.num.max(y1,y+pad+1)
+    }
+    x0 = std.num.max(clip[0],x0)
+    y0 = std.num.max(clip[1],y0)
+    x1 = std.num.min(clip[2],x1)
+    y1 = std.num.min(clip[3],y1)
+    if healing && x1 > x0 && y1 > y0 {
+        x0 -= 2
+        y0 -= 2
+        x1 += 2
+        y1 += 2
+        if solve {
+            x0 = std.num.max(0,x0)
+            y0 = std.num.max(0,y0)
+            x1 = std.num.min(w,x1)
+            y1 = std.num.min(h,y1)
+        }
+    }
+    if x1 <= x0 || y1 <= y0 { x0 = 0; y0 = 0; x1 = 0; y1 = 0 }
+    let width = x1-x0
+    let height = y1-y0
+    if joint >= 0 { return .Some("{\"damage\":[$x0,$y0,$width,$height],\"jointAlpha\":$joint}") }
+    .Some("{\"damage\":[$x0,$y0,$width,$height]}")
+}

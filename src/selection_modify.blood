@@ -1,0 +1,125 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct ModifyCommand {
+    op: str,
+    radius: f32 = 1.0f32,
+    applyAtCanvasBounds: bool = false,
+}
+
+priv fn modify_allowed(cmd: ModifyCommand) -> bool {
+    let r = cmd.radius
+    match cmd.op {
+        "select.modify.feather" => r >= 0.1f32 && r <= 1000.0f32,
+        "select.modify.border" => r >= 1.0f32 && r <= 200.0f32,
+        "select.modify.expand" | "select.modify.contract" | "select.modify.smooth" => r >= 1.0f32 && r <= 500.0f32,
+        _ => false,
+    }
+}
+
+priv fn selection_modify(mut s: Selection,cmd: ModifyCommand) -> bool {
+    if !modify_allowed(cmd) { return false }
+    let .Some(b) = s.bounds() else { return false }
+    let feather = cmd.op == "select.modify.feather"
+    let r = cmd.radius
+    let sigma = if r < 1.0f32 { std.f64.pow(r.to_f64(),0.57).to_f32() } else { r }
+    let reach = if feather { std.f64.ceil((3.0f32*sigma).to_f64()).to_i32() } else { std.f64.ceil(r.to_f64()).to_i32() }
+    let x0 = std.num.max(0,b.x0-reach-1)
+    let y0 = std.num.max(0,b.y0-reach-1)
+    let w = std.num.min(s.width,b.x1+reach+2)-x0
+    let h = std.num.min(s.height,b.y1+reach+2)-y0
+    let block = Vec.filled(w.to_u64()*h.to_u64(),0u8)
+    for y in 0..h {
+        let base = ((y+y0)*s.width+x0).to_u64()
+        for x in 0..w { block[(y*w+x).to_u64()] = s.mask[base+x.to_u64()] }
+    }
+    let bounds = cmd.applyAtCanvasBounds
+    if feather { modify_feather(mut block,w,h,sigma.to_f64(),reach,bounds) }
+    else if cmd.op == "select.modify.border" { modify_border(mut block,w,h,r) }
+    else if cmd.op == "select.modify.smooth" { modify_median(mut block,w,h,round_to_i32(r.to_f64()),bounds) }
+    else { modify_octagon(mut block,w,h,r.to_i32(),cmd.op == "select.modify.expand",bounds) }
+    s.outside = .None
+    s.active = false
+    for y in 0..h {
+        let base = ((y+y0)*s.width+x0).to_u64()
+        for x in 0..w {
+            let a = block[(y*w+x).to_u64()]
+            s.mask[base+x.to_u64()] = a
+            if a != 0u8 { s.active = true }
+        }
+    }
+    true
+}
+
+// With Apply at Canvas Bounds off, extend the end samples indefinitely.
+// The two Gaussian tails are integrated without allocating a padded canvas.
+priv fn modify_tails(src: [f32],mut dst: Vec<f32>,w: i32,h: i32,stride: u64,row: u64,cdf: [f64],r: i32) {
+    for y in 0..h {
+        let first = y.to_u64()*row
+        let last = first+(w-1).to_u64()*stride
+        if src[first] == 0.0f32 && src[last] == 0.0f32 { continue }
+        for x in 0..std.num.min(w,r) {
+            let tail = cdf[(r-x).to_u64()].to_f32()
+            let off = x.to_u64()*stride
+            dst[first+off] += src[first]*tail
+            dst[last-off] += src[last]*tail
+        }
+    }
+}
+
+priv fn modify_feather(mut a: Vec<u8>,w: i32,h: i32,sigma: f64,r: i32,bounds: bool) {
+    let src = Vec.filled(a.len(),0.0f32)
+    for i in 0u64..a.len() { src[i] = a[i].to_f32()/255.0f32 }
+    let tmp = Vec.filled(a.len(),0.0f32)
+    let cdf = paths_gaussian(sigma,r)
+    let width = w.to_u64()
+    paths_blur_axis(src,mut tmp,w,h,1u64,width,cdf,r)
+    if !bounds { modify_tails(src,mut tmp,w,h,1u64,width,cdf,r) }
+    paths_blur_axis(tmp,mut src,h,w,width,1u64,cdf,r)
+    if !bounds { modify_tails(tmp,mut src,h,w,width,1u64,cdf,r) }
+    for i in 0u64..a.len() {
+        let v = ramp_unit(src[i])*255.0f32
+        if sigma <= 20.0 && a[i] == 0u8 && v < 0.96f32 { continue }
+        a[i] = (v+0.5f32).to_u8()
+    }
+}
+
+priv fn modify_border(mut a: Vec<u8>,w: i32,h: i32,r: f32) {
+    // One zero ring supplies every nearest outside seed at the canvas edge.
+    let width = w+2
+    let seed = Vec.filled(width.to_u64()*(h+2).to_u64(),0.0f32)
+    let x0 = w
+    let y0 = h
+    let x1 = 0i32
+    let y1 = 0i32
+    let count = 0i32
+    for y in 0..h {
+        for x in 0..w {
+            if a[(y*w+x).to_u64()] < 128u8 { continue }
+            x0 = std.num.min(x0,x)
+            y0 = std.num.min(y0,y)
+            x1 = std.num.max(x1,x+1)
+            y1 = y+1
+            count += 1
+            seed[((y+1)*width+x+1).to_u64()] = 1.0f32
+        }
+    }
+    let measured = count > 0 && count == (x1-x0)*(y1-y0) && r <= 20.0f32 && r == r.to_i32().to_f32()
+    let odd = r.to_i32()%2 == 1
+    let band = if odd { r.to_f64()+1.0 } else { r.to_f64() }
+    let step = std.f64.floor(255.0/band+0.5)
+    for inside in [false,true] {
+        if inside { for v in mut seed { v = 1.0f32-v } }
+        let dist = edge_exact(seed,width.to_u64(),(h+2).to_u64())
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y+1)*width+x+1).to_u64()
+                if seed[i] != 0.0f32 { continue }
+                let d = dist[i].to_f64()
+                let level = if measured { openshopblood.selection_math.measured(d,band,step,odd && !inside) }
+                    else { openshopblood.selection_math.border(d,r.to_f64()) }
+                a[(y*w+x).to_u64()] = (std.num.min(255.0,std.num.max(0.0,level))+0.5).to_u8()
+            }
+        }
+    }
+}

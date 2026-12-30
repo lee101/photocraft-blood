@@ -1,0 +1,21 @@
+namespace openshopblood.magic_math
+
+pub fn fringe(v_spread: f32, v_sum: f32, v_tol: f32) -> f32 {
+    if (v_spread <= v_tol) {
+        return 1.0
+    }
+    let v_single = (106.0 + (0.25 * v_tol))
+    let v_share = ((v_sum - v_spread) / v_spread)
+    let v_co = if (v_share < 0.0) {
+        0.0
+    } else if (v_share > 1.0) {
+        1.0
+    } else {
+        v_share
+    }
+    (1.0 - ((v_spread - v_tol) / (v_single + ((255.0 - v_single) * v_co))))
+}
+
+pub fn naive(v_paper: u32, v_inv_k: u32) -> u32 {
+    ((((v_paper * v_inv_k) * 2) + 255) / 510)
+}

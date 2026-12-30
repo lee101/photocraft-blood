@@ -1,0 +1,121 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct ExposurePanel {
+    air: bool = false,
+    hz: i32 = 10,
+    band: i32 = 1,
+    exposure: i32 = 50,
+    protect: bool = true,
+    spacing: i32 = 10,
+}
+
+priv fn exposure_active(s: AppState) -> bool {
+    s.tool == .Dodge || s.tool == .Burn
+}
+
+priv fn exposure_band(b: ExposurePanel) -> str {
+    match b.band { 0 => "shadows",1 => "midtones",_ => "highlights" }
+}
+
+priv fn exposure_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let b = s.exposure_panel
+    for i in 0i32..7i32 {
+        let label = match i {
+            0 => "${active_tool_name(s.tool)}  ${pen_diameter(s)}px",
+            1 => exposure_band(b),
+            2 => "- Exposure: ${b.exposure}% +",
+            3 => "Protect Tones",
+            4 => "- Spacing: ${b.spacing}% +",
+            5 => "Airbrush",
+            _ => "- Rate: ${b.hz} Hz +",
+        }
+        sdl_fill_rect(s.renderer,8+i*138,27,135,21,if (i == 3 && b.protect) || (i == 5 && b.air) { 0xff28659bu32 } else { 0xff414149u32 })
+        sdl_draw_text(s.renderer,s.font,label,13+i*138,30,0xffeeeeeeu32)
+    }
+}
+
+priv fn exposure_click(mut s: AppState,x: i32,mods: u16) {
+    if x < 8 { return }
+    let step: i32 = if (mods&KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if (x-8)%138 < 69 { step = -step }
+    let b = s.exposure_panel
+    match (x-8)/138 {
+        1 => { b.band = (b.band+1)%3 },
+        2 => { b.exposure = std.num.max(1,std.num.min(100,b.exposure+step)) },
+        3 => { b.protect = !b.protect },
+        4 => { b.spacing = std.num.max(1,std.num.min(1000,b.spacing+step)) },
+        5 => { b.air = !b.air },
+        6 => { b.hz = std.num.max(1,std.num.min(1000,b.hz+step)) },
+        _ => return,
+    }
+    s.exposure_panel = b
+    s.status = "Dodge/Burn: Alt swaps tools for one stroke, Shift adjusts by 10"
+}
+
+priv fn test_exposure_ui(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let .Some(doc) = Document.new(240,160,0xff926253u32) else { return false }
+    if !add_tab(mut s,move doc,"") { return false }
+    let old = s.exposure_panel
+    s.exposure_panel = ExposurePanel {}
+    let first = app_layout_toolbar_button(s.layout,17)
+    handle_mouse_down(mut s,first.x+4,first.y+4,0u16)
+    render_frame(mut s)
+    handle_mouse_down(mut s,165,34,0u16)
+    handle_mouse_down(mut s,390,34,KMOD_SHIFT)
+    handle_mouse_down(mut s,450,34,0u16)
+    handle_mouse_down(mut s,630,34,0u16)
+    let b = s.exposure_panel
+    if s.tool != .Dodge || b.band != 2 || b.exposure != 60 || b.protect || b.spacing != 11 { return false }
+    let a = app_layout_canvas_to_screen(s.layout,50,80)
+    let z = app_layout_canvas_to_screen(s.layout,160,80)
+    let before = s.doc.layers.layers[0].canvas.pixels.clone()
+    let k = 80u64*240u64+50u64
+    for pass in 0i32..3i32 {
+        if pass == 2 {
+            let second = app_layout_toolbar_button(s.layout,18)
+            handle_mouse_down(mut s,second.x+4,second.y+4,0u16)
+            if s.tool != .Burn { return false }
+        }
+        handle_mouse_down(mut s,a.0,a.1,if pass == 1 { KMOD_ALT } else { 0u16 })
+        let click = s.doc.layers.layers[0].canvas.pixels[k]
+        if s.ink_drag.is_none() || (if pass == 0 { click <= before[k] } else { click >= before[k] }) { return false }
+        handle_mouse_move(mut s,z.0,z.1)
+        let preview = s.doc.layers.layers[0].canvas.pixels.clone()
+        if pass == 1 { handle_key(mut s,SDLK_ESCAPE,0u16) }
+        else {
+            handle_mouse_up(mut s,z.0,z.1)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+            if s.doc.layers.layers[0].canvas.pixels != before { return false }
+            handle_key(mut s,SDLK_y,KMOD_CTRL)
+            if s.doc.layers.layers[0].canvas.pixels != preview { return false }
+            handle_key(mut s,SDLK_z,KMOD_CTRL)
+        }
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    let tick = s.pen.tick
+    s.exposure_panel = ExposurePanel { exposure: 20 }
+    handle_mouse_down(mut s,740,34,0u16)
+    handle_mouse_down(mut s,935,34,KMOD_SHIFT)
+    if !s.exposure_panel.air || s.exposure_panel.hz != 20 { return false }
+    for pass in 0..2 {
+        if pass == 1 { handle_mouse_down(mut s,first.x+4,first.y+4,0u16) }
+        s.pen.tick = 100u32
+        handle_mouse_down(mut s,a.0,a.1,0u16)
+        if !motion_wait(s) { return false }
+        let tap = s.doc.layers.layers[0].canvas.pixels[k]
+        motion_hold(mut s,350u32)
+        let held = s.doc.layers.layers[0].canvas.pixels[k]
+        if (pass == 0 && held >= tap) || (pass == 1 && held <= tap) { return false }
+        handle_mouse_up(mut s,a.0,a.1)
+        if s.doc.layers.layers[0].canvas.pixels[k] != held { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if s.doc.layers.layers[0].canvas.pixels != before { return false }
+    }
+    s.pen.tick = tick
+    s.exposure_panel = old
+    handle_key(mut s,SDLK_b,0u16)
+    close_tab(mut s,true)
+    true
+}

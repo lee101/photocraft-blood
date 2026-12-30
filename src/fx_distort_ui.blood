@@ -1,0 +1,105 @@
+namespace openshopblood
+
+priv fn fx_distort_label(item: SmartFilter,slot: i32) -> str {
+    let p = item.distort
+    if fx_radial_distort(item.kind) {
+        if item.kind == .PolarCoordinates {
+            if slot != 1 { return "" }
+            return if p.style == 1 { "To rect" } else { "To polar" }
+        }
+        if slot == 1 {
+            let label = if item.kind == .Twirl { "Angle" } else { "Amt" }
+            return "$label ${std.json.encode(p.amount)}"
+        }
+        if slot == 2 && item.kind == .Spherize { return if p.style == 1 { "Horizontal" } else if p.style == 2 { "Vertical" } else { "Normal" } }
+        if slot == 2 && item.kind == .Ripple { return if p.style == 1 { "Small" } else if p.style == 2 { "Large" } else { "Medium" } }
+        return ""
+    }
+    let edge = if p.wrap { "Wrap" } else { "Repeat edge" }
+    if item.kind == .Displace {
+        if slot == 1 { return "H ${std.json.encode(p.horizontal)}%" }
+        if slot == 2 { return "V ${std.json.encode(p.vertical)}%" }
+        if slot == 5 { return if p.tile { "Tile" } else { "Stretch" } }
+        return edge
+    }
+    if slot == 1 && item.kind == .Shear && !p.points.is_empty() { return "Custom" }
+    if slot == 1 { return "Amt ${std.json.encode(p.amount)}" }
+    if item.kind == .Shear {
+        if slot == 2 { return edge }
+        if slot == 6 { return "- Point +" }
+        return if !p.points.is_empty() { "Reset curve" } else { "" }
+    }
+    if slot == 2 { return "Ridges ${std.json.encode(p.ridges)}" }
+    if p.style == 1 { "Outward" } else if p.style == 2 { "Around" } else { "Pond ripples" }
+}
+
+priv fn fx_distort_step(mut item: SmartFilter,slot: i32,step: i32,fine: bool) -> bool {
+    let n = step.to_f64()*(if fine { 0.1 } else { 1.0 })
+    let v = item.distort.clone()
+    if fx_radial_distort(item.kind) {
+        if slot == 1 && item.kind == .PolarCoordinates { v.style = 1-v.style }
+        else if slot == 1 {
+            let limit = fx_distort_limit(item.kind)
+            v.amount = std.num.max(-limit,std.num.min(limit,std.f64.round((v.amount+n)*10.0)/10.0))
+        } else if slot == 2 && (item.kind == .Ripple || item.kind == .Spherize) { v.style = (v.style+step+3)%3 }
+        else { return false }
+    } else if item.kind == .Displace {
+        if slot == 1 { v.horizontal = std.num.min(999.0,std.num.max(-999.0,std.f64.round((v.horizontal+n)*10.0)/10.0)) }
+        else if slot == 2 { v.vertical = std.num.min(999.0,std.num.max(-999.0,std.f64.round((v.vertical+n)*10.0)/10.0)) }
+        else if slot == 5 { v.tile = !v.tile }
+        else if slot == 6 { v.wrap = !v.wrap }
+        else { return false }
+    } else if slot == 1 {
+        if !v.points.is_empty() { return false }
+        v.amount = std.num.max(-100.0,std.num.min(100.0,std.f64.round((v.amount+n)*10.0)/10.0))
+    } else if item.kind == .Shear {
+        if slot == 2 { v.wrap = !v.wrap }
+        else if slot == 5 && !v.points.is_empty() { v.points.clear() }
+        else { return false }
+    } else if slot == 2 {
+        v.ridges = std.num.max(0.0,std.num.min(20.0,std.f64.round((v.ridges+n)*10.0)/10.0))
+    } else if slot == 5 { v.style = (v.style+step+3)%3 }
+    else { return false }
+    item.distort = move v
+    true
+}
+
+priv fn fx_displace_file(mut s: AppState,replace: bool) needs { std.sys.Fs } {
+    let p = FxDetailArgs { mapPath:.Some(s.filename.clone()) }
+    let .Some(map) = fx_load_map(mut s.doc,p) else { s.status = "Cannot load displacement map"; return }
+    if replace {
+        let .Some(fx) = s.doc.fx_stack() else { return }
+        if s.fx.selected < 0 || s.fx.selected.to_u64() >= fx.items.len() { return }
+        let j = s.fx.selected.to_u64()
+        if fx.items[j].kind != .Displace { return }
+        fx.items[j].map_data = move map
+        fx.items[j].distort.missing_map = false
+        fx_commit(mut s,move fx)
+        return
+    }
+    let item = fx_default(.Displace,os_filter_default_params(.Displace))
+    item.map_data = move map
+    if !fx_distort_update(mut item,p,true) { s.status = "Cannot apply Displace"; return }
+    fx_run_menu(mut s,move item)
+}
+
+priv fn fx_shear_step(mut item: SmartFilter,mut panel: FxPanel,step: i32) -> bool {
+    let pts = fx_shear_points(item.distort)
+    let n = pts.len()
+    let j = std.num.min(panel.knot,n-1u64)
+    if step < 0 && n <= 1u64 { return false }
+    let insert = if n < 2u64 { 0u64 } else { std.num.min(j,n-2u64) }
+    item.distort.points.clear()
+    for i in 0u64..n {
+        if step < 0 && i == j { continue }
+        item.distort.points.push([pts[i][0].to_f64(),pts[i][1].to_f64()])
+        if step > 0 && i == insert {
+            let t = if n > 1u64 { 0.5f32*(pts[i][0]+pts[i+1u64][0]) }
+                else if pts[i][0] < 0.5f32 { 1.0f32 } else { 0.0f32 }
+            item.distort.points.push([t.to_f64(),fx_shear_at(pts,t).to_f64()])
+            panel.knot = if t < pts[i][0] { i } else { i+1u64 }
+        }
+    }
+    if step < 0 { panel.knot = std.num.min(j,n-2u64) }
+    fx_valid(item)
+}

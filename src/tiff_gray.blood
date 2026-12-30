@@ -1,0 +1,36 @@
+namespace openshopblood
+
+priv fn tif_gray_rows(mut c: Canvas,b: TifBlock,data: [u8]) {
+    if b.depth < 8u64 {
+        let row = (b.stride*b.depth+7u64)/8u64
+        let mask = (1u32<<b.depth.to_u32())-1u32
+        for y in 0u64..b.rows {
+            let dst = b.first.to_i64()+y.to_i64()*b.down
+            for x in 0u64..b.cols {
+                let bit = x*b.depth
+                let byte = data[y*row+bit/8u64].to_u32()
+                let shift = (8u64-b.depth-bit%8u64).to_u32()
+                let gray = openshopblood.tiff_gray_math.level(byte,shift,mask,b.white_zero)
+                c.pixels[(dst+x.to_i64()*b.across).to_u64()] = openshopblood.channel_math.gray_pixel(gray)
+            }
+        }
+        return
+    }
+    let step = if b.planar { 1u64 } else { b.samples }
+    let delta = if b.predictor == 2u64 { 255u32 } else { 0u32 }
+    let reverse = if b.white_zero { 255u32 } else { 0u32 }
+    let interleaved_alpha = !b.planar && b.alpha != 0u64
+    for y in 0u64..b.rows {
+        let dst = b.first.to_i64()+y.to_i64()*b.down
+        let src = y*b.stride*step
+        let level = 0u32
+        let a = if b.alpha == 0u64 { 255u32 } else { 0u32 }
+        for x in 0u64..b.cols {
+            level = ((level&delta)+data[src].to_u32())&255u32
+            if interleaved_alpha { a = ((a&delta)+data[src+1u64].to_u32())&255u32 }
+            let p = (a<<24)|((level^reverse)*0x010101u32)
+            c.pixels[(dst+x.to_i64()*b.across).to_u64()] = if interleaved_alpha && b.alpha == 1u64 { node_straight_pixel(p) } else { p }
+            src += step
+        }
+    }
+}

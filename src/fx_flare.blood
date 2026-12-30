@@ -1,0 +1,181 @@
+namespace openshopblood
+
+pub struct FxFlare {
+    lens: i32 = 0,
+    brightness: f64 = 100.0,
+    x: f64 = 0.5,
+    y: f64 = 0.5,
+}
+
+priv struct FlareGeometry {
+    cx: f32, cy: f32, ax: f32, ay: f32, nx: f32, ny: f32,
+    unit: f32, w: i32, h: i32, top: i32,
+}
+
+priv fn flare_level(id: i32) -> Vec<f32> {
+    let text = flare_blob(id)
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    let raw = std.enc.base64_decode_vec(std.bytes.Bytes.into_vec(move data),.Standard) catch { _ => return [] }
+    let v = Vec.filled(raw.len()/4u64,0.0f32)
+    for i in 0u64..v.len() {
+        let j = i*4u64
+        v[i] = std.f32.from_bits(raw[j].to_u32()|(raw[j+1u64].to_u32()<<8)|(raw[j+2u64].to_u32()<<16)|(raw[j+3u64].to_u32()<<24))
+    }
+    move v
+}
+
+priv fn flare_norm(x: f32,y: f32) -> f32 {
+    std.f64.sqrt(x.to_f64()*x.to_f64()+y.to_f64()*y.to_f64()).to_f32()
+}
+
+priv fn flare_clip(v: f32,n: i32) -> i32 {
+    std.num.max(0.0f32,std.num.min(n.to_f32(),v)).to_i32()
+}
+
+priv fn flare_draw(mut light: Vec<f32>,v: [f32],g: FlareGeometry,weight: f32,rays: bool) {
+    if weight <= 0.0f32 || v.len() == 0u64 { return }
+    let i = 1u64
+    for _r in 0..v[0].to_i32() {
+        let px = openshopblood.fx_flare_math.point(g.cx,g.ax,g.nx,g.unit,v[i],v[i+1u64])
+        let py = openshopblood.fx_flare_math.point(g.cy,g.ay,g.ny,g.unit,v[i],v[i+1u64])
+        let count = v[i+2u64].to_u64()
+        let first = i+3u64
+        i = first+4u64*count
+        let reach = v[i-4u64]*g.unit
+        let left = flare_clip(px-reach,g.w)
+        let right = flare_clip(std.f32.ceil(px+reach),g.w)
+        let top = flare_clip(py-reach-g.top.to_f32(),g.h)
+        let end = flare_clip(std.f32.ceil(py+reach-g.top.to_f32()),g.h)
+        for y in top..end {
+            let dy = (y+g.top).to_f32()+0.5f32-py
+            for x in left..right {
+                let d = flare_norm(x.to_f32()+0.5f32-px,dy)/g.unit
+                if d < v[first] || d > v[i-4u64] { continue }
+                let a = 0u64
+                let b = count-1u64
+                while a < b {
+                    let m = (a+b)/2u64
+                    if v[first+4u64*m] < d { a = m+1u64 } else { b = m }
+                }
+                let hi = first+4u64*a
+                let lo = if a == 0u64 { hi } else { hi-4u64 }
+                let t = if v[hi] > v[lo] { (d-v[lo])/(v[hi]-v[lo]) } else { 0.0f32 }
+                let at = (y*g.w+x).to_u64()*3u64
+                for k in 0u64..3u64 {
+                    light[at+k] += weight*openshopblood.fx_render_math.mix(v[lo+k+1u64],v[hi+k+1u64],t)
+                }
+            }
+        }
+    }
+    let streaks = v[i].to_i32()
+    i += 1u64
+    for _s in 0..streaks {
+        let px = openshopblood.fx_flare_math.point(g.cx,g.ax,g.nx,g.unit,v[i],v[i+1u64])
+        let py = openshopblood.fx_flare_math.point(g.cy,g.ay,g.ny,g.unit,v[i],v[i+1u64])
+        let sn = v[i+2u64]
+        let cs = v[i+3u64]
+        let half = v[i+4u64]
+        let edge = half*(1.0f32-v[i+5u64])
+        let width = v[i+6u64]
+        for y in 0..g.h {
+            let dy = (g.top+y).to_f32()+0.5f32-py
+            for x in 0..g.w {
+                let dx = x.to_f32()+0.5f32-px
+                let across = openshopblood.fx_flare_math.across(dx,dy,sn,cs,g.unit,width)
+                if std.f32.abs(across) > 4.0f32 { continue }
+                let along = std.f32.abs((dx*cs+dy*sn)/g.unit)
+                if along >= half { continue }
+                let t = std.num.max(0.0f32,(along-edge)/(half-edge))
+                let gain = weight*(1.0f32-openshopblood.fx_render_math.ease(t))*std.f32.exp(-across*across)
+                let at = (y*g.w+x).to_u64()*3u64
+                for k in 0u64..3u64 { light[at+k] += gain*v[i+7u64+k] }
+            }
+        }
+        i += 10u64
+    }
+    if !rays { return }
+    let n = v[i].to_u64()
+    i += 1u64
+    for j in 0u64..n {
+        let r = i+j*8u64
+        let sn = v[r]
+        let cs = v[r+1u64]
+        let start = v[r+2u64]*g.unit
+        let end = v[r+3u64]*g.unit
+        let sy = g.cy+start*sn
+        let ey = g.cy+end*sn
+        if std.num.max(sy,ey) < (g.top-1).to_f32() || std.num.min(sy,ey) > (g.top+g.h+1).to_f32() { continue }
+        let length = std.num.max(0.000001f32,end-start)
+        let last = -1
+        for step in 0..flare_clip(std.f32.ceil((end-start)/0.35f32),1000000) {
+            let rad = start+step.to_f32()*0.35f32
+            let px = g.cx+rad*cs
+            let py = g.cy+rad*sn
+            if px < 0.0f32 || px >= g.w.to_f32() || py < g.top.to_f32() || py >= (g.top+g.h).to_f32() { continue }
+            let at = (py.to_i32()-g.top)*g.w+px.to_i32()
+            if at == last { continue }
+            last = at
+            let t = (rad-start)/length
+            let gain = weight*std.num.min(1.0f32,std.num.max(0.0f32,std.num.min(t,1.0f32-t)/v[r+4u64]))
+            for k in 0u64..3u64 { light[at.to_u64()*3u64+k] += gain*v[r+5u64+k] }
+        }
+    }
+}
+
+// Bound scratch space to a strip, even for the three-level highlight blend.
+priv fn fx_flare_render(mut c: Canvas,p: FxFlare,b: SelectionBounds,strip: i32) {
+    let w = (b.x1-b.x0+1).to_f32()
+    let h = (b.y1-b.y0+1).to_f32()
+    let cx = b.x0.to_f32()+p.x.to_f32()*w
+    let cy = b.y0.to_f32()+p.y.to_f32()*h
+    let ax = b.x0.to_f32()+w*0.5f32-cx
+    let ay = b.y0.to_f32()+h*0.5f32-cy
+    let len = flare_norm(ax,ay)
+    if !std.f32.is_finite(len) { return }
+    let nx = if len > 0.000001f32 { -ay/len } else { 0.0f32 }
+    let ny = if len > 0.000001f32 { ax/len } else { 1.0f32 }
+    let stops = [10.0f32,50.0f32,75.0f32,100.0f32,125.0f32,150.0f32,200.0f32,300.0f32]
+    let level = p.brightness.to_f32()
+    let j = 1u64
+    while j < 7u64 && stops[j] < level { j += 1u64 }
+    let t = (level-stops[j-1u64])/(stops[j]-stops[j-1u64])
+    let flood = p.lens != 3 && j == 7u64 && t < 1.0f32
+    let id = p.lens*8+j.to_i32()
+    let lo = if t < 1.0f32 { flare_level(id-1) } else { [] }
+    let hi = if t > 0.0f32 { flare_level(id) } else { [] }
+    let before = if flood { flare_level(id-2) } else { [] }
+    let top = 0
+    while top < c.height {
+        let rows = std.num.min(strip,c.height-top)
+        let g = FlareGeometry { cx:cx,cy:cy,ax:ax,ay:ay,nx:nx,ny:ny,unit:w/800.0f32,w:c.width,h:rows,top:top }
+        let size = (rows*c.width).to_u64()
+        let light = Vec.filled(size*3u64,0.0f32)
+        if flood {
+            let a = Vec.filled(size*3u64,0.0f32)
+            let z = Vec.filled(size*3u64,0.0f32)
+            flare_draw(mut a,before,g,1.0f32,false)
+            flare_draw(mut light,lo,g,1.0f32,true)
+            flare_draw(mut z,hi,g,1.0f32,true)
+            for i in 0u64..light.len() {
+                let even = openshopblood.fx_render_math.mix(light[i],z[i],t)
+                let growth = openshopblood.fx_flare_math.flood_growth(t,a[i],light[i])
+                light[i] = if z[i] <= light[i] { even } else { std.num.min(z[i],std.num.max(even,growth)) }
+            }
+        } else {
+            flare_draw(mut light,lo,g,1.0f32-t,true)
+            flare_draw(mut light,hi,g,t,true)
+        }
+        for i in 0u64..size {
+            let at = (top*c.width).to_u64()+i
+            if c.pixels[at]>>24 == 0u32 { continue }
+            let rgb = fx_rgba(c.pixels[at])
+            for k in 0u64..3u64 {
+                let v = std.num.max(0.0f32,std.num.min(1.0f32,light[i*3u64+k]))
+                rgb[k] = openshopblood.fx_flare_math.screen(rgb[k],v)
+            }
+            c.pixels[at] = fx_straight_pack(rgb)
+        }
+        top += rows
+    }
+}

@@ -1,0 +1,78 @@
+namespace openshopblood
+
+priv fn arrow_params(cmd: ShapeCommand) -> bool {
+    !cmd.arrowStart.is_none() || !cmd.arrowEnd.is_none() || !cmd.arrowWidth.is_none() ||
+        !cmd.arrowLength.is_none() || !cmd.arrowConcavity.is_none()
+}
+
+priv fn arrow_defaults(mut sh: ShapeSpec) {
+    if sh.arrow_width == 0.0 { sh.arrow_width = 52.0 }
+    if sh.arrow_length == 0.0 { sh.arrow_length = 50.0 }
+}
+
+priv fn arrow_close(a: PathPoint, b: PathPoint) -> bool {
+    std.f64.abs(a.x-b.x) <= 1e-9 && std.f64.abs(a.y-b.y) <= 1e-9
+}
+
+priv fn arrow_polygon(points: [PathPoint], dedup: bool) -> VectorContour {
+    let knots: Vec<VectorKnot> = []
+    for p in points {
+        if dedup && !knots.is_empty() && arrow_close(p,knots[knots.len()-1u64].anchor) { continue }
+        knots.push(vm_knot(p.x,p.y,0.0,0.0))
+    }
+    if dedup && knots.len() > 1u64 && arrow_close(knots[0].anchor,knots[knots.len()-1u64].anchor) {
+        let _ = knots.pop() catch { std.NotFound { .. } => return VectorContour { knots,closed: true,op: 1 } }
+    }
+    VectorContour { knots, closed: true, op: 1 }
+}
+
+priv fn shape_parts(sh: ShapeSpec) -> Option<Vec<VectorContour>> {
+    if sh.kind != .Line || (!sh.arrow_start && !sh.arrow_end) {
+        let part = shape_outline(sh)?
+        return .Some([move part])
+    }
+    let delta = tr_sub(sh.b,sh.a)
+    let distance = tr_len(delta)
+    if !std.f64.is_finite(distance) || distance < 1.0-1e-9 || sh.weight < 0.0 { return .None }
+    let u = PathPoint { x: delta.x/distance,y: delta.y/distance }
+    let v = PathPoint { x: -u.y,y: u.x }
+    let both = sh.arrow_start && sh.arrow_end
+    let size = std.num.min(std.num.max(0.1,sh.arrow_length),distance*(if both { 0.49 } else { 0.9 }))
+    let width = std.num.max(sh.arrow_width,0.1)
+    let notch = sh.concavity/100.0
+    let reach = openshopblood.shape_math.reach(size,notch,sh.weight,width)
+    let cap = if both { distance/2.0 } else { distance }
+    let inset = tr_mul(u,std.num.min(reach,cap))
+    let a = if sh.arrow_start { tr_add(sh.a,inset) } else { sh.a }
+    let b = if sh.arrow_end { tr_sub(sh.b,inset) } else { sh.b }
+    let shaft = tr_mul(v,sh.weight/2.0)
+    let wing = tr_mul(v,width/2.0)
+    let axis = tr_mul(u,size)
+    let start = tr_add(sh.a,axis)
+    let end = tr_sub(sh.b,axis)
+    let parts: Vec<VectorContour> = []
+    if reach <= cap && size*(1.0-notch) <= distance {
+        let pts: Vec<PathPoint> = [tr_add(a,shaft)]
+        if sh.arrow_start {
+            pts.push(tr_add(start,wing)); pts.push(sh.a); pts.push(tr_sub(start,wing))
+        }
+        pts.push(tr_sub(a,shaft)); pts.push(tr_sub(b,shaft))
+        if sh.arrow_end {
+            pts.push(tr_sub(end,wing)); pts.push(sh.b); pts.push(tr_add(end,wing))
+        }
+        pts.push(tr_add(b,shaft))
+        parts.push(arrow_polygon(pts,true))
+    } else {
+        // With negative concavity the backs can cross. Keep the head polygons
+        // separate so the overlap is a union rather than a self-intersection.
+        parts.push(arrow_polygon([tr_add(a,shaft),tr_add(b,shaft),tr_sub(b,shaft),tr_sub(a,shaft)],false))
+        let bend = tr_mul(axis,notch)
+        if sh.arrow_start {
+            parts.push(arrow_polygon([sh.a,tr_add(start,wing),tr_sub(start,bend),tr_sub(start,wing)],false))
+        }
+        if sh.arrow_end {
+            parts.push(arrow_polygon([sh.b,tr_add(end,wing),tr_add(end,bend),tr_sub(end,wing)],false))
+        }
+    }
+    .Some(move parts)
+}

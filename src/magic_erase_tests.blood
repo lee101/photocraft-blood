@@ -1,0 +1,66 @@
+namespace openshopblood
+
+test "Magic Eraser hard selection limits search but holes do not stop the flood" {
+    let .Some(d) = Document.new(5,1,0xffab3412u32) else { assert false }
+    d.selection.active = true
+    d.selection.mask = [0u8,255,0,255,0]
+    d.layers.layers[0].locked = true
+    d.layers.layers[0].protection = 5u32
+    let c = MagicEraseCommand { x: 0.9,y: 0.1,antiAlias: false }
+    let .Some(miss) = magic_erase(mut d,c,0u32) else { assert false }
+    assert !miss.erased && d.layers.layers[0].locked
+    c.x = 1.1
+    let .Some(hit) = magic_erase(mut d,c,0u32) else { assert false }
+    assert hit.erased && hit.damage[0] == 1 && hit.damage[2] == 3
+    assert !d.layers.layers[0].locked && d.layers.layers[0].name == "Layer 0"
+    assert d.layers.layers[0].canvas.pixels[1] == 0u32 && d.layers.layers[0].canvas.pixels[3] == 0u32
+    assert d.layers.layers[0].canvas.pixels[2] == 0xffab3412u32
+}
+
+test "Magic Eraser fringe is one pixel wide and opacity is quantized before blending" {
+    let .Some(d) = Document.new(3,1,0xff350000u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[0] = 0xff000000u32
+    let c = MagicEraseCommand { x: 0.0,y: 0.0,tolerance: 0.0f32,opacity: 50.0f32 }
+    let .Some(hit) = magic_erase(mut d,c,0u32) else { assert false }
+    assert hit.damage[2] == 2
+    assert d.layers.layers[0].canvas.pixels[0] == 0x7f000000u32
+    assert d.layers.layers[0].canvas.pixels[1] == 0xbf350000u32
+    assert d.layers.layers[0].canvas.pixels[2] == 0xff350000u32
+}
+
+test "Magic Eraser preserves alpha on transparency lock and rejects invalid options" {
+    let .Some(d) = Document.new(1,1,0x74102030u32) else { assert false }
+    d.layers.layers[0].locked = true
+    d.layers.layers[0].protection = 1u32
+    let c = MagicEraseCommand { x: 0.0,y: 0.0,opacity: 0.0f32 }
+    assert magic_erase(mut d,c,0u32).is_none()
+    c.opacity = 100.0f32
+    c.tolerance = 256.0f32
+    assert magic_erase(mut d,c,0u32).is_none()
+    c.tolerance = 32.0f32
+    assert magic_erase(mut d,c,0x678adcu32).is_some()
+    assert d.layers.layers[0].canvas.pixels[0] == 0x74678adcu32
+}
+
+test "Magic Eraser compares inverted process levels and promotes a flat CMYK layer only after a hit" {
+    assert magic_process(0x80ff8000u32,73u32) == 0x49804000u32
+    let .Some(d) = Document.new(3,2,0x80ff8000u32) else { assert false }
+    assert cmyk_finish(mut d)
+    let c = MagicEraseCommand { x: -0.1,y: 0.0,opacity: 50.0f32 }
+    let .Some(miss) = magic_erase(mut d,c,0u32) else { assert false }
+    assert !miss.erased && !press_stack(d.layers)
+    c.x = 1.0
+    let .Some(hit) = magic_erase(mut d,c,0u32) else { assert false }
+    assert hit.erased && d.refresh_composite() && press_valid(d)
+    assert d.layers.layers[0].process[1] == 0x80ff8000u32
+    assert d.layers.layers[0].canvas.pixels[1]>>24 == 128u32
+}
+
+test "Locked Gray Magic Eraser blends the native background luminance" {
+    let .Some(d) = Document.new(1,1,0xff000000u32) else { assert false }
+    d.channels.gray = true
+    d.layers.layers[0].protection = 1u32
+    let c = MagicEraseCommand { x: 0.0,y: 0.0 }
+    assert magic_erase(mut d,c,0xff0000u32).is_some()
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff4c4c4cu32
+}

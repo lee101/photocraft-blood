@@ -1,0 +1,59 @@
+namespace openshopblood
+
+priv fn fx_tile_color(color: [f64; 4]) -> u32 {
+    fx_straight_pack([color[0].to_f32(),color[1].to_f32(),color[2].to_f32(),color[3].to_f32()])
+}
+
+// The reference tests pixel centers in f32. Adding the offset to an
+// endpoint instead can round across a half-pixel, changing the winner.
+priv fn fx_tile_edge(span: i32,offset: f32,origin: f32,limit: f32) -> i32 {
+    let edge = std.f32.floor(origin+offset+limit+0.5f32).to_i32()
+    edge = std.num.max(0,std.num.min(span,edge))
+    while edge > 0 && openshopblood.fx_tiles_math.local((edge-1).to_f32(),offset,origin) >= limit { edge -= 1 }
+    while edge < span && openshopblood.fx_tiles_math.local(edge.to_f32(),offset,origin) < limit { edge += 1 }
+    edge
+}
+
+priv fn fx_tile_sample(x: i32,offset: f32,lo: i32,hi: i32) -> i32 {
+    fx_edge_index(std.f32.floor(openshopblood.fx_tiles_math.sample(x.to_f32(),offset)).to_i32(),lo,hi,false)
+}
+
+priv fn fx_tiles(src: [u32],mut c: Canvas,item: SmartFilter,b: SelectionBounds) {
+    let w = b.x1-b.x0+1
+    let h = b.y1-b.y0+1
+    let size = std.num.max(1.0f32,std.num.min(w,h).to_f32()/item.params.levels.to_f32())
+    let reach = fx_strength(item).to_f32()/100.0f32*size
+    let seed = item.params.seed
+    let fill = fx_tile_color(if item.pattern_mode == 1 { item.ink } else { item.paper })
+    if item.pattern_mode != 3 {
+        for y in b.y0..b.y1+1 {
+            for x in b.x0..b.x1+1 {
+                let i = (y*c.width+x).to_u64()
+                c.pixels[i] = if item.pattern_mode == 2 { src[i]^0xffffffu32 } else { fill }
+            }
+        }
+    }
+    // Draw once in row-major order. Later tiles overwrite earlier ones,
+    // always reading from the original, including the clipped final tiles.
+    let gy = 0i32
+    while gy.to_f32()*size < h.to_f32() {
+        let gx = 0i32
+        while gx.to_f32()*size < w.to_f32() {
+            let ox = openshopblood.fx_tiles_math.shift(fx_hash01(gx,gy,31u64,seed),reach)
+            let oy = openshopblood.fx_tiles_math.shift(fx_hash01(gx,gy,32u64,seed),reach)
+            let x0 = b.x0+fx_tile_edge(w,ox,gx.to_f32()*size,0.0f32)
+            let x1 = b.x0+fx_tile_edge(w,ox,gx.to_f32()*size,size)
+            let y0 = b.y0+fx_tile_edge(h,oy,gy.to_f32()*size,0.0f32)
+            let y1 = b.y0+fx_tile_edge(h,oy,gy.to_f32()*size,size)
+            for y in y0..y1 {
+                let row = fx_tile_sample(y,oy,b.y0,b.y1)*c.width
+                for x in x0..x1 {
+                    let sx = fx_tile_sample(x,ox,b.x0,b.x1)
+                    c.pixels[(y*c.width+x).to_u64()] = src[(row+sx).to_u64()]
+                }
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+}

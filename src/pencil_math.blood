@@ -1,0 +1,9 @@
+namespace openshopblood.pencil_math
+
+pub fn covers(v_a: u32, v_b: u32, v_limit: u32, v_flipped: bool) -> bool {
+    ((((v_a * v_a) + (v_b * v_b)) <= v_limit) != v_flipped)
+}
+
+pub fn progress(v_cell: f64, v_start: f64, v_span: f64) -> f64 {
+    ((v_cell - v_start) / v_span)
+}

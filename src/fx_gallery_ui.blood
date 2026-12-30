@@ -1,0 +1,97 @@
+namespace openshopblood
+
+priv fn fx_gallery_controls(f: OsFilter) -> i32 {
+    if f == .TiltShift { 5 } else if f == .FieldBlur { 3 } else if f == .SpinBlur { 6 } else { 8 }
+}
+
+priv fn fx_gallery_setting(f: OsFilter,i: i32) -> str {
+    if i == 0 { return "< Center X >" }
+    if i == 1 { return "< Center Y >" }
+    if f == .TiltShift {
+        if i == 2 { return "< Angle >" }
+        if i == 3 { return "< Focus >" }
+        return "< Transition >"
+    }
+    match i {
+        2 => "< Pin list >", 3 => "< Radius X >", 4 => "< Radius Y >",
+        5 => "< Angle >", 6 => "< Roundness >", _ => "< Feather >",
+    }
+}
+
+priv fn fx_gallery_label(item: SmartFilter,panel: FxPanel,slot: i32) -> str {
+    if item.kind == .PathBlur { return fx_path_label(item.gallery,panel,slot) }
+    let g = item.gallery
+    let j = panel.pin%g.pins.len()
+    let p = g.pins[j]
+    if slot == 1 && item.kind == .SpinBlur { return "${std.json.encode(p.blur)} deg" }
+    if slot == 1 { return "- ${std.json.encode(p.blur)} px +" }
+    if slot == 2 {
+        if item.kind == .TiltShift { return "" }
+        return "Pin ${j+1u64}/${g.pins.len()}"
+    }
+    let i = panel.gallery_control%fx_gallery_controls(item.kind)
+    if slot == 5 { return fx_gallery_setting(item.kind,i) }
+    if i == 0 { return "${type_round(p.x*100.0)}%" }
+    if i == 1 { return "${type_round(p.y*100.0)}%" }
+    if item.kind == .TiltShift {
+        if i == 2 { return "${type_round(p.angle)} deg" }
+        if i == 3 { return "${type_round(g.focus*100.0)}%" }
+        return "${type_round(g.transition*100.0)}%"
+    }
+    match i {
+        2 => "- Delete / Add +", 3 => "${type_round(p.radiusX*100.0)}%",
+        4 => "${type_round(p.radiusY*100.0)}%", 5 => "${type_round(p.angle)} deg",
+        6 => "${type_round(p.roundness)}%", _ => "${type_round(p.feather*100.0)}%",
+    }
+}
+
+priv fn fx_gallery_percent(old: f64,n: i32,lo: i32,hi: i32) -> f64 {
+    std.num.min(hi,std.num.max(lo,type_round(old*100.0)+n)).to_f64()/100.0
+}
+
+priv fn fx_gallery_step(mut panel: FxPanel,mut item: SmartFilter,slot: i32,step: i32,fine: bool) -> bool {
+    if item.kind == .PathBlur { return fx_path_step(mut panel,mut item,slot,step,fine) }
+    let count = item.gallery.pins.len()
+    let j = panel.pin%count
+    let controls = fx_gallery_controls(item.kind)
+    let i = panel.gallery_control%controls
+    if slot == 2 {
+        panel.pin = (j.to_i32()+count.to_i32()+step).to_u64()%count
+        return false
+    }
+    if slot == 5 {
+        panel.gallery_control = (i+controls+step)%controls
+        return false
+    }
+    let p = item.gallery.pins[j]
+    if slot == 1 {
+        let delta = if fine { 0.1 } else { 1.0 }
+        p.blur = std.num.min(if item.kind == .SpinBlur { 360.0 } else { 500.0 },std.num.max(0.0,std.f64.round(10.0*(p.blur+step.to_f64()*delta))/10.0))
+    } else if i == 0 { p.x = fx_gallery_percent(p.x,step,0,100) }
+    else if i == 1 { p.y = fx_gallery_percent(p.y,step,0,100) }
+    else if item.kind == .TiltShift {
+        if i == 2 { p.angle = std.num.max(-90.0,std.num.min(90.0,p.angle+step.to_f64())) }
+        else if i == 3 { item.gallery.focus = fx_gallery_percent(item.gallery.focus,step,0,100) }
+        else { item.gallery.transition = fx_gallery_percent(item.gallery.transition,step,1,100) }
+    } else if i == 2 {
+        if step > 0 && count < 1024u64 {
+            p.x = if p.x >= 0.75 { p.x-0.25 } else { p.x+0.25 }
+            if item.kind == .FieldBlur { p.blur = 0.0 }
+            item.gallery.explicit = true
+            item.gallery.pins.push(p)
+            panel.pin = count
+        } else if step < 0 && count > 1u64 {
+            let _ = item.gallery.pins.remove(j) catch { std.NotFound { .. } => return false }
+            panel.pin = j%(count-1u64)
+        } else { return false }
+        item.params.radius = type_round(item.gallery.pins[0].blur)
+        return true
+    } else if i == 3 { p.radiusX = fx_gallery_percent(p.radiusX,step,1,100) }
+    else if i == 4 { p.radiusY = fx_gallery_percent(p.radiusY,step,1,100) }
+    else if i == 5 { p.angle = std.num.max(-180.0,std.num.min(180.0,p.angle+step.to_f64())) }
+    else if i == 6 { p.roundness = std.num.min(100.0,std.num.max(0.0,p.roundness+step.to_f64())) }
+    else { p.feather = fx_gallery_percent(p.feather,step,0,99) }
+    item.gallery.pins[j] = p
+    item.params.radius = type_round(item.gallery.pins[0].blur)
+    true
+}

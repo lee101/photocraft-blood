@@ -1,0 +1,67 @@
+namespace openshopblood
+
+priv fn fx_screen_valid(item: SmartFilter) -> bool {
+    let radius = fx_detail_radius(item)
+    for v in item.screen { if !(std.f64.abs(v) <= 10000.0) { return false } }
+    radius >= 4.0 && radius <= 127.0
+}
+
+priv fn fx_pixel_update(mut item: SmartFilter,p: FxDetailArgs,replace: bool,smart: bool) -> bool {
+    if item.kind == .Pixelate {
+        let side = p.cellSize ?? (if replace { 10.0 } else { fx_detail_radius(item) })
+        if !(side >= 2.0 && side <= 200.0) { return false }
+        item.radius_px = .Some(side)
+        item.params.radius = std.f32.floor(side.to_f32()+0.5f32).to_i32()
+        return true
+    }
+    let radius = p.maxRadius ?? (if replace { 8.0 } else { fx_detail_radius(item) })
+    if smart && (radius < 4.0 || radius > 127.0) { return false }
+    if std.f64.abs(radius-std.f64.trunc(radius)) != 0.5 { radius = std.f64.round(radius) }
+    radius = std.num.max(4.0,std.num.min(127.0,radius))
+    item.radius_px = .Some(radius)
+    item.params.radius = type_round(radius)
+    if replace { item.screen = [108.0,162.0,90.0,45.0] }
+    item.screen[0] = p.channel1 ?? item.screen[0]
+    item.screen[1] = p.channel2 ?? item.screen[1]
+    item.screen[2] = p.channel3 ?? item.screen[2]
+    item.screen[3] = p.channel4 ?? item.screen[3]
+    fx_screen_valid(item)
+}
+
+priv fn fx_screen_reply(item: SmartFilter,radius: str) -> str {
+    let values: Vec<f64> = []
+    for v in item.screen { values.push(v.to_f32().to_f64()) }
+    let angles = std.json.encode(values)
+    "{\"filter\":\"colorHalftone\",\"maxRadius\":$radius,\"angles\":$angles}"
+}
+
+priv fn fx_write_screen(mut out: std.bytes.Bytes,item: SmartFilter) {
+    fx_long(mut out,"Rds ",type_round(fx_detail_radius(item)))
+    let keys = ["Ang1","Ang2","Ang3","Ang4"]
+    for i in 0u64..4u64 {
+        let angle = std.f64.round(item.screen[i]).to_i32()
+        fx_long(mut out,keys[i],std.num.max(-360,std.num.min(360,angle)))
+    }
+}
+
+priv fn fx_read_screen(d: [u8],mut r: TyReader,mut item: SmartFilter,n: u64) -> Option<()> {
+    if n != 5u64 { return .None }
+    let seen = 0u32
+    for _i in 0u64..n {
+        let key = r.id(d,false)?
+        if r.id(d,true)? != "long" { return .None }
+        let v = fx_read_num(d,mut r,"long")?
+        if key == "Rds " {
+            if v < 4 || v > 127 { return .None }
+            item.params.radius = v
+            seen |= 16u32
+        } else {
+            let index = match key { "Ang1" => 0u64, "Ang2" => 1u64, "Ang3" => 2u64, "Ang4" => 3u64, _ => return .None }
+            if v < -360 || v > 360 { return .None }
+            item.screen[index] = v.to_f64()
+            seen |= 1u32<<index.to_u32()
+        }
+    }
+    if seen != 31u32 { return .None }
+    .Some(())
+}

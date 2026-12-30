@@ -1,0 +1,50 @@
+namespace openshopblood
+
+test "RGB component target validation and edits respect the active raster lock" {
+    let .Some(d) = Document.new(12,8,0xff184576u32) else { assert false }
+    let s = ChannelCommand { op: "channel.target",colors: .Some([2,0]) }
+    assert channel_target(mut d,s)
+    s.colors = .Some([1,3])
+    assert !channel_target(mut d,s)
+    s.colors = .Some([])
+    assert !channel_target(mut d,s)
+    assert d.channels.components == 5u32 && d.channels.eyes == 5u32
+    let i = d.layers.add("Raster",0xff184576u32)
+    assert i == 1 && d.select_layer(i)
+    assert d.set_layer_locked(i,true)
+    let fill = InkPaint { op: "edit.fill",contents: "white" }
+    assert ink_paint(mut d,fill,0u32,0xffffffu32).is_none()
+    assert d.layers.layers[1].canvas.pixels[0] == 0xff184576u32
+    assert d.set_layer_locked(i,false)
+    assert ink_paint(mut d,fill,0u32,0xffffffu32).is_some()
+    assert d.layers.layers[1].canvas.pixels[0] == 0xffff45ffu32
+    assert d.select_layer(0) && d.set_layer_locked(0,true)
+    assert d.layers.layers[0].protection == 5u32
+    assert ink_paint(mut d,fill,0u32,0xffffffu32).is_some()
+}
+
+test "RGB visibility leaves the stored sample and the targeted set independent" {
+    let .Some(d) = Document.new(3,1,0xff123456u32) else { assert false }
+    assert component_pick(mut d.channels,2u32)
+    let gray: Vec<u32> = []
+    channel_screen(d,mut gray)
+    assert gray[0] == 0xff343434u32
+    component_visible(mut d.channels,4u32,.Some(true),false)
+    let duo: Vec<u32> = []
+    channel_screen(d,mut duo)
+    assert duo[0] == 0xff003456u32
+    assert d.channels.components == 2u32 && d.composite.pixels[0] == 0xff123456u32
+}
+
+test "RGB fills preserve hidden samples, partial alpha and all other layers" {
+    let .Some(d) = Document.new(3,1,0xff739ccau32) else { assert false }
+    let i = d.layers.add("Paint",0x60123456u32)
+    assert i == 1 && d.select_layer(i)
+    d.layers.layers[1].canvas.pixels[1] = 0x00123456u32
+    assert component_pick(mut d.channels,4u32)
+    let fill = InkPaint { op: "edit.fill",contents: "white" }
+    assert ink_paint(mut d,fill,0u32,0xffffffu32).is_some()
+    assert d.layers.layers[1].canvas.pixels[0] == 0x601234ffu32
+    assert d.layers.layers[1].canvas.pixels[1] == 0x00123456u32
+    assert d.layers.layers[0].canvas.pixels[0] == 0xff739ccau32
+}

@@ -1,0 +1,245 @@
+namespace openshopblood
+
+priv struct AbrPreset {
+    tip_name: str = "",
+    capture_size: bool = true,
+    name: str,
+    size: i32,
+    hardness: i32 = 100,
+    ratio: i32 = 100,
+    angle: i32 = 0,
+    spacing: f32,
+    aliased: bool = false,
+    sample: Option<u64> = .None,
+    settings: str = "",
+    captured: bool = false,
+    pattern: Option<u64> = .None,
+    secondary: Option<u64> = .None,
+    ordinal: u64 = 0u64,
+    folder: Vec<str> = [],
+    mode: str = "",
+}
+
+priv struct AbrLibrary {
+    factory: bool = false,
+    patterns: Vec<AbrPattern> = [],
+    smaller_texture: bool = false,
+    samples: Vec<TipGrid> = [],
+    partial: bool = false,
+    preview: Vec<u32> = [],
+    presets: Vec<AbrPreset> = [],
+    index: u64 = 0u64,
+    skipped: u64 = 0u64,
+    reduced: bool = false,
+}
+
+priv fn abr_unicode(data: [u8],mut r: PsdCursor,limit: u64) -> Option<str> {
+    let n = psd_take(data,mut r,4u64).to_u64()
+    if r.bad || n > limit { return .None }
+    let name = psd_sub(mut r,n*2u64)
+    if name.bad { return .None }
+    while name.end > name.pos && data[name.end-1u64] == 0u8 && data[name.end-2u64] == 0u8 { name.end -= 2u64 }
+    let s = ""
+    while name.pos < name.end {
+        let u = psd_take(data,mut name,2u64)
+        if u >= 0xd800u32 && u < 0xdc00u32 && name.pos < name.end {
+            let lo = psd_take(data,mut name,2u64)
+            if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                u = 65536u32+((u-0xd800u32)<<10)+(lo-0xdc00u32)
+            } else { name.pos -= 2u64 }
+        }
+        std.text.push_scalar(mut s,u)
+    }
+    .Some(move s)
+}
+
+// Filter in source row order before rounding back to PhotoCraft's 16-bit tile.
+priv fn abr_grid(raw: [u8],w: i32,h: i32,wide: bool) -> TipGrid {
+    let k = openshopblood.abr_math.ratio(std.num.max(w,h).to_f32())
+    let nx = std.num.max(1,(w.to_f32()/k+0.5f32).to_i32())
+    let ny = std.num.max(1,(h.to_f32()/k+0.5f32).to_i32())
+    let grid = TipGrid { w: nx,h: ny,pixels: Vec.with_capacity((nx*ny).to_u64()) }
+    if nx == w && ny == h {
+        if wide {
+            for i in 0u64..(w*h).to_u64() {
+                let v = raw[2u64*i].to_u32()*256u32+raw[2u64*i+1u64].to_u32()
+                grid.pixels.push(v.to_f32()/65535.0f32)
+            }
+        } else {
+            for v in raw { grid.pixels.push(v.to_f32()/255.0f32) }
+        }
+        return grid
+    }
+    for y in 0..ny {
+        for x in 0..nx {
+            let sum = 0.0f32
+            let count = 0i32
+            for yy in (y*h/ny)..((y+1)*h/ny) {
+                for xx in (x*w/nx)..((x+1)*w/nx) {
+                    let i = (yy*w+xx).to_u64()
+                    sum += if wide { (raw[2u64*i].to_u32()*256u32+raw[2u64*i+1u64].to_u32()).to_f32()/65535.0f32 }
+                        else { raw[i].to_f32()/255.0f32 }
+                    count += 1
+                }
+            }
+            let value = openshopblood.abr_math.density(sum,count.to_f32()).to_u32()
+            grid.pixels.push(value.to_f32()/65535.0f32)
+        }
+    }
+    grid
+}
+
+priv fn abr_record(data: [u8],mut r: PsdCursor,kind: u32,version: u32,number: u64,mut book: AbrLibrary,mut budget: u64) -> Option<AbrPreset> {
+    let _ = psd_take(data,mut r,4u64)
+    let spacing = openshopblood.abr_math.spacing(psd_take(data,mut r,2u64).to_f32())
+    if kind == 1u32 {
+        let size = psd_take(data,mut r,2u64).to_i32()
+        let ratio = psd_take(data,mut r,2u64).to_i32()
+        let angle = psd_take(data,mut r,2u64).to_i32()
+        if angle >= 32768 { angle -= 65536 }
+        let hard = psd_take(data,mut r,2u64).to_i32()
+        if r.bad { return .None }
+        return .Some(AbrPreset { name: "$size px Round",size: std.num.max(1,size),spacing,angle,
+            ratio: std.num.max(1,std.num.min(100,ratio)),hardness: std.num.min(100,hard) })
+    }
+    if kind != 2u32 { return .None }
+    let name = if version == 2u32 { std.text.trim(abr_unicode(data,mut r,4096u64)?) } else { "" }
+    let tip_name = name.clone()
+    if name.is_empty() { name = "Sampled Brush $number" }
+    let aliased = psd_take(data,mut r,1u64) == 0u32
+    let _ = psd_sub(mut r,8u64)
+    let p = abr_plane(data,mut r,name,aliased,spacing,mut book,mut budget)?
+    p.tip_name = tip_name
+    .Some(move p)
+}
+
+priv fn abr_plane(data: [u8],mut r: PsdCursor,name: str,aliased: bool,spacing: f32,mut book: AbrLibrary,mut budget: u64) -> Option<AbrPreset> {
+    let top = psd_coord(data,mut r)
+    let left = psd_coord(data,mut r)
+    let h = psd_coord(data,mut r)-top
+    let w = psd_coord(data,mut r)-left
+    let depth = psd_take(data,mut r,2u64)
+    let compression = psd_take(data,mut r,1u64)
+    if r.bad || w <= 0i64 || h <= 0i64 || w > 8192i64 || h > 8192i64
+        || (depth != 8u32 && depth != 16u32) || compression > 1u32 { return .None }
+    let pixels = (w*h).to_u64()
+    if pixels > budget { budget = 0u64; return .None }
+    budget -= pixels
+    let rect = PsdRect { x: 0,y: 0,w: w.to_i32()*(depth/8u32).to_i32(),h: h.to_i32() }
+    // An ABR record can have alignment padding after the plane. Limit the
+    // PSD decoder to the actual payload and avoid copying uncompressed data.
+    let grid = if compression == 0u32 {
+        let span = psd_sub(mut r,pixels*(depth/8u32).to_u64())
+        if span.bad { return .None }
+        abr_grid(data[span.pos..span.end],w.to_i32(),h.to_i32(),depth == 16u32)
+    } else {
+        let raw = abr_rle(data,mut r,rect)?
+        abr_grid(raw,w.to_i32(),h.to_i32(),depth == 16u32)
+    }
+    let sample = book.samples.len()
+    book.samples.push(move grid)
+    if w > 2500i64 || h > 2500i64 { book.reduced = true }
+    .Some(AbrPreset { name: name.clone(),spacing,size: std.num.max(w,h).to_i32(),aliased,sample: .Some(sample) })
+}
+
+priv fn abr_read(data: [u8]) -> Option<AbrLibrary> {
+    let r = PsdCursor { pos: 0u64,end: data.len,bad: false,little: false }
+    let version = psd_take(data,mut r,2u64)
+    if version >= 6u32 && version <= 10u32 { return abr_sections(data,mut r) }
+    if version != 1u32 && version != 2u32 { return .None }
+    let count = psd_take(data,mut r,2u64).to_u64()
+    let book = AbrLibrary {}
+    let budget = 134217728u64
+    for i in 0u64..count {
+        if r.pos == r.end { book.skipped += count-i; break }
+        let kind = psd_take(data,mut r,2u64)
+        let length = psd_take(data,mut r,4u64).to_u64()
+        if r.bad { return .None }
+        let body = psd_sub(mut r,length)
+        if body.bad { book.skipped += count-i; break }
+        let number = book.presets.len()+1u64
+        if abr_record(data,mut body,kind,version,number,mut book,mut budget) is .Some(p) {
+            book.presets.push(move p)
+        } else {
+            if budget == 0u64 { return .None }
+            book.skipped += 1u64
+        }
+    }
+    if book.presets.is_empty() { return .None }
+    .Some(move book)
+}
+
+@derive(std.Json)
+priv struct AbrSettings {
+    size: i32,
+    hardness: f32,
+    roundness: f32,
+    spacing: f32,
+    angle: i32,
+    aliased: bool,
+    tip: std.json.Value,
+}
+
+priv fn abr_encode_tile(t: TipGrid) -> Option<str> {
+    let bytes = std.bytes.Bytes.with_capacity(t.pixels.len()*2u64)
+    for v in t.pixels { bytes.push_u16_le((v*65535.0f32+0.5f32).to_u16()) }
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    let encoded = Vec.filled(std.enc.base64_encoded_len(raw.len(),.Standard),0u8)
+    let _ = std.enc.base64_encode_into(raw,.Standard,mut encoded)
+    let data = std.text.from_utf8_slice(encoded) catch { _ => return .None }
+    .Some(move data)
+}
+
+priv fn abr_bitmap(book: AbrLibrary,sample: Option<u64>) -> Option<std.json.Value> {
+    let tip = std.json.Value.Str { value: "round" }
+    if sample is .Some(index) {
+        let t = book.samples[index]
+        let data = abr_encode_tile(t)?
+        tip = std.json.decode<std.json.Value>("{\"sampled\":{\"width\":${t.w},\"height\":${t.h},\"data\":\"$data\"}}") catch { _ => return .None }
+    }
+    .Some(move tip)
+}
+
+priv fn abr_settings(book: AbrLibrary,p: AbrPreset) -> Option<AbrSettings> {
+    let tip = abr_bitmap(book,p.sample)?
+    .Some(AbrSettings { size: p.size,hardness: p.hardness.to_f32()/100.0f32,roundness: p.ratio.to_f32()/100.0f32,
+        spacing: p.spacing,angle: p.angle,aliased: p.aliased,tip: move tip })
+}
+
+priv fn abr_open(path: str) -> Option<AbrLibrary> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(path,268435456u64) catch { _ => return .None }
+    abr_read(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn abr_export(path: str) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let .Some(book) = abr_open(path) else { std.sys.Stdio.eprintln("No readable ABR brushes"); return 1u8 }
+    if book.skipped > 0u64 { std.sys.Stdio.eprintln("Skipped ${book.skipped} records") }
+    if book.reduced { std.sys.Stdio.eprintln("Reduced tips larger than 2500 px") }
+    if book.smaller_texture { std.sys.Stdio.eprintln("Reduced textures larger than 1024 px") }
+    if book.partial { std.sys.Stdio.eprintln("Some ABR settings could not be imported") }
+    for p in book.presets {
+        let .Some(b) = abr_settings(book,p) else { return 1u8 }
+        let name = std.json.encode(p.name)
+        let brush = std.json.encode(b)
+        if !p.settings.is_empty() {
+            let settings = p.settings.clone()
+            if p.secondary.is_some() || p.pattern.is_some() {
+                let motion = std.json.decode<AbrMotion>(settings) catch { _ => return 1u8 }
+                if p.secondary.is_some() { motion.dualBrush.tip = abr_bitmap(book,p.secondary) }
+                if p.pattern is .Some(idx) {
+                    let g = book.patterns[idx].grid
+                    let .Some(encoded) = abr_encode_tile(g) else { return 1u8 }
+                    motion.texture.pattern.tile = .Some(GrainBitmap { width: g.w.to_u32(),height: g.h.to_u32(),
+                        data: .Str { value: move encoded } })
+                }
+                settings = std.json.encode(motion)
+            }
+            let head = settings[0u64..settings.len()-1u64]
+            brush = "$head,\"tip\":${std.json.encode(b.tip)}}"
+        }
+        let folder = std.json.encode(p.folder)
+        let mode = std.json.encode(blend_mode_name(abr_blend(p.mode)))
+        std.sys.Stdio.write_out("{\"name\":$name,\"folder\":$folder,\"captured\":${p.captured},\"mode\":$mode,\"brush\":$brush}\n") catch { _ => return 1u8 }
+    }
+    0u8
+}

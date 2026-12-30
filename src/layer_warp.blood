@@ -1,0 +1,197 @@
+namespace openshopblood
+
+priv struct WarpEdit {
+    index: u64,
+    extent: SizePlane = SizePlane {},
+    preview_cache: Option<TypeCache> = .None,
+    type_preview: Option<TypeSpec> = .None,
+    warp: Option<WarpSpec> = .None,
+    canvas: Canvas,
+    mask: Option<Canvas> = .None,
+    selection: Option<Selection> = .None,
+}
+
+priv fn warp_swap(mut doc: Document,mut change: WarpEdit) {
+    let i = change.index
+    if change.type_preview.is_some() {
+        std.mem.swap(mut doc.layers.layers[i].type_data,mut change.type_preview)
+    }
+    if std.mem.replace(mut doc.layers.layers[i].smart,.None) is .Some(obj) {
+        std.mem.swap(mut doc.layers.layers[i].extent,mut change.extent)
+        std.mem.swap(mut obj.warp,mut change.warp)
+        doc.layers.layers[i].smart = .Some(move obj)
+    }
+    std.mem.swap(mut doc.layers.layers[i].canvas,mut change.canvas)
+    if std.mem.replace(mut change.mask,.None) is .Some(mask) {
+        std.mem.swap(mut doc.layers.layers[i].mask,mut mask)
+        change.mask = .Some(move mask)
+        mask_rebuild(mut doc.layers.layers[i])
+    }
+    if std.mem.replace(mut change.selection,.None) is .Some(selection) {
+        std.mem.swap(mut doc.selection,mut selection)
+        change.selection = .Some(move selection)
+    }
+}
+
+priv fn warp_target(doc: Document,c: OutlineCommand) -> Option<u64> {
+    let i = if c.layer is .Some(id) { mask_index(doc.layers,id) } else { doc.active_layer() }
+    if mask_locked(doc.layers,i) { return .None }
+    let l = doc.layers.layers[i.to_u64()]
+    if c.smart_only && l.smart.is_none() { return .None }
+    if l.node.kind == .Type && l.type_data.is_some() && l.protection == 0u32 { return .Some(i.to_u64()) }
+    if (l.node.kind != .Raster && l.node.kind != .Smart) || !l.canvas.is_valid() || l.protection != 0u32 || l.vector.is_some() { return .None }
+    .Some(i.to_u64())
+}
+
+priv fn warp_content(canvas: Canvas,base: u32) -> Option<SelectionBounds> {
+    warp_content_bounds(canvas,base,24u32)
+}
+
+priv fn warp_content_bounds(canvas: Canvas,base: u32,shift: u32) -> Option<SelectionBounds> {
+    let b = SelectionBounds { x0: canvas.width,y0: canvas.height,x1: -1,y1: -1 }
+    for y in 0i32..canvas.height {
+        for x in 0i32..canvas.width {
+            if canvas.pixels[(y*canvas.width+x).to_u64()] >> shift == base { continue }
+            b.x0 = std.num.min(b.x0,x)
+            b.x1 = std.num.max(b.x1,x)
+            b.y0 = std.num.min(b.y0,y)
+            b.y1 = y
+        }
+    }
+    if b.x1 < 0 { return .None }
+    .Some(b)
+}
+
+priv fn warp_frame(doc: Document,i: u64,c: OutlineCommand) -> Option<SelectionBounds> {
+    if !c.rect.is_empty() {
+        if c.rect.len() != 4u64 { return .None }
+        for x in c.rect { if !(std.f64.abs(x) <= 1048576.0) { return .None } }
+        let b = SelectionBounds { x0: std.f64.round(c.rect[0]).to_i32(),y0: std.f64.round(c.rect[1]).to_i32(),
+            x1: std.f64.round(c.rect[2]).to_i32()-1,y1: std.f64.round(c.rect[3]).to_i32()-1 }
+        if b.x1 < b.x0 || b.y1 < b.y0 || b.x1-b.x0 >= 100000 || b.y1-b.y0 >= 100000 { return .None }
+        return .Some(b)
+    }
+    if doc.layers.layers[i].smart is .Some(obj) {
+        if obj.warp.is_some() { return smart_warp_frame(obj) }
+        // Smart bounds include nonzero RGB even if edge coverage rounded
+        // to zero alpha. Re-editing uses the stored unwarped frame.
+        let l = doc.layers.layers[i]
+        if !l.extent.pixels.is_empty() {
+            let b = size_coverage(l.extent,true,0u32)
+            if b.right > b.x {
+                return .Some(SelectionBounds { x0:b.x.to_i32(),y0:b.y.to_i32(),
+                    x1:(b.right-1i64).to_i32(),y1:(b.bottom-1i64).to_i32() })
+            }
+        }
+        if warp_content_bounds(l.canvas,0u32,0u32) is .Some(b) { return .Some(b) }
+        return smart_warp_frame(obj)
+    }
+    let b = warp_content(doc.layers.layers[i].canvas,0u32)?
+    if doc.selection.active {
+        let q = outline_bounds(doc.selection)?
+        b.x0 = std.num.max(b.x0,q.x0)
+        b.x1 = std.num.min(b.x1,q.x1)
+        b.y0 = std.num.max(b.y0,q.y0)
+        b.y1 = std.num.min(b.y1,q.y1)
+        if b.x1 < b.x0 || b.y1 < b.y0 { return .None }
+    }
+    .Some(b)
+}
+
+// Unlike Transform Selection, carried masks use the same folded stack as pixels.
+priv fn warp_carried(source: Canvas,base: u8,g: WarpGrid,filter: i32) -> Option<Canvas> {
+    let .Some(b) = warp_content(source,base.to_u32()) else { return .Some(source.clone()) }
+    let mesh = warp_geometry(b,g)?
+    let data = source.clone()
+    for p in mut data.pixels { p = 0xff000000u32 | (p >> 24) }
+    let out = Canvas.new(source.width,source.height)?
+    if !warp_rgba(data,mut out,b,mesh,filter) { return .None }
+    for p in mut out.pixels {
+        let a = p >> 24
+        p = mask_color((((p & 255u32)*a+base.to_u32()*(255u32-a)+127u32)/255u32).to_u8())
+    }
+    .Some(move out)
+}
+
+priv fn warp_mask_part(mask: Canvas,base: u8,sel: Selection,g: WarpGrid,filter: i32) -> Option<Canvas> {
+    let b = sel.bounds()?
+    let mesh = warp_geometry(b,g)?
+    let lifted = mask.clone()
+    let rest = mask.clone()
+    for k in 0u64..mask.pixels.len() {
+        let gray = mask.pixels[k] >> 24
+        let a = sel.mask[k].to_u32()
+        lifted.pixels[k] = (a << 24) | gray
+        rest.pixels[k] = 0xff000000u32 | ((gray*(255u32-a)+base.to_u32()*a+127u32)/255u32)
+    }
+    if !warp_rgba(lifted,mut rest,b,mesh,filter) { return .None }
+    for p in mut rest.pixels { p = mask_color((p & 255u32).to_u8()) }
+    .Some(move rest)
+}
+
+priv fn warp_edit(doc: Document,i: u64,b: SelectionBounds,g: WarpGrid,filter: i32,spec: WarpSpec) -> Option<WarpEdit> {
+    let l = doc.layers.layers[i]
+    if l.smart is .Some(obj) { return smart_warp_edit(doc,i,obj,spec,g,filter) }
+    let mesh = warp_geometry(b,g)?
+    let source = l.canvas
+    let rest = source.clone()
+    let edit = WarpEdit { index: i,canvas: Canvas.empty() }
+    if doc.selection.active {
+        if doc.selection.outside.is_some() { return .None }
+        let lifted = source.clone()
+        let mask = Canvas.new(source.width,source.height)?
+        for k in 0u64..source.pixels.len() {
+            let p = source.pixels[k]
+            let a = p >> 24
+            let amount = std.num.min(a,doc.selection.mask[k].to_u32())
+            lifted.pixels[k] = (p & 0xffffffu32) | (amount << 24)
+            rest.pixels[k] = if a == amount { 0u32 } else { (p & 0xffffffu32) | ((a-amount) << 24) }
+            mask.pixels[k] = mask_color(doc.selection.mask[k])
+        }
+        if !warp_rgba(lifted,mut rest,b,mesh,filter) { return .None }
+        if l.has_mask && l.mask_linked {
+            edit.mask = .Some(warp_mask_part(l.mask,l.mask_default,doc.selection,g,filter)?)
+        }
+        let moved = warp_carried(mask,0u8,g,1)?
+        let selection = Selection.new(source.width,source.height)?
+        for k in 0u64..moved.pixels.len() {
+            selection.mask[k] = (moved.pixels[k] >> 24).to_u8()
+            if selection.mask[k] != 0u8 { selection.active = true }
+        }
+        edit.selection = .Some(move selection)
+    } else {
+        for y in std.num.max(0,b.y0)..std.num.min(rest.height,b.y1+1) {
+            for x in std.num.max(0,b.x0)..std.num.min(rest.width,b.x1+1) {
+                rest.pixels[(y*rest.width+x).to_u64()] = 0u32
+            }
+        }
+        if !warp_rgba(source,mut rest,b,mesh,filter) { return .None }
+        if l.has_mask && l.mask_linked { edit.mask = .Some(warp_carried(l.mask,l.mask_default,g,filter)?) }
+    }
+    edit.canvas = move rest
+    .Some(move edit)
+}
+
+priv fn layer_warp(mut doc: Document,c: OutlineCommand) -> Option<str> {
+    let i = warp_target(doc,c)?
+    if doc.layers.layers[i].node.kind == .Type { return type_transform_warp(mut doc,c,i) }
+    if !c.offsets.is_empty() { return .None }
+    let b = warp_frame(doc,i,c)?
+    let cmd = c.clone()
+    cmd.rect.clear()
+    let spec = warp_parameters(cmd,b)?
+    let g = warp_spec_grid(spec)?
+    let id = doc.layers.layers[i].node.id
+    // Applying an identity to a Smart Object is an explicit clear, even
+    // when already flat. The interactive editor still ignores untouched grids.
+    let explicit_clear = doc.layers.layers[i].smart.is_some() && g.points.is_empty()
+    if !explicit_clear && !warp_changes(doc.layers.layers[i],spec,g)? { return .Some("{\"layer\":$id,\"changed\":false}") }
+    // RGB8 layer Warp maps every smooth choice to bilinear, unlike Transform Selection.
+    let filter = if c.interpolation == "nearest" { 0i32 } else { 1i32 }
+    let result = warp_edit(doc,i,b,g,filter,spec)?
+    warp_swap(mut doc,mut result)
+    doc.dirty = true
+    let frame: Vec<i32> = [b.x0,b.y0,b.x1+1,b.y1+1]
+    let rect = std.json.encode(frame)
+    .Some("{\"layer\":$id,\"changed\":true,\"rect\":$rect}")
+}

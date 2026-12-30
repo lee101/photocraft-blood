@@ -1,0 +1,17 @@
+namespace openshopblood.tiff_lab_math
+
+pub fn signed_chroma(v_pixel: u32) -> u32 {
+    (v_pixel ^ 32896)
+}
+
+pub fn paper(v_sample: u32, v_alpha: u32, v_white: u32) -> u32 {
+    ((((v_sample * v_alpha) + (v_white * (255 - v_alpha))) + 127) / 255)
+}
+
+pub fn flatten(v_pixel: u32) -> u32 {
+    let v_alpha = (v_pixel >> 24)
+    let v_l = paper(((v_pixel >> 16) & 255), v_alpha, 255)
+    let v_a = paper(((v_pixel >> 8) & 255), v_alpha, 128)
+    let v_b = paper((v_pixel & 255), v_alpha, 128)
+    ((((255 << 24) | (v_l << 16)) | (v_a << 8)) | v_b)
+}

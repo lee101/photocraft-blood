@@ -1,0 +1,31 @@
+namespace openshopblood
+
+test "Layered CMYK distinguishes explicit four-plate targets from composite coverage" {
+    let .Some(d) = Document.new(16,12,0xff123456u32) else { assert false }
+    assert cmyk_finish(mut d) && d.add_layer("Ink") == 1
+    let raw = d.layers.layers[0].process.clone()
+    let spec = CalcSpec { layer: ch_index(d.layers.layers[0].node.id) }
+    let .Some(src) = calc_read(mut d,spec,false,true) else { assert false }
+    let blend = CalcBlend { mode: .Normal }
+    let cmd = CalcCommand { op: "image.applyImage",preserveTransparency: true }
+    let blank = d.layers.layers[1].process.clone()
+    assert apply_image(mut d,cmd,blend,src,[])
+    assert blank == d.layers.layers[1].process
+    cmd.preserveTransparency = false
+    cmd.target = .Some(std.json.decode<std.json.Value>("{\"colors\":[0,1,2,3]}") catch { _ => { assert false } })
+    assert apply_image(mut d,cmd,blend,src,[])
+    assert raw == d.layers.layers[1].process && d.layers.layers[1].canvas.pixels[0]>>24 == 0u32
+    cmd.target = .None
+    assert apply_image(mut d,cmd,blend,src,[])
+    assert raw == d.layers.layers[1].process && d.layers.layers[1].canvas.pixels[0]>>24 == 255u32
+    assert raw == d.layers.layers[0].process && press_valid(d)
+}
+
+test "Merged background transparency is available to Calculations but not Apply Image" {
+    let .Some(d) = Document.new(80,64,0xff123456u32) else { assert false }
+    assert cmyk_finish(mut d) && d.add_layer("Ink") == 1
+    let spec = CalcSpec { layer: .Some(.Str { value: "merged" }),channel: .Some(.Str { value: "transparency" }) }
+    assert calc_read(mut d,spec,true,true).is_none()
+    let .Some(alpha) = calc_read(mut d,spec,true,false) else { assert false }
+    assert alpha.mono.len() == 5120u64 && alpha.mono[4096] == 1.0f32
+}

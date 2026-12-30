@@ -1,0 +1,31 @@
+namespace openshopblood
+
+test "Surface blur repeats edge colors but excludes fully transparent samples" {
+    let .Some(c) = Canvas.new(3,1) else { assert false }
+    let src = [0xffff0000u32,0x010000ffu32,0x0000ff00u32]
+    let t = 2.5f32
+    fx_surface_direct(src,mut c,1,t)
+    // Leftmost pixel sees two reds for every blue; the middle sees one
+    // of each. The near-transparent blue still has full sample weight.
+    assert c.pixels[0] == 0xffc4003bu32
+    assert c.pixels[1] == 0x0160009fu32
+    let direct = c.pixels.clone()
+    fx_surface_hist(src,mut c,1,t,255)
+    assert direct == c.pixels
+}
+
+test "Radial blur keeps explicit midpoint distinct from omitted center" {
+    let f = fx_default(.RadialBlur,os_filter_default_params(.RadialBlur))
+    f.opacity = 35.0
+    f.mode = .Screen
+    assert fx_radial_update(mut f,FxDetailArgs { centerX:.Some(0.5),amount:.Some(7.5),method:.Some("zoom") },true)
+    assert f.explicit_center && f.center_y == 0.5 && f.zoom && fx_strength(f) == 7.5
+    assert fx_radial_update(mut f,FxDetailArgs { quality:.Some("best") },false)
+    assert f.explicit_center && f.quality == 2 && f.zoom
+    assert fx_radial_update(mut f,FxDetailArgs { quality:.Some("draft") },true)
+    assert f.opacity == 35.0 && f.mode == .Screen
+    assert !f.zoom && !f.explicit_center && f.quality == 0 && fx_strength(f) == 10.0
+    let .Some(c) = Canvas.new(1,1) else { assert false }
+    fx_radial([0x802090ddu32],mut c,f)
+    assert c.pixels[0] == 0x802090ddu32
+}

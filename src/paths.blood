@@ -1,0 +1,88 @@
+namespace openshopblood
+
+pub struct NamedPath {
+    pub name: str,
+    pub geometry: VectorMask,
+    pub raw: Vec<u8>,
+}
+
+pub struct PathBook {
+    pub items: Vec<NamedPath>,
+    pub clipping: str,
+    pub flatness: f32,
+}
+
+pub fn PathBook.new() -> PathBook {
+    PathBook { items: [], clipping: "", flatness: 0.0f32 }
+}
+
+priv fn path_work(name: str) -> bool {
+    if name.is_empty() || name == "Work Path" { return true }
+    if name.len() != 4u64 { return false }
+    for i in 0u64..4u64 { if ascii_lower(name.byte(i)) != "work".byte(i) { return false } }
+    true
+}
+
+priv fn paths_find(book: PathBook, name: str) -> i32 {
+    for i in 0u64..book.items.len() {
+        if book.items[i].name == name { return i.to_i32() }
+    }
+    -1
+}
+
+priv fn paths_words(book: PathBook) -> u64 {
+    let words = 0u64
+    for item in book.items {
+        words += 32u64 + (item.name.len()+item.raw.len()+3u64)/4u64
+        for sub in item.geometry.contours { words += 8u64 + 14u64*sub.knots.len() }
+    }
+    words
+}
+
+priv fn path_valid(vm: VectorMask) -> bool {
+    if vm.contours.len() > 4096u64 { return false }
+    let n = 0u64
+    for sub in vm.contours {
+        n += sub.knots.len()
+        if sub.knots.len() > 65535u64 || n > 100000u64 { return false }
+        for k in sub.knots {
+            for p in [k.anchor,k.incoming,k.outgoing] {
+                if !valid_pt(p) || std.f64.abs(p.x) > 1000000.0 || std.f64.abs(p.y) > 1000000.0 { return false }
+            }
+        }
+    }
+    let edges: Vec<VmEdge> = []
+    let ops: Vec<i32> = []
+    vm_edges(vm,mut edges,mut ops)
+}
+
+priv fn paths_put(mut book: PathBook, name: str, move vm: VectorMask) -> bool {
+    if name.len() > 255u64 || !path_valid(vm) { return false }
+    let i = paths_find(book,name)
+    let item = NamedPath { name: name.clone(), geometry: vm, raw: [] }
+    if i < 0 {
+        if book.items.len() >= 999u64 || (!name.is_empty() && book.items.len() == 998u64 && paths_find(book,"") < 0) { return false }
+        book.items.push(move item)
+        if paths_words(book) > 16000000u64 { let _ = book.items.pop() catch { std.NotFound { .. } => return false }; return false }
+    } else {
+        let old = std.mem.replace(mut book.items[i.to_u64()],move item)
+        if paths_words(book) > 16000000u64 { book.items[i.to_u64()] = old; return false }
+    }
+    true
+}
+
+priv fn paths_resize(book: PathBook, sx: f64, sy: f64, dx: i32, dy: i32) -> Option<PathBook> {
+    let next = book.clone()
+    for item in mut next.items {
+        for sub in mut item.geometry.contours {
+            for k in mut sub.knots {
+                k.anchor = xform_pt(k.anchor,sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64())
+                k.incoming = xform_pt(k.incoming,sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64())
+                k.outgoing = xform_pt(k.outgoing,sx,0.0,0.0,sy,dx.to_f64(),dy.to_f64())
+            }
+        }
+        if !path_valid(item.geometry) { return .None }
+        if dx != 0 || dy != 0 || sx == 1.0 || sy == 1.0 { item.raw = [] }
+    }
+    .Some(move next)
+}

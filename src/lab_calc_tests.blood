@@ -1,0 +1,68 @@
+namespace openshopblood
+
+test "Lab calculations distinguish float composites from stored channels" {
+    let .Some(d) = Document.new(32,12,0xff000000u32) else { assert false }
+    assert lab_finish(mut d)
+    let spec = CalcSpec {}
+    let .Some(merged) = calc_read(mut d,spec,false,true) else { assert false }
+    assert merged.lab && merged.rgb.is_empty() && merged.samples.len() == 384u64
+    let values = calc_rgb(merged,0u64)
+    assert ink_byte8(values[0]) == 78u8 && ink_byte8(values[1]) == 158u8 && ink_byte8(values[2]) == 52u8
+    assert values[0] != 78.0f32/255.0f32
+    spec.layer = ch_index(d.layers.layers[0].node.id)
+    let .Some(native) = calc_read(mut d,spec,false,true) else { assert false }
+    assert native.rgb == d.channels.lab && native.samples.is_empty()
+    spec.channel = .Some(.Str { value: "a" })
+    spec.invert = true
+    let .Some(a) = calc_read(mut d,spec,true,false) else { assert false }
+    assert a.mono[0] == 1.0f32
+    assert lab_valid(d)
+}
+
+test "Lab refuses RGB-only whole-color blends without committing" {
+    let .Some(d) = Document.new(16,12,0xff73749au32) else { assert false }
+    assert lab_finish(mut d)
+    let tabs = BatchTabs {}
+    let raw = d.channels.lab.clone()
+    let c = CalcCommand { op: "image.applyImage",blending: "darkerColor" }
+    assert calc_run(mut tabs,mut d,c).is_none()
+    c.op = "image.calculations"
+    assert calc_run(mut tabs,mut d,c).is_none()
+    assert d.channels.lab == raw && lab_valid(d) && d.channels.count() == 0
+}
+
+test "Lab Apply Image isolated channel preview restores both buffers" {
+    let .Some(d) = Document.new(16,12,0xff8081a1u32) else { assert false }
+    assert lab_finish(mut d) && component_pick(mut d.channels,2u32)
+    let raw = d.channels.lab.clone()
+    let preview = d.composite.pixels.clone()
+    let cmd = CalcCommand { op: "image.applyImage",blending: "screen" }
+    let blend = CalcBlend { mode: .Screen }
+    let .Some(src) = calc_read(mut d,CalcSpec {},false,true) else { assert false }
+    let .Some(picture) = calc_apply_picture(mut d,cmd,blend,src,[],true) else { assert false }
+    assert raw == d.channels.lab && preview == d.composite.pixels && lab_valid(d)
+    assert apply_image(mut d,cmd,blend,src,[]) && lab_valid(d)
+    assert (d.channels.lab[0]&0xffff00ffu32) == (raw[0]&0xffff00ffu32)
+    assert d.channels.lab != raw
+    let shown: Vec<u32> = []
+    component_screen(d,mut shown)
+    assert shown == picture
+}
+
+test "Lab native table and fractional source paths agree on byte samples" {
+    let .Some(d) = Document.new(512,256,0xffabababu32) else { assert false }
+    let pixels = d.composite.pixels.clone()
+    let src = CalcPlane { lab: true,rgb: pixels.clone(),inverted: true }
+    let fractional = CalcPlane { lab: true,inverted: true }
+    for k in 0u64..pixels.len() {
+        let p = 0xff000000u32 | ((k*31719u64)&0xffffffu64).to_u32()
+        src.rgb[k] = p
+        let v = ramp_rgba(p)
+        fractional.samples.push([v[0],v[1],v[2]])
+    }
+    let direct = pixels.clone()
+    let blend = CalcBlend { mode: .SoftLight,opacity: 0.67f32 }
+    assert lab_reblend(mut pixels,d.selection,7u32,blend,src,[],true)
+    assert lab_reblend(mut direct,d.selection,7u32,blend,fractional,[],true)
+    assert pixels == direct
+}

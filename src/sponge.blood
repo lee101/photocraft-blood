@@ -1,0 +1,141 @@
+namespace openshopblood
+
+// Retouch commands take percentages, unlike paint.stroke's normalized fields.
+@derive(std.Json)
+priv struct RetouchOptions {
+    mode: str = "desaturate",
+    flow: f32 = 100.0f32,
+    opacity: f32 = 100.0f32,
+    hardness: f32 = 100.0f32,
+    spacing: f32 = 10.0f32,
+}
+
+priv fn retouch_prepare(mut c: InkPaint,json: str) -> bool {
+    let o = std.json.decode<RetouchOptions>(json) catch { _ => return false }
+    if stamp_op(c.op) {
+        c.stamp = std.json.decode<StampParams>(json) catch { _ => return false }
+        if c.op == "paint.healingBrush" {
+            if c.stamp.sourceMode is .Some(name) && name != "sampled" && name != "pattern" { return false }
+            if c.mode != "replace" && rgb_fill_mode(c.mode).is_none() { return false }
+        } else if !rgb_fill_name(c.mode,"behind") && rgb_fill_mode(c.mode).is_none() { return false }
+    } else if c.op == "paint.sponge" {
+        if o.mode != "desaturate" && o.mode != "saturate" { return false }
+        c.mode = o.mode
+    } else if focus_op(c.op) {
+        if focus_mode(c.mode).is_none() { return false }
+    } else {
+        if c.range != "shadows" && c.range != "midtones" && c.range != "highlights" { return false }
+        c.exposure = std.num.min(100.0f32,std.num.max(1.0f32,c.exposure))
+    }
+    c.size = std.num.max(1.0,c.size)
+    c.hardness = ramp_unit(o.hardness/100.0f32).to_f64()
+    c.flow = std.num.max(0.01f32,ramp_unit(o.flow/100.0f32)).to_f64()
+    c.opacity = .Some(std.num.max(0.01f32,ramp_unit(o.opacity/100.0f32)).to_f64())
+    c.spacing = std.num.min(10.0,std.num.max(0.01,(o.spacing/100.0f32).to_f64()))
+    true
+}
+
+priv fn sponge_scale(change: f32,steps: f32) -> f32 {
+    let g = 1.0f32+change
+    if steps == 0.5f32 { return 1.0f32/(std.f32.sqrt(g)+1.0f32) }
+    if steps == 2.0f32 { return g+1.0f32 }
+    if steps == 4.0f32 { return (g+1.0f32)*(g*g+1.0f32) }
+    if std.f32.abs(change) < 0.001f32 { return openshopblood.sponge_math.affine(change,steps) }
+    (std.f32.pow(g,steps)-1.0f32)/change
+}
+
+priv fn sponge_rgb(p: [f32; 5],flow: f32,steps: f32,sat: bool,vib: bool) -> [f32; 5] {
+    let lo = std.num.min(p[0],std.num.min(p[1],p[2]))
+    let hi = std.num.max(p[0],std.num.max(p[1],p[2]))
+    let span = hi-lo
+    if span <= 1.1920929e-7f32 { return p }
+    let l = openshopblood.sponge_math.grey(p[0],p[1],p[2])
+    let out = p
+    if !vib {
+        let r = if sat { 1.0f32+0.4f32*flow } else { 1.0f32-0.2f32*flow }
+        let gain = if steps == 1.0f32 { r } else if steps == 2.0f32 { r*r }
+            else if steps == 4.0f32 { (r*r)*(r*r) } else if steps == 0.5f32 { std.f32.sqrt(r) }
+            else { std.f32.pow(r,steps) }
+        if sat && gain*(l-lo) > l { gain = l/(l-lo) }
+        if sat && gain*(hi-l) > 1.0f32-l { gain = (1.0f32-l)/(hi-l) }
+        for i in 0u64..3u64 { out[i] = l+(p[i]-l)*gain }
+        return out
+    }
+    let mid = std.num.max(std.num.min(p[0],p[1]),std.num.min(std.num.max(p[0],p[1]),p[2]))
+    let shade = flow*openshopblood.sponge_math.shadow(lo,mid,span)
+    let low = if sat { std.num.max(0.0f32,lo-shade) } else { lo+shade }
+    let high = if sat { hi+flow*std.num.min(0.4f32*(1.0f32-hi),0.5f32*(hi-l)) }
+        else { hi-flow*std.num.min(0.06f32*hi+0.03f32*lo,std.num.max(0.5f32*lo/hi,0.2f32)*(hi-l)) }
+    if steps != 1.0f32 {
+        let scale = sponge_scale(((high-hi)-(low-lo))/span,steps)
+        low = std.num.max(0.0f32,lo+(low-lo)*scale)
+        high = std.num.min(1.0f32,hi+(high-hi)*scale)
+    }
+    let gain = std.num.max(0.0f32,high-low)/span
+    for i in 0u64..3u64 { out[i] = low+(p[i]-lo)*gain }
+    out
+}
+
+priv fn sponge_gray(v: f32,k: f32,sat: bool) -> f32 {
+    let mid = 128.0f32/255.0f32
+    if !sat { return mid+(v-mid)*(1.0f32-0.2f32*k) }
+    let x = v*255.0f32
+    let knots = [0.0f32,32.0,66.0,96.0,105.0,128.0,159.0,180.0,193.0,197.0,224.0,255.0]
+    let delta = [0.0f32,-6.0,-7.0,-5.0,-4.0,0.0,5.0,6.0,6.0,6.0,5.0,0.0]
+    let i = 1u64
+    while i < 11u64 && knots[i] <= x { i += 1u64 }
+    let a = i-1u64
+    let d = delta[a]+(delta[i]-delta[a])*((x-knots[a])/(knots[i]-knots[a]))
+    ramp_unit(v+d/255.0f32*(k/0.5f32))
+}
+
+priv fn sponge_native(f: MixFormat,p: [f32; 5],amount: f32,sat: bool,vib: bool) -> [f32; 5] {
+    let c = mix_rgba(f,p)
+    let k = amount
+    if vib {
+        let hi = std.num.max(c[0],std.num.max(c[1],c[2]))
+        let lo = std.num.min(c[0],std.num.min(c[1],c[2]))
+        let s = if hi <= 1e-6f32 { 0.0f32 } else { ramp_unit((hi-lo)/hi) }
+        k *= if sat { 1.0f32-s } else { 0.25f32+0.75f32*s }
+    }
+    let l = openshopblood.sponge_math.grey(c[0],c[1],c[2])
+    let gain = if sat { 1.0f32+k } else { 1.0f32-k }
+    for i in 0u64..3u64 { c[i] = l+(c[i]-l)*gain }
+    let hi = std.num.max(c[0],std.num.max(c[1],c[2]))
+    let lo = std.num.min(c[0],std.num.min(c[1],c[2]))
+    let base = ramp_unit(l)
+    let t = 1.0f32
+    if hi > 1.0f32 && hi-base > 1e-9f32 { t = std.num.min(t,(1.0f32-base)/(hi-base)) }
+    if lo < 0.0f32 && base-lo > 1e-9f32 { t = std.num.min(t,base/(base-lo)) }
+    for i in 0u64..3u64 { c[i] = base+(c[i]-base)*t }
+    mix_native(f,c)
+}
+
+priv fn sponge_apply(mut w: MixWork,c: InkPaint,count: u64,first: bool) {
+    let sat = c.mode == "saturate"
+    let sp = std.num.min(1.0f32,c.spacing.to_f32())
+    let measured = c.vibrance && std.f32.abs(c.flow.to_f32()-0.5f32) < 0.0001f32
+    let gray = w.fmt.gray
+    let lab = w.fmt.lab && measured && !sat
+    let component = c.target is .Some(t) && t is .Object { .. }
+    if gray && (component || !measured || w.fmt.plane == .Channel || w.fmt.plane == .Quick) { return }
+    for i in 0u64..count {
+        let k = ramp_unit(w.cover[i])
+        if k <= 0.0f32 { continue }
+        let key = w.keys[i]
+        let p = w.pixels[key]
+        if gray || lab {
+            if !first { k = 1.0f32-std.f32.pow(1.0f32-k,sp) }
+            if gray { p[0] = sponge_gray(p[0],k,sat) }
+            else {
+                p[1] = openshopblood.sponge_math.chroma(p[1],k)
+                p[2] = openshopblood.sponge_math.chroma(p[2],k)
+            }
+        } else if w.fmt.press || w.fmt.lab {
+            let amount = 1.0f32-std.f32.pow(1.0f32-k*0.5f32,sp)
+            if amount <= 0.0f32 { continue }
+            p = sponge_native(w.fmt,p,amount,sat,c.vibrance)
+        } else { p = sponge_rgb(p,k,4.0f32*sp,sat,c.vibrance) }
+        w.pixels[key] = p
+    }
+}

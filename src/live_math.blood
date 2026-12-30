@@ -1,0 +1,13 @@
+namespace openshopblood.live_math
+
+pub fn line_scale(v_sx: f64, v_sy: f64, v_length: f64, v_transformed: f64) -> f64 {
+    (((v_sx * v_sy) * v_length) / v_transformed)
+}
+
+pub fn phase(v_offset: f64, v_scale: f64) -> f64 {
+    (v_offset * v_scale)
+}
+
+pub fn tolerance(v_w: f64, v_h: f64) -> f64 {
+    ((0.5 / v_w) + (0.5 / v_h))
+}

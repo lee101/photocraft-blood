@@ -1,0 +1,507 @@
+namespace openshopblood
+
+pub struct ShapePanel {
+    pub index: i32,
+    pub spec: ShapeSpec,
+    pub draft: VectorMask,
+    pub anchor: PathPoint,
+    pub dragging: bool,
+    pub changed: bool,
+    pub heads: bool = false,
+    pub fill_bounds: [i32; 4] = [0,0,1,1],
+    pub drag_start: bool = false,
+    pub standalone: bool = false,
+    pub placement: Option<PatternPlacement> = .None,
+    pub pending: Option<PatternTile> = .None,
+    pub stroke_page: bool = false,
+    pub gradient_page: bool = false,
+    pub ramp_tab: i32 = 0,
+    pub stop: u64 = 0u64,
+    pub pattern_page: bool = false,
+    pub dash_page: u64 = 0u64,
+}
+
+pub fn ShapePanel.new() -> ShapePanel {
+    ShapePanel { index: -1, spec: shape_free(0xff000000u32), draft: VectorMask.new(), anchor: pt_zero(), dragging: false, changed: false }
+}
+
+priv fn shape_preview(mut s: AppState, spec: ShapeSpec) {
+    let .Some(parts) = shape_parts(spec) else { return }
+    s.shape_panel.spec = spec.clone()
+    s.shape_panel.draft = VectorMask.new()
+    s.shape_panel.draft.contours = move parts
+    s.shape_panel.changed = true
+}
+
+priv fn shape_begin(mut s: AppState, fresh: bool) {
+    let i = s.doc.active_layer()
+    s.shape_panel = ShapePanel.new()
+    s.file_mode = .ShapePanel
+    if !fresh && i >= 0 && s.doc.layers.layers[i.to_u64()].shape is .Some(sh) {
+        let .Some(vm) = s.doc.layers.layers[i.to_u64()].vector else { s.file_mode = .None; return }
+        s.shape_panel.spec = sh.clone()
+        s.shape_panel.index = i
+        s.shape_panel.draft = vm.clone()
+        s.status = if sh.kind == .Free { "Editable path: use Edit Points to change the outline" } else { "Editing shape. New starts a separate layer." }
+        return
+    }
+    let sh = shape_free(s.fg_rgb | 0xff000000u32)
+    let w = s.doc.width().to_f64()
+    let h = s.doc.height().to_f64()
+    sh.kind = .Rect
+    sh.a = PathPoint { x: w*0.25,y: h*0.25 }
+    sh.b = PathPoint { x: w*0.75,y: h*0.75 }
+    sh.tight = true
+    sh.weight = 6.0
+    shape_preview(mut s,sh)
+    s.status = "Drag across the canvas to draw"
+}
+
+priv fn shape_apply(mut s: AppState, raster: bool) {
+    if s.shape_panel.standalone { fill_apply(mut s,raster); return }
+    let i = s.shape_panel.index
+    if i >= 0 && mask_locked(s.doc.layers,i) { s.status = "Unlock the shape first"; return }
+    let .Some(snap) = Snapshot.from_layers(s.doc.layers) else { return }
+    let sh = s.shape_panel.spec.clone()
+    if i >= 0 && !s.shape_panel.changed && textured(sh) {
+        s.preview_active = false
+        if !raster {
+            s.shape_panel = ShapePanel.new()
+            s.file_mode = .None
+            s.status = "Shape unchanged"
+            return
+        }
+    } else if i >= 0 && !s.shape_panel.changed && !ol_baked(sh) {
+        s.doc.layers.layers[i.to_u64()].canvas.clear(sh.color)
+        s.doc.layers.layers[i.to_u64()].shape = .Some(sh)
+    } else if !shape_commit(mut s.doc,i,"",sh,s.shape_panel.draft.clone()) {
+        s.status = "Shape exceeds document limits"
+        return
+    }
+    if raster { let _ = shape_rasterize(mut s.doc.layers.layers[s.doc.active_layer().to_u64()]) }
+    s.doc.dirty = true
+    s.needs_composite = true
+    s.preview_active = false
+    s.history.record(move snap)
+    s.shape_panel = ShapePanel.new()
+    s.file_mode = .None
+    s.status = if raster { "Shape rasterized" } else { "Live shape saved" }
+}
+
+priv fn shape_key(mut s: AppState, key: i32, mods: u16) {
+    if key == SDLK_ESCAPE { s.preview_active = false; s.file_mode = .None; s.shape_panel = ShapePanel.new(); s.status = "Cancelled"; return }
+    if key == SDLK_RETURN { shape_apply(mut s,false); return }
+    if s.shape_panel.gradient_page || s.shape_panel.standalone || !s.shape_panel.placement.is_none() { return }
+    if s.shape_panel.stroke_page {
+        if (mods & (KMOD_CTRL | KMOD_GUI)) == 0u16 { return }
+        let stroke = (mods & KMOD_SHIFT) == 0u16
+        if key == SDLK_c {
+            let ok = style_copy(mut s.shape_clipboard,s.shape_panel.spec,stroke)
+            s.status = if !ok { "No fill to copy" } else if stroke { "Stroke copied" } else { "Fill copied" }
+        } else if key == SDLK_v {
+            let .Some(sh) = style_paste(s.shape_clipboard,s.shape_panel.spec,stroke) else { s.status = "Nothing copied"; return }
+            if !ol_preview(mut s,sh) { s.status = "Cannot paste style"; return }
+            s.shape_panel.spec = sh.clone()
+            s.shape_panel.changed = true
+            s.shape_panel.dash_page = 0u64
+        }
+        return
+    }
+    let step = if (mods & KMOD_SHIFT) == 0u16 { 1.0 } else { 10.0 }
+    let delta = match key {
+        SDLK_LEFT => PathPoint { x: -step,y: 0.0 }, SDLK_RIGHT => PathPoint { x: step,y: 0.0 },
+        SDLK_UP => PathPoint { x: 0.0,y: -step }, SDLK_DOWN => PathPoint { x: 0.0,y: step }, _ => return,
+    }
+    for sub in mut s.shape_panel.draft.contours {
+        for k in mut sub.knots {
+            k.anchor = tr_add(k.anchor,delta)
+            k.incoming = tr_add(k.incoming,delta)
+            k.outgoing = tr_add(k.outgoing,delta)
+        }
+    }
+    s.shape_panel.spec.a = tr_add(s.shape_panel.spec.a,delta)
+    s.shape_panel.spec.b = tr_add(s.shape_panel.spec.b,delta)
+    s.shape_panel.changed = true
+}
+
+priv fn shape_drag(mut s: AppState, mx: i32, my: i32, finish: bool) {
+    if !s.shape_panel.dragging { return }
+    s.shape_panel.dragging = !finish
+    let p = app_layout_screen_to_canvas_clamped(s.layout,mx,my)
+    let sh = s.shape_panel.spec.clone()
+    if s.shape_panel.standalone { fill_drag(mut s,p.0,p.1); return }
+    sh.a = s.shape_panel.anchor
+    sh.b = PathPoint { x: p.0.to_f64(),y: p.1.to_f64() }
+    shape_preview(mut s,sh)
+}
+
+priv fn shape_click(mut s: AppState, mx: i32, y: i32, mods: u16) {
+    let x = mx-paths_panel_x(s)
+    if s.shape_panel.standalone && (x < 0 || x >= 302 || y < 51 || y >= 479) { fill_drag_start(mut s,mx,y); return }
+    if s.shape_panel.gradient_page { ramp_click(mut s,x,y,mods); return }
+    if s.shape_panel.standalone { fill_click(mut s,x,y,mods); return }
+    if s.shape_panel.placement.clone() is .Some(pt) {
+        if y >= 58 && y < 89 && x >= 185 && x < 290 {
+            s.shape_panel.placement = .None
+            if !s.shape_panel.stroke_page { s.preview_active = false }
+        } else if y >= 428 && y < 460 && x >= 12 && x < 290 {
+            if x < 151 { shape_key(mut s,SDLK_ESCAPE,0u16) } else { shape_apply(mut s,false) }
+        } else if x >= 12 && x < 290 && y >= 134 && y < 345 && (y-98)%36 < 31 {
+            pat_click(mut s,pt,(y-98)/36,x,mods)
+        }
+        return
+    }
+    if s.shape_panel.stroke_page { ol_click(mut s,x,y,mods); return }
+    if y >= 58 && y < 89 && x >= 110 && x < 213 { ramp_begin(mut s); return }
+    let sh = s.shape_panel.spec.clone()
+    if x < 0 || x >= 302 || y < 51 || y >= 479 {
+        if sh.kind == .Free { return }
+        let .Some(pt) = app_layout_screen_to_canvas(s.layout,mx,y) else { return }
+        s.shape_panel.anchor = PathPoint { x: pt.0.to_f64(), y: pt.1.to_f64() }
+        s.shape_panel.dragging = true
+        return
+    }
+    if x < 12 || x >= 290 { return }
+    if y >= 397 && y < 427 && x < 133 {
+        s.shape_panel.stroke_page = true
+        if !ol_preview(mut s,sh) { s.status = "Stroke preview unavailable" }
+        return
+    }
+    if y >= 58 && y < 89 && x >= 218 { shape_begin(mut s,true); return }
+    if y >= 98 && y < 204 && (y-98)%36 < 31 && (x-12)%142 < 136 {
+        let row = (y-98)/36*2+(x-12)/142
+        if sh.kind == .Free {
+            sh.a = PathPoint { x: s.doc.width().to_f64()*0.25, y: s.doc.height().to_f64()*0.25 }
+            sh.b = tr_mul(sh.a,3.0)
+        }
+        s.shape_panel.heads = false
+        sh.kind = match row { 0 => .Rect, 1 => .Ellipse, 2 => .Triangle, 3 | 4 => .Polygon, _ => .Line }
+        sh.ratio = if row == 4 { 0.5 } else { 1.0 }
+        sh.tight = true
+        if sh.kind != .Rect { sh.radii = [0.0,0.0,0.0,0.0] }
+        shape_preview(mut s,sh)
+    } else if sh.kind == .Line && y >= 399 && y < 425 && x >= 154 {
+        s.shape_panel.heads = !s.shape_panel.heads
+    } else if sh.kind == .Line && !s.shape_panel.heads && y >= 250 && y < 281 {
+        arrow_defaults(mut sh)
+        if x < 151 { sh.arrow_start = !sh.arrow_start } else { sh.arrow_end = !sh.arrow_end }
+        shape_preview(mut s,sh)
+    } else if sh.kind == .Line && !s.shape_panel.heads && y >= 286 && y < 317 {
+        s.shape_panel.heads = true
+    } else if y >= 214 && y < 317 && (y-214)%36 < 31 && x >= 209 {
+        let step = if x < 250 { -1 } else { 1 }
+        let jump = step*(if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 })
+        let row = (y-214)/36
+        if sh.kind == .Line && s.shape_panel.heads {
+            arrow_defaults(mut sh)
+            if row == 0 { sh.arrow_width = std.num.max(1.0,std.num.min(10000.0,sh.arrow_width+jump.to_f64())) }
+            else if row == 1 { sh.arrow_length = std.num.max(1.0,std.num.min(50000.0,sh.arrow_length+jump.to_f64())) }
+            else { sh.concavity = std.num.max(-50.0,std.num.min(50.0,sh.concavity+jump.to_f64())) }
+        } else if row == 0 {
+            if sh.kind == .Rect { for k in 0u64..4u64 { sh.radii[k] = std.num.max(0.0,sh.radii[k]+jump.to_f64()) } }
+            else if sh.kind == .Line { sh.weight = std.num.max(0.0,sh.weight+jump.to_f64()) }
+            else if sh.kind == .Polygon || sh.kind == .Triangle { sh.radius = std.num.max(0.0,sh.radius+jump.to_f64()) }
+            else { return }
+        } else if sh.kind != .Polygon { return }
+        else if row == 1 { sh.sides = std.num.max(3,std.num.min(100,sh.sides+jump)) }
+        else { sh.ratio = std.num.max(0.01,std.num.min(1.0,sh.ratio+jump.to_f64()/100.0)) }
+        shape_preview(mut s,sh)
+    } else if y >= 326 && y < 357 {
+        if x >= 105 && x < 198 { texture_begin(mut s); return }
+        s.shape_panel.spec.ramp = .None
+        s.shape_panel.spec.texture = .None
+        s.shape_panel.spec.fill_on = true
+        s.shape_panel.changed = true
+        s.shape_panel.spec.color = 0xff000000u32 | (if x < 151 { s.fg_rgb } else { s.bg_rgb })
+    } else if y >= 365 && y < 396 && s.shape_panel.index >= 0 {
+        if x > 151 { shape_apply(mut s,true); return }
+        if mask_locked(s.doc.layers,s.shape_panel.index) { s.status = "Unlock the shape first"; return }
+        s.vector_editor = VectorEditor.new()
+        s.vector_editor.mode = 4
+        s.vector_editor.draft = s.shape_panel.draft.clone()
+        s.vector_editor.shape_spec = .Some(sh)
+        s.shape_panel = ShapePanel.new()
+        s.file_mode = .VectorDraw
+        s.status = "Editing points converts the primitive to a shape path"
+    } else if y >= 428 && y < 461 {
+        if x >= 154 { shape_apply(mut s,false) }
+        else { shape_key(mut s,SDLK_ESCAPE,0u16) }
+    }
+}
+
+priv fn shape_button(s: AppState, x: i32, y: i32, w: i32, label: str, active: bool) needs { Sdl, std.Unsafe } {
+    sdl_fill_rect(s.renderer,x,y,w,31,if active { 0xff276babu32 } else { 0xff434958u32 })
+    sdl_draw_text(s.renderer,s.font,label,x+10,y+7,0xfff6f8ffu32)
+}
+
+priv fn shape_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let x = paths_panel_x(s)
+    let sh = s.shape_panel.spec.clone()
+    let editing = s.shape_panel.index >= 0
+    let ren = s.renderer
+    sdl_fill_rect(ren,x+4,55,302,428,0xff17181cu32)
+    sdl_fill_rect(ren,x,51,302,428,0xff30313au32)
+    sdl_draw_rect(ren,x,51,302,428,0xff666973u32)
+    if s.shape_panel.gradient_page { ramp_draw(s,x); return }
+    if s.shape_panel.standalone { fill_draw(s,x); return }
+    if s.shape_panel.placement is .Some(pt) {
+        let stroke = s.shape_panel.stroke_page
+        sdl_draw_text(ren,s.font,if stroke { "Pattern stroke" } else { "Pattern fill" },x+14,66,0xfff6f8ffu32)
+        shape_button(s,x+186,58,104,if stroke { "< Stroke" } else { "< Shape" },false)
+        pat_draw(s,x,pt)
+        shape_button(s,x+12,428,136,"Cancel",false)
+        shape_button(s,x+154,428,136,if editing { "Apply" } else { "Create" },true)
+        return
+    }
+    if s.shape_panel.stroke_page { ol_draw(s,x); return }
+    sdl_draw_text(ren,s.font,if editing { "Edit Shape" } else { "New Shape" },x+13,66,0xfff6f8ffu32)
+    shape_button(s,x+110,58,103,"Gradient...",!sh.ramp.is_none())
+    shape_button(s,x+218,58,72,"+ New",false)
+    let labels = ["Rectangle","Ellipse","Triangle","Polygon","Star","Line"]
+    for i in 0i32..6i32 {
+        let label = labels[i.to_u64()]
+        shape_button(s,x+12+(i%2)*142,98+(i/2)*36,136,label,label == shape_label(sh) || (i == 0 && sh.kind == .Rect))
+    }
+    for i in 0i32..3i32 {
+        let y = 214+i*36
+        let heads = sh.kind == .Line && s.shape_panel.heads
+        let label = if heads {
+            arrow_defaults(mut sh)
+            if i == 0 { "Head width: ${round_to_i32(std.num.min(sh.arrow_width,1000000.0))} px" }
+            else if i == 1 { "Head length: ${round_to_i32(std.num.min(sh.arrow_length,1000000.0))} px" }
+            else { "Concavity: ${round_to_i32(sh.concavity)}%" }
+        } else if i == 2 { "Inner radius: ${round_to_i32(sh.ratio*100.0)}%" }
+            else if i == 1 { "Sides: ${sh.sides}" }
+            else if sh.kind == .Line { "Weight: ${round_to_i32(std.num.min(sh.weight,1000000.0))} px" }
+            else { "Radius: ${round_to_i32(if sh.kind == .Rect { sh.radii[0] } else { sh.radius })} px" }
+        if heads || sh.kind == .Polygon || (i == 0 && sh.kind != .Ellipse && sh.kind != .Free) {
+            sdl_draw_text(ren,s.font,label,x+14,y+7,0xffd8dbe3u32)
+            shape_button(s,x+209,y,37,"-",false)
+            shape_button(s,x+251,y,39,"+",false)
+        }
+    }
+    if sh.kind == .Line && !s.shape_panel.heads {
+        shape_button(s,x+12,250,136,"Start arrow",sh.arrow_start)
+        shape_button(s,x+154,250,136,"End arrow",sh.arrow_end)
+        shape_button(s,x+12,286,278,"Arrowhead settings...",false)
+    }
+    texture_buttons(s,x,326,!sh.texture.is_none())
+    if editing {
+        shape_button(s,x+12,365,136,"Edit Points",false)
+        shape_button(s,x+154,365,136,"Rasterize",false)
+    }
+    let info = match sh.kind {
+        .Free => "Path geometry",
+        .Polygon | .Triangle => "Saves as path",
+        _ => shape_label(sh),
+    }
+    shape_button(s,x+12,397,121,"Stroke...",sh.stroke.enabled)
+    if sh.kind != .Line { sdl_draw_text(ren,s.font,info,x+143,403,0xff9bd8ffu32) }
+    if sh.kind == .Line {
+        sdl_draw_text(ren,s.font,if s.shape_panel.heads { "< Back to line" } else { "Edit heads >" },x+164,403,0xff9bd8ffu32)
+    }
+    shape_button(s,x+12,428,136,"Cancel",false)
+    shape_button(s,x+154,428,136,if editing { "Apply" } else { "Create" },true)
+}
+
+priv fn shape_ui_open(mut s: AppState) needs { Sdl, std.sys.Fs } {
+    handle_mouse_down(mut s,55,12,0u16)
+    handle_mouse_down(mut s,85,441,0u16)
+}
+
+priv fn test_ui_shape(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    let old = s.fg_rgb
+    s.fg_rgb = 0xff986au32
+    s.doc.layers.layers[0].canvas.clear(0xff193348u32)
+    s.needs_composite = true
+    render_frame(mut s)
+    shape_ui_open(mut s)
+    if s.file_mode != .ShapePanel { return false }
+    let x = paths_panel_x(s)
+    handle_mouse_down(mut s,x+44,183,0u16)
+    handle_mouse_down(mut s,x+263,258,0u16)
+    handle_mouse_down(mut s,x+263,226,KMOD_SHIFT)
+    let a = app_layout_canvas_to_screen(s.layout,145,80)
+    let b = app_layout_canvas_to_screen(s.layout,635,505)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,b.0,b.1)
+    handle_mouse_up(mut s,b.0,b.1)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.layer_count() != 2 { return false }
+    let .Some(sh) = s.doc.layers.layers[1].shape.clone() else { return false }
+    if sh.kind != .Polygon || sh.sides != 6 || sh.radius != 10.0 || sh.ratio != 0.5 { return false }
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(390,300) != 0xffff986au32 { return false }
+    shape_ui_open(mut s)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/shape.bmp") { return false }
+    let sum = s.doc.composite.checksum_fnv1a()
+    handle_mouse_down(mut s,x+195,110,0u16)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != sum { return false }
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+195,110,0u16)
+    handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+201,446,0u16)
+    let .Some(oval) = s.doc.layers.layers[1].shape else { return false }
+    if oval.kind != .Ellipse || oval.a.x != sh.a.x+10.0 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(restored) = s.doc.layers.layers[1].shape else { return false }
+    if restored.kind != .Polygon { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+204,377,0u16)
+    if s.doc.layers.layers[1].node.kind != .Raster { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layers.layers[1].node.kind != .Shape { return false }
+    paths_ui_open(mut s)
+    paths_ui_action(mut s,9,0u16)
+    handle_mouse_down(mut s,x+98,550,0u16)
+    if s.doc.layer_count() != 3 || !s.doc.layers.paths.items.is_empty() { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layer_count() != 2 || paths_find(s.doc.layers.paths,"") != 0 { return false }
+    s.doc.selection.select_ellipse(24,20,400,380,.Replace)
+    s.doc.selection.select_ellipse(160,110,320,210,.Subtract)
+    handle_mouse_down(mut s,112,12,0u16)
+    handle_mouse_down(mut s,120,180,0u16)
+    if s.file_mode != .Trace || !s.trace.shape || s.trace.preview.contours.len() != 2u64 { return false }
+    handle_key(mut s,SDLK_LEFT,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.layer_count() != 3 || paths_find(s.doc.layers.paths,"") != 0 || !s.doc.selection.active { return false }
+    if s.doc.layers.layers[2].node.kind != .Shape { return false }
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+241,72,0u16)
+    handle_mouse_down(mut s,x+195,183,0u16)
+    handle_mouse_down(mut s,x+56,264,0u16)
+    handle_mouse_down(mut s,x+206,264,0u16)
+    handle_mouse_down(mut s,x+206,297,0u16)
+    handle_mouse_down(mut s,x+268,225,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+218,263,0u16)
+    handle_mouse_down(mut s,x+218,297,KMOD_SHIFT)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/arrow.bmp") { return false }
+    handle_mouse_down(mut s,x+185,411,0u16)
+    if s.shape_panel.heads { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    let .Some(line) = s.doc.layers.layers[3].shape else { return false }
+    if !line.arrow_start || !line.arrow_end || line.arrow_width != 62.0 ||
+        line.arrow_length != 49.0 || line.concavity != -10.0 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layer_count() != 3 { return false }
+    s.fg_rgb = 0x17d9dbu32
+    s.doc.selection.deselect()
+    render_frame(mut s)
+    let original = s.doc.composite.checksum_fnv1a()
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+241,72,0u16)
+    handle_mouse_down(mut s,x+178,111,0u16)
+    handle_mouse_down(mut s,x+67,409,0u16)
+    if !s.shape_panel.stroke_page || !s.preview_active { return false }
+    handle_mouse_down(mut s,x+74,147,0u16)
+    handle_mouse_down(mut s,x+184,111,0u16)
+    handle_mouse_down(mut s,x+224,181,0u16)
+    handle_mouse_down(mut s,x+64,217,0u16)
+    handle_mouse_down(mut s,x+263,251,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+196,397,0u16)
+    if !s.shape_panel.spec.aligned || !s.preview_active { return false }
+    handle_mouse_down(mut s,x+62,397,0u16)
+    handle_mouse_down(mut s,x+182,112,0u16)
+    handle_mouse_down(mut s,x+263,183,0u16)
+    handle_mouse_down(mut s,x+209,76,0u16)
+    if !s.preview_active || s.doc.layer_count() != 3 || s.doc.composite.checksum_fnv1a() != original { return false }
+    handle_key(mut s,SDLK_c,KMOD_CTRL)
+    let preview = s.preview_canvas.checksum_fnv1a()
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/outline.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.layer_count() != 4 || s.preview_active || s.doc.composite.checksum_fnv1a() != preview { return false }
+    let .Some(styled) = s.doc.layers.layers[3].shape else { return false }
+    if !styled.aligned || styled.fill_on || !styled.stroke.enabled || styled.stroke.align != 2 || styled.stroke.cap != 1 ||
+        styled.stroke.width != 13.0f32 || styled.stroke.pattern[0] != 4.0f32 { return false }
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+67,409,0u16)
+    handle_mouse_down(mut s,x+74,111,0u16)
+    if s.preview_canvas.checksum_fnv1a() != original { return false }
+    handle_key(mut s,SDLK_v,KMOD_GUI)
+    if s.preview_canvas.checksum_fnv1a() != preview { return false }
+    handle_mouse_down(mut s,x+74,111,0u16)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.preview_active || s.doc.composite.checksum_fnv1a() != preview { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.layer_count() != 3 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != preview { return false }
+    let old_bg = s.bg_rgb
+    s.bg_rgb = 0x5425afu32
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+158,75,0u16)
+    if !s.shape_panel.gradient_page || !s.preview_active { return false }
+    handle_mouse_down(mut s,x+199,185,0u16)
+    handle_mouse_down(mut s,x+261,254,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+266,292,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+257,217,0u16)
+    s.fg_rgb = 0xf5f09au32
+    handle_mouse_down(mut s,x+157,111,0u16)
+    handle_mouse_down(mut s,x+77,224,0u16)
+    handle_mouse_down(mut s,x+220,256,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+264,294,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+225,111,0u16)
+    handle_mouse_down(mut s,x+77,224,0u16)
+    handle_mouse_down(mut s,x+77,224,0u16)
+    handle_mouse_down(mut s,x+224,291,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+50,111,0u16)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/gradient.bmp") { return false }
+    let ramp_sum = s.preview_canvas.checksum_fnv1a()
+    if s.doc.composite.checksum_fnv1a() != preview || ramp_sum == preview { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != ramp_sum { return false }
+    let .Some(painted) = s.doc.layers.layers[3].shape else { return false }
+    let .Some(g) = painted.ramp else { return false }
+    if g.style != 1 || g.angle != 100.0f32 || !g.dither || g.stops.len() != 3u64 ||
+        g.stops[1].color != 0xfff5f09au32 || g.opacity.len() != 2u64 || g.opacity[1].alpha != 0.9f32 { return false }
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+67,409,0u16)
+    handle_mouse_down(mut s,x+130,72,0u16)
+    if !s.shape_panel.gradient_page || s.shape_panel.spec.stroke.ramp.is_none() { return false }
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    if s.preview_active || s.doc.composite.checksum_fnv1a() != ramp_sum { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != preview { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != ramp_sum { return false }
+    shape_ui_open(mut s)
+    handle_mouse_down(mut s,x+140,340,0u16)
+    handle_mouse_down(mut s,x+220,145,0u16)
+    handle_mouse_down(mut s,x+260,181,KMOD_SHIFT)
+    if s.shape_panel.spec.texture.is_none() || !s.shape_panel.spec.ramp.is_none() { return false }
+    handle_mouse_down(mut s,x+225,74,0u16)
+    handle_mouse_down(mut s,x+65,410,0u16)
+    handle_mouse_down(mut s,x+140,145,0u16)
+    handle_mouse_down(mut s,x+265,220,KMOD_SHIFT)
+    handle_mouse_down(mut s,x+66,326,0u16)
+    render_frame(mut s)
+    if !s.preview_active || !s.doc.layers.patterns.is_empty() { return false }
+    let texture_sum = s.preview_canvas.checksum_fnv1a()
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != texture_sum || texture_sum == ramp_sum || s.doc.layers.patterns.len() != 2u64 { return false }
+    let .Some(textured_shape) = s.doc.layers.layers[s.doc.active_layer().to_u64()].shape else { return false }
+    let .Some(edge) = textured_shape.stroke.texture else { return false }
+    if edge.angle != 10.0f32 || edge.link { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if !s.doc.layers.patterns.is_empty() || s.doc.composite.checksum_fnv1a() != ramp_sum { return false }
+    s.bg_rgb = old_bg
+    s.fg_rgb = old
+    close_tab(mut s,true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

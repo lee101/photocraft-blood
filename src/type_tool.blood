@@ -1,0 +1,597 @@
+namespace openshopblood
+
+priv struct TypeStep {
+    spec: TypeSpec,
+    anchor: u64,
+    caret: u64,
+}
+
+priv fn type_step(e: TypeEdit) -> TypeStep {
+    TypeStep { spec: e.spec.clone(),anchor: e.anchor,caret: e.caret }
+}
+
+pub struct TypeEdit {
+    before: Snapshot,
+    mask_op: str = "",
+    created: bool,
+    changed: bool,
+    spec: TypeSpec,
+    cache: TypeCache,
+    flow: TypeFlow,
+    anchor: u64,
+    caret: u64,
+    drag: bool,
+    boxing: bool,
+    origin_x: f64,
+    origin_y: f64,
+    undo: Vec<TypeStep>,
+    redo: Vec<TypeStep>,
+}
+
+priv fn type_mask_active(s: AppState) -> bool {
+    if s.typing is .Some(e) { return !e.mask_op.is_empty() }
+    false
+}
+
+priv fn tint_channel(v: u32,red: bool,amount: f64) -> u32 {
+    let src = bake_linear(v.to_f64()/255.0)
+    let target = if red { 1.0 } else { 0.0 }
+    (bake_encode(src+(target-src)*amount)*255.0+0.5).to_u32()
+}
+
+// Most of the canvas is fully tinted. Only antialiased edges need a
+// per-pixel transfer curve; the temporary type layer is never composited.
+priv fn type_mask_tint(mut shown: Vec<u32>,ink: [u32]) {
+    let red = Vec.filled(256u64,0u32)
+    let rest = Vec.filled(256u64,0u32)
+    for i in 0u64..256u64 {
+        red[i] = tint_channel(i.to_u32(),true,0.5)
+        rest[i] = tint_channel(i.to_u32(),false,0.5)
+    }
+    for k in 0u64..shown.len() {
+        let v = ink[k] >> 24
+        if v == 255u32 { continue }
+        let p = shown[k]
+        let r = (p >> 16) & 255u32
+        let g = (p >> 8) & 255u32
+        let b = p & 255u32
+        let a = p >> 24
+        if v == 0u32 && a == 255u32 {
+            shown[k] = 0xff000000u32 | (red[r.to_u64()] << 16) | (rest[g.to_u64()] << 8) | rest[b.to_u64()]
+        } else {
+            let opacity = (255u32-v).to_f64()/510.0
+            let alpha = opacity+(1.0-opacity)*a.to_f64()/255.0
+            let mix = opacity/alpha
+            shown[k] = ((alpha*255.0+0.5).to_u32() << 24) | (tint_channel(r,true,mix) << 16)
+                | (tint_channel(g,false,mix) << 8) | tint_channel(b,false,mix)
+        }
+    }
+}
+
+pub fn type_finish(mut s: AppState, commit: bool) {
+    let .Some(e) = std.mem.replace(mut s.typing, .None) else { return }
+    let index = s.doc.active_layer()
+    if !e.mask_op.is_empty() {
+        s.needs_composite = true
+        if !e.before.apply(mut s.doc.layers) { s.status = "Cannot restore Type Mask layer"; return }
+        if !commit || !e.changed || e.spec.text.is_empty() { s.status = "Type Mask cancelled"; return }
+        let .Some(next) = type_selection(s.doc.selection,move e.spec,e.mask_op) else {
+            s.status = "Cannot render Type Mask"
+            return
+        }
+        e.before.selection = .Some(std.mem.replace(mut s.doc.selection,move next))
+        s.history.record(move e.before)
+        s.status = if s.doc.selection.active { "Type Mask selected" } else { "No pixels selected" }
+        return
+    }
+    if s.doc.channels.inks && e.created && commit && e.changed && !e.spec.text.is_empty() {
+        s.needs_composite = true
+        if !e.before.apply(mut s.doc.layers) { s.status = "Cannot restore ink preview"; return }
+        e.before.selection = .Some(s.doc.selection.clone())
+        e.before.channels_change = .Some(s.doc.channels.clone())
+        if !ink_type(mut s.doc,move e.spec,"new") { s.status = "Use horizontal point type on an ink channel"; return }
+        s.history.record(move e.before)
+        s.status = "Printed type and selected letters"
+        return
+    }
+    if e.created && commit && e.changed && !e.spec.text.is_empty() && !e.spec.vertical && e.spec.width == 0.0 && s.doc.palette.is_some() {
+        s.needs_composite = true
+        if !e.before.apply(mut s.doc.layers) { s.status = "Cannot restore image"; return }
+        e.before.selection = .Some(s.doc.selection.clone())
+        let .Some(filled) = palette_type(mut s.doc,move e.spec,-1) else { s.status = "Cannot paint type"; return }
+        s.history.record(move e.before)
+        s.status = if filled { "Type painted and selected" } else { "Type selected; image cannot be painted" }
+        return
+    }
+    let discard = !commit || !e.changed
+    if !discard && e.spec.text.is_empty() {
+        discard = e.created || !s.doc.layers.delete(index)
+    }
+    if discard {
+        let _ = e.before.apply(mut s.doc.layers)
+        s.status = "Type editing ended"
+    } else {
+        if e.created {
+            let end = e.spec.text.floor_char_boundary(std.num.min(e.spec.text.len(), 80u64))
+            let _ = s.doc.layers.rename(s.doc.active_layer(), e.spec.text[0u64..end].clone())
+        }
+        s.history.record(move e.before)
+        s.doc.dirty = true
+        s.status = "Type committed"
+    }
+    s.needs_composite = true
+}
+
+priv fn type_preview(mut s: AppState, mut e: TypeEdit) -> bool {
+    if e.spec.face != e.cache.font.face {
+        let .Some(cache) = TypeCache.new(e.spec.face) else { return false }
+        e.cache = cache
+    }
+    let .Some(flow) = type_reflow(e.spec,e.cache.font,std.mem.replace(mut e.flow.fonts,[]),std.mem.replace(mut e.flow.profiles,[])) else { return false }
+    let i = s.doc.active_layer().to_u64()
+    if !e.cache.repaint(e.spec, flow, mut s.doc.layers.layers[i].canvas) { return false }
+    s.doc.layers.layers[i].extent = SizePlane {}
+    s.doc.layers.layers[i].type_data = .Some(e.spec.clone())
+    e.flow = flow
+    e.changed = true
+    s.needs_composite = true
+    true
+}
+
+priv fn type_update(mut s: AppState, move e: TypeEdit) {
+    let ok = type_preview(mut s, mut e)
+    s.typing = .Some(move e)
+    if !ok {
+        type_finish(mut s, false)
+        s.status = "Cannot render type"
+    }
+}
+
+pub fn type_start(mut s: AppState, x: f64, y: f64) {
+    type_begin(mut s,x,y,"")
+}
+
+priv fn type_begin(mut s: AppState,x: f64,y: f64,mask_op: str) {
+    let index = s.doc.layer_count()
+    let t = TypeSpec.new("", x, y, 40.0, 0xff000000u32 | s.fg_rgb)
+    let found = false
+    let caches: Vec<TypeCache> = []
+    while index > 0 && mask_op.is_empty() {
+        index -= 1
+        let layer = s.doc.layers.layers[index.to_u64()]
+        if layer.locked || !node_visible(s.doc.layers, index) { continue }
+        if layer.type_data is .Some(data) {
+            if data.warp.is_none() && data.marks.is_empty() && data.stretch == 1.0 && data.width > 0.0 && (x < data.x || y < data.y || x > data.x + data.width || y > data.y + data.height) { continue }
+            let k = 0u64
+            while k < caches.len() && caches[k].font.face != data.face { k += 1u64 }
+            if k == caches.len() {
+                let .Some(cache) = TypeCache.new(data.face) else { continue }
+                caches.push(move cache)
+            }
+            let .Some(layout) = data.flow(caches[k].font) else { continue }
+            let p = tw_pointer(data,caches[k].font,layout,x,y)
+            if layout.contains(data, p.x, p.y) { t = data.clone(); found = true; break }
+        }
+    }
+    let j = 0u64
+    while j < caches.len() && caches[j].font.face != t.face { j += 1u64 }
+    let cache = if j < caches.len() { caches.remove(j) catch { std.NotFound { .. } => return } }
+    else { let .Some(fresh) = TypeCache.new(t.face) else { return }; fresh }
+    let .Some(flow) = t.flow(cache.font) else { return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if !found {
+        index = s.doc.layers.add("Type", 0u32)
+        if index < 0 { return }
+        if !mask_op.is_empty() {
+            s.doc.layers.layers[index.to_u64()].visible = false
+            s.needs_composite = true
+        }
+        s.doc.layers.layers[index.to_u64()].node.kind = .Type
+        s.doc.layers.layers[index.to_u64()].type_data = .Some(t.clone())
+    }
+    let _ = s.doc.select_layer(index)
+    let p = tw_pointer(t,cache.font,flow,x,y)
+    let range = flow.range_at(t, p.x, p.y, s.clicks)
+    s.typing = .Some(TypeEdit {
+        before, mask_op: mask_op.clone(), created: !found, changed: false, spec: t, cache, flow,
+        anchor: range.0, caret: range.1, drag: !found || s.clicks == 1u8,
+        boxing: !found, origin_x: x, origin_y: y, undo: [], redo: [],
+    })
+    if s.doc.palette.is_some() && mask_op.is_empty() {
+        s.status = "Horizontal point type paints the image and selects the letters"
+        return
+    }
+    s.status = if mask_op.is_empty() { "Type: Ctrl/Cmd+Enter to commit, Esc to cancel" } else { "Type Mask: Ctrl/Cmd+Enter to select, Esc to cancel" }
+}
+
+pub fn type_select(mut s: AppState, x: f64, y: f64, shift: bool) -> bool {
+    let .Some(e) = std.mem.replace(mut s.typing, .None) else { return false }
+    let p = tw_pointer(e.spec,e.cache.font,e.flow,x,y)
+    let inside = e.flow.contains(e.spec, p.x, p.y)
+    if inside {
+        let r = e.flow.range_at(e.spec, p.x, p.y, s.clicks)
+        if !shift { e.anchor = r.0 }
+        e.caret = r.1
+        e.drag = s.clicks == 1u8
+        e.boxing = false
+    }
+    s.typing = .Some(move e)
+    inside
+}
+
+priv fn type_mask_coords(layout: AppLayout,x: i32,y: i32) -> (i32,i32) {
+    let cv = layout.canvas
+    let px = (x-cv.x).to_f64()*layout.image_width.to_f64()/cv.width.to_f64()
+    let py = (y-cv.y).to_f64()*layout.image_height.to_f64()/cv.height.to_f64()
+    (std.f64.floor(px).to_i32(),std.f64.floor(py).to_i32())
+}
+
+pub fn type_drag(mut s: AppState, mx: i32, my: i32, release: bool) {
+    let .Some(e) = std.mem.replace(mut s.typing, .None) else { return }
+    if e.drag {
+        let pt = if e.mask_op.is_empty() { app_layout_screen_to_canvas_clamped(s.layout, mx, my) } else { type_mask_coords(s.layout,mx,my) }
+        let x = pt.0.to_f64()
+        let y = pt.1.to_f64()
+        if release { e.drag = false }
+        if e.boxing {
+            let w = std.f64.abs(x - e.origin_x)
+            let h = std.f64.abs(y - e.origin_y)
+            if w > 4.0 && h > 4.0 {
+                e.spec.x = std.num.min(x, e.origin_x)
+                e.spec.y = std.num.min(y, e.origin_y)
+                e.spec.width = w
+                e.spec.height = h
+                type_update(mut s, move e)
+                return
+            }
+        } else {
+            let p = tw_pointer(e.spec,e.cache.font,e.flow,x,y)
+            e.caret = e.flow.range_at(e.spec, p.x, p.y, 1u8).0
+        }
+    }
+    s.typing = .Some(move e)
+}
+
+priv fn remember_type(mut e: TypeEdit) {
+    if e.undo.len() >= 64u64 { let _ = e.undo.remove(0u64) catch { std.NotFound { .. } => return } }
+    let prior = type_step(e)
+    e.undo.push(move prior)
+    e.redo.clear()
+}
+
+priv fn type_replace(mut s: AppState, move e: TypeEdit, part: str) {
+    let lo = std.num.min(e.anchor, e.caret)
+    let start = e.flow.byte_at(lo, e.spec.text.len())
+    let end = e.flow.byte_at(std.num.max(e.anchor, e.caret), e.spec.text.len())
+    if e.spec.text.len() - (end - start) + part.len() > TYPE_MAX_BYTES {
+        s.status = "Type exceeds 16 KiB"
+        s.typing = .Some(move e)
+        return
+    }
+    remember_type(mut e)
+    let next = ""
+    next.push(e.spec.text[0u64..start])
+    next.push(part)
+    next.push(e.spec.text[end..e.spec.text.len()])
+    marks_replace(mut e.spec,lo,std.num.max(e.anchor,e.caret),mark_count(part))
+    e.spec.text = next
+    e.caret = lo
+    for ch in part.chars() { e.caret += 1u64 }
+    e.anchor = e.caret
+    type_update(mut s, move e)
+}
+
+pub fn type_input(mut s: AppState, part: str) {
+    if part.is_empty() { return }
+    let .Some(e) = std.mem.replace(mut s.typing, .None) else { return }
+    type_replace(mut s, move e, type_normalize(part))
+}
+
+priv fn pop_type(mut list: Vec<TypeStep>) -> Option<TypeStep> {
+    .Some(list.pop() catch { std.NotFound { .. } => return .None })
+}
+
+pub fn type_key(mut s: AppState, key: i32, mods: u16) needs { Sdl, std.Unsafe } {
+    let ctrl = (mods & (KMOD_CTRL | KMOD_GUI)) != 0u16
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    if key == SDLK_ESCAPE { type_finish(mut s, false); return }
+    if key == SDLK_RETURN && ctrl { type_finish(mut s, true); return }
+    if key == SDLK_RETURN { type_input(mut s, "\n"); return }
+    if ctrl && shift && key == SDLK_r { type_control(mut s,420); return }
+    if ctrl && key == SDLK_b { type_control(mut s,245); return }
+    if ctrl && key == SDLK_EQUALS { type_control(mut s,if shift { 1000 } else { 1040 }); return }
+    if ctrl && shift && (key == SDLK_a || key == SDLK_h) {
+        type_control(mut s,if key == SDLK_a { 1080 } else { 1125 })
+        return
+    }
+    if ctrl && key == SDLK_u { type_control(mut s,if shift { 900 } else { 810 }); return }
+    if ctrl && key == SDLK_v {
+        let .Some(part) = sdl_clipboard_read() else { s.status = "Cannot read clipboard as UTF-8"; return }
+        type_input(mut s, part)
+        return
+    }
+    let .Some(e) = std.mem.replace(mut s.typing, .None) else { return }
+    let n = e.flow.glyphs.len()
+    let lo = std.num.min(e.anchor, e.caret)
+    let hi = std.num.max(e.anchor, e.caret)
+    let alt = (mods & KMOD_ALT) != 0u16
+    if ctrl && shift && key == SDLK_k {
+        let a = if lo == hi { 0u64 } else { lo }
+        let b = if lo == hi { n } else { hi }
+        let mode = (style_at(e.spec,a).kern_mode+1u8)%3u8
+        remember_type(mut e)
+        set_kern(mut e.spec,a,b,mode,0.0f32)
+        s.status = if mode == 2u8 { "Kerning: Optical" } else if mode == 1u8 { "Kerning: Metrics" } else { "Kerning: Off" }
+        type_update(mut s,move e)
+        return
+    }
+    if !ctrl && !shift && alt && lo == hi && (key == SDLK_LEFT || key == SDLK_RIGHT) {
+        if lo == 0u64 || lo >= n || lo >= e.flow.line_for(lo-1u64).end {
+            s.status = "Kerning needs a caret between letters on one line"
+            s.typing = .Some(move e)
+            return
+        }
+        remember_type(mut e)
+        if kern_at(mut e.spec,e.flow,lo,if key == SDLK_LEFT { -20.0 } else { 20.0 }) {
+            let v = kern_round(style_at(e.spec,lo-1u64).kern)
+            s.status = "Kerning: $v / 1000 em"
+        }
+        type_update(mut s,move e)
+        return
+    }
+    let row_key = key == SDLK_UP || key == SDLK_DOWN
+    if alt && ((!ctrl && shift && row_key) || (ctrl && !shift && (row_key || key == SDLK_LEFT || key == SDLK_RIGHT))) {
+        remember_type(mut e)
+        let a = if lo == hi { 0u64 } else { lo }
+        let b = if lo == hi { n } else { hi }
+        let run = TypeRun {}
+        let by = 0.0f64
+        if ctrl {
+            let style = style_at(e.spec,a)
+            let base = if row_key { style.vs } else { style.hs }
+            let delta = if key == SDLK_UP || key == SDLK_RIGHT { 5.0 } else { -5.0 }
+            let percent = std.num.max(1.0,std.num.min(1000.0,type_round(base.to_f64()*100.0).to_f64()+delta))
+            if row_key { run.verticalScale = .Some(percent) } else { run.horizontalScale = .Some(percent) }
+        } else { by = if key == SDLK_UP { 2.0 } else { -2.0 } }
+        if type_set_glyph_style(mut e.spec,a,b,run,by) {
+            let st = style_at(e.spec,a)
+            let h = type_round(st.hs.to_f64()*100.0)
+            let v = type_round(st.vs.to_f64()*100.0)
+            s.status = "Type: $h% wide, $v% high, baseline ${st.shift.to_f64()}"
+        }
+        type_update(mut s,move e)
+        return
+    }
+    if !ctrl && !shift && (mods & KMOD_ALT) != 0u16 &&
+        (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN) {
+        remember_type(mut e)
+        let track: i32 = if key == SDLK_LEFT { -20 } else if key == SDLK_RIGHT { 20 } else { 0 }
+        let lead = if key == SDLK_UP { -2.0 } else if key == SDLK_DOWN { 2.0 } else { 0.0 }
+        type_step_metrics(mut e.spec,if lo == hi { 0u64 } else { lo },if lo == hi { n } else { hi },track,lead)
+        type_update(mut s,move e)
+        return
+    }
+    if ctrl && key == SDLK_a { e.anchor = 0u64; e.caret = n }
+    else if ctrl && (key == SDLK_z || key == SDLK_y) {
+        let redo = shift || key == SDLK_y
+        let prior = if redo { pop_type(mut e.redo) } else { pop_type(mut e.undo) }
+        if prior is .Some(t) {
+            let current = type_step(e)
+            if redo { e.undo.push(move current) } else { e.redo.push(move current) }
+            e.spec = move t.spec
+            e.caret = t.caret
+            e.anchor = t.anchor
+            type_update(mut s, move e)
+            return
+        }
+    } else if ctrl && (key == SDLK_c || key == SDLK_x) && lo < hi {
+        let a = e.flow.byte_at(lo, e.spec.text.len())
+        let b = e.flow.byte_at(hi, e.spec.text.len())
+        if sdl_clipboard_write(e.spec.text[a..b]) && key == SDLK_x { type_replace(mut s, move e, ""); return }
+    } else if key == SDLK_BACKSPACE || key == 127 {
+        if lo == hi {
+            if key == SDLK_BACKSPACE && lo > 0u64 { e.anchor = e.flow.before_cluster(lo) }
+            if key == 127 && hi < n { e.anchor = e.flow.after_cluster(hi) }
+        }
+        if e.anchor != e.caret { type_replace(mut s, move e, ""); return }
+    } else if (e.spec.vertical && (key == SDLK_LEFT || key == SDLK_RIGHT))
+        || (!e.spec.vertical && (key == SDLK_UP || key == SDLK_DOWN)) {
+        let l = e.flow.line_for(e.caret)
+        let next = key == SDLK_DOWN || key == SDLK_LEFT
+        let advance = if e.caret == l.end { l.length } else if e.spec.vertical { e.flow.glyphs[e.caret].y - l.y } else { e.flow.glyphs[e.caret].x - l.x }
+        // Keyboard navigation is in unwarped text space. Adjacent lines
+        // can have unrelated leading, so don't predict the next baseline.
+        let row = 0u64
+        while row+1u64 < e.flow.lines.len() && e.flow.lines[row].start != l.start { row += 1u64 }
+        if next && row+1u64 < e.flow.lines.len() { row += 1u64 }
+        if !next && row > 0u64 { row -= 1u64 }
+        e.caret = e.flow.hit(e.flow.lines[row],e.spec.vertical,l.x+advance,l.y+advance,true)
+        if !shift { e.anchor = e.caret }
+    } else if key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN || key == SDLK_HOME || key == SDLK_END {
+        let l = e.flow.line_for(e.caret)
+        if key == SDLK_HOME { e.caret = if ctrl { 0u64 } else { l.start } }
+        else if key == SDLK_END { e.caret = if ctrl { n } else { l.end } }
+        else if !shift && lo != hi { e.caret = if key == SDLK_LEFT || key == SDLK_UP { lo } else { hi } }
+        else if (key == SDLK_LEFT || key == SDLK_UP) && e.caret > 0u64 { e.caret = e.flow.before_cluster(e.caret) }
+        else if (key == SDLK_RIGHT || key == SDLK_DOWN) && e.caret < n { e.caret = e.flow.after_cluster(e.caret) }
+        if !shift { e.anchor = e.caret }
+    }
+    s.typing = .Some(move e)
+}
+
+pub fn type_control(mut s: AppState, mx: i32) {
+    if mx < 8 { return }
+    let slot = (mx - 8) / 88
+    if slot == 6 || slot == 7 { type_finish(mut s, slot == 6); return }
+    if slot > 13 { return }
+    let .Some(e) = std.mem.replace(mut s.typing, .None) else { return }
+    remember_type(mut e)
+    if slot == 12 {
+        let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+        let b = if e.anchor == e.caret { std.num.max(1u64,e.flow.glyphs.len()) } else { std.num.max(e.anchor,e.caret) }
+        let mode = if mx < 1108 { 2u8 } else { 1u8 }
+        let active = type_caps_active(e,mode)
+        let name = if active { "normal" } else if mode == 2u8 { "all" } else { "small" }
+        let _ = type_set_glyph_style(mut e.spec,a,b,TypeRun { caps: name },0.0)
+        s.status = if active { "Normal case" } else if mode == 2u8 { "All caps" } else { "Small caps" }
+    }
+    if slot == 11 || slot == 13 {
+        let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+        let b = if e.anchor == e.caret { TYPE_MAX_BYTES } else { std.num.max(e.anchor,e.caret) }
+        let current = style_at(e.spec,a).baseline
+        let run = TypeRun { baseline: "normal" }
+        if slot == 11 && mx < 1020 && current != 1u8 { run.baseline = "superscript" }
+        if slot == 11 && mx >= 1020 && current != 2u8 { run.baseline = "subscript" }
+        if slot == 13 {
+            run.baselineShift = .Some(0.0)
+            run.horizontalScale = .Some(100.0)
+            run.verticalScale = .Some(100.0)
+        }
+        let _ = type_set_glyph_style(mut e.spec,a,b,run,0.0)
+    }
+    if slot == 9 || slot == 10 {
+        let bit = if slot == 9 { 1u8 } else { 2u8 }
+        let on = !type_mark_active(e,bit)
+        let a = if e.anchor == e.caret { 0u64 } else { e.anchor }
+        let b = if e.anchor == e.caret { TYPE_MAX_BYTES } else { e.caret }
+        marks_set(mut e.spec,a,b,if slot == 9 { .Some(on) } else { .None },if slot == 10 { .Some(on) } else { .None })
+    }
+    if slot == 8 {
+        e.spec.antialias = match e.spec.antialias {
+            3 => 0,0 => 4,4 => 1,1 => 2,2 => 5,5 => 6,_ => 3,
+        }
+        s.status = "Type anti-aliasing: ${type_aa_name(e.spec.antialias)}"
+    }
+    if slot == 0 || slot == 2 {
+        let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+        let b = if e.anchor == e.caret { TYPE_MAX_BYTES } else { std.num.max(e.anchor,e.caret) }
+        let m = mark_at(e.spec,a)
+        let face = if slot == 0 { (mark_face(m)+1)%3 } else { -1 }
+        let italic: Option<bool> = if slot == 2 { .Some((m & 4u8) == 0u8) } else { .None }
+        if slot == 2 && mx >= 228 {
+            let run = TypeRun { fauxBold: .Some(!style_at(e.spec,a).bold) }
+            let _ = type_set_glyph_style(mut e.spec,a,b,run,0.0)
+        } else { type_set_font(mut e.spec,a,b,face,italic) }
+    }
+    if slot == 1 {
+        let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+        let b = if e.anchor == e.caret { TYPE_MAX_BYTES } else { std.num.max(e.anchor,e.caret) }
+        let size = std.num.max(1.0,std.num.min(512.0,style_at(e.spec,a).size+(if mx < 140 { -2.0 } else { 2.0 })))
+        type_set_metrics(mut e.spec,a,b,.Some(size),.None,.None)
+    }
+    if slot == 3 { e.spec.align = (e.spec.align + 1) % 3 }
+    if slot == 4 {
+        if e.spec.vertical && mx >= 404 {
+            let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+            let b = if e.anchor == e.caret { TYPE_MAX_BYTES } else { std.num.max(e.anchor,e.caret) }
+            let rotate = !style_at(e.spec,a).rotate
+            let _ = type_set_glyph_style(mut e.spec,a,b,TypeRun { rotateRoman: .Some(rotate) },0.0)
+            s.status = if rotate { "Rotate Roman clockwise" } else { "Upright Roman" }
+        } else { e.spec.vertical = !e.spec.vertical }
+    }
+    if slot == 5 {
+        type_set_color(mut e.spec,if e.anchor == e.caret { 0u64 } else { e.anchor },
+            if e.anchor == e.caret { TYPE_MAX_BYTES } else { e.caret },0xff000000u32 | s.fg_rgb)
+    }
+    type_update(mut s, move e)
+}
+
+priv fn type_caps_active(e: TypeEdit,mode: u8) -> bool {
+    if e.spec.marks.is_empty() { return false }
+    let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+    let b = if e.anchor == e.caret { e.spec.marks.len() } else { std.num.max(e.anchor,e.caret) }
+    for i in a..b { if e.spec.marks[i].caps != mode { return false } }
+    true
+}
+
+priv fn type_mark_active(e: TypeEdit,bit: u8) -> bool {
+    if e.spec.marks.is_empty() { return false }
+    let a = if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) }
+    let b = if e.anchor == e.caret { e.spec.marks.len() } else { std.num.max(e.anchor,e.caret) }
+    for i in a..b { if (e.spec.marks[i].flags & bit) == 0u8 { return false } }
+    true
+}
+
+pub fn type_options(s: AppState) needs { Sdl, std.Unsafe } {
+    if s.typing is .Some(e) {
+        let t = e.spec
+        let style = style_at(t,if e.anchor == e.caret { 0u64 } else { std.num.min(e.anchor,e.caret) })
+        let m = style.flags
+        for i in 0i32..14i32 {
+            let label = match i {
+                0 => if mark_face(m) == 0 { "Inter" } else if mark_face(m) == 1 { "SemiBold" } else { "JB Mono" },
+                1 => "-   ${style.size.to_i32()} px   +",
+                2 => "Italic",
+                3 => if t.align == 0 { "Left" } else if t.align == 1 { "Center" } else { "Right" },
+                4 => if t.vertical { "Vert" } else { "Horizontal" },
+                5 => "Use FG",
+                6 => if e.mask_op.is_empty() { "Apply" } else { "Select" },
+                7 => "Cancel",
+                9 => "Underline",
+                10 => "Strike",
+                11 => "Super",
+                12 => "ALL",
+                13 => "Reset pos",
+                _ => match t.antialias {
+                    0 => "AA: None",1 => "AA: Crisp",2 => "AA: Strong",4 => "AA: Sharp",
+                    5 => "Windows",6 => "Win LCD",_ => "AA: Smooth",
+                },
+            }
+            let x = 8 + 88 * i
+            sdl_fill_rect(s.renderer, x, 27, if i == 2 || (i == 4 && t.vertical) || i == 11 || i == 12 { 41 } else { 85 }, 21, if (i == 2 && (m & 4u8) != 0u8) || i == 6 || (i == 11 && style.baseline == 1u8) || (i == 12 && type_caps_active(e,2u8))
+                || (i == 9 && type_mark_active(e,1u8)) || (i == 10 && type_mark_active(e,2u8)) { 0xff2168a5u32 } else { 0xff414149u32 })
+            sdl_draw_text(s.renderer, s.font, label, x + 5, 30, 0xffeeeeeeu32)
+            if i == 2 || (i == 4 && t.vertical) || i == 11 || i == 12 {
+                let on = if i == 2 { style.bold } else if i == 4 { style.rotate } else if i == 11 { style.baseline == 2u8 } else { type_caps_active(e,1u8) }
+                let other = if i == 2 { "Bold" } else if i == 4 { "Turn" } else if i == 11 { "Sub" } else { "Small" }
+                sdl_fill_rect(s.renderer,x+44,27,41,21,if on { 0xff2168a5u32 } else { 0xff414149u32 })
+                sdl_draw_text(s.renderer,s.font,other,x+48,30,0xffeeeeeeu32)
+            }
+        }
+    }
+}
+
+priv fn type_rect(s: AppState,t: TypeSpec, px: f64, py: f64, width_local: f64, height_local: f64, outline: bool) needs { Sdl } {
+    let x = openshopblood.type_size_math.place(px,t.x,t.scale_x)
+    let y = openshopblood.type_size_math.place(py,t.y,t.scale_y)
+    let w = width_local*t.scale_x
+    let h = height_local*t.scale_y
+    let a = app_layout_canvas_to_screen(s.layout, type_round(x), type_round(y))
+    let b = app_layout_canvas_to_screen(s.layout, type_round(x + w), type_round(y + h))
+    let width = std.num.max(2, b.0 - a.0)
+    let height = std.num.max(2, b.1 - a.1)
+    if outline { sdl_draw_rect(s.renderer, a.0, a.1, width, height, 0xff2595e8u32) }
+    else { sdl_fill_rect(s.renderer, a.0, a.1, width, height, 0x862595e8u32) }
+}
+
+pub fn type_overlay(s: AppState) needs { Sdl } {
+    if s.typing is .Some(e) {
+        let t = e.spec
+        if t.width > 0.0 { type_rect(s,t, t.x, t.y, t.width, t.height, true) }
+        let grid = tw_grid(t,e.cache.font,e.flow)
+        for k in std.num.min(e.anchor, e.caret)..std.num.max(e.anchor, e.caret) {
+            let g = e.flow.glyphs[k]
+            let size = g.size*(if t.vertical { g.hs.to_f64() } else { g.vs.to_f64() })
+            let x = if t.vertical { g.x+g.shift.to_f64() } else { g.x }
+            let y = if t.vertical { g.y } else { g.ink_y }
+            if g.code == 10u32 { continue }
+            if grid is .Some(mesh) {
+                if t.vertical { tw_mark(s,t,mesh,x+size*0.5,y,0.0,g.step) }
+                else { tw_mark(s,t,mesh,x,y+size*0.18,g.step,0.0) }
+            } else if t.vertical { type_rect(s,t, x - size * 0.5, y, size, g.step, false) }
+            else { type_rect(s,t, x, y - size * 0.9, g.step, size * 1.15, false) }
+        }
+        let l = e.flow.line_for(e.caret)
+        let k = if e.caret > l.start { e.caret-1u64 } else { e.caret }
+        let style = style_at(t,k)
+        let em = if k < l.end { e.flow.glyphs[k].size.to_f32() } else { text_draw_size(style) }
+        let size = (em*(if t.vertical { style.hs } else { style.vs })).to_f64()
+        let shift = text_shift(style).to_f64()
+        let advance = if e.caret == l.end { l.length } else if t.vertical { e.flow.glyphs[e.caret].y - l.y } else { e.flow.glyphs[e.caret].x - l.x }
+        if grid is .Some(mesh) {
+            if t.vertical { tw_mark(s,t,mesh,l.x+shift-size*0.5,l.y+advance,size,0.0) }
+            else { tw_mark(s,t,mesh,l.x+advance,l.y-shift-size*0.9,0.0,size*1.15) }
+        } else if t.vertical { type_rect(s,t, l.x + shift - size * 0.5, l.y + advance, size, 0.0, true) }
+        else { type_rect(s,t, l.x + advance, l.y - shift - size * 0.9, 0.0, size * 1.15, true) }
+    }
+}

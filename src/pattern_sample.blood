@@ -1,0 +1,168 @@
+namespace openshopblood
+
+pub struct PatternPlacement {
+    pub id: str,
+    pub scale: f32 = 1.0f32,
+    pub angle: f32 = 0.0f32,
+    pub link: bool = true,
+    pub dx: f32 = 0.0f32,
+    pub dy: f32 = 0.0f32,
+}
+
+priv fn pat_wrap(i: i64,n: i64) -> u64 {
+    let r = i%n
+    (if r < 0i64 { r+n } else { r }).to_u64()
+}
+
+priv fn pat_premul(px: u32) -> [f32; 4] {
+    let p = ramp_rgba(px)
+    [p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]]
+}
+
+// Separable periodic box. Half-weight endpoints keep the kernel centred on a texel.
+priv fn pat_prefilter(c: Canvas,inv: f64) -> Vec<[f32; 4]> {
+    if inv <= 8.0 || c.pixels.len() > 16777216u64 { return [] }
+    let k = 2i64
+    while k.to_f64()*8.0 < inv { k *= 2i64 }
+    let r = k/2i64
+    let zero = [0.0f32,0.0f32,0.0f32,0.0f32]
+    let buf = Vec.filled(c.pixels.len(),zero)
+    let line = Vec.filled(std.num.max(c.width,c.height).to_u64(),zero)
+    for pass in 0..2 {
+        let n = (if pass == 0 { c.width } else { c.height }).to_i64()
+        let rows = (if pass == 0 { c.height } else { c.width }).to_u64()
+        let stride = if pass == 0 { 1u64 } else { c.width.to_u64() }
+        for j in 0u64..rows {
+            let base = if pass == 0 { j*n.to_u64() } else { j }
+            for i in 0u64..n.to_u64() {
+                let at = base+i*stride
+                line[i] = if pass == 0 { pat_premul(c.pixels[at]) } else { buf[at] }
+            }
+            let acc = [0.0f64,0.0,0.0,0.0]
+            for t in 0i64..k {
+                let p = line[pat_wrap(t-r,n)]
+                for ch in 0u64..4u64 { acc[ch] += p[ch].to_f64() }
+            }
+            for i in 0i64..n {
+                let a = line[pat_wrap(i-r,n)]
+                let b = line[pat_wrap(i+r,n)]
+                for ch in 0u64..4u64 {
+                    let diff = b[ch].to_f64()-a[ch].to_f64()
+                    buf[base+i.to_u64()*stride][ch] = ((acc[ch]+diff*0.5)/k.to_f64()).to_f32()
+                    acc[ch] += diff
+                }
+            }
+        }
+    }
+    buf
+}
+
+priv fn pat_sample(c: Canvas,blur: [[f32; 4]],u: f64,v: f64) -> [f32; 4] {
+    let x = std.f64.floor(u)
+    let y = std.f64.floor(v)
+    let fx = (u-x).to_f32()
+    let fy = (v-y).to_f32()
+    let sum = [0.0f32,0.0f32,0.0f32,0.0f32]
+    for j in 0i64..2i64 {
+        let wy = if j == 0i64 { 1.0f32-fy } else { fy }
+        if wy == 0.0f32 { continue }
+        let row = pat_wrap(y.to_i64()+j,c.height.to_i64())*c.width.to_u64()
+        for i in 0i64..2i64 {
+            let weight = wy*(if i == 0i64 { 1.0f32-fx } else { fx })
+            if weight == 0.0f32 { continue }
+            let at = row+pat_wrap(x.to_i64()+i,c.width.to_i64())
+            let q = if blur.len == 0u64 { pat_premul(c.pixels[at]) } else { blur[at] }
+            for ch in 0u64..4u64 { sum[ch] += weight*q[ch] }
+        }
+    }
+    sum
+}
+
+priv fn pat_periodic(inv: f64,angle: f32) -> bool {
+    angle == 0.0f32 && (inv == 1.0 || inv == 0.5 || inv == 0.25 || inv == 0.125 ||
+        inv == 2.0 || inv == 4.0 || inv == 8.0 || inv == 16.0 || inv == 32.0 || inv == 64.0)
+}
+
+priv fn pat_render(mut dst: Canvas,c: Canvas,p: PatternPlacement,b: [i32; 4]) {
+    let ox = p.dx.to_f64()+b[0].to_f64()
+    let oy = p.dy.to_f64()+b[1].to_f64()
+    let w = c.width.to_i64()
+    let h = c.height.to_i64()
+    let turn = !p.link && ox == 0.0 && oy == 0.0 && p.scale == 1.0f32 && (p.angle == 90.0f32 || p.angle == -90.0f32)
+    let plain = p.scale == 1.0f32 && p.angle == 0.0f32 && ox == std.f64.floor(ox) && oy == std.f64.floor(oy)
+    if plain || turn {
+        let positive = p.angle > 0.0f32
+        // At an unlinked quarter turn PhotoCraft lowers one even axis, except texel zero.
+        let lower_x = turn && w%2i64 == 0i64 && (positive == (h%2i64 == 0i64))
+        let lower_y = turn && h%2i64 == 0i64 && (positive != (w%2i64 == 0i64))
+        let period_w = if plain { w } else { h }
+        let period_h = if plain { h } else { w }
+        for y in 0i64..std.num.min(period_h,dst.height.to_i64()) {
+            let row = y.to_u64()*dst.width.to_u64()
+            for x in 0i64..std.num.min(period_w,dst.width.to_i64()) {
+                let u = pat_wrap(if plain { x-ox.to_i64() } else if positive { -y } else { y },w)
+                let v = pat_wrap(if plain { y-oy.to_i64() } else if positive { x } else { -x },h)
+                if lower_x && u > 0u64 { u -= 1u64 }
+                if lower_y && v > 0u64 { v -= 1u64 }
+                dst.pixels[row+x.to_u64()] = c.pixels[v*w.to_u64()+u]
+            }
+        }
+        pat_repeat(mut dst,period_w.to_i32(),period_h.to_i32())
+        return
+    }
+    let a = p.angle.to_f64()*0.017453292519943295
+    let cs = std.f64.cos(a)
+    let sn = std.f64.sin(a)
+    let inv = 1.0/p.scale.to_f64()
+    let n = 1i32
+    while n < 8 && n.to_f32() < inv.to_f32() { n += 1 }
+    let blur = pat_prefilter(c,inv)
+    // At exact binary scales, an integral tile period maps every tap back to
+    // the same texel fraction. Do not round near-integer periods into repeats.
+    let cols = dst.width
+    let rows = dst.height
+    if pat_periodic(inv,p.angle) {
+        let tw = w.to_f64()/inv
+        let th = h.to_f64()/inv
+        if tw == std.f64.floor(tw) { cols = std.num.min(cols,tw.to_i32()) }
+        if th == std.f64.floor(th) { rows = std.num.min(rows,th.to_i32()) }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let q = pat_filter(c,blur,x,y,ox,oy,cs,sn,inv,n)
+            dst.set_pixel_raw(x,y,ramp_pack(q))
+        }
+    }
+    pat_repeat(mut dst,cols,rows)
+}
+
+priv fn pat_repeat(mut dst: Canvas,cols: i32,rows: i32) {
+    let stride = dst.width.to_u64()
+    if cols < dst.width {
+        for y in 0u64..std.num.min(rows,dst.height).to_u64() {
+            for x in cols.to_u64()..stride {
+                let i = y*stride+x
+                dst.pixels[i] = dst.pixels[i-cols.to_u64()]
+            }
+        }
+    }
+    if rows < dst.height {
+        let n = rows.to_u64()*stride
+        for i in n..dst.pixels.len() { dst.pixels[i] = dst.pixels[i-n] }
+    }
+}
+
+
+priv fn pat_filter(c: Canvas,blur: [[f32; 4]],x: i32,y: i32,ox: f64,oy: f64,cs: f64,sn: f64,inv: f64,n: i32) -> [f32; 4] {
+    let acc = [0.0f32,0.0f32,0.0f32,0.0f32]
+    for j in 0..n {
+        let dy = openshopblood.pattern_math.tap(y.to_f64(),j.to_f64(),n.to_f64(),oy)
+        for i in 0..n {
+            let dx = openshopblood.pattern_math.tap(x.to_f64(),i.to_f64(),n.to_f64(),ox)
+            let q = pat_sample(c,blur,openshopblood.pattern_math.tile_u(dx,dy,cs,sn,inv),openshopblood.pattern_math.tile_v(dx,dy,cs,sn,inv))
+            for ch in 0u64..4u64 { acc[ch] += q[ch] }
+        }
+    }
+    if acc[3] <= 0.0f32 { return [0.0f32,0.0f32,0.0f32,0.0f32] }
+    [acc[0]/acc[3],acc[1]/acc[3],acc[2]/acc[3],ramp_unit(acc[3]/(n*n).to_f32())]
+}

@@ -1,0 +1,103 @@
+namespace openshopblood
+
+priv fn coated_profile() -> Option<Vec<u8>> {
+    let bytes = std.enc.base64_decode_vec(coated_blob(),.Standard) catch { _ => return .None }
+    if bytes.len() != 236844u64 { return .None }
+    .Some(move bytes)
+}
+
+priv fn coated_table(display: bool) -> Option<Vec<f32>> {
+    let data = if display { display_blob() } else { separate_blob() }
+    let bytes = std.enc.base64_decode_vec(data,.Standard) catch { _ => return .None }
+    let count = if display { 3u64*83521u64+3u64*4096u64 } else { 4u64*35937u64 }
+    if bytes.len() != 4u64*count { return .None }
+    let table = Vec.filled(count,0.0f32)
+    for i in 0u64..count {
+        let b = 4u64*i
+        let bits = bytes[b].to_u32() | (bytes[b+1u64].to_u32()<<8) | (bytes[b+2u64].to_u32()<<16) | (bytes[b+3u64].to_u32()<<24)
+        table[i] = std.f32.from_bits(bits)
+    }
+    .Some(move table)
+}
+
+@derive(Copy)
+priv struct CoatedCell {
+    base: u64,
+    first: u64,
+    second: u64,
+    last: u64,
+    a: f32,
+    b: f32,
+    c: f32,
+}
+
+priv fn coated_cell(values: [f32; 3],side: u64,channels: u64) -> CoatedCell {
+    let strides = [side*side*channels,side*channels,channels]
+    let frac = [0.0f32; 3]
+    let base = 0u64
+    for k in 0u64..3u64 {
+        let p = values[k]*(side-1u64).to_f32()
+        let i = std.num.min(side-2u64,p.to_u64())
+        base += i*strides[k]
+        frac[k] = p-i.to_f32()
+    }
+    let a = if frac[0] >= frac[1] { 0u64 } else { 1u64 }
+    let b = 1u64-a
+    let c = 2u64
+    if frac[c] > frac[b] {
+        c = b
+        b = 2u64
+        if frac[b] > frac[a] { b = a; a = 2u64 }
+    }
+    CoatedCell { base,first: strides[a],second: strides[a]+strides[b],last: strides[0]+strides[1]+strides[2],
+        a: frac[a],b: frac[b],c: frac[c] }
+}
+
+priv fn coated_sample(table: [f32],cell: CoatedCell,offset: u64) -> f32 {
+    let p = cell.base+offset
+    openshopblood.coated_math.tetra(table[p],table[p+cell.first],table[p+cell.second],table[p+cell.last],cell.a,cell.b,cell.c)
+}
+
+// PSD stores light-on-paper tones, not ink densities. Pack K in the
+// high byte so the PSD channel writer can stream C, M, Y, K in order.
+priv fn coated_separate(table: [f32],rgb: u32) -> u32 {
+    let v = ramp_rgba(rgb)
+    let inks = coated_inks(table,[v[0],v[1],v[2]])
+    let out = 0u32
+    let shifts = [16u32,8u32,0u32,24u32]
+    for k in 0u64..4u64 {
+        let ink = ink_byte8(inks[k])
+        out |= (255u8-ink).to_u32()<<shifts[k]
+    }
+    out
+}
+
+priv fn coated_inks(table: [f32],v: [f32; 3]) -> [f32; 4] {
+    let cell = coated_cell(v,33u64,4u64)
+    [coated_sample(table,cell,0u64),coated_sample(table,cell,1u64),coated_sample(table,cell,2u64),coated_sample(table,cell,3u64)]
+}
+
+priv fn coated_display(table: [f32],tones: u32) -> u32 {
+    let rgb = coated_rgb(table,ramp_rgba(~tones))
+    0xff000000u32 | (ink_byte8(rgb[0]).to_u32()<<16) | (ink_byte8(rgb[1]).to_u32()<<8) | ink_byte8(rgb[2]).to_u32()
+}
+
+priv fn coated_rgb(table: [f32],ink: [f32; 4]) -> [f32; 3] {
+    let p = ink[0]*16.0f32
+    let i = std.num.min(15u64,p.to_u64())
+    let t = p-i.to_f32()
+    let cell = coated_cell([ink[1],ink[2],ink[3]],17u64,3u64)
+    let out = [0.0f32; 3]
+    for k in 0u64..3u64 {
+        let offset = i*14739u64+k
+        let v = coated_sample(table,cell,offset)
+        if t > 0.0f32 { v = openshopblood.coated_math.between(v,coated_sample(table,cell,offset+14739u64),t) }
+        let root = std.f64.sqrt(ramp_unit(v).to_f64()).to_f32()
+        let pos = std.f64.sqrt(root.to_f64()).to_f32()*4095.0f32
+        let j = std.num.min(4094u64,pos.to_u64())
+        let b = 250563u64+4096u64*k+j
+        let level = openshopblood.coated_math.between(table[b],table[b+1u64],pos-j.to_f32())
+        out[k] = level
+    }
+    out
+}

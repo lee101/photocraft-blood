@@ -1,0 +1,9 @@
+namespace openshopblood.smudge_math
+
+pub fn pickup(v_old: f32, v_sample: f32, v_alpha: f32, v_keep: f32) -> f32 {
+    ((v_old * v_keep) + ((v_sample * v_alpha) * (1.0 - v_keep)))
+}
+
+pub fn backdrop(v_smear: f32, v_blended: f32, v_alpha: f32) -> f32 {
+    (v_smear + ((v_blended - v_smear) * v_alpha))
+}

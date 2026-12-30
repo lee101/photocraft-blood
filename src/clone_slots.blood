@@ -1,0 +1,189 @@
+namespace openshopblood
+
+@derive(std.Json)
+priv struct CloneSlot {
+    index: u64,
+    source: Option<Vec<f64>> = .None,
+    anchor: Option<Vec<f64>> = .None,
+    lastAnchor: Option<Vec<f64>> = .None,
+    offset: Option<Vec<f64>> = .None,
+    layer: Option<i32> = .None,
+    document: Option<i32> = .None,
+    documentId: Option<i32> = .None,
+    width: f64 = 100.0,
+    height: f64 = 100.0,
+    rotation: f64 = 0.0,
+    flipH: bool = false,
+    flipV: bool = false,
+    linked: bool = true,
+}
+
+@derive(std.Json)
+priv struct CloneOverlay {
+    show: bool = true,
+    opacity: f32 = 100.0f32,
+    clipped: bool = true,
+    auto_hide: bool = true,
+    invert: bool = false,
+    blend: str = "normal",
+}
+
+@derive(std.Json)
+priv struct CloneBook {
+    active: u64 = 0u64,
+    sources: Vec<CloneSlot> = [],
+    overlay: CloneOverlay = CloneOverlay {},
+}
+
+@derive(std.Json)
+priv struct CloneEdit {
+    op: str,
+    index: Option<u64> = .None,
+    source: Option<Vec<f64>> = .None,
+    anchor: Option<Vec<f64>> = .None,
+    offset: Option<Vec<f64>> = .None,
+    scale: Option<Vec<f64>> = .None,
+    layer: Option<i32> = .None,
+    document: Option<i32> = .None,
+    width: Option<f64> = .None,
+    height: Option<f64> = .None,
+    rotation: Option<f64> = .None,
+    flipH: Option<bool> = .None,
+    flipV: Option<bool> = .None,
+    linked: Option<bool> = .None,
+    select: bool = true,
+    clear: bool = false,
+    show: Option<bool> = .None,
+    opacity: Option<f32> = .None,
+    clipped: Option<bool> = .None,
+    autoHide: Option<bool> = .None,
+    invert: Option<bool> = .None,
+    blend: Option<str> = .None,
+}
+
+priv fn slot_valid(p: [f64]) -> bool {
+    p.len == 2u64 && std.f64.abs(p[0]) < 1000000.0 && std.f64.abs(p[1]) < 1000000.0
+}
+
+priv fn slot_pair(mut slot: CloneSlot,x: f64,y: f64,aligned: bool) {
+    if slot.source is .Some(v) { slot.offset = .Some([v[0]-x,v[1]-y]) }
+    slot.lastAnchor = .Some([x,y])
+    if aligned { slot.anchor = .Some([x,y]) }
+}
+
+priv fn slot_edit(mut book: CloneBook,c: CloneEdit,tabs: BatchTabs,d: Document) -> Option<str> {
+    if book.sources.is_empty() { for i in 0u64..5u64 { book.sources.push(CloneSlot { index: i }) } }
+    if c.op == "cloneSource.list" { return .Some(std.json.encode(book)) }
+    if c.op == "cloneSource.overlay" {
+        let o = book.overlay.clone()
+        o.show = c.show ?? o.show
+        o.opacity = std.num.min(100.0f32,std.num.max(0.0f32,c.opacity ?? o.opacity))
+        o.clipped = c.clipped ?? o.clipped
+        o.auto_hide = c.autoHide ?? o.auto_hide
+        o.invert = c.invert ?? o.invert
+        if c.blend is .Some(m) {
+            if m != "normal" && m != "darken" && m != "lighten" && m != "difference" { return .None }
+            o.blend = m.clone()
+        }
+        book.overlay = move o
+        return .Some(std.json.encode(book.overlay))
+    }
+    let i = c.index ?? book.active
+    if i >= 5u64 { return .None }
+    let slot = book.sources[i].clone()
+    if c.op == "cloneSource.select" {
+        if c.index.is_none() { return .None }
+        book.active = i
+    } else if c.op == "cloneSource.resetTransform" {
+        slot.width = 100.0
+        slot.height = 100.0
+        slot.rotation = 0.0
+        slot.flipH = false
+        slot.flipV = false
+    } else if c.op == "cloneSource.set" {
+        if c.anchor.is_some() && c.offset.is_none() { return .None }
+        if c.source is .Some(point) {
+            if !slot_valid(point) { return .None }
+            let n = c.document ?? tabs.active
+            if n < 0 || n.to_u64() >= tabs.slots.len() { return .None }
+            let id = if n == tabs.active && d.active_layer() >= 0 { d.layers.layers[d.active_layer().to_u64()].node.id }
+                else if tabs.slots[n.to_u64()] is .Some(other) && other.active_layer() >= 0 { other.layers.layers[other.active_layer().to_u64()].node.id }
+                else { return .None }
+            slot.document = .Some(n)
+            slot.documentId = .Some(n+1)
+            slot.layer = .Some(c.layer ?? id)
+            slot.source = .Some(point.clone())
+            slot.anchor = .None
+            slot.lastAnchor = .None
+            slot.offset = .None
+        } else if c.document.is_some() { return .None }
+        if c.offset is .Some(v) {
+            if !slot_valid(v) { return .None }
+            let a = slot.source.clone()?
+            if slot.anchor is .Some(p) { a = p.clone() }
+            if slot.lastAnchor is .Some(p) { a = p.clone() }
+            if c.anchor is .Some(p) { a = p.clone() }
+            if !slot_valid(a) { return .None }
+            let src: Vec<f64> = [a[0]+v[0],a[1]+v[1]]
+            if !slot_valid(src) { return .None }
+            slot.source = .Some(move src)
+            slot_pair(mut slot,a[0],a[1],true)
+        }
+        if c.scale is .Some(v) {
+            slot.width = if v.is_empty() { 100.0 } else { v[0] }
+            slot.height = if v.len() < 2u64 { 100.0 } else { v[1] }
+        }
+        let linked = c.linked ?? slot.linked
+        slot.width = c.width ?? slot.width
+        slot.height = c.height ?? slot.height
+        if linked {
+            if c.width.is_some() && c.height.is_none() { slot.height = slot.width }
+            else if c.width.is_none() && c.height.is_some() { slot.width = slot.height }
+            else if !slot.linked && c.width.is_none() && c.height.is_none() && c.scale.is_none() { slot.height = slot.width }
+        }
+        slot.linked = linked
+        slot.width = std.num.min(400.0,std.num.max(1.0,slot.width))
+        slot.height = std.num.min(400.0,std.num.max(1.0,slot.height))
+        slot.rotation = std.num.min(360.0,std.num.max(-360.0,c.rotation ?? slot.rotation))
+        slot.flipH = c.flipH ?? slot.flipH
+        slot.flipV = c.flipV ?? slot.flipV
+        if c.clear { slot = CloneSlot { index: i } }
+        if c.select { book.active = i }
+    } else { return .None }
+    book.sources[i] = move slot
+    .Some(std.json.encode(book.sources[i]))
+}
+
+priv fn stamp_batch(mut book: CloneBook,tabs: BatchTabs,mut d: Document,paint: InkPaint) -> Option<str> {
+    if !rgb_brush_target(d) || (paint.target is .Some(v) && std.json.encode(v) != "\"pixels\"") { return .None }
+    let c = paint.clone()
+    let picked = !heal_patterned(c) && c.stamp.source.is_none() && c.stamp.offset.is_none()
+    let other = -1i32
+    if !book.sources.is_empty() {
+        let slot = book.sources[book.active]
+        if !c.stamp.explicit {
+            c.stamp.rotation = slot.rotation
+            c.stamp.scale = [slot.width,slot.height]
+            c.stamp.flipH = slot.flipH
+            c.stamp.flipV = slot.flipV
+        }
+        if picked {
+            c.stamp.source = slot.source.clone()
+            c.stamp.anchor = if c.stamp.aligned { slot.anchor.clone() } else { .None }
+            if c.stamp.sourceLayer.is_none() { c.stamp.sourceLayer = slot.layer }
+            let n = slot.document?
+            if n != tabs.active { other = n }
+        }
+    }
+    let map = stamp_map(c)?
+    let touched: Vec<u64> = []
+    let dirty: Vec<bool> = []
+    let replay = BrushReplay {}
+    let run = ink_centers(c)?
+    let grain = grain_prepare(c)?
+    let editor: Vec<Option<EditorTab>> = []
+    let reply = ink_brush_source(mut d,c,-1,0.0f32,0xff000000u32,7u32,mut touched,CmykBrush {},run,dirty,grain,0u32,mut replay,tabs.slots,editor,other)?
+    if picked { slot_pair(mut book.sources[book.active],map.ax,map.ay,c.stamp.aligned) }
+    d.dirty = true
+    .Some(stamp_reply(paint,map,reply))
+}

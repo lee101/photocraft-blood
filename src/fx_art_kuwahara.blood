@@ -1,0 +1,84 @@
+namespace openshopblood
+
+priv fn paint_radius(e: ArtEffect) -> i32 {
+    let a = e.a.to_f32()
+    if e.style == ART_PAINT_DAUBS {
+        let wide = e.c == 3.0 || e.c == 4.0
+        return std.num.max(1,(a/2.0f32*(if wide { 1.5f32 } else { 1.0f32 })).to_i32())
+    }
+    if e.style == ART_PALETTE_KNIFE { return std.num.max(1,(a/3.0f32).to_i32()) }
+    if e.style == ART_WATERCOLOR { return 1+((15.0f32-a)/2.5f32).to_i32() }
+    if e.style == ART_DRY_BRUSH || e.style == ART_FRESCO || e.style == ART_SPONGE { return 1+a.to_i32() }
+    0
+}
+
+priv fn paint_reach(e: ArtEffect) -> i32 {
+    let a = e.a.to_f32()
+    let c = e.c.to_f32()
+    if e.style == ART_COLORED_PENCIL { return 2 }
+    if e.style == ART_FILM_GRAIN { return 0 }
+    if e.style == ART_SMUDGE_STICK { return (a*1.5f32).to_i32()+2 }
+    if e.style == ART_PLASTIC_WRAP { return brush_gs(openshopblood.fx_sketch_math.plastic_sigma(c,e.b.to_f32()))+2 }
+    if e.style == ART_POSTER_EDGES { return brush_gs(0.6f32+a*0.6f32)+2 }
+    if e.style == ART_ROUGH_PASTELS { return brush_gs(1.8f32)+(2+a.to_i32())/2+3 }
+    if e.style == ART_UNDERPAINTING { return brush_gs(0.5f32+a*0.4f32) }
+    let base = 2*((paint_radius(e)+1)/2)+1
+    if e.style == ART_PALETTE_KNIFE { return base+brush_gs(c*0.5f32) }
+    if e.style == ART_PAINT_DAUBS { return base+brush_gs(1.5f32)+1 }
+    if e.style == ART_WATERCOLOR { return base+2 }
+    if e.style == ART_SPONGE { return base }
+    base+brush_gs(1.0f32)+2
+}
+
+priv fn paint_box(mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,r: i32,fast: bool) {
+    if fast {
+        sketch_line(l,mut tmp,w,h,1,r)
+        sketch_line(tmp,mut l,w,h,3,r)
+        return
+    }
+    let norm = 1.0/(2*r+1).to_f64()
+    for axis in 0i32..2i32 {
+        for y in 0..h {
+            for x in 0..w {
+                let sum = 0.0
+                for d in -r..=r {
+                    let sx = if axis == 0 { std.num.max(0,std.num.min(w-1,x+d)) } else { x }
+                    let sy = if axis == 1 { std.num.max(0,std.num.min(h-1,y+d)) } else { y }
+                    sum += l[(sy*w+sx).to_u64()].to_f64()
+                }
+                tmp[(y*w+x).to_u64()] = (sum*norm).to_f32()
+            }
+        }
+        std.mem.swap(mut l,mut tmp)
+    }
+}
+
+// Choose a quadrant from two luma moments before blurring the three
+// colour planes. Each plane then needs only the selected sample index.
+priv fn paint_kuwahara(mut rgb: Vec<[f32; 4]>,mut l: Vec<f32>,mut tmp: Vec<f32>,w: i32,h: i32,radius: i32,fast: bool) {
+    let r = (radius+1)/2
+    let variance = l.clone()
+    for v in mut variance { v *= v }
+    paint_box(mut l,mut tmp,w,h,r,fast)
+    paint_box(mut variance,mut tmp,w,h,r,fast)
+    for i in 0u64..l.len() { variance[i] = openshopblood.fx_sketch_math.variance(l[i],variance[i]) }
+    let chosen = Vec.filled(l.len(),0i32)
+    for y in 0..h {
+        let top = std.num.max(0,y-r)*w
+        let bottom = std.num.min(h-1,y+r)*w
+        for x in 0..w {
+            let left = std.num.max(0,x-r)
+            let right = std.num.min(w-1,x+r)
+            let best = top+left
+            for j in [top+right,bottom+left,bottom+right] {
+                if variance[j.to_u64()] < variance[best.to_u64()] { best = j }
+            }
+            chosen[(y*w+x).to_u64()] = best
+        }
+    }
+    for k in 0u64..3u64 {
+        for i in 0u64..l.len() { l[i] = rgb[i][k] }
+        paint_box(mut l,mut tmp,w,h,r,fast)
+        for i in 0u64..l.len() { rgb[i][k] = l[chosen[i].to_u64()] }
+    }
+}

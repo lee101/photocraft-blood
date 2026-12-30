@@ -1,0 +1,152 @@
+namespace openshopblood
+
+priv fn glow_parse(p: OverlayParams,inner: bool) -> Option<OverlayEffect> {
+    let mode = paths_mode(if p.blend == "" { "Screen" } else { p.blend.clone() })?
+    let size = p.size ?? 7.0f32
+    if size < 0.0f32 || size > 250.0f32 || blend_mode_to_i32(mode) >= 26 { return .None }
+    let curve = fx_curve_parse(p.contour)?
+    let color = fill_color(p.color,0xffffffffu32)?
+    let gradient: Option<Ramp> = .None
+    if !p.stops.is_none() { gradient = .Some(overlay_gradient(p,false)?) }
+    else if !p.opacityStops.is_none() { return .None }
+    .Some(OverlayEffect { glow: if inner { 1 } else { 2 },mode,size,curve: move curve,
+        color: color | 0xff000000u32,gradient: move gradient,enabled: p.enabled,
+        opacity: ramp_unit((p.opacity ?? 35.0f32)/100.0f32),aa: p.antiAlias ?? false,
+        spread: ramp_unit((if inner { p.choke } else { p.spread })/100.0f32),noise: ramp_unit(p.noise/100.0f32),
+        precise: p.technique == "precise",center: inner && p.source == "center",
+        range: std.num.max(0.01f32,ramp_unit(p.range/100.0f32)),jitter: ramp_unit(p.jitter/100.0f32) })
+}
+
+priv fn glow_patch(a: [f32],i: u64,w: i32,inner: bool) -> f32 {
+    let low = a[i]
+    let high = low
+    let covered = 0i32
+    for y in -1i32..2i32 {
+        for x in -1i32..2i32 {
+            let value = a[(i.to_i32()+y*w+x).to_u64()]
+            if value > 0.0f32 {
+                covered += 1
+                high = std.num.max(high,value)
+                low = std.num.min(low,value)
+            }
+        }
+    }
+    if !inner {
+        let t = ramp_unit((high-a[i])*8.0f32)
+        return 1.0f32-t*t*(3.0f32-2.0f32*t)
+    }
+    if covered < 4 { return 0.0f32 }
+    let slack = 2.0f32/255.0f32
+    let t = ramp_unit(2.0f32*a[i]-1.0f32)
+    (1.0f32-ramp_unit((high-low-slack)/(0.25f32-slack)))*(1.0f32-t*t*(3.0f32-2.0f32*t))
+}
+
+priv fn glow_precise(a: [f32],w: i32,h: i32,e: OverlayEffect,grow: i32) -> Vec<f32> {
+    let inner = e.glow == 1
+    let seed = Vec.filled(a.len,0.0f32)
+    for i in 0u64..a.len {
+        if a[i] <= 0.5f32/255.0f32 { if inner { seed[i] = 1.0f32 } }
+        else if !inner { seed[i] = a[i] }
+    }
+    let field = edge_exact(seed,w.to_u64(),h.to_u64())
+    let solid = grow.to_f32()
+    let soft = std.num.max(0.001f32,e.size+1.0f32-solid)
+    let linear = e.curve.points.is_empty()
+    let extended = !inner && linear && grow > 0 && e.range > 0.5f32
+    let patch = e.size == 5.0f32 && e.spread == 0.0f32 && e.range == 0.5f32 && linear &&
+        !e.aa && e.noise == 0.0f32 && e.gradient.is_none() && e.mode == .Normal &&
+        (!inner || (!e.center && e.opacity == 1.0f32))
+    for i in 0u64..a.len {
+        let d = field[i]
+        let amount = if patch && a[i] > 0.0f32 && a[i] < 1.0f32 { glow_patch(a,i,w,inner) } else { 0.0f32 }
+        if !inner && d == 0.0f32 { d = (1.0f32-a[i])*1.045f32*amount }
+        let v = openshopblood.glow_math.precise(d.to_f64(),solid.to_f64(),soft.to_f64(),extended).to_f32()
+        if inner && amount > 0.0f32 { v += amount*(0.5f32*(1.0f32-(a[i]+0.03125f32)/soft)-v) }
+        field[i] = v
+    }
+    field
+}
+
+priv fn glow_prepare(mut plan: OverlayPlan,l: Layer,e: OverlayEffect,box: [i32; 4]) {
+    let inner = e.glow == 1
+    let pad = if inner && e.precise { 2i32 } else if inner { std.f64.ceil(e.size.to_f64()/2.0).to_i32()+2 } else { std.f64.ceil(e.size.to_f64()).to_i32()+3 }
+    let w = box[2]-box[0]+2*pad
+    let h = box[3]-box[1]+2*pad
+    let left = box[0]-pad
+    let top = box[1]-pad
+    let data = Vec.filled(w.to_u64()*h.to_u64(),0.0f32)
+    for y in box[1]..box[3] {
+        for x in box[0]..box[2] {
+            let p = (y*l.canvas.width+x).to_u64()
+            let a = if l.transparency_shapes { l.canvas.pixels[p] >> 24 } else { 255u32 }
+            data[((y-top)*w+x-left).to_u64()] = (a*layer_mask_alpha_at(l,p)).to_f32()/65025.0f32
+        }
+    }
+    let grow = round_to_i32((e.spread*e.size).to_f64())
+    let width = (e.size*(1.0f32-e.spread)).to_f64()
+    let aa = e.aa && !e.precise && fx_curve_named(e.curve,"gaussian")
+    let supersample = aa && !inner && grow == 0 && width > 1.0
+    if e.precise { data = glow_precise(data,w,h,e,grow) }
+    else {
+        if grow > 0 {
+            if inner { for i in 0u64..data.len() { data[i] = 1.0f32-data[i] } }
+            let d = edge_chamfer(data,w,h,false,false)
+            for i in 0u64..data.len() {
+                let v = ramp_unit(grow.to_f32()+1.0f32-d[i])
+                data[i] = if inner { 1.0f32-v } else { v }
+            }
+        }
+        let one = if inner { !e.center && e.size == 1.0f32 && e.spread == 0.0f32 }
+            else { e.size-grow.to_f32() == 1.0f32 }
+        shadow_blur(mut data,w.to_u64(),h.to_u64(),width,one)
+        if inner { for i in 0u64..data.len() { data[i] = 1.0f32-data[i] } }
+    }
+    let lut = glow_lut(e,supersample)
+    if !supersample { for i in 0u64..data.len() { data[i] = fx_curve_at(lut,data[i]) } }
+    if supersample || (aa && inner) { glow_aa(mut data,w,h,lut,inner) }
+    if e.center { for i in 0u64..data.len() { data[i] = 1.0f32-data[i] } }
+    let paint: Option<Ramp> = .None
+    if e.gradient is .Some(g) { paint = .Some(ramp_prepare(g)) }
+    plan.shadows.push(ShadowWindow { left,top,cols: w,rows: h,plane: plan.planes.len(),paint: move paint })
+    plan.planes.push(move data)
+}
+
+priv fn glow_value(plan: OverlayPlan,e: OverlayEffect,i: u64,p: u64,w: u64) -> f32 {
+    let window = plan.shadows[i]
+    let x = p%w
+    let y = p/w
+    let v = shadow_at(plan,window,x.to_i32()-window.left,y.to_i32()-window.top)
+    let inner = e.glow == 1
+    if v > 0.0f32 && e.noise > 0.0f32 {
+        let n = shadow_grain(x,y)
+        let a = e.noise.to_f64()
+        let value = if !inner { openshopblood.glow_math.outer_noise(v.to_f64(),a,n) }
+            else if !e.precise && !e.center { openshopblood.glow_math.inner_noise(v.to_f64(),std.f64.sqrt(a),n) }
+            else { openshopblood.shadow_math.scatter(v.to_f64(),a,n) }
+        v = ramp_unit(value.to_f32())
+    }
+    v
+}
+
+priv fn glow_sample(plan: OverlayPlan,e: OverlayEffect,i: u64,p: u64,w: u64,knock: f32) -> [f32; 4] {
+    let window = plan.shadows[i]
+    let x = p%w
+    let y = p/w
+    let inner = e.glow == 1
+    let v = glow_value(plan,e,i,p,w)*knock
+    let .Some(g) = window.paint else {
+        let color = ramp_rgba(e.color)
+        color[3] = v
+        return color
+    }
+    let t = 1.0f32-v
+    let u = t
+    if e.jitter > 0.0f32 && t < 1.0f32 && e.mode == .Normal && e.spread == 0.0f32 &&
+        e.noise == 0.0f32 && e.curve.points.is_empty() && (!inner || (!e.center && !e.precise)) {
+        u = ramp_unit(t+e.jitter*(2.0f32*shadow_grain(y,x).to_f32()-1.0f32))
+    }
+    let color = ramp_at(g,u,0.0f32)
+    color[3] = ramp_alpha(g.opacity,t)
+    if !inner { color[3] *= ramp_unit(v/(e.range*e.range)) }
+    color
+}

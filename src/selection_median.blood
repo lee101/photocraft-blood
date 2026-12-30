@@ -1,0 +1,127 @@
+namespace openshopblood
+
+priv fn median_pos(x: i32,n: i32,bounds: bool) -> i32 {
+    if x >= 0 && x < n { return x }
+    if bounds { -1 } else if x < 0 { 0 } else { n-1 }
+}
+
+// For binary masks the median is a majority. Keep a rolling count per column.
+priv fn modify_majority(mut a: Vec<u8>,w: i32,h: i32,r: i32,bounds: bool) {
+    let columns = Vec.filled(w.to_u64(),0i32)
+    let dst = Vec.filled(a.len(),0u8)
+    let half = (2*r+1)*(2*r+1)/2
+    for dy in -r..=r {
+        let y = median_pos(dy,h,bounds)
+        if y < 0 { continue }
+        for x in 0..w { if a[(y*w+x).to_u64()] != 0u8 { columns[x.to_u64()] += 1 } }
+    }
+    for y in 0..h {
+        let total = 0i32
+        for dx in -r..=r {
+            let x = median_pos(dx,w,bounds)
+            if x >= 0 { total += columns[x.to_u64()] }
+        }
+        for x in 0..w {
+            if total > half { dst[(y*w+x).to_u64()] = 255u8 }
+            let lo = median_pos(x-r,w,bounds)
+            let hi = median_pos(x+r+1,w,bounds)
+            if lo >= 0 { total -= columns[lo.to_u64()] }
+            if hi >= 0 { total += columns[hi.to_u64()] }
+        }
+        let lo = median_pos(y-r,h,bounds)
+        let hi = median_pos(y+r+1,h,bounds)
+        for x in 0..w {
+            if lo >= 0 && a[(lo*w+x).to_u64()] != 0u8 { columns[x.to_u64()] -= 1 }
+            if hi >= 0 && a[(hi*w+x).to_u64()] != 0u8 { columns[x.to_u64()] += 1 }
+        }
+    }
+    a = move dst
+}
+
+priv fn median_column(mut hist: Vec<i32>,a: [u8],runs: [u16],x: i32,w: i32,h: i32,y: i32,r: i32,bounds: bool,delta: i32) {
+    let x = median_pos(x,w,bounds)
+    if x < 0 {
+        hist[0] += delta*(2*r+1)
+        hist[256] += delta*(2*r+1)
+        return
+    }
+    let row = std.num.max(0,y-r)
+    let end = std.num.min(h,y+r+1)
+    let before = row-(y-r)
+    let after = y+r+1-end
+    if bounds {
+        hist[0] += delta*(before+after)
+        hist[256] += delta*(before+after)
+    }
+    while row < end {
+        let i = (row*w+x).to_u64()
+        let v = a[i].to_u64()
+        let span = std.num.min(end-row,runs[i].to_i32())
+        let weight = span
+        if !bounds {
+            if row == 0 { weight += before }
+            if row+span == h { weight += after }
+        }
+        hist[v] += delta*weight
+        hist[256u64+(v>>4u64)] += delta*weight
+        row += span
+    }
+}
+
+// Slide a two-level GRAY8 histogram, using a row's first histogram as
+// the next row's starting point instead of rebuilding a square per row.
+priv fn modify_median(mut a: Vec<u8>,w: i32,h: i32,r: i32,bounds: bool) {
+    let binary = true
+    for v in a { if v != 0u8 && v != 255u8 { binary = false; break } }
+    if binary { modify_majority(mut a,w,h,r,bounds); return }
+    let dst = Vec.filled(a.len(),0u8)
+    // A window never spans more than 1001 rows. Uniform stretches update
+    // both histogram levels once, including on a softly feathered mask.
+    let runs = Vec.filled(a.len(),1u16)
+    let row = h-1
+    while row > 0 {
+        row -= 1
+        for x in 0..w {
+            let i = (row*w+x).to_u64()
+            let j = i+w.to_u64()
+            if a[i] == a[j] { runs[i] = std.num.min(1001u16,runs[j]+1u16) }
+        }
+    }
+    let initial = Vec.filled(272u64,0i32)
+    let hist = Vec.filled(272u64,0i32)
+    for x in -r..=r { median_column(mut initial,a,runs,x,w,h,0,r,bounds,1) }
+    let half = (2*r+1)*(2*r+1)/2
+    for y in 0..h {
+        for k in 0u64..272u64 { hist[k] = initial[k] }
+        for x in 0..w {
+            if x > 0 {
+                median_column(mut hist,a,runs,x-r-1,w,h,y,r,bounds,-1)
+                median_column(mut hist,a,runs,x+r,w,h,y,r,bounds,1)
+            }
+            if hist[0] > half { continue }
+            if hist[255] > half { dst[(y*w+x).to_u64()] = 255u8; continue }
+            let left = half
+            let bin = 0u64
+            while bin < 15u64 && left >= hist[256u64+bin] {
+                left -= hist[256u64+bin]
+                bin += 1u64
+            }
+            let v = bin*16u64
+            while v < 255u64 && left >= hist[v] { left -= hist[v]; v += 1u64 }
+            dst[(y*w+x).to_u64()] = v.to_u8()
+        }
+        let lo = median_pos(y-r,h,bounds)
+        let hi = median_pos(y+r+1,h,bounds)
+        for col in -r..=r {
+            let x = median_pos(col,w,bounds)
+            if x < 0 { continue }
+            let old = if lo < 0 { 0u64 } else { a[(lo*w+x).to_u64()].to_u64() }
+            let next = if hi < 0 { 0u64 } else { a[(hi*w+x).to_u64()].to_u64() }
+            initial[old] -= 1
+            initial[256u64+(old>>4u64)] -= 1
+            initial[next] += 1
+            initial[256u64+(next>>4u64)] += 1
+        }
+    }
+    a = move dst
+}

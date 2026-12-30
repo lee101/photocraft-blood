@@ -1,0 +1,302 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct VectorKnot {
+    pub anchor: PathPoint,
+    pub incoming: PathPoint,
+    pub outgoing: PathPoint,
+    pub smooth: bool,
+}
+
+pub struct VectorContour {
+    pub knots: Vec<VectorKnot>,
+    pub closed: bool,
+    // PSD path operation: -1 join, 0 exclude, 1 combine, 2 subtract, 3 intersect.
+    pub op: i32,
+}
+
+pub struct VectorMask {
+    pub contours: Vec<VectorContour>,
+    pub even_odd: bool,
+    pub inverted: bool,
+    pub enabled: bool,
+    pub linked: bool,
+    pub properties: MaskProperties,
+}
+
+pub fn VectorMask.new() -> VectorMask {
+    VectorMask { contours: [], even_odd: false, inverted: false, enabled: true, linked: true, properties: MaskProperties.new() }
+}
+
+@derive(Copy)
+priv struct VmEdge {
+    a: PathPoint,
+    bottom: f64,
+    slope: f64,
+    direction: i32,
+    component: u64,
+}
+
+@derive(Copy)
+priv struct VmHit {
+    index: u64,
+    x: f64,
+}
+
+priv fn vm_norm(x: f64, y: f64) -> f64 { std.f64.sqrt(x*x+y*y) }
+
+priv fn vm_pieces(a: PathPoint, b: PathPoint, c: PathPoint, d: PathPoint) -> i32 {
+    vm_pieces_at(a,b,c,d,0.01)
+}
+
+priv fn vm_pieces_at(a: PathPoint, b: PathPoint, c: PathPoint, d: PathPoint, tolerance: f64) -> i32 {
+    if a == b && c == d { return 1 }
+    let m = std.num.max(vm_norm(a.x-2.0*b.x+c.x, a.y-2.0*b.y+c.y), vm_norm(b.x-2.0*c.x+d.x,b.y-2.0*c.y+d.y))
+    let len = vm_norm(a.x-b.x,a.y-b.y) + vm_norm(b.x-c.x,b.y-c.y) + vm_norm(c.x-d.x,c.y-d.y)
+    let tol = std.num.max(0.0001, std.num.min(tolerance, len*0.001))
+    std.num.max(1.0, std.num.min(65536.0, std.f64.ceil(std.f64.sqrt(0.75*m/tol)))).to_i32()
+}
+
+priv fn vm_edge(mut edges: Vec<VmEdge>, p: PathPoint, q: PathPoint, component: u64) {
+    if std.f64.abs(p.y-q.y) < 1e-12 { return }
+    let down = p.y < q.y
+    edges.push(VmEdge { a: if down { p } else { q }, bottom: std.num.max(p.y,q.y),
+        slope: (q.x-p.x)/(q.y-p.y), direction: if down { 1 } else { -1 }, component })
+}
+
+priv fn vm_edges(vm: VectorMask, mut edges: Vec<VmEdge>, mut ops: Vec<i32>) -> bool {
+    let budget = 100000u64
+    for part in vm.contours {
+        if part.op != -1 || ops.is_empty() { ops.push(if ops.is_empty() { 1 } else { part.op }) }
+        let comp = ops.len()-1u64
+        let n = part.knots.len()
+        if n < 2u64 { continue }
+        for k in 0u64..n {
+            let start = part.knots[k]
+            let end = part.knots[(k+1u64)%n]
+            let a = start.anchor
+            let b = start.outgoing
+            let c = end.incoming
+            let d = end.anchor
+            let pieces = if !part.closed && k+1u64 == n { 1 } else { vm_pieces(a,b,c,d) }
+            if pieces.to_u64() > budget { return false }
+            budget -= pieces.to_u64()
+            let last = a
+            for j in 1..=pieces {
+                let t = j.to_f64()/pieces.to_f64()
+                let next = if j == pieces { d } else { PathPoint {
+                    x: openshopblood.vector_curve.axis(a.x,b.x,c.x,d.x,t),
+                    y: openshopblood.vector_curve.axis(a.y,b.y,c.y,d.y,t),
+                } }
+                vm_edge(mut edges,last,next,comp)
+                last = next
+            }
+        }
+    }
+    edges.sort_by { (a: VmEdge, b: VmEdge) -> Ordering =>
+        if a.a.y < b.a.y { .Less } else if a.a.y > b.a.y { .Greater } else { .Equal }
+    }
+    true
+}
+
+priv fn vm_x(e: VmEdge, y: f64) -> f64 { e.a.x + (y-e.a.y)*e.slope }
+
+priv fn vm_inside(ops: [i32], winding: [i32], parity: bool) -> bool {
+    let on = false
+    for i in 0u64..ops.len {
+        let hit = if parity { (winding[i] & 1) != 0 } else { winding[i] != 0 }
+        on = match ops[i] { 0 => on != hit, 2 => on && !hit, 3 => on && hit, _ => on || hit }
+    }
+    on
+}
+
+// Encode a component as the two results for incoming outside/inside.
+// Composing in path order is associative, even for XOR and intersection.
+// A crossing changes only one leaf and its ancestors.
+priv fn vm_op_bits(op: i32,hit: bool) -> u8 {
+    match op {
+        0 => if hit { 1u8 } else { 2u8 },
+        2 => if hit { 0u8 } else { 2u8 },
+        3 => if hit { 2u8 } else { 0u8 },
+        _ => if hit { 3u8 } else { 2u8 },
+    }
+}
+
+priv fn vm_tree_update(mut tree: Vec<u8>,index: u64,op: i32,winding: i32,parity: bool) -> bool {
+    let hit = if parity { (winding & 1) != 0 } else { winding != 0 }
+    let at = tree.len()/2u64+index
+    let bits = vm_op_bits(op,hit)
+    while bits != tree[at] {
+        tree[at] = bits
+        if at == 1u64 { break }
+        at /= 2u64
+        let left = tree[at*2u64]
+        let right = tree[at*2u64+1u64]
+        bits = if right == 2u8 { left } else if right == 1u8 { left ^ 3u8 } else { right }
+    }
+    (tree[1] & 1u8) != 0u8
+}
+
+// Signed edge contributions, accumulated in PhotoCraft's f32 order.
+// Even a one-byte change at 50% moves the contour traced from a selection.
+priv fn vm_draw(mut acc: Vec<f32>, width: i32, e: VmEdge, top: f64, bottom: f64, sign: f64) -> u64 {
+    let a = vm_x(e,top)
+    let b = vm_x(e,bottom)
+    let u = std.num.min(a,b)
+    let end = std.num.min(width.to_f64(),std.num.max(a,b))
+    let dx = std.f64.abs(a-b)
+    let dy = bottom-top
+    if u < 0.0 {
+        let h = if dx > 1e-12 { dy*(std.num.min(end,0.0)-u)/dx } else { dy }
+        acc[0] += (sign*h).to_f32()
+        if end <= 0.0 { return 1u64 }
+        u = 0.0
+    }
+    if u >= width.to_f64() { return 1u64 }
+    let start = u.to_u64()
+    loop {
+        let c = std.f64.floor(u)
+        let i = c.to_u64()
+        let v = std.num.min(c+1.0,end)
+        let h = if dx > 1e-12 { dy*(v-u)/dx } else { dy }
+        let m = if dx > 1e-12 { 0.5*(u+v)-c } else { u-c }
+        acc[i] += (sign*h*(1.0-m)).to_f32()
+        acc[i+1u64] += (sign*h*m).to_f32()
+        if v >= end || v <= u || dx <= 1e-12 { break }
+        u = v
+    }
+    2u64+end.to_u64()-start
+}
+
+// Cache uninverted coverage. The normalized feather filter preserves a constant
+// plane, so complementing after filtering avoids resampling and cumulative drift.
+priv fn vm_raster(vm: VectorMask, w: i32, h: i32) -> Option<Vec<f32>> {
+    vm_coverage(vm,w,h,true)
+}
+
+priv fn vm_coverage(vm: VectorMask, w: i32, h: i32, mask: bool) -> Option<Vec<f32>> {
+    vm_scan(vm,w,h,mask,false)
+}
+
+priv fn vm_scan(vm: VectorMask,w: i32,h: i32,mask: bool,inverted: bool) -> Option<Vec<f32>> {
+    if w < 1 || h < 1 || w.to_u64()*h.to_u64() > MAX_STACK_PIXELS || vm.contours.len() > 4096u64 { return .None }
+    let count = w.to_u64()*h.to_u64()
+    let edges: Vec<VmEdge> = []
+    let ops: Vec<i32> = []
+    if !vm_edges(vm, mut edges, mut ops) { return .None }
+    let out = Vec.filled(count, if inverted { 1.0f32 } else { 0.0f32 })
+    let acc = Vec.filled(w.to_u64()+1u64,0.0f32)
+    let active: Vec<VmEdge> = []
+    let cuts: Vec<f64> = []
+    let hits: Vec<VmHit> = []
+    let winding = Vec.filled(ops.len(), 0i32)
+    let levels = 1u64
+    let span = 1u64
+    let tree: Vec<u8> = []
+    if ops.len() > 16u64 {
+        while span < ops.len() { span *= 2u64; levels += 1u64 }
+        tree = Vec.filled(span*2u64,2u8)
+        for i in 0u64..ops.len() {
+            if ops[i] == 3 { let _ = vm_tree_update(mut tree,i,ops[i],0,vm.even_odd) }
+        }
+    }
+    let cursor = 0u64
+    let work = 0u64
+    let pairs = 0u64
+    for row in 0..h {
+        let y = row.to_f64()
+        let n = 0u64
+        for i in 0u64..active.len() {
+            if active[i].bottom > y { active[n] = active[i]; n += 1u64 }
+        }
+        while active.len() > n { let _ = active.pop() catch { std.NotFound { .. } => return .None } }
+        while cursor < edges.len() && edges[cursor].a.y < y+1.0 {
+            if edges[cursor].bottom > y { active.push(edges[cursor]) }
+            cursor += 1u64
+        }
+        if active.is_empty() { continue }
+        pairs += active.len()*active.len()
+        if pairs > 100000000u64 { return .None }
+        // The row prefix is taken once. Charge each strip only for the
+        // components it evaluates and cells actually touched by its edges.
+        work += w.to_u64()
+        for v in mut acc { v = 0.0f32 }
+        cuts.clear()
+        cuts.push(y)
+        cuts.push(y+1.0)
+        // Include crossings as well as vertices: winding order is then
+        // constant throughout each strip, even for self-intersecting masks.
+        for i in 0u64..active.len() {
+            if cuts.len() > 65536u64 { return .None }
+            let e = active[i]
+            if e.a.y > y { cuts.push(e.a.y) }
+            if e.bottom < y+1.0 { cuts.push(e.bottom) }
+            for j in 0u64..i {
+                let b = active[j]
+                if b.slope == e.slope { continue }
+                let start = std.num.max(y,std.num.max(e.a.y,b.a.y))
+                let end = std.num.min(y+1.0,std.num.min(e.bottom,b.bottom))
+                if start >= end { continue }
+                let cross = start + (vm_x(b,start)-vm_x(e,start))/(e.slope-b.slope)
+                if cross > start && cross < end { cuts.push(cross) }
+            }
+        }
+        cuts.sort_by { (a: f64, b: f64) -> Ordering =>
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        for k in 1u64..cuts.len() {
+            let top = cuts[k-1u64]
+            let bottom = cuts[k]
+            if bottom-top < 1e-12 { continue }
+            work += active.len()+ops.len()
+            if work > 200000000u64 { return .None }
+            let mid = (top+bottom)*0.5
+            hits.clear()
+            for i in 0u64..active.len() {
+                let e = active[i]
+                if e.a.y <= mid && e.bottom > mid { hits.push(VmHit { index: i, x: vm_x(e,mid) }) }
+            }
+            work += hits.len()*(if tree.is_empty() { ops.len() } else { levels })
+            hits.sort_by { (a: VmHit, b: VmHit) -> Ordering =>
+                if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+            }
+            for i in 0u64..winding.len() {
+                if winding[i] == 0 { continue }
+                winding[i] = 0
+                if !tree.is_empty() {
+                    let _ = vm_tree_update(mut tree,i,ops[i],0,vm.even_odd)
+                    work += levels
+                }
+            }
+            // Integrate the outside of the path directly. Subtracting a
+            // finished coverage plane loses precision at half-byte edges.
+            if inverted { acc[0] += (bottom-top).to_f32() }
+            let inside = false
+            for hit in hits {
+                let e = active[hit.index]
+                winding[e.component] += e.direction
+                let next = if tree.is_empty() { vm_inside(ops,winding,vm.even_odd) }
+                    else { vm_tree_update(mut tree,e.component,ops[e.component],winding[e.component],vm.even_odd) }
+                if inside != next {
+                    work += vm_draw(mut acc,w,e,top,bottom,if next != inverted { 1.0 } else { -1.0 })
+                    if work > 200000000u64 { return .None }
+                }
+                inside = next
+            }
+        }
+        let sum = 0.0f32
+        for x in 0u64..w.to_u64() {
+            sum += acc[x]
+            out[row.to_u64()*w.to_u64()+x] = if sum >= 1e-6f32 { std.num.min(1.0f32,sum) } else { 0.0f32 }
+        }
+    }
+    let empty = true
+    for part in vm.contours { if !part.knots.is_empty() { empty = false; break } }
+    if mask && empty { for v in mut out { v = if inverted { 0.0f32 } else { 1.0f32 } } }
+    if mask && vm.properties.feather > 0.0f32 {
+        let kernel = mask_kernel(vm.properties.feather.to_f64())
+        feather_axis(mut out,h.to_u64(),w.to_u64(),1u64,w.to_u64(),kernel.0,kernel.1)
+        feather_axis(mut out,w.to_u64(),h.to_u64(),w.to_u64(),1u64,kernel.0,kernel.1)
+    }
+    .Some(move out)
+}

@@ -1,0 +1,46 @@
+namespace openshopblood
+
+test "Lighting Effects ramp preserves alpha and matches two infinite lamps on all byte values" {
+    let .Some(src) = Canvas.new(256,8) else { assert false }
+    for i in 0u64..src.pixels.len() {
+        let v = (i%256u64).to_u32()
+        src.pixels[i] = (v<<24)|((255u32-v)<<16)|(((v*37u32)&255u32)<<8)|v
+    }
+    let p = FxLighting { exposure:11.25,metallic:17.5,gloss:32.0 }
+    p.lights.push(FxLamp { kind:"infinite",angle:-23.0,color:[0.75,0.25,0.5] })
+    p.lights.push(FxLamp { kind:"infinite",angle:78.0,intensity:-15.0 })
+    let b = SelectionBounds { x0:0,y0:1,x1:255,y1:6 }
+    let direct = src.clone()
+    let table = src.clone()
+    assert lamp_flat(p)
+    lamp_pixels(src.pixels,mut direct,p,b)
+    fx_lighting_render(src.pixels,mut table,p,b)
+    assert table.pixels == direct.pixels && table.pixels != src.pixels
+    for i in 0u64..src.pixels.len() {
+        assert table.pixels[i]>>24 == src.pixels[i]>>24
+        if i < 256u64 || i >= 1792u64 { assert table.pixels[i] == src.pixels[i] }
+    }
+    p.texture = "alpha"
+    assert !lamp_flat(p)
+    p.height = 0.0
+    assert lamp_flat(p)
+    p.lights.push(FxLamp { kind:"point" })
+    assert !lamp_flat(p)
+}
+
+test "Lighting Effects private PSD keeps light order, fractional colors and inverted texture" {
+    let item = fx_default(.LightingEffects,os_filter_default_params(.LightingEffects))
+    item.lamps.texture = "luminance"
+    item.lamps.whiteIsHigh = false
+    item.lamps.lights.push(FxLamp { kind:"point",color:[0.2,0.35,0.9],intensity:-18.5 })
+    item.lamps.lights.push(FxLamp { kind:"spot",targetY:0.675,cone:42.5 })
+    assert fx_private(item) && fx_valid(item)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    fx_write_item(mut out,item)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let r = TyReader { pos:0u64,little:false }
+    let .Some(back) = fx_read_item(bytes,mut r) else { assert false }
+    assert back.kind == .LightingEffects && std.json.encode(back.lamps) == std.json.encode(item.lamps)
+    item.lamps.lights[1].color = []
+    assert !fx_valid(item)
+}

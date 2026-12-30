@@ -1,0 +1,136 @@
+namespace openshopblood
+
+priv fn pen_diameter(s: AppState) -> i32 {
+    if (pen_tool(s) || mix_active(s)) && s.pen.diameter > 0 { s.pen.diameter } else { 2*s.brush_radius+1 }
+}
+
+priv fn abr_preview(mut book: AbrLibrary) {
+    book.preview = []
+    let p = book.presets[book.index]
+    let .Some(doc) = Document.new(416,68,0xff20242cu32) else { return }
+    let c = InkPaint { op: "paint.stroke",size: std.num.min(44,p.size).to_f64(),hardness: p.hardness.to_f64()/100.0,
+        spacing: p.spacing.to_f64(),seed: .Some(0u64),points: [[32.0,34.0],[384.0,34.0]] }
+    pose_apply(mut c.brush,PoseOptions { ratio: p.ratio,angle: p.angle })
+    c.brush.aliased = p.aliased
+    if !abr_motion(mut c,PenInput { imported: p.settings.clone(),captured: p.captured },true) { return }
+    let prepared = if p.pattern is .Some(id) {
+        let tile = book.patterns[id].grid
+        let values = tile.pixels.clone()
+        grain_shade(c.brush.texture,mut values)
+        let paper: Option<TipGrid> = .Some(TipGrid { w: tile.w,h: tile.h,pixels: move values })
+        grain_checkout(c,mut paper)
+    } else { grain_prepare(c) }
+    let .Some(grain) = move prepared else { return }
+    if p.sample is .Some(index) { grain.primary = tip_copy(c.brush,book.samples[index]) }
+    if p.secondary is .Some(idx) {
+        let g = book.samples[idx]
+        grain.secondary = tip_build(c.brush,true,TipGrid { w: g.w,h: g.h,pixels: g.pixels.clone() })
+    }
+    let .Some(run) = ink_placement(c,p.sample.is_some()) else { return }
+    let touched: Vec<u64> = []
+    let dirty: Vec<bool> = []
+    let replay = BrushReplay {}
+    if ink_brush_run(mut doc,c,-1,0.0f32,0xffe5ecf5u32,7u32,mut touched,CmykBrush {},run,dirty,grain,0u32,mut replay).is_some() {
+        book.preview = std.mem.replace(mut doc.layers.layers[0].canvas.pixels,[])
+    }
+}
+
+priv fn abr_picker(mut s: AppState) {
+    if s.abr.presets.is_empty() && !factory_switch(mut s) { s.status = "Cannot open built-in brushes"; return }
+    s.file_mode = .AbrPick
+    abr_preview(mut s.abr)
+}
+
+priv fn abr_key(mut s: AppState,key: i32,shift: bool) {
+    if key == SDLK_ESCAPE { factory_close(mut s); return }
+    if key == SDLK_f {
+        if s.abr.factory && s.other_brushes.presets.is_empty() { return }
+        if factory_switch(mut s) { abr_preview(mut s.abr) }
+        return
+    }
+    if key == SDLK_i { factory_close(mut s); begin_file(mut s,.AbrOpen); return }
+    let n = s.abr.presets.len()
+    if key == SDLK_RETURN {
+        let p = s.abr.presets[s.abr.index]
+        // Legacy presets capture size and tip sections, not options-bar controls.
+        let smooth = s.pen.smoothing
+        if s.abr.factory && !smooth.air { smooth.flow = 100 }
+        smooth.air = false
+        smooth.speed = false
+        let pen = PenInput { imported: p.settings.clone(),captured: p.captured,diameter: std.num.min(5000,p.size),spacing: p.spacing.to_f64(),aliased: p.aliased,
+            mode: s.pen.mode,smoothing: smooth,pose: PoseOptions { ratio: p.ratio,angle: p.angle } }
+        if p.sample is .Some(index) {
+            let t = s.abr.samples[index]
+            pen.sample = .Some(TipGrid { w: t.w,h: t.h,pixels: t.pixels.clone() })
+        }
+        if p.secondary is .Some(idx) {
+            let g = s.abr.samples[idx]
+            pen.secondary = .Some(TipGrid { w: g.w,h: g.h,pixels: g.pixels.clone() })
+        }
+        if p.pattern is .Some(id) {
+            let tile = s.abr.patterns[id].grid
+            pen.raw_paper = .Some(TipGrid { w: tile.w,h: tile.h,pixels: tile.pixels.clone() })
+            pen.paper = .Some(TipGrid { w: tile.w,h: tile.h,pixels: tile.pixels.clone() })
+        }
+        let mode = p.mode.clone()
+        let name = p.name.clone()
+        let hardness = p.hardness
+        if !abr_restore(mut s,mut pen,mode) { s.status = "Invalid ABR settings"; return }
+        s.brush_radius = std.num.max(1,std.num.min(100,pen.diameter/2))
+        s.brush_hardness = hardness
+        s.pen = move pen
+        factory_close(mut s)
+        s.status = "Brush: $name (Alt+K: library)"
+        return
+    }
+    let step = if shift { 10u64 } else { 1u64 }
+    if key == SDLK_LEFT || key == SDLK_UP { s.abr.index = (s.abr.index+n-step%n)%n }
+    else if key == SDLK_RIGHT || key == SDLK_DOWN { s.abr.index = (s.abr.index+step)%n }
+    else { return }
+    abr_preview(mut s.abr)
+}
+
+priv fn abr_click(mut s: AppState,mx: i32,my: i32,shift: bool) {
+    let x = mx-s.layout.window_width/2+226
+    let y = my-s.layout.window_height/2+124
+    if x < 18 || x >= 434 || y < 200 || y >= 232 { return }
+    let key = if x < 93 { SDLK_LEFT } else if x < 168 { SDLK_RIGHT } else if x < 253 { SDLK_i }
+        else if x < 340 { SDLK_ESCAPE } else { SDLK_RETURN }
+    abr_key(mut s,key,shift)
+}
+
+priv fn abr_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = s.layout.window_width/2-226
+    let y = s.layout.window_height/2-124
+    let p = s.abr.presets[s.abr.index]
+    let text = 0xfff6f6f9u32
+    sdl_fill_rect(s.renderer,x,y,452,248,0xff303038u32)
+    sdl_draw_rect(s.renderer,x,y,452,248,0xff60616au32)
+    let title = if s.abr.factory && s.other_brushes.presets.is_empty() { "Built-in brushes   ${s.abr.index+1u64} / ${s.abr.presets.len()}" }
+        else if s.abr.factory { "Built-in brushes   ${s.abr.index+1u64} / ${s.abr.presets.len()}    F: imported" }
+        else { "ABR   ${s.abr.index+1u64} / ${s.abr.presets.len()}    Skipped: ${s.abr.skipped}    F: built-in" }
+    sdl_draw_text(s.renderer,s.font,title,x+18,y+12,text)
+    dab_picture(s,s.abr.preview,x+18,y+36,68)
+    let cut = p.name.floor_char_boundary(std.num.min(p.name.len(),44u64))
+    sdl_draw_text(s.renderer,s.font,p.name[0u64..cut],x+18,y+114,text)
+    let kind = if p.aliased { "Aliased" } else if p.sample.is_some() { "Sampled" } else { "Round" }
+    let gap = std.f32.round(p.spacing*100.0f32).to_i32()
+    let info = "$kind    ${p.size}px    Spacing $gap%    Hardness ${p.hardness}%"
+    sdl_draw_text(s.renderer,s.font,info,x+18,y+138,text)
+    let note = if s.abr.partial { "Some file settings could not be imported" } else if p.size > 5000 { "Painting size capped at 5000 px" } else if s.abr.reduced { "Sample grids reduced to 2500 px maximum" }
+        else if p.pattern is .Some(id) {
+            let tile = s.abr.patterns[id].grid
+            "Embedded texture: ${tile.w} x ${tile.h}"
+        } else if !p.folder.is_empty() {
+            let folder = p.folder[p.folder.len()-1u64]
+            let end = folder.floor_char_boundary(std.num.min(folder.len(),36u64))
+            "Folder: ${folder[0u64..end]}"
+        } else { "Preview up to 44 px. Shift + arrows: jump 10" }
+    sdl_draw_text(s.renderer,s.font,note,x+18,y+166,0xffbec4cdu32)
+    let labels = ["Prev","Next","Import","Cancel","Apply"]
+    let left = [18i32,93i32,168i32,253i32,340i32,434i32]
+    for i in 0u64..5u64 {
+        sdl_fill_rect(s.renderer,x+left[i],y+200,left[i+1u64]-left[i]-4,32,if i == 4u64 { 0xff206ca9u32 } else { 0xff494953u32 })
+        sdl_draw_text(s.renderer,s.font,labels[i],x+left[i]+10,y+207,text)
+    }
+}

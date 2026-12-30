@@ -1,0 +1,247 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct ScatterOptions {
+    enabled: bool = false,
+    both: bool = false,
+    amount: i32 = 200,
+    count: i32 = 3,
+    jitter: i32 = 0,
+    spread_axis: i32 = 0,
+    count_axis: i32 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum DabPage {
+    Scatter,
+    Color,
+    Dual,
+    Pose,
+    Stylus,
+    Smoothing,
+}
+
+@derive(Copy)
+priv struct DabRows {
+    count: i32 = 7,
+    start: i32 = 126,
+    pitch: i32 = 36,
+    height: i32 = 428,
+}
+
+priv fn dab_rows(page: DabPage) -> DabRows {
+    if page == .Smoothing { return DabRows { count: 11,start: 106,pitch: 32,height: 508 } }
+    if page == .Pose { return DabRows { count: 9,start: 110,pitch: 34,height: 466 } }
+    if page == .Dual || page == .Stylus { DabRows { count: 10,start: 106,pitch: 32,height: 476 } }
+    else { DabRows {} }
+}
+
+priv struct DabPanel {
+    smoothing: SmoothingOptions = SmoothingOptions {},
+    zoom: f64 = 1.0,
+    stylus: StylusOptions = StylusOptions {},
+    pressure_mode: i32 = 0,
+    pose: PoseOptions = PoseOptions {},
+    static_tip: bool = false,
+    bitmap: BrushGrain = BrushGrain {},
+    page: DabPage = .Scatter,
+    dual: DualOptions = DualOptions {},
+    wet: bool = false,
+    color: ColorOptions = ColorOptions {},
+    fg: u32 = 0x90d7ffu32,
+    bg: u32 = 0xffffffu32,
+    draft: ScatterOptions = ScatterOptions {},
+    row: i32 = 0,
+    preview: Vec<u32> = [],
+}
+
+priv fn scatter_control(n: i32) -> str {
+    match n { 1 => "penPressure", 2 => "fade", _ => "off" }
+}
+
+priv fn scatter_settings(d: ScatterOptions) -> DabScatter {
+    DabScatter { enabled: d.enabled,bothAxes: d.both,count: d.count.to_u32(),
+        scatter: DabControl { jitter: d.amount.to_f64()/100.0,control: scatter_control(d.spread_axis),fadeSteps: 64u32 },
+        countJitter: DabControl { jitter: d.jitter.to_f64()/100.0,control: scatter_control(d.count_axis),fadeSteps: 64u32 } }
+}
+
+priv fn dab_preview(mut panel: DabPanel) {
+    let .Some(doc) = Document.new(416,68,if panel.page == .Color { 0xff9a9ca1u32 } else { 0xff20242cu32 }) else { return }
+    let cmd = InkPaint { op: "paint.stroke",size: 13.0,spacing: 0.36,hardness: 0.6,opacity: .Some(0.9),
+        seed: .Some(0u64),brush: PenAxes { wetEdges: panel.wet,dualBrush: dual_settings(panel.dual),scattering: scatter_settings(panel.draft),colorDynamics: color_settings(panel.color) },
+        points: [[16.0,34.0,0.15],[144.0,28.0,0.7],[276.0,40.0,1.0],[408.0,34.0,0.25]] }
+    pose_apply(mut cmd.brush,panel.pose)
+    stylus_apply(mut cmd.brush,panel.stylus)
+    if panel.stylus.enabled {
+        cmd.points = [[16.0,34.0],[144.0,28.0],[276.0,40.0],[408.0,34.0]]
+        cmd.brush.pressureSize = panel.pressure_mode == 1 || panel.pressure_mode == 3
+        cmd.brush.pressureOpacity = panel.pressure_mode == 2 || panel.pressure_mode == 3
+    }
+    if panel.page == .Smoothing { smoothing_preview(mut cmd,panel.smoothing,panel.zoom) }
+    if !panel.bitmap.primary.levels.is_empty() {
+        let fixed = tip_static(cmd.brush)
+        if fixed != panel.static_tip {
+            let next = tip_copy(cmd.brush,panel.bitmap.primary.levels[0])
+            panel.bitmap.primary = move next
+            panel.static_tip = fixed
+        }
+        cmd.spacing = 0.1
+        let .Some(run) = ink_placement(cmd,true) else { return }
+        let touched: Vec<u64> = []
+        let dirty: Vec<bool> = []
+        let replay = BrushReplay {}
+        if ink_brush_run(mut doc,cmd,-1,0.0f32,panel.fg|0xff000000u32,7u32,mut touched,CmykBrush {},run,dirty,panel.bitmap,panel.bg,mut replay).is_none() { return }
+    } else if ink_paint(mut doc,cmd,panel.fg,panel.bg).is_none() { return }
+    panel.preview = std.mem.replace(mut doc.layers.layers[0].canvas.pixels,[])
+}
+
+priv fn dab_panel_key(mut s: AppState,key: i32,shift: bool) {
+    if key == SDLK_ESCAPE || key == SDLK_RETURN {
+        if key == SDLK_RETURN {
+            s.pen.overrides |= match s.dab_panel.page {
+                .Pose => 1u32,.Stylus => 2u32,.Scatter => 4u32,.Dual => 8u32,.Color => 16u32,.Smoothing => 256u32,
+            }
+        }
+        if key == SDLK_RETURN && s.dab_panel.page == .Smoothing {
+            s.pen.smoothing = s.dab_panel.smoothing
+            s.status = if s.pen.smoothing.air { "Airbrush: ${s.pen.smoothing.hz} Hz (Alt+M)" } else if s.pen.smoothing.enabled { "Smoothing: ${s.pen.smoothing.amount}% (Alt+M)" } else { "Smoothing off" }
+        } else if key == SDLK_RETURN && s.dab_panel.page == .Stylus {
+            s.pen.stylus = s.dab_panel.stylus
+            s.status = if s.pen.stylus.enabled { "Brush Pose enabled (Alt+U)" } else { "Brush Pose disabled" }
+        } else if key == SDLK_RETURN && s.dab_panel.page == .Pose {
+            s.pen.pose = s.dab_panel.pose
+            s.status = "Brush Tip: ${s.pen.pose.ratio}% round, ${s.pen.pose.angle} degrees (Alt+R)"
+        } else if key == SDLK_RETURN && s.dab_panel.page == .Dual {
+            s.pen.dual = s.dab_panel.dual
+            s.status = "Dual Brush: ${dual_name(s.pen.dual.mode)} (Alt+D)"
+        } else if key == SDLK_RETURN && s.dab_panel.page == .Color {
+            s.pen.color = s.dab_panel.color
+            s.status = "Color Dynamics: ${color_frequency(s.pen.color.mode)} (Alt+C)"
+        } else if key == SDLK_RETURN {
+            s.pen.scatter = s.dab_panel.draft
+            s.status = if s.pen.scatter.enabled { "Scattering enabled (Alt+S)" } else { "Scattering off" }
+        }
+        s.file_mode = .None
+        s.dab_panel = DabPanel {}
+        return
+    }
+    let row = s.dab_panel.row
+    if key == SDLK_TAB || key == SDLK_UP || key == SDLK_DOWN {
+        let n = dab_rows(s.dab_panel.page).count
+        s.dab_panel.row = (row+if key == SDLK_UP || (key == SDLK_TAB && shift) { n-1 } else { 1 })%n
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT && key != SDLK_SPACE { return }
+    let delta = if key == SDLK_LEFT { -1i32 } else { 1i32 }
+    let step = if shift { delta*10 } else { delta }
+    if s.dab_panel.page == .Smoothing {
+        smoothing_change(mut s.dab_panel.smoothing,row,step)
+        dab_preview(mut s.dab_panel)
+        return
+    }
+    if s.dab_panel.page == .Stylus {
+        stylus_change(mut s.dab_panel.stylus,row,delta,step)
+        dab_preview(mut s.dab_panel)
+        return
+    }
+    if s.dab_panel.page == .Pose {
+        pose_change(mut s.dab_panel.pose,row,delta,step)
+        dab_preview(mut s.dab_panel)
+        return
+    }
+    if s.dab_panel.page == .Dual {
+        dual_change(mut s.dab_panel.dual,row,delta,step)
+        dab_preview(mut s.dab_panel)
+        return
+    }
+    if s.dab_panel.page == .Color {
+        color_option_change(mut s.dab_panel.color,row,delta,step)
+        dab_preview(mut s.dab_panel)
+        return
+    }
+    let d = s.dab_panel.draft
+    if row == 0 { d.enabled = !d.enabled }
+    if row == 1 { d.both = !d.both }
+    if row == 2 { d.amount = std.num.min(1000,std.num.max(0,d.amount+step*5)) }
+    if row == 3 { d.count = std.num.min(16,std.num.max(1,d.count+step)) }
+    if row == 4 { d.jitter = std.num.min(100,std.num.max(0,d.jitter+step)) }
+    if row == 5 { d.spread_axis = (d.spread_axis+3+delta)%3 }
+    if row == 6 { d.count_axis = (d.count_axis+3+delta)%3 }
+    s.dab_panel.draft = d
+    dab_preview(mut s.dab_panel)
+}
+
+priv fn dab_panel_click(mut s: AppState,mx: i32,my: i32,shift: bool) {
+    let x = mx-s.layout.window_width/2+226
+    let rows = dab_rows(s.dab_panel.page)
+    let y = my-s.layout.window_height/2+rows.height/2
+    if x < 18 || x >= 434 { return }
+    if y >= rows.height-42 && y < rows.height-11 {
+        if x >= 306 { dab_panel_key(mut s,SDLK_RETURN,false) }
+        else if x >= 168 && x < 296 { dab_panel_key(mut s,SDLK_ESCAPE,false) }
+    } else if y >= rows.start && y < rows.start+rows.count*rows.pitch && (y-rows.start)%rows.pitch < 31 {
+        let row = (y-rows.start)/rows.pitch
+        s.dab_panel.row = row
+        let toggle = match s.dab_panel.page {
+            .Smoothing => row != 1 && row < 9,
+            .Stylus => row == 0 || row == 5 || row == 6 || row == 7 || row == 9,
+            .Pose => row == 2 || row == 4 || row >= 7,
+            .Dual => row == 0 || row >= 8,
+            .Color => row < 2,
+            .Scatter => row < 2 || row > 4,
+        }
+        if x < 62 || x >= 390 || toggle {
+            dab_panel_key(mut s,if x < 62 { SDLK_LEFT } else { SDLK_RIGHT },shift)
+        }
+    }
+}
+
+priv fn scatter_axis_label(axis: i32) -> str {
+    match axis { 1 => "Pen pressure", 2 => "Fade (64 steps)", _ => "Off" }
+}
+
+priv fn dab_picture(s: AppState,pixels: [u32],x: i32,y: i32,height: i32) needs { Sdl, std.Unsafe } {
+    if pixels.len == 28288u64 {
+        if Sdl.create_texture(s.renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,416,68) is .Some(tex) {
+            let dst = SdlRect { x: x,y: y,w: 416,h: height }
+            if Sdl.update_texture(tex,.None,pixels,1664) == 0 {
+                let _ = Sdl.render_copy(s.renderer,tex,.None,.Some(dst))
+            }
+            Sdl.destroy_texture(tex)
+        }
+    }
+}
+
+priv fn dab_panel_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let x = s.layout.window_width/2-226
+    let rows = dab_rows(s.dab_panel.page)
+    let y = s.layout.window_height/2-rows.height/2
+    let d = s.dab_panel.draft
+    sdl_fill_rect(s.renderer,x,y,452,rows.height,0xff303038u32)
+    sdl_draw_rect(s.renderer,x,y,452,rows.height,0xff60616au32)
+    let title = match s.dab_panel.page { .Smoothing => "Smoothing and Airbrush", .Stylus => "Brush Pose", .Pose => "Brush Tip", .Color => "Color Dynamics", .Dual => "Dual Brush", .Scatter => "Scattering" }
+    sdl_draw_text(s.renderer,s.font,"$title    Arrows: adjust   Shift: larger steps",x+18,y+13,0xfff6f6f9u32)
+    dab_picture(s,s.dab_panel.preview,x+18,y+36,std.num.min(68,rows.start-42))
+    for i in 0i32..rows.count {
+        let top = y+rows.start+rows.pitch*i
+        let label = match i {
+            0 => if d.enabled { "Scattering: On" } else { "Scattering: Off" },
+            1 => if d.both { "Direction: Both axes" } else { "Direction: Perpendicular" },
+            2 => "Spread: ${d.amount}%",
+            3 => "Count: ${d.count}",
+            4 => "Count jitter: ${d.jitter}%",
+            5 => "Spread control: ${scatter_axis_label(d.spread_axis)}",
+            _ => "Count control: ${scatter_axis_label(d.count_axis)}",
+        }
+        if s.dab_panel.page == .Smoothing { label = smoothing_rows(s.dab_panel.smoothing,i) }
+        if s.dab_panel.page == .Stylus { label = stylus_label(s.dab_panel.stylus,i) }
+        if s.dab_panel.page == .Pose { label = pose_label(s.dab_panel.pose,i) }
+        if s.dab_panel.page == .Dual { label = dual_label(s.dab_panel.dual,i) }
+        if s.dab_panel.page == .Color { label = color_option_label(s.dab_panel.color,i) }
+        shape_button(s,x+18,top,44,"<",false)
+        shape_button(s,x+66,top,320,label,i == s.dab_panel.row)
+        shape_button(s,x+390,top,44,">",false)
+    }
+    shape_button(s,x+168,y+rows.height-42,128,"Cancel (Esc)",false)
+    shape_button(s,x+306,y+rows.height-42,128,"Apply (Enter)",true)
+}

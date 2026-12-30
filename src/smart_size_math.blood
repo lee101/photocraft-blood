@@ -1,0 +1,13 @@
+namespace openshopblood.smart_size_math
+
+pub fn fade(v_fraction: f64) -> f64 {
+    ((v_fraction - 0.75) * 4.0)
+}
+
+pub fn derivative(v_a: f64, v_p: f64, v_g: f64, v_denom: f64) -> f64 {
+    ((v_a - (v_p * v_g)) / v_denom)
+}
+
+pub fn spread(v_a: f64, v_b: f64, v_c: f64, v_d: f64) -> f64 {
+    ((((v_a * v_a) + (v_b * v_b)) + (v_c * v_c)) + (v_d * v_d))
+}

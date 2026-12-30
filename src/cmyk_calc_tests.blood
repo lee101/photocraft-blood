@@ -1,0 +1,69 @@
+namespace openshopblood
+
+test "CMYK Apply Image distinguishes K-only ink, working RGB and single tone" {
+    let .Some(d) = Document.new(12,12,0x00ffffffu32) else { assert false }
+    assert cmyk_finish(mut d)
+    let spec = CalcSpec { layer: ch_index(d.layers.layers[0].node.id) }
+    let .Some(native) = calc_read(mut d,spec,false,true) else { assert false }
+    assert native.press && native.plates.len() == 144u64 && native.tones.is_empty() && native.mono.is_empty()
+    assert calc_tones(native,0u64)[0] == 1.0f32 && calc_tones(native,0u64)[3] == 0.0f32
+    let rgb = calc_rgb(native,0u64)
+    assert rgb[0] == 0.0f32 && rgb[1] == 0.0f32 && rgb[2] == 0.0f32
+    let .Some(merged) = calc_read(mut d,CalcSpec {},false,true) else { assert false }
+    assert merged.tones[0][0] < 1.0f32
+    spec.channel = .Some(.Str { value: "Black" })
+    spec.invert = true
+    let .Some(black) = calc_read(mut d,spec,true,false) else { assert false }
+    assert black.mono[0] == 1.0f32
+}
+
+test "CMYK refuses RGB-only whole-color blends without committing" {
+    let .Some(d) = Document.new(16,12,0xff73749au32) else { assert false }
+    assert cmyk_finish(mut d)
+    let tabs = BatchTabs {}
+    let raw = d.channels.cmyk.clone()
+    let c = CalcCommand { op: "image.applyImage",blending: "darkerColor" }
+    assert calc_run(mut tabs,mut d,c).is_none()
+    c.op = "image.calculations"
+    assert calc_run(mut tabs,mut d,c).is_none()
+    assert d.channels.cmyk == raw && cmyk_valid(d) && d.channels.count() == 0
+}
+
+test "CMYK Apply Image isolated channel preview restores both buffers" {
+    let .Some(d) = Document.new(16,12,0x658081a1u32) else { assert false }
+    assert cmyk_finish(mut d) && component_pick(mut d.channels,8u32)
+    let raw = d.channels.cmyk.clone()
+    let preview = d.composite.pixels.clone()
+    let cmd = CalcCommand { op: "image.applyImage",blending: "screen" }
+    let blend = CalcBlend { mode: .Screen }
+    let .Some(src) = calc_read(mut d,CalcSpec {},false,true) else { assert false }
+    let .Some(picture) = calc_apply_picture(mut d,cmd,blend,src,[],true) else { assert false }
+    assert raw == d.channels.cmyk && preview == d.composite.pixels && cmyk_valid(d)
+    assert apply_image(mut d,cmd,blend,src,[]) && cmyk_valid(d)
+    assert (d.channels.cmyk[0]&0xffffffu32) == (raw[0]&0xffffffu32)
+    assert d.channels.cmyk != raw
+    let shown: Vec<u32> = []
+    component_screen(d,mut shown)
+    assert shown == picture
+}
+
+test "CMYK table and direct paths agree at every 8-bit pair including K" {
+    let .Some(d) = Document.new(512,256,0u32) else { assert false }
+    let src = CalcPlane { press: true,plates: d.composite.pixels.clone() }
+    let raw = d.composite.pixels.clone()
+    for k in 0u64..raw.len() {
+        let a = (k&255u64).to_u32()
+        let b = ((k>>8)&255u64).to_u32()
+        raw[k] = (a*0x01010101u32)^0x1f9ec730u32
+        src.plates[k] = (b*0x01010101u32)^0xab403515u32
+    }
+    for invert in [true,false] {
+        src.inverted = invert
+        let blend = CalcBlend { mode: .Subtract,arithmetic: -1,scale: 2.0f32 }
+        let direct = raw.clone()
+        let cached = raw.clone()
+        cmyk_direct(mut direct,d.selection,15u32,blend,src,[],true)
+        assert cmyk_reblend(mut cached,d.selection,15u32,blend,src,[],true)
+        assert direct == cached
+    }
+}

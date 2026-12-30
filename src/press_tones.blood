@@ -1,0 +1,196 @@
+namespace openshopblood
+
+// Master + CMYK, or master + RGB and an unused fifth row. The four compiled tables are
+// shared by all pixels and rebuilt only when the settings change.
+pub struct PressRow {
+    levels: [f32; 5] = [0.0f32,1.0f32,0.0f32,1.0f32,1.0f32],
+    curve: FxCurve = FxCurve {},
+    rgb: bool = false,
+    pencil: bool = false,
+    table: Vec<f32> = [],
+}
+
+priv fn tone_settings(rows: Vec<PressRow>) -> Vec<PressRow> {
+    let saved: Vec<PressRow> = []
+    for row in rows {
+        saved.push(PressRow { rgb: row.rgb,levels: row.levels,curve: row.curve.clone(),pencil: row.pencil })
+    }
+    saved
+}
+
+priv fn tone_rows() -> Vec<PressRow> {
+    let rows: Vec<PressRow> = []
+    for _ in 0..5 {
+        let row = PressRow {}
+        row.curve.points = [FxPoint { x: 0.0f32,y: 0.0f32 },FxPoint { x: 1.0f32,y: 1.0f32 }]
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn tone_lookup(table: [f32],v: f32) -> f32 {
+    let x = ramp_unit(v)*4095.0f32
+    let i = x.to_u64()
+    if i >= 4095u64 { return table[4095] }
+    openshopblood.press_math.lookup(table[i],table[i+1u64],x-i.to_f32())
+}
+
+priv fn tone_pow(x: f32,p: f32) -> f32 {
+    if x == 0.0f32 { return 0.0f32 }
+    std.f64.pow(x.to_f64(),p.to_f64()).to_f32()
+}
+
+priv fn tone_steps(v: [f32; 5]) -> Vec<f32> {
+    tone_levels(v,[],true)
+}
+
+// Pixel edits compose unrounded channel and master levels; 8-bit
+// adjustment layers instead round at all three stages.
+priv fn tone_levels(v: [f32; 5],input: [f32],whole: bool) -> Vec<f32> {
+    let black = v[0]
+    if v[1]-black <= 1e-6f32 { black = ((black*255.0f32+0.001f32).to_i32().to_f32()+0.5f32)/255.0f32 }
+    let range = std.num.max(v[1]-black,1e-6f32)
+    let g = std.num.max(0.01f32,v[4])
+    let c = 1.0f32/g
+    let a = 0.0f32
+    let bend = 0.0f32
+    let join = 0.0f32
+    let q = 2.2f32
+    if g > 1.0f32 {
+        a = tone_pow(2.0f32,g)
+        join = tone_pow((1.0f32-c/q)/(a*(1.0f32-1.0f32/q)),1.0f32/(1.0f32-c))
+        let power = tone_pow(join,q)
+        if power > 0.0f32 { bend = (a*join-tone_pow(join,c))/power }
+        else { join = 0.0f32 }
+    }
+    let count = if whole { 256u64 } else { 4096u64 }
+    let row = Vec.filled(count,0.0f32)
+    for k in 0u64..count {
+        let x = if input.len == count { input[k] } else { k.to_f32()/(count-1u64).to_f32() }
+        let u = ramp_unit((x-black)/range)
+        if whole { u = (u*255.0f32+0.5f32+0.001f32).to_i32().to_f32()/255.0f32 }
+        let y = if u < join { openshopblood.press_math.toe(a,u,bend,tone_pow(u,q)) } else { tone_pow(u,c) }
+        let t = if whole { ink_byte8(y).to_f32()/255.0f32 } else { y }
+        let mapped = v[2]+t*(v[3]-v[2])
+        row[k] = if whole { ink_byte8(mapped).to_f32()/255.0f32 } else { mapped }
+    }
+    row
+}
+
+priv fn tone_curve(row: PressRow) -> Vec<f32> {
+    if !row.pencil { return fx_curve_lut(row.curve) }
+    let table = Vec.filled(4096u64,0.0f32)
+    let j = 1u64
+    for k in 0u64..4096u64 {
+        let x = k.to_f32()/4095.0f32
+        while j < 255u64 && row.curve.points[j].x < x { j += 1u64 }
+        let a = row.curve.points[j-1u64]
+        let b = row.curve.points[j]
+        table[k] = ramp_unit(a.y+(b.y-a.y)*((x-a.x)/(b.x-a.x)))
+    }
+    table
+}
+
+priv fn tone_bytes(row: PressRow,curves: bool) -> Vec<f32> {
+    if !curves { return tone_steps(row.levels) }
+    if !row.pencil { return fx_curve_samples(row.curve,256u64) }
+    let table: Vec<f32> = []
+    for point in row.curve.points { table.push(point.y) }
+    table
+}
+
+priv fn tone_prepare(mut rows: Vec<PressRow>,curves: bool) -> bool {
+    tone_refresh(mut rows,curves,0u64)
+}
+
+// A single-ink drag changes neither the master nor the other inks.
+priv fn tone_refresh(mut rows: Vec<PressRow>,curves: bool,changed: u64) -> bool {
+    if rows.len() != 5u64 || changed >= 5u64 { return false }
+    let all = changed == 0u64 || rows[0].table.is_empty()
+    if curves {
+        for row in rows {
+            if row.curve.points.len() < 2u64 || (row.pencil && row.curve.points.len() != 256u64) { return false }
+        }
+    }
+    if curves && !rows[0].rgb {
+        if all {
+            let master = tone_curve(rows[0])
+            rows[0].table = move master
+        }
+        for u in 1u64..5u64 {
+            if !all && u != changed { continue }
+            let table = tone_curve(rows[u])
+            for k in 0u64..4096u64 { table[k] = tone_lookup(rows[0].table,table[k]) }
+            rows[u].table = move table
+        }
+    } else {
+        if all { let master = tone_bytes(rows[0],curves); rows[0].table = move master }
+        for u in 1u64..5u64 {
+            if !all && u != changed { continue }
+            let channel = tone_bytes(rows[u],curves)
+            let table = Vec.filled(4096u64,0.0f32)
+            for k in 0u64..4096u64 {
+                let i = ink_byte8(k.to_f32()/4095.0f32).to_u64()
+                table[k] = rows[0].table[ink_byte8(channel[i]).to_u64()]
+            }
+            rows[u].table = move table
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct ToneValues {
+    inBlack: Option<f32> = .None,
+    inWhite: Option<f32> = .None,
+    outBlack: Option<f32> = .None,
+    outWhite: Option<f32> = .None,
+    gamma: Option<f32> = .None,
+}
+
+priv fn tone_values(mut row: PressRow,o: ToneValues) {
+    let b = o.inBlack ?? (row.levels[0]*255.0f32)
+    let w = o.inWhite ?? (row.levels[1]*255.0f32)
+    if b >= w { w = std.num.min(255.0f32,std.num.max(0.0f32,w)); b = w }
+    else {
+        b = std.num.min(253.0f32,std.num.max(0.0f32,b))
+        w = std.num.min(255.0f32,std.num.max(b+2.0f32,w))
+    }
+    row.levels[0] = b/255.0f32
+    row.levels[1] = w/255.0f32
+    if o.outBlack is .Some(v) { row.levels[2] = ramp_unit(v/255.0f32) }
+    if o.outWhite is .Some(v) { row.levels[3] = ramp_unit(v/255.0f32) }
+    if o.gamma is .Some(v) { row.levels[4] = std.num.min(9.99f32,std.num.max(0.01f32,v)) }
+}
+
+priv fn tone_update(mut rows: Vec<PressRow>,cmd: PressAdjust,curves: bool) -> bool {
+    if rows.len() != 5u64 { return false }
+    if !curves {
+        if cmd.pencil.is_some() || cmd.smooth != 0 || cmd.points.is_some() { return false }
+        tone_values(mut rows[0],ToneValues { inBlack: cmd.inBlack,inWhite: cmd.inWhite,
+            outBlack: cmd.outBlack,outWhite: cmd.outWhite,gamma: cmd.gamma })
+    } else if cmd.inBlack.is_some() || cmd.inWhite.is_some() || cmd.outBlack.is_some()
+        || cmd.outWhite.is_some() || cmd.gamma.is_some() { return false }
+    let pencil = cmd.pencil ?? rows[0].pencil
+    for i in 0u64..5u64 {
+        if curves { tone_switch(mut rows[i],pencil) }
+        let input = match i {
+            0u64 => if cmd.points.is_some() { cmd.points.clone() } else { cmd.gray.clone() },
+            1u64 => if rows[0].rgb { cmd.red.clone() } else { cmd.cyan.clone() },
+            2u64 => if rows[0].rgb { cmd.green.clone() } else { cmd.magenta.clone() },
+            3u64 => if rows[0].rgb { cmd.blue.clone() } else { cmd.yellow.clone() }, _ => cmd.black.clone(),
+        }
+        let .Some(value) = input else { continue }
+        let json = std.json.encode(value)
+        if curves {
+            if !tone_input_curve(mut rows[i],json) { return false }
+        } else {
+            let params = std.json.decode<ToneValues>(json) catch { _ => return false }
+            tone_values(mut rows[i],params)
+        }
+    }
+    if pencil {
+        for row in mut rows { tone_smooth(mut row,std.num.max(0,std.num.min(10,cmd.smooth))) }
+    }
+    tone_prepare(mut rows,curves)
+}

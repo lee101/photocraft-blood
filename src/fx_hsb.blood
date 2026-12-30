@@ -1,0 +1,42 @@
+namespace openshopblood
+
+priv fn fx_hsb_encode(c: [f32; 3],model: i32) -> [f32; 3] {
+    if model == 0 { return c }
+    let high = std.num.max(c[0],std.num.max(c[1],c[2]))
+    let low = std.num.min(c[0],std.num.min(c[1],c[2]))
+    let d = high-low
+    if d <= 0.0f32 { return [0.0f32,0.0f32,high] }
+    let hue = if high == c[0] { (c[1]-c[2])/d } else if high == c[1] { (c[2]-c[0])/d+2.0f32 } else { (c[0]-c[1])/d+4.0f32 }
+    if hue < 0.0f32 { hue += 6.0f32 }
+    let light = openshopblood.fx_custom_math.lightness(high,low)
+    if model == 1 { return [hue/6.0f32,d/high,high] }
+    let s = d/std.num.max(0.0000001f32,1.0f32-std.f32.abs(2.0f32*light-1.0f32))
+    [hue/6.0f32,std.num.min(1.0f32,s),light]
+}
+
+priv fn fx_hsb_decode(c: [f32; 3],model: i32) -> [f32; 3] {
+    if model == 0 { return c }
+    let k = if model == 1 { c[2]*c[1] } else { (1.0f32-std.f32.abs(2.0f32*c[2]-1.0f32))*c[1] }
+    let m = if model == 1 { c[2]-k } else { c[2]-k/2.0f32 }
+    let h = if c[0] == 1.0f32 { 0.0f32 } else { c[0]*6.0f32 }
+    let dist = std.f32.abs(h-2.0f32*std.f32.floor(h/2.0f32)-1.0f32)
+    let x = openshopblood.fx_custom_math.secondary(k,dist)
+    match h.to_i32() {
+        0 => [k+m,x+m,m],
+        1 => [x+m,k+m,m],
+        2 => [m,k+m,x+m],
+        3 => [m,x+m,k+m],
+        4 => [x+m,m,k+m],
+        _ => [k+m,m,x+m],
+    }
+}
+
+priv fn fx_hsb_render(mut c: Canvas,m: FxMatrix) {
+    if m.input == m.output { return }
+    for p in mut c.pixels {
+        let src = fx_rgba(p)
+        let rgb = fx_hsb_decode([src[0],src[1],src[2]],m.input)
+        let v = fx_hsb_encode(rgb,m.output)
+        p = (p&0xff000000u32)|(ink_byte8(v[0]).to_u32()<<16)|(ink_byte8(v[1]).to_u32()<<8)|ink_byte8(v[2]).to_u32()
+    }
+}

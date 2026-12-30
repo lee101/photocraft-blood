@@ -1,0 +1,646 @@
+namespace openshopblood
+
+// Pure-Blood AI media generation integration modeled on craft-ai-integrations-blood.
+// Supports OpenPaths (/v1/images/generations), ManifoldGen (/api/service), and
+// Netwrck (/api/ra1 and project-scoped /api/visualnovel/tools/*) with explicit
+// consent gating and zero ambient network privileges.
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiLocality {
+    Cloud,
+    Local,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiAuthKind {
+    None,
+    ApiKey,
+    Subscription,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiProviderKind {
+    OpenPaths,
+    ManifoldGen,
+    Netwrck,
+}
+
+pub fn AiProviderKind.id(p: AiProviderKind) -> str {
+    match p {
+        .OpenPaths => "openpaths",
+        .ManifoldGen => "manifoldgen",
+        .Netwrck => "netwrck",
+    }
+}
+
+pub fn AiProviderKind.label(p: AiProviderKind) -> str {
+    match p {
+        .OpenPaths => "OpenPaths",
+        .ManifoldGen => "ManifoldGen",
+        .Netwrck => "Netwrck",
+    }
+}
+
+pub fn AiProviderKind.default_endpoint(p: AiProviderKind) -> str {
+    match p {
+        .OpenPaths => "https://openpaths.io",
+        .ManifoldGen => "https://manifoldgen.com",
+        .Netwrck => "https://netwrck.com",
+    }
+}
+
+pub fn AiProviderKind.parse(s: str) -> Option<AiProviderKind> {
+    if s == "openpaths" { return .Some(.OpenPaths) }
+    if s == "manifoldgen" { return .Some(.ManifoldGen) }
+    if s == "netwrck" { return .Some(.Netwrck) }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiCapability {
+    ImageGenerate,
+    ImageEdit,
+    ImageInpaint,
+    ImageOutpaint,
+    ImageMatte,
+    ImageUpscale,
+}
+
+pub fn AiCapability.as_str(c: AiCapability) -> str {
+    match c {
+        .ImageGenerate => "image.generate",
+        .ImageEdit => "image.edit",
+        .ImageInpaint => "image.inpaint",
+        .ImageOutpaint => "image.outpaint",
+        .ImageMatte => "image.matte",
+        .ImageUpscale => "image.upscale",
+    }
+}
+
+pub fn AiCapability.parse(s: str) -> Option<AiCapability> {
+    if s == "image.generate" { return .Some(.ImageGenerate) }
+    if s == "image.edit" { return .Some(.ImageEdit) }
+    if s == "image.inpaint" { return .Some(.ImageInpaint) }
+    if s == "image.outpaint" { return .Some(.ImageOutpaint) }
+    if s == "image.matte" { return .Some(.ImageMatte) }
+    if s == "image.upscale" { return .Some(.ImageUpscale) }
+    .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiConnection {
+    pub id: str,
+    pub label: str,
+    pub provider: AiProviderKind,
+    pub endpoint: str,
+    pub locality: AiLocality,
+    pub auth: AiAuthKind,
+    pub enabled: bool,
+    pub key_header: str,
+    pub project_id: Option<str>,
+}
+
+pub fn AiConnection.openpaths(id: str) -> AiConnection {
+    AiConnection {
+        id: id.clone(),
+        label: "OpenPaths",
+        provider: .OpenPaths,
+        endpoint: "https://openpaths.io",
+        locality: .Cloud,
+        auth: .ApiKey,
+        enabled: true,
+        key_header: "Authorization",
+        project_id: .None,
+    }
+}
+
+pub fn AiConnection.manifoldgen(id: str) -> AiConnection {
+    AiConnection {
+        id: id.clone(),
+        label: "ManifoldGen",
+        provider: .ManifoldGen,
+        endpoint: "https://manifoldgen.com",
+        locality: .Cloud,
+        auth: .ApiKey,
+        enabled: true,
+        key_header: "Authorization",
+        project_id: .None,
+    }
+}
+
+pub fn AiConnection.netwrck(id: str, move project_id: Option<str>) -> AiConnection {
+    AiConnection {
+        id: id.clone(),
+        label: "Netwrck",
+        provider: .Netwrck,
+        endpoint: "https://netwrck.com",
+        locality: .Cloud,
+        auth: .ApiKey,
+        enabled: true,
+        key_header: "Authorization",
+        project_id: move project_id,
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiImageRequest {
+    pub capability: AiCapability,
+    pub model: str,
+    pub prompt: str,
+    pub width: u32,
+    pub height: u32,
+    pub source_image_url: Option<str>,
+    pub mask_url: Option<str>,
+    pub seed: Option<u64>,
+    pub count: u32,
+}
+
+pub fn AiImageRequest.generate(prompt: str, width: u32, height: u32) -> AiImageRequest {
+    AiImageRequest {
+        capability: .ImageGenerate,
+        model: "",
+        prompt: prompt.clone(),
+        width,
+        height,
+        source_image_url: .None,
+        mask_url: .None,
+        seed: .None,
+        count: 1u32,
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiErrorKind {
+    InvalidRequest,
+    Unauthorized,
+    PaymentRequired,
+    RateLimited,
+    NotFound,
+    UnsupportedCapability,
+    ConsentRequired,
+    Transport,
+    ProviderFailure,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiError {
+    pub kind: AiErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiJobPhase {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiMediaOutput {
+    pub url: str,
+    pub mime: str,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiJobSnapshot {
+    pub job_id: str,
+    pub provider: AiProviderKind,
+    pub status_url: str,
+    pub phase: AiJobPhase,
+    pub percent: u8,
+    pub outputs: Vec<AiMediaOutput>,
+    pub error: Option<AiError>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiHttpResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+pub service AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> AiHttpResponse fails { AiError }
+    fn get_json(url: str, auth_header: str, auth_value: str) -> AiHttpResponse fails { AiError }
+}
+
+pub struct AiConsentLedger {
+    priv approved_connections: Vec<str>,
+}
+
+pub fn AiConsentLedger.new() -> AiConsentLedger {
+    AiConsentLedger { approved_connections: Vec.new<str>() }
+}
+
+pub fn AiConsentLedger.approve(mut l: AiConsentLedger, connection_id: str) {
+    if !l.is_approved(connection_id) {
+        l.approved_connections.push(connection_id.clone())
+    }
+}
+
+pub fn AiConsentLedger.revoke(mut l: AiConsentLedger, connection_id: str) {
+    let next = Vec.new<str>()
+    let i = 0u64
+    while i < l.approved_connections.len() {
+        if l.approved_connections[i] != connection_id {
+            next.push(l.approved_connections[i].clone())
+        }
+        i += 1u64
+    }
+    l.approved_connections = move next
+}
+
+pub fn AiConsentLedger.is_approved(l: AiConsentLedger, connection_id: str) -> bool {
+    let i = 0u64
+    while i < l.approved_connections.len() {
+        if l.approved_connections[i] == connection_id { return true }
+        i += 1u64
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct AiGenerateCommand {
+    pub op: str = "ai_generate",
+    pub provider: str = "openpaths",
+    pub capability: str = "image.generate",
+    pub prompt: str = "",
+    pub model: str = "",
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub endpoint: Option<str> = .None,
+    pub project_id: Option<str> = .None,
+    pub source_image_url: Option<str> = .None,
+    pub mask_url: Option<str> = .None,
+    pub seed: Option<u64> = .None,
+    pub count: i32 = 1,
+    pub consent: bool = false,
+    pub api_key: str = "",
+    pub dry_run: bool = true,
+}
+
+@derive(std.Json)
+pub struct AiBatchReport {
+    pub op: str,
+    pub provider: str,
+    pub capability: str,
+    pub url: str,
+    pub payload: str,
+    pub consent: bool,
+    pub dry_run: bool,
+}
+
+priv fn ai_hex_nibble(n: u8) -> str {
+    if n < 10u8 {
+        if n == 0u8 { return "0" }
+        if n == 1u8 { return "1" }
+        if n == 2u8 { return "2" }
+        if n == 3u8 { return "3" }
+        if n == 4u8 { return "4" }
+        if n == 5u8 { return "5" }
+        if n == 6u8 { return "6" }
+        if n == 7u8 { return "7" }
+        if n == 8u8 { return "8" }
+        return "9"
+    }
+    if n == 10u8 { return "a" }
+    if n == 11u8 { return "b" }
+    if n == 12u8 { return "c" }
+    if n == 13u8 { return "d" }
+    if n == 14u8 { return "e" }
+    "f"
+}
+
+priv fn ai_json_escape(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 8u8 {
+            out.push("\\b")
+        } else if b == 12u8 {
+            out.push("\\f")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            out.push("\\u00")
+            out.push(ai_hex_nibble(b >> 4u8))
+            out.push(ai_hex_nibble(b & 15u8))
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ai_extract_json_str(body: str, key: str) -> Option<str> {
+    let needle = "\"$key\":"
+    let start = body.find(needle) catch { _ => return .None }
+    let i = start + needle.len()
+    while i < body.len() && (body.byte(i) == 32u8 || body.byte(i) == 9u8 || body.byte(i) == 10u8 || body.byte(i) == 13u8) {
+        i += 1u64
+    }
+    if i >= body.len() || body.byte(i) != 34u8 { return .None }
+    i += 1u64
+    let out = ""
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 92u8 && i + 1u64 < body.len() {
+            let nxt = body.byte(i + 1u64)
+            if nxt == 34u8 { out.push("\"") }
+            else if nxt == 92u8 { out.push("\\") }
+            else if nxt == 110u8 { out.push("\n") }
+            else if nxt == 114u8 { out.push("\r") }
+            else if nxt == 116u8 { out.push("\t") }
+            else if nxt == 98u8 { out.push_byte(8u8) }
+            else if nxt == 102u8 { out.push_byte(12u8) }
+            else { out.push(body[i + 1u64..i + 2u64]) }
+            i += 2u64
+            continue
+        }
+        if b == 34u8 { return .Some(move out) }
+        out.push(body[i..i + 1u64])
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ai_auth_pair(conn: AiConnection, api_key: str) -> (str, str) {
+    if conn.key_header == "X-API-Key" {
+        ("X-API-Key", api_key.clone())
+    } else {
+        ("Authorization", "Bearer $api_key")
+    }
+}
+
+priv fn ai_check_http_status(resp: AiHttpResponse) fails { AiError } {
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail AiError { kind: .Unauthorized, message: "provider rejected credentials (${resp.status})" }
+    }
+    if resp.status == 402u16 {
+        fail AiError { kind: .PaymentRequired, message: "insufficient provider credits (402)" }
+    }
+    if resp.status == 429u16 {
+        fail AiError { kind: .RateLimited, message: "provider rate limit exceeded (429)" }
+    }
+    if resp.status == 404u16 {
+        fail AiError { kind: .NotFound, message: "provider resource or job not found (404)" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail AiError { kind: .ProviderFailure, message: "provider returned HTTP ${resp.status}" }
+    }
+}
+
+pub fn ai_build_provider_request(conn: AiConnection, req: AiImageRequest) -> (str, str) fails { AiError } {
+    let prompt = ai_json_escape(req.prompt)
+    match conn.provider {
+        .OpenPaths => {
+            match req.capability {
+                .ImageGenerate | .ImageEdit | .ImageInpaint | .ImageOutpaint | .ImageUpscale => {
+                    let model = if req.model.is_empty() { "openpaths-image-default" } else { ai_json_escape(req.model) }
+                    let url = "${conn.endpoint}/v1/images/generations"
+                    let size = "${req.width}x${req.height}"
+                    let body = "{\"model\":\"$model\",\"prompt\":\"$prompt\",\"n\":${req.count},\"size\":\"$size\""
+                    if req.source_image_url is .Some(src) {
+                        body.push(",\"image_url\":\"${ai_json_escape(src)}\"")
+                    }
+                    if req.mask_url is .Some(msk) {
+                        body.push(",\"mask_url\":\"${ai_json_escape(msk)}\"")
+                    }
+                    if req.seed is .Some(sd) {
+                        body.push(",\"seed\":$sd")
+                    }
+                    body.push("}")
+                    (move url, move body)
+                },
+                _ => fail AiError { kind: .UnsupportedCapability, message: "OpenPaths does not support ${req.capability.as_str()}" },
+            }
+        },
+        .ManifoldGen => {
+            let service_name = match req.capability {
+                .ImageGenerate => if req.model.is_empty() { "image" } else { ai_json_escape(req.model) },
+                .ImageEdit | .ImageOutpaint | .ImageUpscale => "smart-resize",
+                _ => fail AiError { kind: .UnsupportedCapability, message: "ManifoldGen does not support ${req.capability.as_str()}" },
+            }
+            let url = "${conn.endpoint}/api/service"
+            let body = "{\"service\":\"$service_name\",\"prompt\":\"$prompt\""
+            if req.width > 0u32 && req.height > 0u32 {
+                body.push(",\"width\":${req.width},\"height\":${req.height}")
+            }
+            if req.source_image_url is .Some(src) {
+                body.push(",\"image_url\":\"${ai_json_escape(src)}\"")
+            }
+            body.push("}")
+            (move url, move body)
+        },
+        .Netwrck => {
+            if conn.project_id is .Some(project) {
+                let kind = match req.capability {
+                    .ImageGenerate => "image-generate",
+                    .ImageMatte => "background-remove",
+                    _ => fail AiError { kind: .UnsupportedCapability, message: "Netwrck VN does not support ${req.capability.as_str()}" },
+                }
+                let url = "${conn.endpoint}/api/visualnovel/tools/$kind"
+                let body = "{\"project\":\"${ai_json_escape(project)}\",\"prompt\":\"$prompt\"}"
+                return (move url, move body)
+            }
+            match req.capability {
+                .ImageGenerate => {
+                    let url = "${conn.endpoint}/api/ra1"
+                    let body = "{\"prompt\":\"$prompt\",\"width\":${req.width},\"height\":${req.height}}"
+                    (move url, move body)
+                },
+                _ => fail AiError { kind: .UnsupportedCapability, message: "Netwrck standalone does not support ${req.capability.as_str()}" },
+            }
+        },
+    }
+}
+
+pub fn ai_submit_with_consent(
+    conn: AiConnection,
+    ledger: AiConsentLedger,
+    api_key: str,
+    req: AiImageRequest,
+) -> AiJobSnapshot needs { AiHttp } fails { AiError } {
+    if !conn.enabled {
+        fail AiError { kind: .InvalidRequest, message: "connection ${conn.id} is disabled" }
+    }
+    if req.prompt.is_empty() {
+        fail AiError { kind: .InvalidRequest, message: "prompt must not be empty" }
+    }
+    if conn.locality == .Cloud && !ledger.is_approved(conn.id) {
+        fail AiError { kind: .ConsentRequired, message: "user consent required before sending media to ${conn.label}" }
+    }
+    if conn.auth == .ApiKey && api_key.is_empty() {
+        fail AiError { kind: .Unauthorized, message: "missing API key for ${conn.label}" }
+    }
+    let (url, body) = ai_build_provider_request(conn, req)?
+    let (hdr, val) = ai_auth_pair(conn, api_key)
+    let resp = AiHttp.post_json(url, hdr, val, body)?
+    ai_check_http_status(resp)?
+    match conn.provider {
+        .OpenPaths => {
+            let outputs = Vec.new<AiMediaOutput>()
+            if ai_extract_json_str(resp.body, "url") is .Some(out_url) {
+                outputs.push(AiMediaOutput { url: move out_url, mime: "image/png", width: req.width, height: req.height })
+            }
+            AiJobSnapshot {
+                job_id: "openpaths-sync-img",
+                provider: .OpenPaths,
+                status_url: "",
+                phase: .Succeeded,
+                percent: 100u8,
+                outputs: move outputs,
+                error: .None,
+            }
+        },
+        .ManifoldGen => {
+            if resp.status == 202u16 {
+                let jid = ai_extract_json_str(resp.body, "job_id") ?? "mg-job"
+                let rel = ai_extract_json_str(resp.body, "status_url") ?? "/api/video-jobs/$jid"
+                let status_url = if rel.starts_with("http") { move rel } else { "${conn.endpoint}$rel" }
+                return AiJobSnapshot {
+                    job_id: move jid,
+                    provider: .ManifoldGen,
+                    status_url: move status_url,
+                    phase: .Queued,
+                    percent: 0u8,
+                    outputs: Vec.new<AiMediaOutput>(),
+                    error: .None,
+                }
+            }
+            let outputs = Vec.new<AiMediaOutput>()
+            if ai_extract_json_str(resp.body, "saved_image_url") is .Some(img_url) {
+                outputs.push(AiMediaOutput { url: move img_url, mime: "image/png", width: req.width, height: req.height })
+            }
+            AiJobSnapshot {
+                job_id: "mg-sync",
+                provider: .ManifoldGen,
+                status_url: "",
+                phase: .Succeeded,
+                percent: 100u8,
+                outputs: move outputs,
+                error: .None,
+            }
+        },
+        .Netwrck => {
+            if conn.project_id.is_some() {
+                let jid = ai_extract_json_str(resp.body, "job_id") ?? "netwrck-vn-job"
+                let rel = ai_extract_json_str(resp.body, "status_url") ?? ""
+                let status_url = if rel.is_empty() || rel.starts_with("http") { move rel } else { "${conn.endpoint}$rel" }
+                let st = ai_extract_json_str(resp.body, "status") ?? "queued"
+                let outputs = Vec.new<AiMediaOutput>()
+                if ai_extract_json_str(resp.body, "output_path") is .Some(out_path) {
+                    outputs.push(AiMediaOutput { url: move out_path, mime: "image/png", width: req.width, height: req.height })
+                }
+                return AiJobSnapshot {
+                    job_id: move jid,
+                    provider: .Netwrck,
+                    status_url: move status_url,
+                    phase: if st == "completed" { .Succeeded } else { .Queued },
+                    percent: if st == "completed" { 100u8 } else { 0u8 },
+                    outputs: move outputs,
+                    error: .None,
+                }
+            }
+            let outputs = Vec.new<AiMediaOutput>()
+            if ai_extract_json_str(resp.body, "image_url") is .Some(iurl) {
+                outputs.push(AiMediaOutput { url: move iurl, mime: "image/png", width: req.width, height: req.height })
+            }
+            AiJobSnapshot {
+                job_id: "netwrck-ra1",
+                provider: .Netwrck,
+                status_url: "",
+                phase: .Succeeded,
+                percent: 100u8,
+                outputs: move outputs,
+                error: .None,
+            }
+        },
+    }
+}
+
+pub fn ai_command_to_request(cmd: AiGenerateCommand, doc_w: i32, doc_h: i32) -> (AiConnection, AiImageRequest) fails { AiError } {
+    let .Some(provider) = AiProviderKind.parse(cmd.provider) else {
+        fail AiError { kind: .InvalidRequest, message: "unknown AI provider: ${cmd.provider}" }
+    }
+    let .Some(capability) = AiCapability.parse(cmd.capability) else {
+        fail AiError { kind: .UnsupportedCapability, message: "unknown AI capability: ${cmd.capability}" }
+    }
+    if cmd.prompt.is_empty() {
+        fail AiError { kind: .InvalidRequest, message: "ai_generate requires a non-empty prompt" }
+    }
+    let w = if cmd.width > 0 { cmd.width } else { doc_w }
+    let h = if cmd.height > 0 { cmd.height } else { doc_h }
+    if w <= 0 || h <= 0 {
+        fail AiError { kind: .InvalidRequest, message: "ai_generate requires positive dimensions" }
+    }
+    let count = if cmd.count > 0 { cmd.count.to_u32() } else { 1u32 }
+    let conn = match provider {
+        .OpenPaths => AiConnection.openpaths("batch-openpaths"),
+        .ManifoldGen => AiConnection.manifoldgen("batch-manifoldgen"),
+        .Netwrck => AiConnection.netwrck("batch-netwrck", cmd.project_id.clone()),
+    }
+    if cmd.endpoint is .Some(ep) {
+        let end = ep.len()
+        while end > 0u64 && ep.byte(end - 1u64) == 47u8 {
+            end -= 1u64
+        }
+        if end > 0u64 { conn.endpoint = ep[0u64..end].clone() }
+    }
+    let req = AiImageRequest {
+        capability,
+        model: cmd.model.clone(),
+        prompt: cmd.prompt.clone(),
+        width: w.to_u32(),
+        height: h.to_u32(),
+        source_image_url: cmd.source_image_url.clone(),
+        mask_url: cmd.mask_url.clone(),
+        seed: cmd.seed,
+        count,
+    }
+    (move conn, move req)
+}
+
+pub fn ai_execute_command(
+    cmd: AiGenerateCommand,
+    ledger: AiConsentLedger,
+    doc_w: i32,
+    doc_h: i32,
+) -> AiJobSnapshot needs { AiHttp } fails { AiError } {
+    let (conn, req) = ai_command_to_request(cmd, doc_w, doc_h)?
+    ai_submit_with_consent(conn, ledger, cmd.api_key, req)?
+}
+
+pub fn ai_batch_run(cmd: AiGenerateCommand, doc_w: i32, doc_h: i32) -> Result<str, str> {
+    let (conn, req) = ai_command_to_request(cmd, doc_w, doc_h) catch { e => return .Err(e.message) }
+    if !cmd.consent {
+        return .Err("user consent required before sending media to ${conn.label}")
+    }
+    let (url, payload) = ai_build_provider_request(conn, req) catch { e => return .Err(e.message) }
+    if !cmd.dry_run {
+        return .Err("live ai_generate requires an active AiHttp transport")
+    }
+    let report = AiBatchReport {
+        op: "ai_generate",
+        provider: conn.provider.id(),
+        capability: req.capability.as_str(),
+        url: move url,
+        payload: move payload,
+        consent: true,
+        dry_run: true,
+    }
+    .Ok(std.json.encode(report))
+}

@@ -1,0 +1,127 @@
+namespace openshopblood
+
+priv fn preset_json(text: str) -> Option<std.json.Value> {
+    .Some(std.json.decode<std.json.Value>(text) catch { _ => return .None })
+}
+
+priv fn preset_field(obj: std.json.Value,key: str) -> Option<std.json.Value> {
+    let .Object { keys,values } = obj else { return .None }
+    for i in 0u64..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    .None
+}
+
+priv fn preset_has(obj: std.json.Value,key: str) -> bool {
+    let .Object { keys,values } = obj else { return false }
+    for i in 0u64..keys.len() { if keys[i] == key { return true } }
+    false
+}
+
+priv fn preset_on(obj: std.json.Value,key: str) -> bool {
+    let .Some(v) = preset_field(obj,key) else { return false }
+    if v is .Bool { value } { return value }
+    false
+}
+
+priv fn preset_num(obj: std.json.Value,key: str) -> f64 {
+    let .Some(v) = preset_field(obj,key) else { return 0.0 }
+    v.as_f64() ?? 0.0
+}
+
+priv fn preset_put(mut obj: std.json.Value,key: str,move v: std.json.Value) {
+    let old = std.mem.replace(mut obj,.Bool { value: false })
+    let .Object { keys,values } = move old else { return }
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            values[i] = move v
+            obj = .Object { keys: move keys,values: move values }
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(move v)
+    obj = .Object { keys: move keys,values: move values }
+}
+
+priv fn preset_drop(mut obj: std.json.Value,key: str) {
+    let old = std.mem.replace(mut obj,.Bool { value: false })
+    let .Object { keys,values } = move old else { return }
+    let .Some(empty) = preset_json("{}") else { return }
+    obj = move empty
+    for i in 0u64..keys.len() {
+        if keys[i] != key { preset_put(mut obj,keys[i],values[i].clone()) }
+    }
+}
+
+// Variant objects (a tile vs procedural paper) replace rather than extend.
+priv fn preset_overlay(base: std.json.Value,patch: std.json.Value,depth: i32) -> Option<std.json.Value> {
+    if depth > 12 { return .None }
+    let .Object { keys: left,values: prior } = base else { return .Some(patch.clone()) }
+    let .Object { keys,values } = patch else { return .Some(patch.clone()) }
+    if left.len() == 1u64 && keys.len() == 1u64 && left[0] != keys[0] { return .Some(patch.clone()) }
+    let out = base.clone()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if preset_field(base,k) is .Some(old) {
+            let next = preset_overlay(old,values[i],depth+1)?
+            preset_put(mut out,k,move next)
+        } else if k == "tipName" || k == "patternId" || k == "block" || k == "square" {
+            preset_put(mut out,k,values[i].clone())
+        }
+    }
+    .Some(move out)
+}
+
+priv fn preset_resize(mut b: std.json.Value,old: f64,size: f64) -> bool {
+    let .Some(dual) = preset_field(b,"dualBrush") else { return false }
+    if preset_on(dual,"enabled") {
+        let n = openshopblood.preset_math.scale(old.to_f32(),size.to_f32(),preset_num(dual,"size").to_f32())
+        let .Some(value) = preset_json(std.json.encode(n.to_f64())) else { return false }
+        preset_put(mut dual,"size",move value)
+        preset_put(mut b,"dualBrush",move dual)
+    }
+    let .Some(value) = preset_json(std.json.encode(size)) else { return false }
+    preset_put(mut b,"size",move value)
+    true
+}
+
+priv fn preset_patch(base: std.json.Value,patch: std.json.Value) -> Option<std.json.Value> {
+    let b = preset_overlay(base,patch,0)?
+    if preset_has(patch,"size") {
+        let dual = preset_field(patch,"dualBrush")
+        let explicit = false
+        if dual is .Some(tip) { explicit = preset_has(tip,"size") }
+        let size = preset_num(b,"size")
+        if !explicit && !preset_resize(mut b,preset_num(base,"size"),size) { return .None }
+    }
+    if preset_has(patch,"tip") && !preset_has(patch,"tipName") { preset_drop(mut b,"tipName") }
+    if preset_field(patch,"pose") is .Some(pose) && preset_field(pose,"overrideTilt") is .Some(tilt) {
+        let merged = preset_field(b,"pose")?
+        for k in ["overrideTiltX","overrideTiltY"] {
+            if !preset_has(pose,k) { preset_put(mut merged,k,tilt.clone()) }
+        }
+        preset_put(mut b,"pose",move merged)
+    }
+    if preset_field(patch,"texture") is .Some(texture) && preset_has(texture,"pattern") && !preset_has(texture,"patternId") {
+        let merged = preset_field(b,"texture")?
+        preset_drop(mut merged,"patternId")
+        preset_put(mut b,"texture",move merged)
+    }
+    .Some(move b)
+}
+
+priv fn preset_valid(b: std.json.Value) -> bool {
+    let size = preset_num(b,"size")
+    let spacing = preset_num(b,"spacing").to_f32()
+    if size < 0.5 || size > 5000.0 || spacing < 0.01f32 || spacing > 10.0f32 { return false }
+    for k in ["opacity","flow","hardness","roundness","angle","buildUpRate"] {
+        let .Some(v) = preset_field(b,k) else { return false }
+        if !v.is_number() { return false }
+    }
+    let pen = std.json.decode<PenAxes>(std.json.encode(b)) catch { _ => return false }
+    let dual = pen.dualBrush
+    if dual.enabled {
+        let n = dual.size ?? 0.0
+        if n <= 0.0 || n > 5000.0 || dual.spacing.to_f32() < 0.01f32 || dual.spacing > 10.0 || dual.scatter < 0.0 || dual.scatter > 10.0 { return false }
+    }
+    !pen.scattering.enabled || (pen.scattering.scatter.jitter >= 0.0 && pen.scattering.scatter.jitter <= 10.0)
+}

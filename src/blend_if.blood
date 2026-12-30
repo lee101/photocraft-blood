@@ -1,0 +1,147 @@
+namespace openshopblood
+
+pub const BLEND_FULL: u32 = 65535u32
+
+@derive(Copy)
+pub struct BlendOptions {
+    // PSD order: Gray, R, G, B, with source then backdrop for each.
+    pub ranges: [u32; 8],
+    pub excluded: u32,
+    pub blend_clipped: bool,
+    pub knockout: u32,
+}
+
+pub fn BlendOptions.new() -> BlendOptions {
+    BlendOptions { ranges: [BLEND_FULL, BLEND_FULL, BLEND_FULL, BLEND_FULL, BLEND_FULL, BLEND_FULL, BLEND_FULL, BLEND_FULL], excluded: 0u32, blend_clipped: true, knockout: 0u32 }
+}
+
+pub fn BlendOptions.has_ranges(a: BlendOptions) -> bool {
+    for r in a.ranges { if r != BLEND_FULL { return true } }
+    false
+}
+
+pub fn BlendOptions.active(a: BlendOptions) -> bool {
+    a.excluded != 0u32 || a.has_ranges()
+}
+
+pub fn blend_point(r: u32, i: u32) -> u32 {
+    (r >> (24u32 - 8u32 * i)) & 255u32
+}
+
+pub fn blend_range_valid(r: u32) -> bool {
+    blend_point(r, 0u32) <= blend_point(r, 1u32) && blend_point(r, 2u32) <= blend_point(r, 3u32)
+}
+
+priv fn blend_gate(r: u32, v: u32) -> f32 {
+    let lo = r >> 24
+    let hi = r & 255u32
+    if v < lo || v > hi { return 0.0f32 }
+    let black = (r >> 16) & 255u32
+    let white = (r >> 8) & 255u32
+    let k = 1.0f32
+    if v < black { k = (v - lo + 1u32).to_f32() / (black - lo + 1u32).to_f32() }
+    if v > white { k *= (hi - v + 1u32).to_f32() / (hi - white + 1u32).to_f32() }
+    k
+}
+
+priv fn blend_side(a: BlendOptions, side: u64, px: u32) -> f32 {
+    if px >> 24 == 0u32 { return 1.0f32 }
+    let r = (px >> 16) & 255u32
+    let g = (px >> 8) & 255u32
+    let b = px & 255u32
+    let k = 1.0f32
+    if a.ranges[side] != BLEND_FULL {
+        let gray = openshopblood.blend_gray.gray(r.to_u64(), g.to_u64(), b.to_u64())
+        k = blend_gate(a.ranges[side], gray.to_u32())
+    }
+    if a.ranges[side + 2u64] != BLEND_FULL { k *= blend_gate(a.ranges[side + 2u64], r) }
+    if a.ranges[side + 4u64] != BLEND_FULL { k *= blend_gate(a.ranges[side + 4u64], g) }
+    if a.ranges[side + 6u64] != BLEND_FULL { k *= blend_gate(a.ranges[side + 6u64], b) }
+    k
+}
+
+// Restore excluded straight channels at the new alpha before mixing
+// premultiplied pixels. A missing backdrop does not gate the source.
+pub fn BlendOptions.apply(a: BlendOptions, before: u32, own: u32, after: u32) -> u32 {
+    if before == after { return after }
+    let under = if before >> 24 == 255u32 { before } else { node_straight_pixel(before) }
+    let k = blend_side(a, 0u64, own) * blend_side(a, 1u64, under)
+    if k <= 0.0f32 { return before }
+    let result = after
+    if a.excluded != 0u32 {
+        for bit in 0u32..3u32 {
+            if (a.excluded & (1u32 << bit)) == 0u32 { continue }
+            let shift = 16u32 - 8u32 * bit
+            let restored = (((under >> shift) & 255u32) * (after >> 24) + 127u32) / 255u32
+            result = (result & ~(255u32 << shift)) | (restored << shift)
+        }
+    }
+    if k >= 1.0f32 { return result }
+    node_mix(before, result, (k * 255.0f32 + 0.5f32).to_u32())
+}
+
+@derive(std.Json)
+pub struct BlendEntry {
+    pub channel: str = "gray",
+    pub thisLayer: Vec<i32> = [],
+    pub underlying: Vec<i32> = [],
+}
+
+priv fn blend_pack(points: [i32]) -> Option<u32> {
+    if points.len() != 2u64 && points.len() != 4u64 { return .None }
+    let r = 0u32
+    for v in points {
+        if v < 0 || v > 255 { return .None }
+        r = (r << 8) | v.to_u32()
+        if points.len() == 2u64 { r = (r << 8) | v.to_u32() }
+    }
+    if !blend_range_valid(r) { return .None }
+    .Some(r)
+}
+
+pub fn Document.blending_options(mut d: Document, cmd: ScriptCommand) -> bool {
+    let i = if cmd.layer is .Some(id) { mask_index(d.layers,id) } else { d.active_layer() }
+    if i < 0 || i >= d.layer_count() { return false }
+    let j = i.to_u64()
+    let a = d.layers.layers[j].advanced
+    if cmd.knockout is .Some(k) {
+        a.knockout = match k { "none" => 0u32, "shallow" => 1u32, "deep" => 2u32, _ => return false }
+    }
+    if cmd.resetBlendIf { a.ranges = BlendOptions.new().ranges }
+    if cmd.blendClippedLayersAsGroup is .Some(on) { a.blend_clipped = on }
+    for entry in cmd.blendIf {
+        let side = match entry.channel {
+            "gray" | "grey" => 0u64, "red" => 2u64, "green" => 4u64, "blue" => 6u64,
+            _ => return false,
+        }
+        if !entry.thisLayer.is_empty() {
+            let .Some(r) = blend_pack(entry.thisLayer) else { return false }
+            a.ranges[side] = r
+        }
+        if !entry.underlying.is_empty() {
+            let .Some(r) = blend_pack(entry.underlying) else { return false }
+            a.ranges[side + 1u64] = r
+        }
+    }
+    if cmd.channels is .Some(list) {
+        if list.len() > 3u64 { return false }
+        a.excluded = 0u32
+        for k in 0u64..list.len() {
+            if !list[k] { a.excluded = a.excluded | (1u32 << k.to_u32()) }
+        }
+    }
+    if cmd.blend is .Some(mode) && !blend_mode_valid(mode) { return false }
+    if cmd.opacity is .Some(op) && (op < 0 || op > 100) { return false }
+    if cmd.fillOpacity is .Some(fill) && (fill < 0 || fill > 100) { return false }
+    if press_stack(d.layers) {
+        if a.active() || a.knockout != 0u32 { return false }
+        if cmd.blend is .Some(mode) && !working_fill_mode(blend_mode_from_i32(mode),true) { return false }
+    }
+    d.layers.layers[j].advanced = a
+    if cmd.fillOpacity is .Some(fill) { d.layers.layers[j].process_fill = fill; d.layers.layers[j].fill_alpha = openshopblood.fill.q255(fill.to_u64()).to_u8() }
+    if cmd.opacity is .Some(op) { d.layers.layers[j].process_opacity = -1; d.layers.layers[j].process_strength = -1.0f32; d.layers.layers[j].opacity_percent = op }
+    if cmd.transparencyShapesLayer is .Some(on) { d.layers.layers[j].transparency_shapes = on }
+    if cmd.blend is .Some(mode) { let _ = d.layers.set_blend_mode(i, blend_mode_from_i32(mode)) }
+    d.dirty = true
+    d.refresh_composite()
+}

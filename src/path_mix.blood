@@ -1,0 +1,5 @@
+namespace openshopblood.path_mix
+
+pub fn channel(v_base: f64, v_source: f64, v_blended: f64, v_ab: f64, v_alpha: f64, v_out: f64) -> f64 {
+    ((((((1.0 - v_alpha) * v_ab) * v_base) + (((1.0 - v_ab) * v_alpha) * v_source)) + ((v_alpha * v_ab) * v_blended)) / v_out)
+}

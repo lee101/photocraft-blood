@@ -1,0 +1,54 @@
+namespace openshopblood
+
+test "Warp Text targets types once, skips raster and refuses locked batches atomically" {
+    let .Some(d) = Document.new(256,180,0u32) else { assert false }
+    let t = TypeSpec.new("BLOOD",32.0,88.0,40.0,0xff285890u32)
+    assert d.set_type(-1,t)
+    assert d.set_type(-1,t)
+    let a = d.layers.layers[1].node.id
+    let b = d.layers.layers[2].node.id
+    let c = TypeFormatCommand { layers: .Some([a,d.layers.layers[0].node.id,b,a]),bend: 120.0,orientation: "vertical" }
+    let orig = d.layers.layers[1].canvas.checksum_fnv1a()
+    d.layers.layers[2].locked = true
+    assert type_format_run(mut d,c).is_none()
+    assert orig == d.layers.layers[1].canvas.checksum_fnv1a()
+    d.layers.layers[2].locked = false
+    assert type_format_run(mut d,TypeFormatCommand { layers: .Some([]) }).is_none()
+    assert type_format_run(mut d,TypeFormatCommand { style: "cylinder" }).is_none()
+    assert type_format_run(mut d,c).is_some()
+    let .Some(first) = d.layers.layers[1].type_data else { assert false }
+    let .Some(w) = first.warp else { assert false }
+    assert w.style == "warpArc" && w.value == 100.0f32 && !w.horizontal
+    assert orig != d.layers.layers[1].canvas.checksum_fnv1a()
+    assert d.layers.layers[1].canvas.checksum_fnv1a() == d.layers.layers[2].canvas.checksum_fnv1a()
+    assert layer_warp(mut d,OutlineCommand { style: .Some("arc"),offsets: [0.5,2.0] }).is_none()
+    assert layer_warp(mut d,OutlineCommand { style: .Some("arc"),bend: 0.0 }).is_some()
+    assert d.layers.layers[2].canvas.checksum_fnv1a() == orig
+    let .Some(second) = d.layers.layers[2].type_data else { assert false }
+    assert second.warp.is_none()
+}
+
+test "Warp Text repeated painting, pointer inversion and editable layered TIFF" {
+    let .Some(d) = Document.new(256,180,0u32) else { assert false }
+    let t = TypeSpec.new("AVATAR",32.0,99.0,40.0,0xff285890u32)
+    t.warp = text_warp(1,45.0,8.0,-5.0,false)
+    assert d.set_type(-1,t)
+    let .Some(cache) = TypeCache.new(0) else { assert false }
+    let .Some(flow) = t.flow(cache.font) else { assert false }
+    assert flow.glyphs[0].step < cache.font.advance(flow.glyphs[0].glyph)*t.size
+    let .Some(g) = tw_grid(t,cache.font,flow) else { assert false }
+    let q = warp_map(g,102.0,89.0)
+    let p = tw_pointer(t,cache.font,flow,q.x,q.y)
+    assert std.f64.abs(p.x-102.0) < 0.03 && std.f64.abs(p.y-89.0) < 0.03
+    let .Some(buf) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: false,transparency: true }) else { assert false }
+    let .Some(again) = tiff_decode(buf,true) else { assert false }
+    let .Some(copy) = again.layers[1].type_data else { assert false }
+    assert std.json.encode(copy.warp) == std.json.encode(t.warp)
+    let .Some(canvas) = Canvas.new(256,180) else { assert false }
+    assert cache.paint(t,flow,mut canvas)
+    t.text = "A"
+    let .Some(next) = t.flow(cache.font) else { assert false }
+    assert cache.repaint(t,next,mut canvas)
+    let .Some(fresh) = type_canvas(t,256,180) else { assert false }
+    assert fresh.pixels == canvas.pixels
+}

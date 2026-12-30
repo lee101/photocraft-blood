@@ -1,0 +1,13 @@
+namespace openshopblood.fx_video_math
+
+pub fn level(v_sum: i32, v_total: i32) -> i32 {
+    (((2 * v_sum) + v_total) / (2 * v_total))
+}
+
+pub fn signal_i(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.5959 * v_r) - (0.2746 * v_g)) - (0.3213 * v_b))
+}
+
+pub fn signal_q(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.2115 * v_r) - (0.5227 * v_g)) + (0.3112 * v_b))
+}

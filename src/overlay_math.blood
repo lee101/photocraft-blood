@@ -1,0 +1,9 @@
+namespace openshopblood.overlay_math
+
+pub fn over(v_dst: f64, v_alpha: f64, v_src: f64, v_blended: f64, v_opacity: f64) -> f64 {
+    (((v_dst * v_alpha) * (1.0 - v_opacity)) + (v_opacity * ((v_src * (1.0 - v_alpha)) + (v_blended * v_alpha))))
+}
+
+pub fn coverage(v_back: f64, v_paint: f64, v_alpha: f64, v_weight: f64) -> f64 {
+    ((v_back * (1.0 - (v_alpha * v_weight))) + (v_paint * v_weight))
+}

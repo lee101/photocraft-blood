@@ -1,0 +1,25 @@
+namespace openshopblood.light_math
+
+pub fn luma(v_r: f32, v_g: f32, v_b: f32) -> f32 {
+    (((0.2126 * v_r) + (0.7152 * v_g)) + (0.0722 * v_b))
+}
+
+pub fn hue(v_x: f32, v_low: f32, v_high: f32, v_a: f32, v_b: f32) -> f32 {
+    (v_a + (((v_b - v_a) * (v_x - v_low)) / (v_high - v_low)))
+}
+
+pub fn mix(v_a: f32, v_b: f32, v_t: f32) -> f32 {
+    (v_a + ((v_b - v_a) * v_t))
+}
+
+pub fn local(v_a: f32, v_b: f32, v_t: f32) -> f32 {
+    ((v_a * (1.0 - v_t)) + (v_b * v_t))
+}
+
+pub fn guided(v_u: f32, v_d: f32, v_ud: f32, v_uu: f32) -> f32 {
+    ((v_ud - (v_u * v_d)) / ((v_uu - (v_u * v_u)) + 0.01))
+}
+
+pub fn white(v_a: f32, v_b: f32, v_c: f32, v_d: f32, v_near: f32, v_m: f32) -> f32 {
+    (((v_a + (v_b * v_near)) + ((v_c * v_near) * v_near)) + ((v_d * v_m) / 10.0))
+}

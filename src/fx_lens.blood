@@ -1,0 +1,165 @@
+namespace openshopblood
+
+priv fn fx_iris_hit(u: f32,v: f32,rot: f32,sector: f32,edge: f32,curve: f32) -> bool {
+    let rho = std.f64.sqrt((u*u+v*v).to_f64()).to_f32()
+    if rho > 1.0f32 { return false }
+    if rho <= edge || curve == 1.0f32 { return true }
+    let angle = if v == 0.0f32 && u < 0.0f32 { 3.1415925f32 }
+        else if u < 0.0f32 && std.num.max(v,-v) <= -u {
+            // Preserve f32 slope rounding along straight aperture edges.
+            let a = std.f64.atan2((std.num.max(v,-v)/(-u)).to_f64(),-1.0).to_f32()
+            if v < 0.0f32 { -a } else { a }
+        }
+        else { std.f64.atan2(v.to_f64(),u.to_f64()).to_f32() }
+    let t = (angle-rot).to_f64()
+    let s = sector.to_f64()
+    let rem = (t-(t/s).to_i32().to_f64()*s).to_f32()
+    let a = (if rem < 0.0f32 { rem+sector } else { rem })-sector/2.0f32
+    let pr = edge/std.f64.cos(a.to_f64()).to_f32()
+    rho <= openshopblood.fx_blur_math.iris(pr,curve)
+}
+
+priv fn fx_iris_spans(mut spans: Vec<FxShapeSpan>,v: FxLens,radius: f32) -> f64 {
+    if radius < 0.5f32 {
+        spans.push(FxShapeSpan { dy:0,start:0,end:1 })
+        return 1.0
+    }
+    let pi = std.f64.PI.to_f32()
+    let sector = 2.0f32*pi/v.blades.to_f32()
+    let edge = std.f64.cos((sector/2.0f32).to_f64()).to_f32()
+    let rot = v.rotation.to_f32()*(pi/180.0f32)-pi/2.0f32
+    let curve = v.curvature.to_f32()/100.0f32
+    let n = std.f64.ceil(radius.to_f64()).to_i32()
+    let count = 0
+    for y in -n..=n {
+        let start = n+1
+        for x in -n..=(n+1) {
+            let hit = x <= n && fx_iris_hit(x.to_f32()/radius,y.to_f32()/radius,rot,sector,edge,curve)
+            if hit && start > n { start = x }
+            if !hit && start <= n {
+                spans.push(FxShapeSpan { dy:y,start,end:x })
+                count += x-start
+                start = n+1
+            }
+        }
+    }
+    count.to_f64()
+}
+
+priv fn fx_lens_pack(sum: [f64; 4],v: FxLens,x: i32,y: i32) -> u32 {
+    let a = sum[3].to_f32()
+    if a <= 0.0000001f32 { return 0u32 }
+    let out = ink_byte8(a).to_u32()<<24
+    let amount = v.noise.to_f32()/100.0f32*0.25f32
+    let jitter = 0.0f32
+    for k in 0u64..3u64 {
+        if amount > 0.0f32 && (k == 0u64 || !v.monochromatic) {
+            if v.distribution == "gaussian" {
+                let u = std.num.max(0.0000001f32,fx_hash01(x,y,k*2u64+301u64,v.seed))
+                let t = 2.0f32*std.f64.PI.to_f32()*fx_hash01(x,y,k*2u64+302u64,v.seed)
+                let r = std.f64.sqrt((-2.0f32*std.f64.ln(u.to_f64()).to_f32()).to_f64()).to_f32()
+                jitter = r*std.f64.cos(t.to_f64()).to_f32()*amount*0.5f32
+            } else {
+                jitter = (fx_hash01(x,y,k+200u64,v.seed)-0.5f32)*2.0f32*amount
+            }
+        }
+        out |= ink_byte8(sum[k].to_f32()/a+jitter).to_u32()<<(16u32-k.to_u32()*8u32)
+    }
+    out
+}
+
+priv fn fx_lens_premul(pixel: u32,boost: f32,th: f32) -> [f32; 4] {
+    let p = fx_rgba(pixel)
+    let a = p[3]
+    for k in 0u64..3u64 { p[k] *= a }
+    if boost > 0.0f32 && a > 0.0f32 {
+        let l = 0.299f32*(p[0]/a)+0.587f32*(p[1]/a)+0.114f32*(p[2]/a)
+        let t = std.num.max(0.0f32,std.num.min(1.0f32,(l-th)/((th+0.02f32)-th)))
+        let gain = openshopblood.fx_blur_math.highlight(boost,t)
+        for k in 0u64..3u64 { p[k] *= gain }
+    }
+    p
+}
+
+priv fn fx_lens_mean(prefix: [[f64; 4]],rows: [i32],spans: [FxShapeSpan],bounds: [u64; 10],counts: [f64; 9],lo: u64,x: i32,r: i32) -> [f64; 4] {
+    let acc = [0.0f64; 4]
+    for i in bounds[lo]..bounds[lo+1u64] {
+        let s = spans[i]
+        let at = rows[(s.dy+r).to_u64()]+x
+        let a = (at+s.start).to_u64()
+        let b = (at+s.end).to_u64()
+        for k in 0u64..4u64 { acc[k] += prefix[b][k]-prefix[a][k] }
+    }
+    for k in 0u64..4u64 { acc[k] /= counts[lo] }
+    acc
+}
+
+priv fn fx_lens_render(src: [u32],mut c: Canvas,item: SmartFilter) -> bool {
+    let w = c.width
+    let h = c.height
+    let v = item.lens
+    let alpha = v.depth == "transparency"
+    let plane = !item.depth_plane.is_empty()
+    if plane && item.depth_plane.len() != src.len { return false }
+    let focal = v.focalDistance.to_f32()/255.0f32
+    let boost = v.brightness.to_f32()/100.0f32*4.0f32
+    let th = v.threshold.to_f32()/255.0f32
+    let spans: Vec<FxShapeSpan> = []
+    let counts = [0.0f64; 9]
+    let bounds = [0u64; 10]
+    for i in 0u64..9u64 {
+        if i == 8u64 || alpha || plane {
+            counts[i] = fx_iris_spans(mut spans,v,v.radius.to_f32()*i.to_f32()/8.0f32)
+        }
+        bounds[i+1u64] = spans.len()
+    }
+    // Ring of row sums across a vertical strip, including its halo.
+    // Even a 100 px aperture uses less than 4.5 MiB of prefix storage.
+    let r = std.f64.ceil(v.radius).to_i32()
+    let ring = std.num.min(h,2*r+1)
+    let strip = std.num.min(w,512)
+    let stride = strip+2*r+1
+    let rows = Vec.filled((2*r+1).to_u64(),0i32)
+    let prefix = Vec.filled((ring*stride).to_u64(),[0.0f64; 4])
+    let left = 0
+    while left < w {
+        let width = std.num.min(strip,w-left)
+        let next = 0
+        for y in 0..h {
+            while next <= y+r && next < h {
+                let acc = [0.0f64; 4]
+                let row = next%ring*stride
+                for i in 0..(width+2*r) {
+                    let x = std.num.max(0,std.num.min(w-1,left+i-r))
+                    let p = fx_lens_premul(src[(next*w+x).to_u64()],boost,th)
+                    for k in 0u64..4u64 { acc[k] += p[k].to_f64() }
+                    prefix[(row+i+1).to_u64()] = acc
+                }
+                next += 1
+            }
+            for dy in -r..=r {
+                let sy = std.num.max(0,std.num.min(h-1,y+dy))
+                rows[(dy+r).to_u64()] = sy%ring*stride+r
+            }
+            for x in 0..width {
+                let pos = (y*w+left+x).to_u64()
+                let level = 8.0f32
+                if alpha || plane {
+                    let d = if alpha { (src[pos]>>24).to_f32()/255.0f32 } else { item.depth_plane[pos].to_f32()/255.0f32 }
+                    if v.invertDepth { d = 1.0f32-d }
+                    level = std.num.max(d-focal,focal-d)*8.0f32
+                }
+                let lo = level.to_u64()
+                let f = level-lo.to_f32()
+                let sum = fx_lens_mean(prefix,rows,spans,bounds,counts,lo,x,r)
+                if f > 0.0001f32 && lo < 8u64 {
+                    let high = fx_lens_mean(prefix,rows,spans,bounds,counts,lo+1u64,x,r)
+                    for k in 0u64..4u64 { sum[k] += (high[k]-sum[k])*f.to_f64() }
+                }
+                c.pixels[pos] = fx_lens_pack(sum,v,left+x,y)
+            }
+        }
+        left += width
+    }
+    true
+}

@@ -1,0 +1,100 @@
+namespace openshopblood
+
+priv fn mixer_index(s: AppState) -> u64 {
+    let c = s.tone_dialog.control.to_u64()
+    s.tone_dialog.channel*5u64+(if rgb_editable(s.doc) && c == 3u64 { 4u64 } else { c })
+}
+
+priv fn mixer_change(mut s: AppState,value: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let i = mixer_index(s)
+    let v = std.num.max(-200,std.num.min(200,value)).to_f32()/100.0f32
+    if s.doc.layers.layers[a].node.adjustment.mixer.rows[i] == v { return }
+    s.doc.layers.layers[a].node.adjustment.mixer.rows[i] = v
+    s.needs_composite = true
+}
+
+priv fn mixer_drag(mut s: AppState,mx: i32) {
+    let x = std.num.min(256,std.num.max(0,mx-tone_left(s)-28))
+    mixer_change(mut s,(x*400+128)/256-200)
+}
+
+priv fn mixer_click(mut s: AppState,x: i32,y: i32) {
+    let a = s.doc.active_layer().to_u64()
+    let rgb = rgb_editable(s.doc)
+    let mono = s.doc.layers.layers[a].node.adjustment.mixer.mono
+    if y >= 38 && y < 68 && x >= 16 && x < 296 {
+        if x >= 226 && (rgb || mono) {
+            mixer_toggle(mut s.doc.layers.layers[a].node.adjustment.mixer,!mono)
+            s.tone_dialog.channel = 0u64
+            s.needs_composite = true
+        } else if !mono {
+            s.tone_dialog.channel = ((x-16)/70).to_u64()
+        }
+        return
+    }
+    if mono && !rgb { return }
+    if x >= 20 && x <= 292 && y >= 76 && y < (if rgb { 284 } else { 336 }) {
+        s.tone_dialog.control = (y-76)/52
+        s.tone_dialog.dragging = true
+        mixer_drag(mut s,x+tone_left(s))
+    }
+}
+
+priv fn mixer_key(mut s: AppState,key: i32,mods: u16) {
+    let a = s.doc.active_layer().to_u64()
+    let m = s.doc.layers.layers[a].node.adjustment.mixer
+    let rgb = rgb_editable(s.doc)
+    if m.mono && !rgb { return }
+    if key == SDLK_TAB {
+        s.tone_dialog.control = (s.tone_dialog.control+1)%(if rgb { 4 } else { 5 })
+        s.tone_dialog.dragging = false
+        return
+    }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let step: i32 = if (mods & KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if key == SDLK_LEFT { step = -step }
+    let value = mixer_percent(m.rows[mixer_index(s)]*100.0f32)
+    mixer_change(mut s,value+step)
+}
+
+priv fn mixer_draw(s: AppState,m: MixerSettings,x: i32,y: i32) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let fg = 0xfff4f6f9u32
+    let muted = 0xffbdc6d0u32
+    let accent = 0xff65c2ffu32
+    let rgb = rgb_editable(s.doc)
+    let labels = if rgb { ["Red","Green","Blue","Constant",""] } else { ["Cyan","Magenta","Yellow","Black","Constant"] }
+    let tabs = if rgb { ["Red","Green","Blue","Mono"] } else { ["Cyan","Magenta","Yellow","Black"] }
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,"Channel Mixer",x+16,y+10,fg)
+    sdl_draw_text(ren,s.font,if rgb { "RGB   /   Live preview" } else { "CMYK   /   Live preview" },x+151,y+10,accent)
+    for i in 0i32..4i32 {
+        let k = i.to_u64()
+        let active = if m.mono { i == 3 } else { s.tone_dialog.channel == k }
+        let left = x+16+70*i
+        sdl_fill_rect(ren,left,y+38,68,28,if active { 0xff216398u32 } else { 0xff454752u32 })
+        sdl_draw_text(ren,s.font,if m.mono && !rgb && i == 3 { "Off" } else { tabs[k] },left+8,y+43,if m.mono && i < 3 { muted } else { fg })
+    }
+    let total: i32 = 0
+    let n = if rgb { 4i32 } else { 5i32 }
+    for i in 0i32..n {
+        let k = i.to_u64()
+        let j = s.tone_dialog.channel*5u64+(if i == n-1 { 4u64 } else { k })
+        let v = mixer_percent(m.rows[j]*100.0f32)
+        if i < n-1 { total += v }
+        let top = y+78+52*i
+        let pos = ((v+200)*256+200)/400
+        let tint = if i == s.tone_dialog.control { accent } else { muted }
+        sdl_draw_text(ren,s.font,labels[k],x+28,top,tint)
+        sdl_draw_text(ren,s.font,"$v%",x+237,top,fg)
+        sdl_fill_rect(ren,x+28,top+29,256,6,0xff191a20u32)
+        sdl_fill_rect(ren,x+155,top+25,2,14,muted)
+        sdl_fill_rect(ren,x+24+pos,top+23,8,18,tint)
+    }
+    if rgb { sdl_draw_text(ren,s.font,"Mono: toggle grayscale output",x+28,y+302,muted) }
+    sdl_draw_text(ren,s.font,if m.mono && !rgb { "Monochrome: turn off to edit inks" } else { "Total: $total%     Arrows: fine tune" },x+28,y+343,muted)
+    tone_buttons(s,x,y)
+}

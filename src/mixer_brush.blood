@@ -1,0 +1,227 @@
+namespace openshopblood
+
+priv fn mix_remaining(length: f32,travelled: f32) -> f32 {
+    if travelled < length { return 1.0f32 }
+    0.45f32*std.f32.exp(-(travelled-length)/170.0f32)
+}
+
+priv fn mix_pickup(doc: Document,w: MixWork,d: MixDab,all: bool,old: Option<[f32; 5]>) -> Option<[f32; 5]> {
+    if d.wet <= 0.0f32 { return old }
+    let sum = [0.0f32; 5]
+    let weight = 0.0f32
+    let r = d.rect
+    let j = 0u64
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            let cover = w.cover[j]
+            j += 1u64
+            if cover <= 0.0f32 { continue }
+            let a = openshopblood.mixer_math.pickup_weight(cover)
+            let p = mix_sample(doc,w,w.keys[j-1u64],x,y,all)
+            for i in 0u64..w.fmt.channels { sum[i] = openshopblood.mixer_math.accumulate(sum[i],p[i],a,p[4]) }
+            weight += a
+            sum[4] += a*p[4]
+        }
+    }
+    if sum[4] <= 0.000001f32 { return old }
+    let step = ramp_unit(d.wet/0.1f32)*std.num.min(1.0f32,std.f32.exp(openshopblood.mixer_math.pickup_log(d.wet,d.mix)))*(sum[4]/std.num.max(0.000001f32,weight))
+    for i in 0u64..w.fmt.channels { sum[i] /= sum[4] }
+    sum[4] = 1.0f32
+    if old is .Some(o) {
+        for i in 0u64..w.fmt.channels { sum[i] = openshopblood.mixer_math.carry(o[i],sum[i],step) }
+    }
+    .Some(sum)
+}
+
+priv fn mix_deposit(doc: Document,mut w: MixWork,d: MixDab,m: AbrMixer,state: PaintSupply,pickup: Option<[f32; 5]>) {
+    let amount = state.amount
+    let share = openshopblood.mixer_math.load_share(ramp_unit(d.wet/0.1f32),std.f32.pow(1.0f32-d.mix,1.17f32))
+    let ink = mix_native(w.fmt,state.reservoir ?? [0.0f32; 4])
+    let carried = pickup ?? [0.0f32; 5]
+    let wet = if pickup.is_some() { d.mix*d.wet } else { 0.0f32 }
+    let wr = if pickup.is_some() { amount*share } else { amount }
+    let wp = if pickup.is_some() { 1.0f32-share } else { 0.0f32 }
+    let load = amount*(1.0f32-wet)
+    let strength = load+wet
+    let total = wr+wp
+    if total <= 0.000001f32 || strength <= 0.000001f32 { return }
+    let dep = std.num.min(1.0f32,strength)*m.flow.to_f32()
+    let stays = 1.0f32-std.f32.pow(ramp_unit(d.wet/0.65f32),1.6f32*d.mix*d.mix)
+    let paint = [0.0f32; 4]
+    for i in 0u64..w.fmt.channels { paint[i] = (ink[i]*wr+carried[i]*wp)/total }
+    let r = d.rect
+    let j = 0u64
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            let cover = w.cover[j]
+            j += 1u64
+            let k = cover*dep
+            if k <= 0.0f32 { continue }
+            let idx = w.keys[j-1u64]
+            let color = paint
+            let sum = total
+            if !w.spatial.is_empty() {
+                let local = mix_local(w.spatial,d,x,y)
+                let a = wr*local[4]
+                let local_strength = load*local[4]+wet
+                sum = a+wp
+                if sum <= 0.000001f32 || local_strength <= 0.000001f32 { continue }
+                for i in 0u64..w.fmt.channels { color[i] = (local[i]*a+carried[i]*wp)/sum }
+                k = cover*std.num.min(1.0f32,local_strength)*m.flow.to_f32()
+            }
+            if stays > 0.0f32 && pickup.is_some() {
+                let px = mix_sample(doc,w,idx,x,y,m.sampleAllLayers && w.fmt.plane == .Color)
+                let kept = stays*px[4]*wp/sum
+                for i in 0u64..w.fmt.channels { color[i] += (px[i]-carried[i])*kept }
+            }
+            let dst = w.pixels[idx]
+            if w.locked {
+                for i in 0u64..w.fmt.channels { dst[i] = openshopblood.mixer_math.carry(dst[i],color[i],k) }
+            } else {
+                let alpha = k+dst[4]*(1.0f32-k)
+                for i in 0u64..w.fmt.channels { dst[i] = openshopblood.mixer_math.over(dst[i],dst[4],color[i],k,alpha) }
+                dst[4] = alpha
+            }
+            w.pixels[idx] = dst
+        }
+    }
+}
+
+priv fn mix_replay(mut d: Document,c: InkPaint,g: BrushGrain,run: StrokeRun,m: AbrMixer,paint: [f32; 4],mut state: PaintSupply,mut cache: Option<MixWork>,incremental: bool) -> Option<str> {
+    let surface = mix_surface(d,c)?
+    let layer = surface.index
+    // Single-channel surfaces have no alpha: interpolate directly, just like locked color.
+    let locked = if surface.plane == .Color { stroke_lock(d.layers,d.active_layer())? } else { true }
+    let all = m.sampleAllLayers && surface.plane == .Color
+    if all && !mix_layers_ok(d) { return .None }
+    let dabs = mix_dabs(c,g,run,m)?
+    if dabs.is_empty() { return .None }
+    let b = dabs[0].rect
+    let cap = 0u64
+    let count = 0u64
+    for dab in dabs {
+        let r = dab.rect
+        let area = (r[2]-r[0]).to_u64()*(r[3]-r[1]).to_u64()
+        count += area
+        cap = std.num.max(cap,area)
+        b[0] = std.num.min(b[0],r[0])
+        b[1] = std.num.min(b[1],r[1])
+        b[2] = std.num.max(b[2],r[2])
+        b[3] = std.num.max(b[3],r[3])
+    }
+    let width = b[2]-b[0]
+    let height = b[3]-b[1]
+    if count > 500000000u64 || cap > 4194304u64 { return .None }
+    let w = std.mem.replace(mut cache,.None) ?? MixWork { layer,locked,pixels: [],cover: [],samples: [],stamp: DabTile {} }
+    if w.previous.is_empty() { w.fmt = mix_surface_format(d,surface)? }
+    for flag in mut w.dirty { flag = false }
+    let start = 0u64
+    if !w.previous.is_empty() {
+        // Smoothing can move the last few dabs. Rewind those deposits and
+        // the carried paint together; restoring just the changed tiles is wrong.
+        if incremental {
+            while start < dabs.len() && start < w.previous.len() && dabs[start] == w.previous[start] { start += 1u64 }
+        }
+        if start == 0u64 || start+w.tail.len() < w.previous.len() {
+            if !mix_publish(mut d,w,true) { return .None }
+            let fmt = std.mem.replace(mut w.fmt,MixFormat {})
+            w = MixWork { fmt: move fmt,layer,locked,pixels: [],cover: [],samples: [],stamp: DabTile {} }
+            start = 0u64
+        } else {
+            state = std.mem.replace(mut w.carried,PaintSupply {})
+            let _ = mix_rewind(d,mut w,mut state,start)?
+        }
+    }
+    if cap > w.cover.len() {
+        w.cover = Vec.filled(cap,0.0f32)
+        w.keys = Vec.filled(cap,0u64)
+        if g.per_tip { w.samples = Vec.filled(cap,0.0f32) }
+        if c.brush.wetEdges { w.stamp.wet = Vec.filled(cap,0.0f32) }
+    }
+    if state.color != .Some(paint) { mix_load(mut state,paint); state.color = .Some(paint) }
+    // Convert the sampled tip once, rather than per covered pixel of every dab.
+    if w.spatial.is_empty() && state.spatial is .Some(grid) {
+        for pixel in grid { w.spatial.push(mix_native(w.fmt,pixel)) }
+    }
+    let length = if m.load >= 1.0 { 1e30f32 } else { 390.0f32*std.f32.pow(std.num.max(1.0f32,m.load.to_f32()*100.0f32),0.2357f32) }
+    let keep = mix_retain(mut w,cap,start,dabs.len(),incremental)
+    let first = start == 0u64
+    for index in start..dabs.len() {
+        let dab = dabs[index]
+        if !mix_tiles(d,mut w,dab.rect) { return .None }
+        if index >= keep {
+            mix_checkpoint(mut w,index,dab,state)
+        }
+        mix_cover(mut w,dab,g)
+        let left = mix_remaining(length,w.distance)
+        w.distance = std.num.max(w.distance,dab.path)
+        state.amount = if state.reservoir.is_some() && left > 0.0f32 {
+            ramp_unit(state.amount)*mix_remaining(length,w.distance)/left
+        } else { 0.0f32 }
+        // The current dab carries the previous pickup, except when it first touches paint.
+        let old: Option<[f32; 5]> = .None
+        if state.pickup is .Some(v) { old = .Some(mix_native(w.fmt,v)) }
+        let next = mix_pickup(d,w,dab,all,old)
+        let pickup = if first || old.is_none() { next } else { old }
+        mix_deposit(d,mut w,dab,m,state,pickup)
+        if next is .Some(v) { state.pickup = .Some(mix_rgba(w.fmt,v)) }
+        first = false
+    }
+    if !mix_publish(mut d,w,false) { return .None }
+    if surface.plane == .Mask { mask_rebuild(mut d.layers.layers[layer]) }
+    w.carried = state.clone()
+    w.previous = move dabs
+    cache = .Some(move w)
+    mix_end(mut state,paint,m)
+    .Some("{\"damage\":[${b[0]},${b[1]},$width,$height]}")
+}
+
+priv fn mix_rewind(d: Document,mut w: MixWork,mut state: PaintSupply,start: u64) -> Option<bool> {
+    let end = w.previous.len()
+    while end > start {
+        let back = w.tail.pop() catch { _ => return .None }
+        end -= 1u64
+        let rect = w.previous[end].rect
+        if back.index != end || !mix_tiles(d,mut w,rect) { return .None }
+        for i in 0u64..back.pixels.len() { w.pixels[w.keys[i]] = back.pixels[i] }
+        for i in 0u64..back.visible.len() { w.spatial[w.keys[i]] = back.visible[i] }
+        for i in 0u64..back.tones.len() { w.tones[w.keys[i]] = back.tones[i] }
+        w.smear = move back.smear
+        w.distance = back.distance
+        state.amount = back.amount
+        state.pickup = back.pickup
+    }
+    .Some(true)
+}
+
+priv fn mix_retain(mut w: MixWork,cap: u64,start: u64,count: u64,incremental: bool) -> u64 {
+    // Limit the provisional tail to 8 MiB of float pixels, regardless of tip size.
+    let retain = if incremental { std.num.min(32u64,419430u64/std.num.max(cap,1u64)) } else { 0u64 }
+    let keep = std.num.max(retain,count)-retain
+    if keep >= start { w.tail.clear() }
+    else if w.tail.len() > start-keep {
+        let next: Vec<MixUndo> = []
+        let prior = std.mem.replace(mut w.tail,[])
+        for item in move prior { if item.index >= keep { next.push(move item) } }
+        w.tail = move next
+    }
+    keep
+}
+
+priv fn mix_checkpoint(mut w: MixWork,index: u64,dab: MixDab,state: PaintSupply) {
+    let r = dab.rect
+    let n = ((r[2]-r[0])*(r[3]-r[1])).to_u64()
+    let pixels: Vec<[f32; 5]> = Vec.with_capacity(n)
+    for i in 0u64..n { pixels.push(w.pixels[w.keys[i]]) }
+    let tones: Vec<ToneCell> = []
+    if !w.tones.is_empty() {
+        tones = Vec.with_capacity(n)
+        for i in 0u64..n { tones.push(w.tones[w.keys[i]]) }
+    }
+    let visible: Vec<[f32; 5]> = []
+    if w.focus_all {
+        visible = Vec.with_capacity(n)
+        for i in 0u64..n { visible.push(w.spatial[w.keys[i]]) }
+    }
+    w.tail.push(MixUndo { smear: w.smear.clone(),visible: move visible,tones: move tones,index,distance: w.distance,amount: state.amount,pickup: state.pickup,pixels: move pixels })
+}

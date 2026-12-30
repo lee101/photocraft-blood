@@ -1,0 +1,269 @@
+namespace openshopblood
+
+@derive(Copy)
+pub struct SizeDialog {
+    image: bool = true,
+    width: i32 = 0,
+    height: i32 = 0,
+    dpi: f32 = 72.0f32,
+    styles: bool = true,
+    keep: bool = false,
+    linked: bool = true,
+    field: i32 = 0,
+    replace: bool = true,
+    method: i32 = 2,
+    noise: i32 = 0,
+    anchor: i32 = 4,
+    color: i32 = 0,
+}
+
+priv fn size_begin(mut s: AppState,image: bool) {
+    if !size_supported(s.doc) { s.status = "Size requires supported RGB layers without extra channels"; return }
+    s.size_dialog = SizeDialog { image,width: s.doc.width(),height: s.doc.height(),linked: image,dpi: s.doc.layers.dpi }
+    s.file_mode = .ImageSize
+    s.status = "Enter pixel dimensions. Tab switches fields."
+}
+
+priv fn size_texture(mut s: AppState,texture: std.ffi.MutPtr<u8>) needs { Sdl } {
+    let _ = Sdl.set_texture_blend_mode(texture,SDL_BLENDMODE_BLEND)
+    Sdl.destroy_texture(s.texture)
+    s.texture = texture
+    s.preview_canvas = Canvas.empty()
+    s.preview_active = false
+    s.selection_stash = .None
+    s.pan_x = 0
+    s.pan_y = 0
+    s.needs_composite = true
+    update_layout(mut s,s.layout.window_width,s.layout.window_height)
+    sdl_set_window_title_str(s.window,"OpenShop Blood - ${s.path} (${s.doc.width()} x ${s.doc.height()})")
+}
+
+priv fn size_history(mut s: AppState,redo: bool) -> bool needs { Sdl } {
+    let n = if redo { s.history.redo.len() } else { s.history.undo.len() }
+    if n == 0u64 { return false }
+    let w = if redo { s.history.redo[n-1u64].width } else { s.history.undo[n-1u64].width }
+    let h = if redo { s.history.redo[n-1u64].height } else { s.history.undo[n-1u64].height }
+    if w == s.doc.width() && h == s.doc.height() { return s.history.step(mut s.doc,redo) }
+    let .Some(t) = Sdl.create_texture(s.renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,w,h) else { return false }
+    if !s.history.step(mut s.doc,redo) { Sdl.destroy_texture(t); return false }
+    size_texture(mut s,t)
+    true
+}
+
+priv fn size_apply(mut s: AppState) needs { Sdl } {
+    let q = s.size_dialog
+    let w = q.width
+    let h = q.height
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w.to_u64()*h.to_u64() > PSD_MAX_PIXELS || !stack_fits(s.doc.layers,w,h,0u64) {
+        s.status = "Invalid dimensions or image too large"
+        return
+    }
+    if q.dpi < 1.0f32 || (q.dpi > 30000.0f32 && q.dpi != s.doc.layers.dpi) {
+        s.status = "Resolution must be 1 to 30000 ppi"
+        return
+    }
+    let same = w == s.doc.width() && h == s.doc.height()
+    if same && q.dpi == s.doc.layers.dpi { s.file_mode = .None; s.status = "Size unchanged"; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    before.channels_change = .Some(s.doc.channels.clone())
+    before.selection = .Some(s.doc.selection.clone())
+    before.matte = .Some(s.doc.background_color)
+    let methods = ["nearest","bilinear","bicubic","bicubicSmoother","bicubicSharper","bicubicAutomatic","lanczos","preserveDetails","automatic"]
+    let colors = ["white","black","gray","transparent"]
+    let cmd = SizeCommand { op: if q.image { "image.imageSize" } else { "image.canvasSize" },
+        resolution: .Some(q.dpi.to_f64()),width: .Some(w.to_f64()),height: .Some(h.to_f64()),anchor: size_anchor(q.anchor),
+        scaleStyles: q.styles,noise: q.noise,resample: methods[q.method.to_u64()].clone(),extensionColor: colors[q.color.to_u64()].clone() }
+    if same {
+        if size_command(mut s.doc,cmd).is_none() { s.status = "Cannot change resolution"; return }
+        s.history.record(move before)
+        s.status = "Resolution changed"
+        s.file_mode = .None
+        return
+    }
+    let .Some(t) = Sdl.create_texture(s.renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,w,h) else {
+        s.status = "Image exceeds renderer texture limits"
+        return
+    }
+    if size_command(mut s.doc,cmd).is_none() {
+        Sdl.destroy_texture(t)
+        s.status = "Cannot resize this stack"
+        return
+    }
+    s.history.record(move before)
+    size_texture(mut s,t)
+    s.status = if q.image { "Image resized" } else { "Canvas resized" }
+    s.file_mode = .None
+}
+
+priv fn size_print(mut s: AppState) {
+    let target = s.size_dialog.dpi.to_f64()
+    let current = s.doc.layers.dpi.to_f64()
+    let w = openshopblood.dpi_math.print_pixels(s.doc.width().to_f64(),target,current)
+    let h = openshopblood.dpi_math.print_pixels(s.doc.height().to_f64(),target,current)
+    s.size_dialog.width = std.num.max(1,std.f64.round(w).to_i32())
+    s.size_dialog.height = std.num.max(1,std.f64.round(h).to_i32())
+}
+
+priv fn size_value(mut s: AppState,v: i32) {
+    let n = std.num.min(99999,std.num.max(0,v))
+    let ow = s.doc.width().to_f64()
+    let oh = s.doc.height().to_f64()
+    if s.size_dialog.field == 3 {
+        s.size_dialog.noise = std.num.min(100,n)
+        s.size_dialog.replace = false
+        return
+    }
+    if s.size_dialog.field == 2 {
+        s.size_dialog.dpi = n.to_f32()
+        if s.size_dialog.keep { size_print(mut s) }
+        s.size_dialog.replace = false
+        return
+    }
+    s.size_dialog.keep = false
+    if s.size_dialog.field == 0 {
+        s.size_dialog.width = n
+        if s.size_dialog.linked {
+            s.size_dialog.height = std.num.max(1,std.f64.round(n.to_f64()*oh/ow).to_i32())
+        }
+    } else {
+        s.size_dialog.height = n
+        if s.size_dialog.linked {
+            s.size_dialog.width = std.num.max(1,std.f64.round(n.to_f64()*ow/oh).to_i32())
+        }
+    }
+    s.size_dialog.replace = false
+}
+
+priv fn size_show_noise(q: SizeDialog,d: Document) -> bool {
+    q.image && q.method == 7 && (q.width > d.width() || q.height > d.height())
+}
+
+priv fn size_key(mut s: AppState,key: i32,mods: u16) needs { Sdl } {
+    if key == SDLK_ESCAPE { s.file_mode = .None; s.status = "Resize cancelled"; return }
+    if key == SDLK_RETURN { size_apply(mut s); return }
+    let q = s.size_dialog
+    if key == SDLK_TAB { s.size_dialog.field = (q.field+1)%(if size_show_noise(q,s.doc) { 4 } else if q.image { 3 } else { 2 }); s.size_dialog.replace = true; return }
+    let old = if q.field == 0 { q.width } else if q.field == 1 { q.height } else if q.field == 2 { q.dpi.to_i32() } else { q.noise }
+    if key >= SDLK_0 && key < SDLK_0+10 {
+        if q.replace || old < 10000 { size_value(mut s,(if q.replace { 0 } else { old*10 })+key-SDLK_0) }
+    }
+    if key == SDLK_BACKSPACE { size_value(mut s,old/10) }
+    let step = if (mods&KMOD_SHIFT) != 0u16 { 10 } else { 1 }
+    if key == SDLK_UP { size_value(mut s,old+step) }
+    if key == SDLK_DOWN { size_value(mut s,old-step) }
+}
+
+priv fn size_click(mut s: AppState,mx: i32,my: i32) needs { Sdl } {
+    let x = mx-tone_left(s)
+    let y = my-tone_top(s)
+    let q = s.size_dialog
+    if x < 0 || x >= 312 || y < 0 || y >= 420 { return }
+    if y >= 376 && y < 406 {
+        if x >= 211 { size_apply(mut s) }
+        else if x >= 124 { size_key(mut s,SDLK_ESCAPE,0u16) }
+        else if x < 106 { size_begin(mut s,q.image) }
+        return
+    }
+    if y >= 74 && y < 159 {
+        s.size_dialog.field = if y < 116 { 0 } else { 1 }
+        s.size_dialog.replace = true
+    }
+    if q.image && y >= 165 && y < 197 && x >= 169 {
+        s.size_dialog.styles = !q.styles
+        return
+    }
+    if y >= 165 && y < 197 {
+        s.size_dialog.linked = !q.linked
+        if !q.linked && q.field < 2 { size_value(mut s,if q.field == 0 { q.width } else { q.height }) }
+    }
+    if y >= 228 && y < 260 {
+        if q.image {
+            s.size_dialog.method = (q.method+(if x < 60 { 8 } else { 1 }))%9
+            if q.field == 3 { s.size_dialog.field = 0; s.size_dialog.replace = true }
+        }
+        else { s.size_dialog.color = (q.color+(if x < 60 { 3 } else { 1 }))%4 }
+    }
+    if q.image && y >= 270 && y < 340 {
+        s.size_dialog.field = 2
+        s.size_dialog.replace = true
+        if y >= 310 {
+            s.size_dialog.keep = !q.keep
+            if !q.keep { size_print(mut s) }
+            else { s.size_dialog.width = s.doc.width(); s.size_dialog.height = s.doc.height() }
+        }
+    }
+    if size_show_noise(q,s.doc) && y >= 341 && y < 373 {
+        s.size_dialog.field = 3
+        s.size_dialog.replace = true
+    }
+    if !q.image && x >= 180 && x < 279 && y >= 268 && y < 367 {
+        s.size_dialog.anchor = ((y-268)/33)*3+(x-180)/33
+    }
+}
+
+priv fn size_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let ren = s.renderer
+    let x = tone_left(s)
+    let y = tone_top(s)
+    let q = s.size_dialog
+    let fg = 0xfff4f6f9u32
+    let light = 0xffc2c8d2u32
+    let blue = 0xff65c2ffu32
+    sdl_fill_rect(ren,x+4,y+5,312,420,0xff15161au32)
+    sdl_fill_rect(ren,x,y,312,420,0xff30313au32)
+    sdl_draw_rect(ren,x,y,312,420,0xff686b75u32)
+    sdl_draw_text(ren,s.font,if q.image { "Image Size" } else { "Canvas Size" },x+18,y+15,fg)
+    sdl_draw_text(ren,s.font,"Current: ${s.doc.width()} x ${s.doc.height()} px",x+18,y+43,light)
+    for i in 0i32..2i32 {
+        let top = y+77+i*42
+        let v = if i == 0 { q.width } else { q.height }
+        sdl_draw_text(ren,s.font,if i == 0 { "Width" } else { "Height" },x+18,top+7,fg)
+        sdl_fill_rect(ren,x+116,top,134,32,if q.field == i && q.replace { 0xff24577au32 } else { 0xff1d1f26u32 })
+        sdl_draw_rect(ren,x+116,top,134,32,if q.field == i { blue } else { light })
+        sdl_draw_text(ren,s.font,"$v",x+126,top+7,fg)
+        sdl_draw_text(ren,s.font,"px",x+262,top+7,light)
+    }
+    sdl_draw_rect(ren,x+18,y+169,16,16,fg)
+    if q.linked { sdl_fill_rect(ren,x+21,y+172,10,10,blue) }
+    sdl_draw_text(ren,s.font,if q.image { "Link sides" } else { "Keep proportions" },x+43,y+168,fg)
+    if q.image {
+        sdl_draw_rect(ren,x+172,y+169,16,16,fg)
+        if q.styles { sdl_fill_rect(ren,x+175,y+172,10,10,blue) }
+        sdl_draw_text(ren,s.font,"Scale styles",x+196,y+168,fg)
+    }
+    sdl_draw_text(ren,s.font,if q.image { "Resample" } else { "Background extension" },x+18,y+201,light)
+    let names = ["Nearest Neighbor","Bilinear","Bicubic","Bicubic Smoother","Bicubic Sharper","Bicubic Automatic","Lanczos","Preserve Details","Automatic"]
+    let colors = ["White","Black","Gray","Transparent"]
+    let label = if q.image { names[q.method.to_u64()] } else { colors[q.color.to_u64()] }
+    sdl_draw_rect(ren,x+16,y+228,280,31,0xff757985u32)
+    sdl_draw_text(ren,s.font,"<",x+28,y+234,blue)
+    sdl_draw_text(ren,s.font,label,x+63,y+234,fg)
+    sdl_draw_text(ren,s.font,">",x+272,y+234,blue)
+    if q.image {
+        sdl_draw_text(ren,s.font,"Resolution",x+18,y+280,fg)
+        sdl_draw_rect(ren,x+116,y+273,134,32,if q.field == 2 { blue } else { light })
+        let dpi = if q.dpi == q.dpi.to_i32().to_f32() { "${q.dpi.to_i32()}" } else { "${q.dpi}" }
+        sdl_draw_text(ren,s.font,dpi,x+126,y+280,fg)
+        sdl_draw_text(ren,s.font,"ppi",x+262,y+280,light)
+        sdl_draw_rect(ren,x+18,y+317,16,16,fg)
+        if q.keep { sdl_fill_rect(ren,x+21,y+320,10,10,blue) }
+        sdl_draw_text(ren,s.font,"Keep print size",x+43,y+316,fg)
+        if size_show_noise(q,s.doc) {
+            sdl_draw_text(ren,s.font,"Reduce Noise",x+18,y+347,fg)
+            sdl_draw_rect(ren,x+158,y+341,92,29,if q.field == 3 { blue } else { light })
+            sdl_draw_text(ren,s.font,"${q.noise}",x+168,y+347,fg)
+            sdl_draw_text(ren,s.font,"%",x+262,y+347,light)
+        } else { sdl_draw_text(ren,s.font,"Tab: switch fields",x+18,y+346,light) }
+    } else {
+        sdl_draw_text(ren,s.font,"Anchor",x+18,y+276,fg)
+        let positions = ["Top left","Top","Top right","Left","Center","Right","Bottom left","Bottom","Bottom right"]
+        sdl_draw_text(ren,s.font,positions[q.anchor.to_u64()],x+18,y+309,blue)
+        for i in 0i32..9i32 {
+            let left = x+180+(i%3)*33
+            let top = y+268+(i/3)*33
+            sdl_draw_rect(ren,left,top,30,30,light)
+            if q.anchor == i { sdl_fill_rect(ren,left+5,top+5,20,20,blue) }
+        }
+    }
+    tone_buttons(s,x,y)
+}

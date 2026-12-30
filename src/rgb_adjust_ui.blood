@@ -1,0 +1,59 @@
+namespace openshopblood
+
+priv fn rgb_cut(d: Document) -> i32 {
+    let a = d.active_layer().to_u64()
+    if a >= d.layers.layers.len() { return 0 }
+    let n = d.layers.layers[a].node
+    if n.rgb_adjust && n.adjustment.kind == .Threshold { n.adjustment.values[0] } else { 0 }
+}
+
+priv fn rgb_adjust_menu(s: AppState,x: i32) needs { Sdl,std.Unsafe } {
+    let labels = ["Levels...", "Curves...", "Edit Tones...", "Invert", "Posterize", "Fewer Levels",
+        "More Levels", "Threshold", "Lower Cutoff", "Raise Cutoff", "Exposure...", "Channel Mixer...", "Color Balance...", "Selective Color...", "Photo Filter...", "Black & White...", "Brightness/Contrast...", "Light...", "Color and Vibrance...", "Hue/Saturation...", "Gradient Map..."]
+    let a = s.doc.active_layer().to_u64()
+    let tones = a < s.doc.layers.layers.len() && (!s.doc.layers.layers[a].tones.is_empty()
+        || (s.doc.layers.layers[a].node.rgb_adjust && s.doc.layers.layers[a].node.adjustment.kind == .BrightnessContrast)
+        || (s.doc.layers.layers[a].node.rgb_adjust && s.doc.layers.layers[a].node.adjustment.kind == .GradientMap)
+        || (s.doc.layers.layers[a].node.rgb_adjust && s.doc.layers.layers[a].node.adjustment.kind == .HueSaturation)
+        || s.doc.layers.layers[a].node.adjustment.kind == .Vibrance
+        || s.doc.layers.layers[a].node.adjustment.kind == .Light
+        || s.doc.layers.layers[a].node.adjustment.kind == .Exposure
+        || s.doc.layers.layers[a].node.adjustment.kind == .ChannelMixer
+        || s.doc.layers.layers[a].node.adjustment.kind == .ColorBalance
+        || s.doc.layers.layers[a].node.adjustment.kind == .SelectiveColor
+        || s.doc.layers.layers[a].node.adjustment.kind == .PhotoFilter
+        || s.doc.layers.layers[a].node.adjustment.kind == .BlackWhite)
+    for i in 0i32..21i32 {
+        let dim = (i == 2 && !tones) || ((i == 5 || i == 6) && press_levels(s.doc) == 0)
+            || (i >= 8 && i <= 9 && rgb_cut(s.doc) == 0)
+        sdl_draw_text(s.renderer,s.font,labels[i.to_u64()],x+10,31+i*24,if dim { 0xff969aabu32 } else { 0xffeeeeeeu32 })
+    }
+}
+
+priv fn test_ui_rgb_adjust(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let pixels = s.doc.composite.pixels.clone()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    for row in [7i32,9,1] {
+        handle_mouse_down(mut s,55,12,0u16)
+        handle_mouse_down(mut s,90,515,0u16)
+        if s.menu != .RgbAdjust { return false }
+        handle_mouse_down(mut s,90,34+24*row,0u16)
+        render_frame(mut s)
+    }
+    if s.file_mode != .PressTone || s.tone_dialog.kind != .Curves { return false }
+    handle_mouse_down(mut s,x+265,y+51,0u16)
+    handle_mouse_down(mut s,x+156,y+146,0u16)
+    handle_mouse_up(mut s,x+156,y+146)
+    render_frame(mut s)
+    if s.tone_dialog.channel != 3u64 || s.doc.layers.layers[2].tones[3].curve.points.len() != 3u64
+        || !capture_renderer_bmp(s,"test-artifacts/rgb-curves.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    let .Ok(_) = s.doc.save("test-artifacts/rgb-curves.psd") else { return false }
+    let .Ok(copy) = Document.open("test-artifacts/rgb-curves.psd") else { return false }
+    if copy.layer_count() != 3 || !copy.layers.layers[2].tones[0].rgb
+        || copy.layers.layers[1].node.adjustment.values[0] != 129 { return false }
+    for _ in 0..3 { handle_key(mut s,SDLK_z,KMOD_CTRL) }
+    render_frame(mut s)
+    s.doc.layer_count() == 1 && s.doc.composite.pixels == pixels
+}

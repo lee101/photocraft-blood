@@ -1,0 +1,179 @@
+namespace openshopblood
+
+priv fn detail_domain(src: SizePlane,canvas: MaskBox) -> MaskBox {
+    let b = size_coverage(src,true,0u32)
+    MaskBox { x: std.num.min(b.x,canvas.x),y: std.num.min(b.y,canvas.y),
+        right: std.num.max(b.right,canvas.right),bottom: std.num.max(b.bottom,canvas.bottom) }
+}
+
+// At exactly 2x, clamp Lanczos overshoot to the surrounding four
+// source samples. A transparent sample constrains alpha but not RGB.
+priv fn detail_dering(mut p: SizePlane,src: SizePlane,area: MaskBox) {
+    let b = size_coverage(p,true,0u32)
+    for y in b.y..b.bottom {
+        let v = std.f64.floor(y.to_f64()*0.5-0.25).to_i64()
+        let y0 = size_limit(v,area.y,area.bottom-1i64)
+        let y1 = size_limit(v+1i64,area.y,area.bottom-1i64)
+        for x in b.x..b.right {
+            let u = std.f64.floor(x.to_f64()*0.5-0.25).to_i64()
+            let x0 = size_limit(u,area.x,area.right-1i64)
+            let x1 = size_limit(u+1i64,area.x,area.right-1i64)
+            let samples = [size_read(src,x0,y0,0u32),size_read(src,x1,y0,0u32),
+                size_read(src,x0,y1,0u32),size_read(src,x1,y1,0u32)]
+            let pos = size_index(p.box,x,y)
+            let value = p.pixels[pos]
+            let result = 0u32
+            for shift in [0u32,8u32,16u32,24u32] {
+                let lo = 255u32
+                let hi = 0u32
+                for c in samples {
+                    if shift != 24u32 && c>>24 == 0u32 { continue }
+                    let byte = (c>>shift)&255u32
+                    lo = std.num.min(lo,byte)
+                    hi = std.num.max(hi,byte)
+                }
+                let byte = (value>>shift)&255u32
+                if lo <= hi { byte = std.num.min(hi,std.num.max(lo,byte)) }
+                result |= byte<<shift
+            }
+            p.pixels[pos] = result
+        }
+    }
+}
+
+priv fn detail_kernel(sigma: f32) -> Vec<f32> {
+    let r = std.f32.ceil(3.0f32*sigma).to_i32()
+    let k: Vec<f32> = []
+    let total = 0.0f32
+    for i in (-r)..(r+1) {
+        let weight = std.f32.exp(openshopblood.detail_math.exponent(i.to_f32(),sigma))
+        total += weight
+        k.push(weight)
+    }
+    for i in 0u64..k.len() { k[i] /= total }
+    k
+}
+
+priv fn detail_row(p: SizePlane,y: u64,x0: u64,span: u64,k: [f32],mut line: Vec<[f32; 4]>,mut rows: Vec<[f32; 4]>,pos: u64) {
+    let w = line.len()
+    let r = k.len/2u64
+    for i in (std.num.max(x0,r)-r)..std.num.min(w,x0+span+r) {
+        let c = ramp_rgba(p.pixels[y*w+i])
+        for j in 0u64..3u64 { c[j] *= c[3] }
+        line[i] = c
+    }
+    for i in 0u64..span { rows[pos+i] = [0.0f32; 4] }
+    for t in 0u64..k.len {
+        let shift = x0.to_i64()+t.to_i64()-r.to_i64()
+        let start = std.num.max(0i64,-shift).to_u64()
+        let end = std.num.max(0i64,std.num.min(span.to_i64(),w.to_i64()-shift)).to_u64()
+        for i in start..end {
+            let c = line[(i.to_i64()+shift).to_u64()]
+            for j in 0u64..4u64 { rows[pos+i][j] += c[j]*k[t] }
+        }
+    }
+}
+
+priv fn detail_sharpen(mut p: SizePlane,sigma: f32,amount: f32,budget: u64) {
+    let k = detail_kernel(sigma)
+    let r = k.len()/2u64
+    let w = (p.box.right-p.box.x).to_u64()
+    let h = (p.box.bottom-p.box.y).to_u64()
+    let depth = std.num.min(h,k.len())
+    // Cache a full vertical halo, limiting scratch to one million
+    // RGBA samples. For very wide halos, process columns in strips
+    // and defer packed writes until all strips have read the source.
+    let stripe = std.num.min(w,std.num.max(1u64,budget/depth))
+    let rows = Vec.filled(stripe*depth,[0.0f32; 4])
+    let line = Vec.filled(w,[0.0f32; 4])
+    let sum = Vec.filled(stripe,[0.0f32; 4])
+    let out: Vec<u32> = []
+    if stripe < w { out = p.pixels.clone() }
+    let x0 = 0u64
+    while x0 < w {
+        let span = std.num.min(stripe,w-x0)
+        let tags = Vec.filled(depth,h)
+        for y in 0u64..h {
+            for i in 0u64..span { sum[i] = [0.0f32; 4] }
+            for v in (std.num.max(y,r)-r)..std.num.min(h,y+r+1u64) {
+                let pos = (v%depth)*span
+                if tags[v%depth] != v {
+                    detail_row(p,v,x0,span,k,mut line,mut rows,pos)
+                    tags[v%depth] = v
+                }
+                let weight = k[v+r-y]
+                for i in 0u64..span {
+                    for j in 0u64..4u64 { sum[i][j] += rows[pos+i][j]*weight }
+                }
+            }
+            for i in 0u64..span {
+                let pixel = p.pixels[y*w+x0+i]
+                if pixel>>24 == 0u32 { continue }
+                let c = ramp_rgba(pixel)
+                let a = sum[i][3]
+                let value = pixel&0xff000000u32
+                for j in 0u64..3u64 {
+                    let blur = if a > 0.0000001f32 { sum[i][j]/a } else { 0.0f32 }
+                    let channel = openshopblood.detail_math.detail(c[j],blur,amount)
+                    value |= ink_byte8(channel).to_u32()<<(16u32-j.to_u32()*8u32)
+                }
+                if stripe < w { out[y*w+x0+i] = value } else { p.pixels[y*w+x0+i] = value }
+            }
+        }
+        x0 += span
+    }
+    if stripe < w { p.pixels = move out }
+}
+
+priv fn detail_noise(mut p: SizePlane,area: MaskBox,noise: i32) {
+    let b = p.box
+    let mix = noise.to_f64()/100.0
+    let w = (b.right-b.x).to_u64()
+    let pending = Vec.filled(w*2u64,0u32)
+    for y in b.y..b.bottom {
+        let row = (y-b.y).to_u64()
+        let start = row%2u64*w
+        for x in b.x..b.right {
+            let pixel = p.pixels[size_index(b,x,y)]
+            let index = start+(x-b.x).to_u64()
+            pending[index] = pixel
+            if pixel>>24 == 0u32 { continue }
+            let total = [0.0f64; 3]
+            let weight = 0.0
+            for v in (y-1i64)..(y+2i64) {
+                for u in (x-1i64)..(x+2i64) {
+                    let c = ramp_rgba(size_read(p,size_limit(u,area.x,area.right-1i64),size_limit(v,area.y,area.bottom-1i64),0u32))
+                    let a = c[3].to_f64()*(if u == x { 2.0 } else { 1.0 })*(if v == y { 2.0 } else { 1.0 })
+                    weight += a
+                    for j in 0u64..3u64 { total[j] += c[j].to_f64()*a }
+                }
+            }
+            let c = ramp_rgba(pixel)
+            let result = pixel&0xff000000u32
+            for j in 0u64..3u64 {
+                let value = openshopblood.detail_math.reduce(c[j].to_f64(),total[j],weight,mix)
+                result |= ink_byte8(value.to_f32()).to_u32()<<(16u32-j.to_u32()*8u32)
+            }
+            pending[index] = result
+        }
+        if row > 0u64 {
+            for i in 0u64..w { p.pixels[(row-1u64)*w+i] = pending[w-start+i] }
+        }
+        if y+1i64 == b.bottom {
+            for i in 0u64..w { p.pixels[row*w+i] = pending[start+i] }
+        }
+    }
+}
+
+priv fn detail_finish(mut p: SizePlane,src: SizePlane,canvas: MaskBox,sx: f64,sy: f64,noise: i32) {
+    if p.pixels.is_empty() { return }
+    let area = detail_domain(src,canvas)
+    if sx == 2.0 && sy == 2.0 {
+        detail_dering(mut p,src,area)
+        detail_sharpen(mut p,1.2f32,1.27f32,1048576u64)
+        detail_dering(mut p,src,area)
+    } else {
+        detail_sharpen(mut p,0.6f32*std.num.max(sx,sy).to_f32(),0.3f32,1048576u64)
+    }
+    if noise > 0 { detail_noise(mut p,size_scale_box(area,sx,sy),noise) }
+}

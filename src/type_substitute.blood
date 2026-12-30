@@ -1,0 +1,73 @@
+namespace openshopblood
+
+// Contextual ccmp uses chaining lookups to select dotless bases and
+// capital-height accents. Only the pinned bundled GSUB tables enter here.
+priv fn cluster_contexts(d: [u8]) -> Vec<u64> {
+    let contexts: Vec<u64> = []
+    let .Some(g) = font_table(d,"GSUB") else { return contexts }
+    let features = g+font16(d,g+6u64)
+    let list = g+font16(d,g+8u64)
+    for i in 0u64..font16(d,features) {
+        let entry = features+2u64+i*6u64
+        if font32(d,entry) != 0x63636d70u64 { continue }
+        let f = features+font16(d,entry+4u64)
+        for j in 0u64..font16(d,f+2u64) {
+            let k = font16(d,f+4u64+2u64*j)
+            let lookup = list+font16(d,list+2u64+2u64*k)
+            if font16(d,lookup) != 6u64 { continue }
+            for m in 0u64..font16(d,lookup+4u64) {
+                contexts.push(lookup+font16(d,lookup+6u64+2u64*m))
+            }
+        }
+    }
+    contexts
+}
+
+priv fn context_lookup(d: [u8],p: u64,left: u64,right: u64,back: bool) -> Option<u64> {
+    let kind = font16(d,p)
+    if kind == 3u64 {
+        let count = if back { 1u64 } else { 0u64 }
+        if font16(d,p+2u64) != count || font16(d,p+4u64+2u64*count) != 1u64
+            || font16(d,p+8u64+2u64*count) != 1u64-count { return .None }
+        let a = p+font16(d,p+(if back { 4u64 } else { 6u64 }))
+        let b = p+font16(d,p+(if back { 8u64 } else { 10u64 }))
+        let _ = font_class(d,a,left,true)?
+        let _ = font_class(d,b,right,true)?
+        if font16(d,p+12u64) == 1u64 && font16(d,p+14u64) == 0u64 { return .Some(font16(d,p+16u64)) }
+    } else if !back && kind == 2u64 {
+        let _ = font_class(d,p+font16(d,p+2u64),left,true)?
+        let i = font_class(d,p+font16(d,p+6u64),left,false) ?? 0u64
+        if i >= font16(d,p+10u64) { return .None }
+        let rel = font16(d,p+12u64+2u64*i)
+        if rel == 0u64 { return .None }
+        let set = p+rel
+        let j = font_class(d,p+font16(d,p+8u64),right,false) ?? 0u64
+        for k in 0u64..font16(d,set) {
+            let r = set+font16(d,set+2u64+2u64*k)
+            if font16(d,r) == 0u64 && font16(d,r+2u64) == 1u64 && font16(d,r+4u64) == 1u64
+                && font16(d,r+6u64) == j && font16(d,r+8u64) == 1u64 && font16(d,r+10u64) == 0u64 {
+                return .Some(font16(d,r+12u64))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cluster_substitute(f: TypeFont,left: u64,right: u64,back: bool) -> u64 {
+    let d = f.data
+    let glyph = if back { right } else { left }
+    for p in f.contexts {
+        let .Some(k) = context_lookup(d,p,left,right,back) else { continue }
+        let .Some(g) = font_table(d,"GSUB") else { break }
+        let list = g+font16(d,g+8u64)
+        let lookup = list+font16(d,list+2u64+2u64*k)
+        if font16(d,lookup) != 1u64 { continue }
+        for j in 0u64..font16(d,lookup+4u64) {
+            let sub = lookup+font16(d,lookup+6u64+2u64*j)
+            let .Some(i) = font_class(d,sub+font16(d,sub+2u64),glyph,true) else { continue }
+            if font16(d,sub) == 1u64 { return (glyph+font16(d,sub+4u64))%65536u64 }
+            if i < font16(d,sub+4u64) { return font16(d,sub+6u64+2u64*i) }
+        }
+    }
+    glyph
+}

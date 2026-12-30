@@ -1,0 +1,34 @@
+namespace openshopblood
+
+priv fn pitch_text(v: f32) -> str {
+    if v == v.to_i32().to_f32() { return std.json.encode(v.to_i32()) }
+    std.json.encode(v)
+}
+
+priv fn pitch_tenth(v: f64) -> str {
+    let rounded = std.f64.round(v*10.0).to_u64()
+    let whole = rounded/10u64
+    let digit = rounded%10u64
+    "$whole.$digit"
+}
+
+priv fn spacing_reply(c: InkPaint,run: StrokeRun,sampled: bool,move reply: str) -> str {
+    if c.points.len() < 2u64 || !c.brush.spacingEnabled || c.spacing <= 0.5 || reply == "{}" { return reply }
+    let factor = if run.sizes.is_empty() { 1.0f32 } else { run.sizes[0] }
+    let diameter = std.num.max(1.0f32,c.size.to_f32()*factor)
+    let pen = if run.stylus.is_empty() { Stylus {} } else { run.stylus[0] }
+    let pitch = ink_pitch(c,factor,sampled,pen)
+    let length = 0.0f64
+    for i in 1u64..c.points.len() {
+        length += vm_norm(c.points[i][0]-c.points[i-1u64][0],c.points[i][1]-c.points[i-1u64][1])
+        if length >= pitch { return reply }
+    }
+    if length <= diameter.to_f64()*0.5 { return reply }
+    let size = pitch_text(c.size.to_f32())
+    let spacing = pitch_text(c.spacing.to_f32())
+    let dab = if std.f32.abs(diameter-c.size.to_f32()) < 0.05f32 { "size $size" }
+        else { "the first dab's ${pitch_tenth(diameter.to_f64())} px (size $size at its pressure)" }
+    let warning = "spacing $spacing × $dab puts dabs ${pitch_tenth(pitch)} px apart, more than the ${pitch_tenth(length)} px path, so the stroke got only its first dab; lower `spacing` for a continuous stroke"
+    let head = reply[0u64..reply.len()-1u64]
+    "$head,\"pitch\":${std.json.encode(pitch)},\"warnings\":[${std.json.encode(warning)}]}"
+}

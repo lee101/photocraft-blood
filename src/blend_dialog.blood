@@ -1,0 +1,378 @@
+namespace openshopblood
+
+pub struct BlendDialog {
+    pub light: GlobalLight = GlobalLight {},
+    pub scale_base: Option<LayerStyle> = .None,
+    pub percent: i32 = 100,
+    pub replace: bool = true,
+    pub saved: LayerStyle = LayerStyle {},
+    pub overlays: bool = false,
+    pub gradient_page: bool = false,
+    pub curve_page: bool = false,
+    pub curve_point: u64 = 0u64,
+    pub drag_x: i32 = 0,
+    pub drag_y: i32 = 0,
+    pub dark: bool = false,
+    pub profile: bool = false,
+    pub shadow_page: bool = false,
+    pub pattern_page: bool = false,
+    pub tile_count: u64 = 0u64,
+    pub ramp_tab: i32 = 0,
+    pub stop: u64 = 0u64,
+    pub selected: u64 = 0u64,
+    pub original: BlendOptions,
+    pub channel: i32,
+    pub focus: i32,
+    pub dragging: bool,
+    pub paired: bool,
+}
+
+pub fn BlendDialog.new(a: BlendOptions) -> BlendDialog {
+    BlendDialog { original: a, channel: 0, focus: 0, dragging: false, paired: false }
+}
+
+priv fn ranges_xy(s: AppState) -> (i32, i32) {
+    (std.num.max(0, s.layout.window_width - 396), std.num.max(0, (s.layout.window_height - 466) / 2))
+}
+
+priv fn ranges_begin(mut s: AppState) {
+    let i = s.doc.active_layer()
+    if i < 0 || i >= s.doc.layer_count() { return }
+    s.ranges = BlendDialog.new(s.doc.layers.layers[i.to_u64()].advanced)
+    s.ranges.tile_count = s.doc.layers.patterns.len()
+    s.ranges.light = s.doc.layers.light
+    s.ranges.saved = s.doc.layers.layers[i.to_u64()].style.clone()
+    s.file_mode = .Blending
+    s.status = "Blending Options: live preview"
+}
+
+priv fn ranges_finish(mut s: AppState, commit: bool) {
+    let j = s.doc.active_layer().to_u64()
+    let edited = s.doc.layers.layers[j].advanced
+    let colors = std.mem.replace(mut s.doc.layers.layers[j].style,s.ranges.saved.clone())
+    let light = s.doc.layers.light
+    s.doc.layers.light = s.ranges.light
+    let old = s.ranges.original
+    s.doc.layers.layers[j].advanced = old
+    s.file_mode = .None
+    s.ranges.dragging = false
+    s.needs_composite = true
+    s.status = "Blending Options cancelled"
+    let pending: Vec<PatternTile> = []
+    while s.doc.layers.patterns.len() > s.ranges.tile_count {
+        let tile = s.doc.layers.patterns.pop() catch { std.NotFound { .. } => return }
+        if commit {
+            for e in colors.items {
+                if e.pattern is .Some(pt) && pt.id == tile.id { pending.push(tile.clone()); break }
+            }
+        }
+    }
+    if !commit { return }
+    let changed = light.angle != s.ranges.light.angle || !overlay_equal(colors,s.ranges.saved) || edited.knockout != old.knockout || edited.excluded != old.excluded || edited.blend_clipped != old.blend_clipped
+    for i in 0u64..8u64 { if edited.ranges[i] != old.ranges[i] { changed = true } }
+    if !changed { s.status = "Blending Options unchanged"; return }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot store undo"; return }
+    if !pending.is_empty() && !pat_add(mut s.doc.layers,pending) { s.status = "Pattern library exceeds limit"; return }
+    s.doc.layers.light = light
+    s.doc.layers.layers[j].style = move colors
+    s.doc.layers.layers[j].advanced = edited
+    s.doc.dirty = true
+    s.history.record(move before)
+    s.status = "Blending Options applied"
+}
+
+priv fn ranges_set(mut s: AppState, input: i32, pair: bool) {
+    let layer = s.doc.active_layer().to_u64()
+    let k = (s.ranges.channel * 2 + s.ranges.focus / 4).to_u64()
+    let r = s.doc.layers.layers[layer].advanced.ranges[k]
+    let i = (s.ranges.focus % 4).to_u32()
+    let v = std.num.min(255, std.num.max(input, 0)).to_u32()
+    let result = r
+    if pair {
+        let shift = if i < 2u32 { 16u32 } else { 0u32 }
+        result = (r & ~(65535u32 << shift)) | ((v * 257u32) << shift)
+    } else {
+        if i % 2u32 == 0u32 { v = std.num.min(v, blend_point(r, i + 1u32)) }
+        else { v = std.num.max(v, blend_point(r, i - 1u32)) }
+        let shift = 24u32 - i * 8u32
+        result = (r & ~(255u32 << shift)) | (v << shift)
+    }
+    if result == r { return }
+    s.doc.layers.layers[layer].advanced.ranges[k] = result
+    s.needs_composite = true
+}
+
+priv fn ranges_key(mut s: AppState, key: i32, mods: u16) {
+    if s.ranges.scale_base.is_some() { scale_key(mut s,key,mods); return }
+    if key == SDLK_RETURN || key == SDLK_ESCAPE { ranges_finish(mut s, key == SDLK_RETURN); return }
+    if s.ranges.overlays { return }
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    if key == SDLK_TAB { s.ranges.focus = (s.ranges.focus + (if shift { 7 } else { 1 })) % 8; return }
+    if key != SDLK_LEFT && key != SDLK_RIGHT { return }
+    let a = s.doc.layers.layers[s.doc.active_layer().to_u64()].advanced
+    let r = a.ranges[(s.ranges.channel * 2 + s.ranges.focus / 4).to_u64()]
+    let v = blend_point(r, (s.ranges.focus % 4).to_u32()).to_i32()
+    let delta = if shift { 10 } else { 1 }
+    ranges_set(mut s, if key == SDLK_LEFT { v - delta } else { v + delta }, false)
+}
+
+priv fn ranges_move(mut s: AppState, mx: i32, my: i32) {
+    if !s.ranges.dragging { return }
+    if s.ranges.scale_base.is_some() { scale_slider(mut s,mx-ranges_xy(s).0); return }
+    if s.ranges.curve_page {
+        let pos = ranges_xy(s)
+        contour_drag(mut s,mx-pos.0,my-pos.1)
+        return
+    }
+    let v = std.num.max(0, std.num.min(mx - ranges_xy(s).0 - 24, 330))
+    ranges_set(mut s, (v * 255 + 165) / 330, s.ranges.paired)
+}
+
+priv fn ranges_click(mut s: AppState, mx: i32, my: i32, mods: u16) {
+    let pos = ranges_xy(s)
+    let x = mx - pos.0
+    let y = my - pos.1
+    if x < 14 || x >= 366 { return }
+    if s.ranges.scale_base.is_some() { scale_click(mut s,x,y); return }
+    let layer = s.doc.active_layer().to_u64()
+    let a = s.doc.layers.layers[layer].advanced
+    if s.ranges.curve_page && x < 144 && y >= 416 && y < 447 {
+        s.ranges.dragging = false
+        begin_file(mut s,if x < 80 { .LoadContour } else { .SaveContour })
+        return
+    }
+    if s.ranges.curve_page && y < 416 {
+        if y >= 5 && y < 36 && x >= 210 { s.ranges.curve_page = false; s.ranges.dragging = false }
+        else { contour_click(mut s,x,y) }
+        return
+    }
+    if s.ranges.shadow_page && !s.ranges.pattern_page && !s.ranges.gradient_page && y < 416 {
+        if y >= 5 && y < 36 && x >= 210 { s.ranges.shadow_page = false }
+        else if s.doc.layers.layers[layer].style.items[s.ranges.selected].bevel != 0 { bevel_click(mut s,x,y,mods) }
+        else if s.doc.layers.layers[layer].style.items[s.ranges.selected].glow != 0 { glow_click(mut s,x,y,mods) }
+        else { shadow_click(mut s,x,y,mods) }
+        return
+    }
+    if s.ranges.pattern_page && y < 416 {
+        if y >= 5 && y < 36 && x >= 210 { s.ranges.pattern_page = false }
+        else { overlay_pattern_click(mut s,x-39,y,mods) }
+        return
+    }
+    if s.ranges.gradient_page && y < 416 {
+        if y >= 5 && y < 36 && x >= 210 { s.ranges.gradient_page = false }
+        else { overlay_ramp_click(mut s,x-39,y+50,mods) }
+        return
+    }
+    if y >= 5 && y < 36 && x >= 210 {
+        s.ranges.overlays = !s.ranges.overlays
+        s.ranges.dragging = false
+        return
+    }
+    if s.ranges.overlays && (y < 416 || (x < 140 && y < 447 && !s.ranges.pattern_page && !s.ranges.gradient_page && !s.ranges.shadow_page)) { overlay_click(mut s,x,y,mods); return }
+    if y >= 42 && y < 70 && x >= 114 {
+        let bit = ((x - 114) / 84).to_u32()
+        s.doc.layers.layers[layer].advanced.excluded = a.excluded ^ (1u32 << bit)
+        s.needs_composite = true
+    } else if y >= 89 && y < 117 {
+        s.ranges.channel = (x - 14) / 88
+    } else if y >= 128 && y < 300 {
+        let side = (y - 128) / 86
+        let rel = (y - 128) % 86
+        if rel < 25 {
+            if x >= 166 { s.ranges.focus = side * 4 + (x - 166) / 50 }
+            return
+        }
+        if rel >= 76 { return }
+        let r = a.ranges[(s.ranges.channel * 2 + side).to_u64()]
+        let nearest = 1000
+        let handle = 0i32
+        for i in 0i32..4i32 {
+            let dx = 24 + (blend_point(r, i.to_u32()).to_i32() * 330 + 127) / 255 - x
+            let dist = if dx < 0 { -dx } else { dx }
+            if dist < nearest || (dist == nearest && i == 1) { nearest = dist; handle = i }
+        }
+        let pair = (handle / 2 * 2).to_u32()
+        let joined = blend_point(r, pair) == blend_point(r, pair + 1u32)
+        s.ranges.focus = side * 4 + handle
+        s.ranges.dragging = true
+        s.ranges.paired = joined && (mods & KMOD_ALT) == 0u16
+        ranges_move(mut s, mx, my)
+    } else if y >= 335 && y < 364 {
+        s.doc.layers.layers[layer].advanced.blend_clipped = !a.blend_clipped
+        s.needs_composite = true
+    } else if y >= 370 && y < 398 && x >= 114 {
+        s.doc.layers.layers[layer].advanced.knockout = ((x - 114) / 84).to_u32()
+        s.needs_composite = true
+    } else if y >= 416 && y < 450 {
+        if x < 104 && !s.ranges.overlays { s.doc.layers.layers[layer].advanced = BlendOptions.new(); s.needs_composite = true }
+        else if x >= 150 && x < 254 { ranges_finish(mut s, false) }
+        else if x >= 260 { ranges_finish(mut s, true) }
+    }
+}
+
+priv fn ranges_draw(s: AppState) needs { Sdl, std.Unsafe } {
+    let pos = ranges_xy(s)
+    let x = pos.0
+    let y = pos.1
+    let ren = s.renderer
+    let a = s.doc.layers.layers[s.doc.active_layer().to_u64()].advanced
+    let fg = 0xfff1f2f6u32
+    let muted = 0xffc0c4cfu32
+    let blue = 0xff225f95u32
+    let dark = 0xff1c1d22u32
+    let names: [str; 4] = ["Gray", "Red", "Green", "Blue"]
+    sdl_fill_rect(ren, x + 4, y + 5, 380, 466, 0xff17181cu32)
+    sdl_fill_rect(ren, x, y, 380, 466, 0xff30313au32)
+    sdl_draw_rect(ren, x, y, 380, 466, 0xff666973u32)
+    if s.ranges.overlays { overlay_draw(s,x,y); return }
+    sdl_draw_text(ren, s.font, "Blending Options", x + 16, y + 13, fg)
+    shape_button(s,x+210,y+5,156,"Layer Effects >",false)
+    sdl_draw_text(ren, s.font, "Channels", x + 16, y + 49, muted)
+    for i in 0i32..3i32 {
+        let enabled = (a.excluded & (1u32 << i.to_u32())) == 0u32
+        let bx = x + 114 + 84 * i
+        sdl_fill_rect(ren, bx, y + 42, 80, 28, if enabled { blue } else { dark })
+        let name = names[(i+1).to_u64()]
+        let mark = if enabled { "[x]" } else { "[ ]" }
+        sdl_draw_text(ren, s.font, "$mark $name", bx + 7, y + 49, fg)
+    }
+    for i in 0i32..4i32 {
+        let bx = x + 14 + 88 * i
+        sdl_fill_rect(ren, bx, y + 89, 86, 28, if i == s.ranges.channel { blue } else { dark })
+        sdl_draw_text(ren, s.font, names[i.to_u64()], bx + 22, y + 96, fg)
+    }
+    for side in 0i32..2i32 {
+        let top = y + 128 + side * 86
+        let r = a.ranges[(s.ranges.channel * 2 + side).to_u64()]
+        sdl_draw_text(ren, s.font, if side == 0 { "This Layer" } else { "Underlying Layer" }, x + 16, top + 6, fg)
+        for n in 0i32..331i32 {
+            let v = (n * 255 / 330).to_u32()
+            let rgb = match s.ranges.channel { 1 => v << 16, 2 => v << 8, 3 => v, _ => v * 65793u32 }
+            sdl_fill_rect(ren, x + 24 + n, top + 35, 1, 19, 0xff000000u32 | rgb)
+        }
+        for i in 0i32..4i32 {
+            let v = blend_point(r, i.to_u32()).to_i32()
+            let bx = x + 166 + i * 50
+            let selected = s.ranges.focus == side * 4 + i
+            sdl_fill_rect(ren, bx, top, 46, 25, if selected { blue } else { dark })
+            sdl_draw_text(ren, s.font, "$v", bx + 9, top + 6, fg)
+            let hx = x + 24 + (v * 330 + 127) / 255 + (if i % 2 == 0 { -6 } else { 0 })
+            let hy = top + (if i < 2 { 49 } else { 30 })
+            sdl_fill_rect(ren, hx, hy, 6, 16, if i < 2 { 0xff000000u32 } else { 0xffffffffu32 })
+            sdl_draw_rect(ren, hx, hy, 6, 16, if selected { 0xff54bdffu32 } else { 0xff9095a0u32 })
+        }
+    }
+    sdl_draw_text(ren, s.font, "Blend If: drag a point. Alt/Option splits it.", x + 16, y + 295, muted)
+    sdl_draw_text(ren, s.font, "Tab selects a value. Arrows adjust it.", x + 16, y + 314, muted)
+    let group = if a.blend_clipped { "[x]" } else { "[ ]" }
+    sdl_draw_text(ren, s.font, "$group Blend Clipped Layers as Group", x + 16, y + 344, fg)
+    sdl_draw_text(ren, s.font, "Knockout", x + 16, y + 377, muted)
+    let kinds: [str; 3] = ["None", "Shallow", "Deep"]
+    for i in 0i32..3i32 {
+        let bx = x + 114 + 84 * i
+        sdl_fill_rect(ren, bx, y + 370, 80, 28, if a.knockout == i.to_u32() { blue } else { dark })
+        sdl_draw_text(ren, s.font, kinds[i.to_u64()], bx + 13, y + 377, fg)
+    }
+    sdl_fill_rect(ren, x + 14, y + 416, 90, 34, dark)
+    sdl_fill_rect(ren, x + 150, y + 416, 104, 34, dark)
+    sdl_fill_rect(ren, x + 260, y + 416, 106, 34, blue)
+    sdl_draw_text(ren, s.font, "Reset", x + 38, y + 426, fg)
+    sdl_draw_text(ren, s.font, "Cancel", x + 176, y + 426, fg)
+    sdl_draw_text(ren, s.font, "Apply", x + 291, y + 426, fg)
+}
+
+priv fn test_ui_ranges(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s, SDLK_n, KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff183550u32)
+    if s.doc.layers.add("Highlights", 0xffea6246u32) != 1 { return false }
+    let w = s.doc.width()
+    for p in 0u64..s.doc.layers.layers[1].canvas.pixels.len() {
+        let v = ((p % w.to_u64()) * 255u64 / w.to_u64()).to_u32()
+        s.doc.layers.layers[1].canvas.pixels[p] = 0xff006246u32 | (v << 16)
+    }
+    s.needs_composite = true
+    render_frame(mut s)
+    let before = s.doc.composite.pixels[0]
+    let pos = ranges_xy(s)
+    let x = pos.0
+    let y = pos.1
+    let n = s.history.undo.len()
+    for step in 0..2 {
+        handle_mouse_down(mut s, 55, 12, 0u16)
+        handle_mouse_down(mut s, 90, 370, 0u16)
+        if s.file_mode != .Blending { return false }
+        handle_mouse_down(mut s, x + 122, y + 102, 0u16)
+        handle_mouse_down(mut s, x + 24, y + 180, 0u16)
+        handle_mouse_move(mut s, x + 68, y + 180)
+        handle_mouse_up(mut s, x + 68, y + 180)
+        handle_mouse_down(mut s, x + 68, y + 180, KMOD_ALT)
+        handle_mouse_up(mut s, x + 156, y + 180)
+        handle_key(mut s, SDLK_RIGHT, 0u16)
+        handle_mouse_down(mut s, x + 217, y + 52, 0u16)
+        handle_mouse_down(mut s, x + 120, y + 350, 0u16)
+        render_frame(mut s)
+        if s.doc.layers.layers[1].advanced.blend_clipped { return false }
+        if s.doc.composite.pixels[0] != 0xff183550u32 || s.doc.layers.layers[1].advanced.ranges[2] != 0x2267ffffu32 { return false }
+        if step == 0 {
+            if !capture_renderer_bmp(s, "test-artifacts/blending.bmp") { return false }
+            handle_key(mut s, SDLK_ESCAPE, 0u16)
+            render_frame(mut s)
+            if s.doc.composite.pixels[0] != before || s.history.undo.len() != n { return false }
+        } else { handle_key(mut s, SDLK_RETURN, 0u16) }
+    }
+    if s.history.undo.len() != n + 1u64 || s.doc.layers.layers[1].advanced.excluded != 2u32 { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if s.doc.layers.layers[1].advanced.active() || !s.doc.layers.layers[1].advanced.blend_clipped { return false }
+    handle_key(mut s, SDLK_y, KMOD_CTRL)
+    if s.doc.layers.layers[1].advanced.excluded != 2u32 || s.doc.layers.layers[1].advanced.blend_clipped { return false }
+    handle_mouse_down(mut s, 55, 12, 0u16)
+    handle_mouse_down(mut s, 90, 396, 0u16)
+    if !s.doc.layers.layers[1].node.clipped { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if s.doc.layers.layers[1].node.clipped { return false }
+    close_tab(mut s, true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}
+
+priv fn test_ui_knockout(mut s: AppState) -> bool needs { Sdl, std.Unsafe, std.sys.Fs } {
+    handle_key(mut s, SDLK_n, KMOD_CTRL | KMOD_SHIFT)
+    s.doc.layers.layers[0].canvas.clear(0xff173550u32)
+    if s.doc.layers.add("Cover", 0xffdf805au32) != 1 || s.doc.layers.add("Shape", 0u32) != 2 { return false }
+    s.doc.layers.layers[2].canvas.draw_circle(320, 300, 170, 0xffffffffu32)
+    let row = layer_row_rect(s, 2)
+    handle_mouse_down(mut s, row.x + 8, row.y + 29, 0u16)
+    if !knockout_protected(s.doc.layers) { return false }
+    let fill = slider_rect(s.layout, 4)
+    handle_mouse_down(mut s, fill.x, fill.y + 5, 0u16)
+    handle_mouse_up(mut s, fill.x, fill.y + 5)
+    let pos = ranges_xy(s)
+    let count = s.history.undo.len()
+    for k in 1i32..3i32 {
+        handle_mouse_down(mut s, 55, 12, 0u16)
+        handle_mouse_down(mut s, 90, 370, 0u16)
+        handle_mouse_down(mut s, pos.0 + 140 + k * 84, pos.1 + 380, 0u16)
+        render_frame(mut s)
+        if s.doc.layers.layers[2].advanced.knockout != k.to_u32() { return false }
+        if s.doc.composite.get_pixel(320,300) != 0xff173550u32 || s.doc.composite.get_pixel(0,0) != 0xffdf805au32 { return false }
+        if k == 1 {
+            handle_key(mut s, SDLK_ESCAPE, 0u16)
+            render_frame(mut s)
+            if s.doc.composite.get_pixel(320,300) != 0xffdf805au32 || s.history.undo.len() != count { return false }
+        } else {
+            if !capture_renderer_bmp(s, "test-artifacts/knockout.bmp") { return false }
+            handle_mouse_down(mut s, pos.0 + 300, pos.1 + 433, 0u16)
+        }
+    }
+    if s.history.undo.len() != count + 1u64 { return false }
+    handle_key(mut s, SDLK_z, KMOD_CTRL)
+    if s.doc.layers.layers[2].advanced.knockout != 0u32 { return false }
+    handle_key(mut s, SDLK_y, KMOD_CTRL)
+    if s.doc.layers.layers[2].advanced.knockout != 2u32 { return false }
+    handle_mouse_down(mut s, row.x + 8, row.y + 29, 0u16)
+    render_frame(mut s)
+    if s.doc.composite.get_pixel(320,300) != 0u32 { return false }
+    close_tab(mut s, true)
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

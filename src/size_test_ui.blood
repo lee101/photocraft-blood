@@ -1,0 +1,237 @@
+namespace openshopblood
+
+priv fn test_ui_size(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let w = s.doc.width()
+    let h = s.doc.height()
+    let dirty = s.doc.dirty
+    let pixels = s.doc.layers.layers[0].canvas.pixels.clone()
+    let x = tone_left(s)
+    let y = tone_top(s)
+    let sel = s.doc.selection.clone()
+    s.doc.selection.select_rect(10,10,50,50,.Replace)
+    for i in 0i32..2i32 {
+        handle_mouse_down(mut s,255,12,0u16)
+        handle_mouse_down(mut s,271,34+(PIXEL_MENU_COUNT+i)*24,0u16)
+        if s.file_mode != .ImageSize { return false }
+        if i == 0 {
+            handle_key(mut s,SDLK_0+4,0u16)
+            handle_key(mut s,SDLK_0,0u16)
+            handle_key(mut s,SDLK_0,0u16)
+            handle_mouse_down(mut s,x+276,y+241,0u16)
+        } else {
+            handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+            handle_key(mut s,SDLK_TAB,0u16)
+            handle_key(mut s,SDLK_DOWN,KMOD_SHIFT)
+            handle_mouse_down(mut s,x+257,y+348,0u16)
+            if s.size_dialog.anchor != 8 { return false }
+        }
+        render_frame(mut s)
+        if !capture_renderer_bmp(s,if i == 0 { "test-artifacts/image-size.bmp" } else { "test-artifacts/canvas-size.bmp" }) { return false }
+        handle_mouse_down(mut s,x+247,y+392,0u16)
+        render_frame(mut s)
+        let nw = if i == 0 { 400 } else { w+10 }
+        let nh = if i == 0 { h*400/w } else { h-10 }
+        if s.file_mode != .None || s.doc.width() != nw || s.doc.height() != nh || s.doc.selection.active { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        render_frame(mut s)
+        if !s.doc.selection.active || s.doc.width() != w || s.doc.height() != h || s.doc.layers.layers[0].canvas.pixels != pixels { return false }
+        handle_key(mut s,SDLK_y,KMOD_CTRL)
+        render_frame(mut s)
+        if s.doc.width() != nw || s.doc.height() != nh || s.doc.selection.active { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        render_frame(mut s)
+    }
+    let style = s.doc.layers.layers[0].style.clone()
+    s.doc.layers.layers[0].style = LayerStyle { items: [OverlayEffect { stroke: 0,size: 6.0f32 }] }
+    for scale in [true,false] {
+        size_begin(mut s,true)
+        if !scale { handle_mouse_down(mut s,x+180,y+175,0u16) }
+        if s.size_dialog.styles != scale || !s.size_dialog.linked { return false }
+        handle_key(mut s,SDLK_0+4,0u16)
+        handle_key(mut s,SDLK_0,0u16)
+        handle_key(mut s,SDLK_0,0u16)
+        handle_key(mut s,SDLK_RETURN,0u16)
+        let expected = if scale { 3.0f32 } else { 6.0f32 }
+        if s.doc.width() != 400 || s.doc.layers.layers[0].style.items[0].size != expected { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if s.doc.layers.layers[0].style.items[0].size != 6.0f32 { return false }
+        handle_key(mut s,SDLK_y,KMOD_CTRL)
+        if s.doc.layers.layers[0].style.items[0].size != expected { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+    }
+    s.doc.layers.layers[0].style = move style
+    for keep in [false,true] {
+        size_begin(mut s,true)
+        handle_key(mut s,SDLK_TAB,0u16)
+        handle_key(mut s,SDLK_TAB,0u16)
+        handle_key(mut s,SDLK_0+3,0u16)
+        handle_key(mut s,SDLK_0+6,0u16)
+        if keep { handle_mouse_down(mut s,x+23,y+323,0u16) }
+        handle_key(mut s,SDLK_RETURN,0u16)
+        if s.doc.layers.dpi != 36.0f32 || s.doc.selection.active == keep { return false }
+        if s.doc.width() != (if keep { w/2 } else { w }) { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if s.doc.layers.dpi != 72.0f32 || !s.doc.selection.active || s.doc.width() != w { return false }
+        handle_key(mut s,SDLK_y,KMOD_CTRL)
+        if s.doc.layers.dpi != 36.0f32 || s.doc.selection.active == keep { return false }
+        handle_key(mut s,SDLK_z,KMOD_CTRL)
+        if s.doc.layers.layers[0].canvas.pixels != pixels { return false }
+    }
+    size_begin(mut s,true)
+    handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+    for _i in 0..4 { handle_mouse_down(mut s,x+25,y+241,0u16) }
+    handle_mouse_down(mut s,x+173,y+352,0u16)
+    handle_key(mut s,SDLK_0+4,0u16)
+    handle_key(mut s,SDLK_0+3,0u16)
+    if s.size_dialog.method != 7 || s.size_dialog.noise != 43 { return false }
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/preserve-details.bmp") { return false }
+    handle_key(mut s,SDLK_RETURN,0u16)
+    if s.doc.width() != w+10 || s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.width() != w || !s.doc.selection.active || s.doc.layers.layers[0].canvas.pixels != pixels { return false }
+    let .Some(blank) = Document.new(w,h,0xffffffffu32) else { return false }
+    let saved = std.mem.replace(mut s.doc,move blank)
+    if !fill_command(mut s.doc,FillCommand { op: "layer.newFillLayer.pattern",pattern: "Dots",scale: .Some(200.0f32) }) { return false }
+    if !shape_command(mut s.doc,ShapeCommand { op: "shape.create",kind: "roundedRect",radius: .Some(36.0),
+        rect: .Some([100.0,100.0,320.0,200.0]) },0xffdb572cu32) { return false }
+    let index = s.doc.active_layer().to_u64()
+    let original = s.doc.composite.checksum_fnv1a()
+    size_begin(mut s,true)
+    handle_key(mut s,SDLK_0+4,0u16)
+    handle_key(mut s,SDLK_0,0u16)
+    handle_key(mut s,SDLK_0,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    if s.doc.width() != 400 || !capture_renderer_bmp(s,"test-artifacts/live-size.bmp") { return false }
+    let .Some(sh) = s.doc.layers.layers[index].shape else { return false }
+    let .Some(paint) = s.doc.layers.layers[index-1u64].paint else { return false }
+    let .Some(pt) = paint.pattern else { return false }
+    if sh.radii[0] != 18.0 || sh.a.x != 50.0 || pt.scale != 1.0f32 { return false }
+    let scaled = s.doc.composite.checksum_fnv1a()
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.width() != w || s.doc.composite.checksum_fnv1a() != original { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != scaled { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let t = TypeSpec.new("Canvas",140.25,220.5,66.0,0xffffffffu32)
+    if !s.doc.set_type(-1,t) { return false }
+    let label = s.doc.active_layer().to_u64()
+    let before = s.doc.composite.checksum_fnv1a()
+    size_begin(mut s,false)
+    if s.file_mode != .ImageSize { return false }
+    handle_key(mut s,SDLK_UP,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    let .Some(next) = s.doc.layers.layers[label].type_data else { return false }
+    if next.x != 145.25 || next.y != t.y || !capture_renderer_bmp(s,"test-artifacts/type-canvas.bmp") { return false }
+    let after = s.doc.composite.checksum_fnv1a()
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != before { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != after { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    size_begin(mut s,true)
+    handle_key(mut s,SDLK_0+4,0u16)
+    handle_key(mut s,SDLK_0,0u16)
+    handle_key(mut s,SDLK_0,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    let .Some(small) = s.doc.layers.layers[label].type_data.clone() else { return false }
+    if small.scale_x != 0.5 || small.size != t.size { return false }
+    let reduced = s.doc.composite.checksum_fnv1a()
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != before { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != reduced { return false }
+    s.clicks = 1u8
+    type_start(mut s,small.x+4.0,small.y-8.0)
+    if s.doc.active_layer().to_u64() != label { return false }
+    type_input(mut s,"A")
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/type-image-size.bmp") { return false }
+    type_finish(mut s,true)
+    let .Some(changed) = s.doc.layers.layers[label].type_data else { return false }
+    if changed.text != "ACanvas" || changed.scale_x != 0.5 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    let .Some(tile) = Canvas.new(96,96) else { return false }
+    tile.clear(0xff144c89u32)
+    for j in 0i32..96i32 {
+        for k in 0i32..96i32 {
+            let r = (k-48)*(k-48)+(j-48)*(j-48)
+            if r < 1225 { tile.set_pixel_raw(k,j,if r < 440 { 0xfff9b643u32 } else { 0xffffffffu32 }) }
+        }
+    }
+    let .Ok(png) = encode_png(tile,true,0,true) else { return false }
+    if !s.doc.smart_place(png,"Target.png",[490.0,90.0,690.0,126.0,662.0,305.0,462.0,283.0]) { return false }
+    let mark = s.doc.active_layer().to_u64()
+    let previous = s.doc.composite.checksum_fnv1a()
+    size_begin(mut s,true)
+    handle_key(mut s,SDLK_0+6,0u16)
+    handle_key(mut s,SDLK_0,0u16)
+    handle_key(mut s,SDLK_0,0u16)
+    handle_key(mut s,SDLK_RETURN,0u16)
+    render_frame(mut s)
+    let .Some(obj) = s.doc.layers.layers[mark].smart else { return false }
+    if obj.width != 96 || obj.quad[0] != 367.5 || !capture_renderer_bmp(s,"test-artifacts/smart-size.bmp") { return false }
+    let placed = s.doc.composite.checksum_fnv1a()
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != previous { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != placed { return false }
+    let tool = s.tool
+    handle_key(mut s,SDLK_v,0u16)
+    handle_mouse_down(mut s,210,35,0u16)
+    render_frame(mut s)
+    let sharp = s.doc.composite.checksum_fnv1a()
+    if sharp == placed { return false }
+    let count = s.history.undo.len()
+    handle_mouse_down(mut s,210,35,0u16)
+    if s.history.undo.len() != count { return false }
+    handle_mouse_down(mut s,296,35,0u16)
+    render_frame(mut s)
+    let soft = s.doc.composite.checksum_fnv1a()
+    if soft == sharp || soft == placed || !capture_renderer_bmp(s,"test-artifacts/smart-interpolation.bmp") { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != sharp { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != soft { return false }
+    handle_mouse_down(mut s,382,35,0u16)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != placed { return false }
+    let prior = s.history.undo.len()
+    handle_mouse_down(mut s,61,12,0u16)
+    if s.menu != .Layer { return false }
+    handle_mouse_down(mut s,85,538,0u16)
+    render_frame(mut s)
+    let restored = s.doc.composite.checksum_fnv1a()
+    if restored == placed || s.history.undo.len() != prior+1u64 { return false }
+    if !capture_renderer_bmp(s,"test-artifacts/smart-reset.bmp") { return false }
+    handle_mouse_down(mut s,507,35,0u16)
+    if s.history.undo.len() != prior+1u64 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != placed { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    render_frame(mut s)
+    if s.doc.composite.checksum_fnv1a() != restored { return false }
+    for _k in 0..5 { handle_key(mut s,SDLK_z,KMOD_CTRL) }
+    s.tool = tool
+    s.doc = move saved
+    s.needs_composite = true
+    s.doc.selection = move sel
+    s.doc.dirty = dirty
+    s.history = HistoryStack.new(APP_MAX_HISTORY)
+    !s.ui_failed
+}

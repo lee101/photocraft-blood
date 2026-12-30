@@ -1,0 +1,59 @@
+namespace openshopblood
+
+test "Color Range validates eyedropper order and tonal limits before writing a selection" {
+    assert range_query(RangeCommand { detectFaces: true }).is_none()
+    assert range_query(RangeCommand { localized: true }).is_none()
+    assert range_query(RangeCommand { points: [[1.0,2.0]],order: .Some(["-"]) }).is_none()
+    let bad = std.json.decode<RangeCommand>("{\"select\":\"midtones\",\"tonalRange\":[180,120]}") catch { _ => assert false }
+    assert range_query(bad).is_none()
+    let .Some(d) = Document.new(3,3,0u32) else { assert false }
+    let s = d.selection.clone()
+    s.select_all()
+    let q = RangeQuery { points: [RangePoint { x: 3,y: 2,remove: false }] }
+    assert !range_selection(d,mut s,q,0u32)
+    for v in s.mask { assert v == 255u8 }
+}
+
+test "Replace scopes inversion to the old coverage but permits sampling outside it" {
+    let .Some(d) = Document.new(3,1,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels[0] = 0xffff0000u32
+    d.layers.layers[0].canvas.pixels[1] = 0xff00ff00u32
+    d.layers.layers[0].canvas.pixels[2] = 0xffff0000u32
+    let s = d.selection.clone()
+    s.active = true
+    s.mask[1] = 83u8
+    s.mask[2] = 199u8
+    let q = RangeQuery { all: false,invert: true,points: [RangePoint { x: 0,y: 0,remove: false }] }
+    assert range_selection(d,mut s,q,0u32)
+    assert s.mask[0] == 0u8 && s.mask[1] == 83u8 && s.mask[2] == 0u8
+    q.invert = false
+    q.mode = 1
+    assert range_selection(d,mut s,q,0u32)
+    assert s.mask[0] == 255u8 && s.mask[1] == 83u8 && s.mask[2] == 255u8
+}
+
+test "Lab cube roots agree with direct evaluation across the working range" {
+    for i in 580u64..65540u64 {
+        let v = i.to_f32()/65535.0f32
+        if v <= 216.0f32/24389.0f32 { continue }
+        assert range_xyz(v) == std.f64.pow(v.to_f64(),1.0/3.0).to_f32()
+    }
+}
+
+test "Default proof warning is display-only and uses the same composite as Out of Gamut" {
+    let .Some(d) = Document.new(4,1,0u32) else { assert false }
+    d.layers.layers[0].canvas.pixels = [0xff0000ffu32,0xff808080u32,0xffffffffu32,0x000000ffu32]
+    assert d.refresh_composite()
+    let display = d.composite.pixels.clone()
+    let .Some(report) = gamut_warning(d,0) else { assert false }
+    let cache = ProofCache {}
+    assert proof_apply(mut cache,d.proof,true,d.gamut_threshold,mut display)
+    assert report.outOfGamut == 1u64 && report.fraction == 0.25
+    assert display[0] == 0xff999999u32 && d.composite.pixels[0] == 0xff0000ffu32
+    let s = d.selection.clone()
+    assert range_selection(d,mut s,RangeQuery { preset: 11 },0u32)
+    assert s.mask[0] == 255u8 && s.mask[1] == 0u8 && s.mask[2] == 0u8 && s.mask[3] == 0u8
+    d.gamut_threshold = 100.0f32
+    assert range_selection(d,mut s,RangeQuery { preset: 11 },0u32)
+    assert !s.active
+}

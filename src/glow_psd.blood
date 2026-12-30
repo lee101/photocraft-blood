@@ -1,0 +1,27 @@
+namespace openshopblood
+
+priv fn glow_write(mut out: std.bytes.Bytes,e: OverlayEffect) {
+    fx_enum(mut out,"GlwT","BETE",if e.precise { "PrBL" } else { "SfBL" })
+    if e.glow == 1 { fx_enum(mut out,"glwS","IGSr",if e.center { "SrcC" } else { "SrcE" }) }
+    ol_unit(mut out,"Ckmt","#Pxl",e.spread.to_f64()*100.0)
+    ol_unit(mut out,"blur","#Pxl",e.size.to_f64())
+    ol_unit(mut out,"Nose","#Prc",e.noise.to_f64()*100.0)
+    ol_unit(mut out,"ShdN","#Prc",e.jitter.to_f64()*100.0)
+    ol_unit(mut out,"Inpr","#Prc",e.range.to_f64()*100.0)
+    fx_bool(mut out,"AntA",e.aa)
+    fx_curve_write(mut out,"TrnS",e.curve)
+}
+
+priv fn glow_read(data: [u8],mut r: TyReader,mut c: OverlayEffect,mut g: Ramp,key: str,tag: str) -> Option<()> {
+    if (key == "GlwT" || key == "glwS") && tag == "enum" {
+        let _ = r.id(data,false)?
+        let value = r.id(data,false)?
+        if key == "GlwT" { c.precise = value == "PrBL" }
+        else { c.center = c.glow == 1 && value == "SrcC" }
+    } else if key == "Inpr" { c.range = std.num.max(0.01f32,ramp_unit(ol_number(data,mut r,tag)?.to_f32()/100.0f32)) }
+    else if key == "ShdN" { c.jitter = ramp_unit(ol_number(data,mut r,tag)?.to_f32()/100.0f32) }
+    else if key == "blur" || key == "Ckmt" || key == "Nose" || key == "TrnS" || key == "AntA" {
+        shadow_read(data,mut r,mut c,key,tag)?
+    } else { ramp_field(data,mut r,mut g,"",key,tag)? }
+    .Some(())
+}

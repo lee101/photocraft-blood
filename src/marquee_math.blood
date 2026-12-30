@@ -1,0 +1,12 @@
+namespace openshopblood.marquee_math
+
+pub fn coverage(v_radius: f64, v_across: f64) -> f64 {
+    if (v_across <= 0.0) {
+        return 1.0
+    }
+    (0.5 - (((v_radius - 1.0) * v_radius) / v_across))
+}
+
+pub fn subtract(v_old: u32, v_shape: u32) -> u32 {
+    (((v_old * (255 - v_shape)) + 127) / 255)
+}

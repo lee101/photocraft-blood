@@ -1,0 +1,81 @@
+namespace openshopblood
+
+priv fn distort_sample(src: [[f32; 4]],w: i32,h: i32,ox: i32,oy: i32,x: f32,y: f32) -> [f32; 4] {
+    let u = std.num.min((w-1).to_f32(),std.num.max(0.0f32,x-0.5f32-ox.to_f32()))
+    let v = std.num.min((h-1).to_f32(),std.num.max(0.0f32,y-0.5f32-oy.to_f32()))
+    let x0 = u.to_i32()
+    let y0 = v.to_i32()
+    let x1 = std.num.min(w-1,x0+1)
+    let top = y0*w
+    let bot = std.num.min(h-1,y0+1)*w
+    let t = u-x0.to_f32()
+    sketch_mix(sketch_mix(src[(top+x0).to_u64()],src[(top+x1).to_u64()],t),
+        sketch_mix(src[(bot+x0).to_u64()],src[(bot+x1).to_u64()],t),v-y0.to_f32())
+}
+
+priv fn glass_height(kind: i32,x: f32,y: f32) -> f32 {
+    if kind == 0 { return sketch_fbm(x/2.5f32,y/2.5f32,95u32) }
+    if kind == 1 {
+        let u = sketch_rem(x,18.0f32)/18.0f32
+        let v = sketch_rem(y,18.0f32)/18.0f32
+        return std.num.min(1.0f32,std.num.min(std.num.min(u,1.0f32-u),std.num.min(v,1.0f32-v))*4.0f32)
+    }
+    if kind == 2 { return sketch_texture(0,x,y) }
+    let u = (sketch_rem(x,12.0f32)/12.0f32-0.5f32)*2.0f32
+    let v = (sketch_rem(y,12.0f32)/12.0f32-0.5f32)*2.0f32
+    std.f32.sqrt(std.num.max(0.0f32,1.0f32-(u*u+v*v)))
+}
+
+priv fn glass_cache(e: ArtEffect,w: i32,h: i32,ox: i32,oy: i32) -> Vec<f32> {
+    let step = 0.5f32+e.b.to_f32()*0.5f32
+    let r = step.to_i32()
+    if step != r.to_f32() { return [] }
+    let scale = e.d.to_f32()/100.0f32
+    let pitch = w+2*r
+    let heights = Vec.filled((pitch*(h+2*r)).to_u64(),0.0f32)
+    for y in 0..h+2*r {
+        for x in 0..pitch {
+            heights[(y*pitch+x).to_u64()] = glass_height(e.c.to_i32(),(x+ox-r).to_f32()/scale,(y+oy-r).to_f32()/scale)
+        }
+    }
+    heights
+}
+
+priv fn glass_offset(delta: f32,sign: f32,d: f32) -> f32 {
+    std.num.max(-2.0f32*d,std.num.min(2.0f32*d,delta*sign*d*3.0f32))
+}
+
+priv fn ocean_offset(n: f32,m: f32) -> f32 {
+    let v = (n-0.5f32)*2.0f32
+    openshopblood.fx_sketch_math.ripple(v,std.f32.abs(v),openshopblood.fx_sketch_math.ocean_amplitude(m),openshopblood.fx_sketch_math.ocean_drift(m))
+}
+
+priv fn distort_pixel(e: ArtEffect,src: [[f32; 4]],heights: [f32],w: i32,h: i32,x: i32,y: i32,ox: i32,oy: i32) -> [f32; 4] {
+    let u = (ox+x).to_f32()
+    let v = (oy+y).to_f32()
+    let a = e.a.to_f32()
+    let b = e.b.to_f32()
+    if e.style == ART_OCEAN_RIPPLE {
+        let scale = 2.0f32+a*1.2f32
+        let dx = ocean_offset(sketch_noise(u/scale,v/scale,111u32),b)
+        let dy = ocean_offset(sketch_noise(u/scale,v/scale,112u32),b)
+        return distort_sample(src,w,h,ox,oy,u+0.5f32+dx,v+0.5f32+dy)
+    }
+    let step = 0.5f32+b*0.5f32
+    let gx = 0.0f32
+    let gy = 0.0f32
+    if heights.is_empty() {
+        let k = e.c.to_i32()
+        let s = e.d.to_f32()/100.0f32
+        gx = glass_height(k,(u+step)/s,v/s)-glass_height(k,(u-step)/s,v/s)
+        gy = glass_height(k,u/s,(v+step)/s)-glass_height(k,u/s,(v-step)/s)
+    } else {
+        let r = step.to_i32()
+        let pitch = w+2*r
+        let i = (y+r)*pitch+x+r
+        gx = heights[(i+r).to_u64()]-heights[(i-r).to_u64()]
+        gy = heights[(i+r*pitch).to_u64()]-heights[(i-r*pitch).to_u64()]
+    }
+    let sign = if e.fifth == 0.0 { 1.0f32 } else { -1.0f32 }
+    distort_sample(src,w,h,ox,oy,u+0.5f32+glass_offset(gx,sign,a),v+0.5f32+glass_offset(gy,sign,a))
+}

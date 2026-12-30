@@ -1,0 +1,10 @@
+namespace openshopblood.feather_math
+
+pub fn variance(v_px: f64, v_small: f64) -> f64 {
+    ((v_px * v_px) + (v_small / 6.0))
+}
+
+pub fn end_weight(v_r: f64, v_v: f64) -> f64 {
+    let v_n = ((2.0 * v_r) + 1.0)
+    ((v_n * (((v_r * (v_r + 1.0)) / 3.0) - v_v)) / ((2.0 * v_v) - ((2.0 * (v_r + 1.0)) * (v_r + 1.0))))
+}

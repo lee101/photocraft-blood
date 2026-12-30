@@ -1,0 +1,17 @@
+namespace openshopblood.fx_stylize_math
+
+pub fn relief(v_near: f32, v_far: f32, v_scale: f32) -> f32 {
+    (0.5 + (v_scale * (v_near - v_far)))
+}
+
+pub fn band(v_a: i32, v_b: i32, v_c: i32) -> i32 {
+    ((v_a + (2 * v_b)) + v_c)
+}
+
+pub fn energy(v_gx: i32, v_gy: i32) -> i32 {
+    ((v_gx * v_gx) + (v_gy * v_gy))
+}
+
+pub fn solar(v_pixel: u32) -> u32 {
+    (v_pixel ^ (((v_pixel >> 7) & 65793) * 255))
+}

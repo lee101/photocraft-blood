@@ -1,0 +1,135 @@
+namespace openshopblood
+
+@derive(Copy)
+priv struct CutChain {
+    first: u64,
+    end: u64,
+    bounds: [f32; 4],
+    reverse: bool,
+}
+
+priv struct CutRegion {
+    color: [f32; 4],
+    bounds: [f32; 4] = [1.0e30f32,1.0e30f32,-1.0e30f32,-1.0e30f32],
+    edges: Vec<CutChain> = [],
+}
+
+priv struct CutTrace {
+    points: Vec<[f32; 2]> = [],
+    regions: Vec<CutRegion> = [],
+}
+
+priv fn cut_include(mut b: [f32; 4],x: f32,y: f32) {
+    b[0] = std.num.min(b[0],x)
+    b[1] = std.num.min(b[1],y)
+    b[2] = std.num.max(b[2],x)
+    b[3] = std.num.max(b[3],y)
+}
+
+priv fn cut_at(ids: [i32],w: i32,h: i32,x: i32,y: i32) -> i32 {
+    if x < 0 || y < 0 || x >= w || y >= h { return -1 }
+    ids[(y*w+x).to_u64()]
+}
+
+priv fn cut_fraction(p: [f32; 4],a: [f32; 4],d: [f32; 3],dd: f32) -> f32 {
+    art_clamp(openshopblood.fx_sketch_math.cut_fraction(p[0]-a[0],p[1]-a[1],p[2]-a[2],d[0],d[1],d[2],dd))
+}
+
+priv fn cut_trace(rgb: [[f32; 4]],w: i32,h: i32,e: ArtEffect) -> CutTrace {
+    let ids = Vec.filled(rgb.len,-1i32)
+    let colors = cut_regions(rgb,w,h,e,mut ids)
+    let trace = CutTrace {}
+    for p in colors { trace.regions.push(CutRegion { color:p }) }
+    let pitch = w+1
+    let grid = Vec.filled((pitch*(h+1)).to_u64(),0u8)
+    let junction = Vec.filled(grid.len(),false)
+    // E, S, W, N. Store both orientations and clear them together when visited.
+    let bits = [1u8,2u8,4u8,8u8]
+    let dx = [1i32,0i32,-1i32,0i32]
+    let dy = [0i32,1i32,0i32,-1i32]
+    let lx = [0i32,0i32,-1i32,-1i32]
+    let ly = [-1i32,0i32,0i32,-1i32]
+    for y in 0..=h {
+        for x in 0..=w {
+            let i = (y*pitch+x).to_u64()
+            let a = cut_at(ids,w,h,x-1,y-1)
+            let b = cut_at(ids,w,h,x,y-1)
+            let c = cut_at(ids,w,h,x,y)
+            let d = cut_at(ids,w,h,x-1,y)
+            let degree = 0i32
+            if b != c { grid[i] += 1u8; degree += 1 }
+            if c != d { grid[i] += 2u8; degree += 1 }
+            if d != a { grid[i] += 4u8; degree += 1 }
+            if a != b { grid[i] += 8u8; degree += 1 }
+            junction[i] = degree >= 3 || ((x == 0 || x == w) && (y == 0 || y == h))
+        }
+    }
+    let pts: Vec<[f32; 2]> = []
+    for pass in 0i32..2i32 {
+        for start in 0u64..grid.len() {
+            if grid[start] == 0u8 || (pass == 0 && !junction[start]) { continue }
+            let limit = if pass == 0 { 4u64 } else { 2u64 }
+            for first in 0u64..limit {
+                if grid[start]&bits[first] == 0u8 { continue }
+                let i = start
+                let x = i.to_i32()%pitch
+                let y = i.to_i32()/pitch
+                let dir = first
+                let closed = !junction[i]
+                pts.clear()
+                if !closed { pts.push([x.to_f32(),y.to_f32()]) }
+                let sides = [-1i32; 2]
+                while grid[i]&bits[dir] != 0u8 {
+                    let ax = x+lx[dir]
+                    let ay = y+ly[dir]
+                    let bx = ax-dy[dir]
+                    let by = ay+dx[dir]
+                    let left = cut_at(ids,w,h,ax,ay)
+                    let right = cut_at(ids,w,h,bx,by)
+                    if i == start { sides = [left,right] }
+                    let off = 0.0f32
+                    if left >= 0 && right >= 0 {
+                        let a = colors[left.to_u64()]
+                        let b = colors[right.to_u64()]
+                        let d = [b[0]-a[0],b[1]-a[1],b[2]-a[2]]
+                        let dd = d[0]*d[0]+d[1]*d[1]+d[2]*d[2]
+                        if dd >= 0.0001f32 {
+                            let fl = cut_fraction(rgb[(ay*w+ax).to_u64()],a,d,dd)
+                            let fr = cut_fraction(rgb[(by*w+bx).to_u64()],a,d,dd)
+                            off = std.num.max(-0.5f32,std.num.min(0.5f32,1.0f32-fr-fl))
+                        }
+                    }
+                    pts.push([(ax+bx+1).to_f32()/2.0f32+(bx-ax).to_f32()*off,(ay+by+1).to_f32()/2.0f32+(by-ay).to_f32()*off])
+                    grid[i] -= bits[dir]
+                    x += dx[dir]
+                    y += dy[dir]
+                    i = (y*pitch+x).to_u64()
+                    grid[i] -= bits[(dir+2u64)%4u64]
+                    if junction[i] {
+                        pts.push([x.to_f32(),y.to_f32()])
+                        closed = false
+                        break
+                    }
+                    if grid[i] == 0u8 { break }
+                    for k in 0u64..4u64 { if grid[i]&bits[k] != 0u8 { dir = k; break } }
+                }
+                if pts.len() < 2u64 { continue }
+                cut_fit(mut pts,closed,e)
+                let base = trace.points.len()
+                let bounds = [1.0e30f32,1.0e30f32,-1.0e30f32,-1.0e30f32]
+                for p in pts {
+                    cut_include(mut bounds,p[0],p[1])
+                    trace.points.push(p)
+                }
+                for side in 0u64..2u64 {
+                    if sides[side] < 0 { continue }
+                    let k = sides[side].to_u64()
+                    cut_include(mut trace.regions[k].bounds,bounds[0],bounds[1])
+                    cut_include(mut trace.regions[k].bounds,bounds[2],bounds[3])
+                    trace.regions[k].edges.push(CutChain { first:base,end:trace.points.len(),bounds,reverse:side == 1u64 })
+                }
+            }
+        }
+    }
+    trace
+}

@@ -1,0 +1,35 @@
+namespace openshopblood
+
+test "Field Blur follows the projected ramp, including coincident pins" {
+    let a = fx_gallery_pin(FxPin { x:0.25,blur:0.0 },100,100)
+    let b = fx_gallery_pin(FxPin { x:0.75,blur:10.0 },100,100)
+    let pins = [a,b]
+    assert fx_gallery_sigma(.FieldBlur,pins,37.5f32,99.0f32,100.0f32,0.0f32,0.1f32) == 1.5f32
+    assert fx_gallery_sigma(.FieldBlur,pins,80.0f32,1.0f32,100.0f32,0.0f32,0.1f32) == 6.0f32
+    pins[1].x = a.x
+    assert fx_gallery_sigma(.FieldBlur,pins,15.0f32,4.0f32,100.0f32,0.0f32,0.1f32) == 3.0f32
+}
+
+test "Gallery blur impulse crosses a strip boundary without clamping" {
+    let .Some(c) = Canvas.new(1040,513) else { assert false }
+    c.clear(0u32)
+    for y in 0..c.height { c.set_pixel_raw(1021,y,0xffff0000u32) }
+    let src = c.pixels.clone()
+    let item = fx_default(.FieldBlur,os_filter_default_params(.FieldBlur))
+    fx_gallery_render(src,mut c,item,.None)
+    for y in [0i32,257i32,512i32] {
+        assert c.get_pixel(1022,y)>>24 > 0u32
+        for i in 1i32..18i32 { assert c.get_pixel(1021-i,y) == c.get_pixel(1021+i,y) }
+    }
+}
+
+test "Gallery settings reject empty, oversized and invalid descriptors" {
+    let item = fx_default(.TiltShift,os_filter_default_params(.TiltShift))
+    item.gallery.pins.clear()
+    assert !fx_valid(item)
+    item.gallery.pins = Vec.filled(1025u64,FxPin {})
+    item.kind = .IrisBlur
+    assert !fx_valid(item)
+    item.gallery.pins = [FxPin { feather:1.2 }]
+    assert !fx_valid(item)
+}

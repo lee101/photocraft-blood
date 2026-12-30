@@ -1,0 +1,79 @@
+namespace openshopblood
+
+test "Type anti-alias curves and fractional glyph mask cache" {
+    assert type_coverage(0.49999f32,0) == 0.0f32 && type_coverage(-0.5f32,0) == 1.0f32
+    assert type_coverage(0.5f32,2) > type_coverage(0.5f32,3)
+    assert type_coverage(0.5f32,3) > type_coverage(0.5f32,1)
+    assert type_coverage(0.5f32,1) > type_coverage(0.5f32,4)
+    assert type_coverage(0.5f32,4) == type_coverage(0.5f32,6)
+    let t = TypeSpec.new("AVÉ",14.25,51.5,42.0,0xff111111u32)
+    let .Some(cache) = TypeCache.new(0) else { assert false }
+    let .Some(c) = Canvas.new(180,90) else { assert false }
+    for k in 0i32..7i32 {
+        t.antialias = k
+        for off in [0.0f64,0.25,0.0] {
+            t.y = 51.5+off
+            let .Some(flow) = t.flow(cache.font) else { assert false }
+            assert cache.repaint(t,flow,mut c)
+            let .Some(fresh) = type_canvas(t,180,90) else { assert false }
+            assert c.pixels == fresh.pixels
+            let partial = false
+            for p in c.pixels {
+                let a = p >> 24
+                if a != 0u32 && a != 255u32 { partial = true; break }
+            }
+            assert partial == (k != 0)
+        }
+    }
+}
+
+test "TySh antialias descriptor outranks platform number and survives layered TIFF" {
+    let t = TypeSpec.new("gyp",5.0,5.0,42.0,0xff314985u32)
+    t.width = 160.0
+    t.height = 33.0
+    t.antialias = 6
+    t.platform_aa = 7
+    let .Some(d) = Document.new(192,96,0u32) else { assert false }
+    assert d.set_type(-1,t)
+    let .Some(buf) = tiff_encode_document(d.composite,d.layers,TiffOptions { layered: true,zip: false,transparency: true }) else { assert false }
+    let .Some(again) = tiff_decode(buf,true) else { assert false }
+    let .Some(copy) = again.layers[1].type_data else { assert false }
+    assert copy.antialias == 6 && copy.platform_aa == 7
+    assert type_aa_read("AnSh") == 4 && type_aa_read("antiAliasNone") == 0
+    assert font_scaled(-8,42.0/2048.0) == -11.0
+    let .Some(short) = type_canvas(t,192,96) else { assert false }
+    t.text = "gyp\nOverflow"
+    let .Some(long) = type_canvas(t,192,96) else { assert false }
+    assert short.pixels == long.pixels
+    let descender = false
+    for j in (38u64*192u64)..short.pixels.len() {
+        if short.pixels[j] != 0u32 { descender = true; break }
+    }
+    assert descender
+}
+
+test "Anti-alias command targets, atomic lock refusal and edit validation" {
+    let .Some(d) = Document.new(192,128,0u32) else { assert false }
+    let t = TypeSpec.new("A",12.0,50.0,37.0,0xff332211u32)
+    assert d.set_type(-1,t) && d.set_type(-1,t)
+    let ids: Vec<i32> = [d.layers.layers[1].node.id,d.layers.layers[0].node.id,d.layers.layers[2].node.id]
+    let cmd = TypeFormatCommand { op: "type.antiAlias.windows",layers: .Some(ids) }
+    d.layers.layers[2].locked = true
+    assert type_format_run(mut d,cmd).is_none()
+    let .Some(prev) = d.layers.layers[1].type_data else { assert false }
+    assert prev.antialias == 3
+    d.layers.layers[2].locked = false
+    assert type_format_run(mut d,cmd).is_some()
+    for i in 1u64..3u64 {
+        let .Some(data) = d.layers.layers[i].type_data else { assert false }
+        assert data.antialias == 5
+    }
+    provide { std.sys.MemFs } {
+        let bad = r#"{"width":96,"height":96,"commands":[{"op":"type.create","text":"A"},{"op":"type.edit","antialias":"bad"}]}"#
+        assert run_batch_script(bad) is .Err(_)
+        let good = r#"{"width":96,"height":96,"commands":[{"op":"type.create","text":"A","antialias":"none"},{"op":"type.edit","antialias":null}]}"#
+        let .Ok(doc) = run_batch_script(good) else { assert false }
+        let .Some(data) = doc.layers.layers[1].type_data else { assert false }
+        assert data.antialias == 0
+    }
+}

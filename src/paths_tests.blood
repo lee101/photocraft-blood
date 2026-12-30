@@ -1,0 +1,125 @@
+namespace openshopblood
+
+test "Saving a work path consumes it; duplicates and invalid transforms leave saved geometry and clipping intact" {
+    let .Some(d) = Document.new(12,10,0u32) else { assert false }
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    assert !paths_command(mut d,PathCommand { op: "path.rename", to: "WoRk" })
+    assert paths_command(mut d,PathCommand { op: "path.rename", to: "A" })
+    assert paths_find(d.layers.paths,"") == -1
+    assert !d.vector_command(ScriptCommand { op: "layer.vectorMask.fromPath" })
+    assert !paths_command(mut d,PathCommand { op: "path.clippingPath.set", name: "A", flatness: 101.0 })
+    assert paths_command(mut d,PathCommand { op: "path.clippingPath.set", name: "A", flatness: 2.5 })
+    assert paths_put(mut d.layers.paths,"B",vm_test_rect())
+    assert !paths_command(mut d,PathCommand { op: "path.rename", name: "A", to: "B" })
+    assert !paths_command(mut d,PathCommand { op: "path.transform", name: "A", anchors: .Some([[0u64,4u64]]), translateY: .Some(2.0) })
+    assert d.layers.paths.items[0].geometry.contours[0].knots[0].anchor.y == 2.5
+    assert paths_command(mut d,PathCommand { op: "path.rename", name: "A", to: "layer" })
+    assert d.layers.paths.clipping == "layer"
+    assert d.vector_command(ScriptCommand { op: "layer.vectorMask.currentPath", saved: true, name: "layer" })
+    assert paths_command(mut d,PathCommand { op: "path.delete", saved: true, name: "layer" })
+    assert d.layers.paths.clipping.is_empty() && !d.layers.layers[0].vector.is_none()
+}
+
+test "Path records retain negative handles and open contours through PSD and TIFF, resizing and history" {
+    let .Some(d) = Document.new(16,16,0xff123456u32) else { assert false }
+    let vm = vm_test_rect()
+    vm.contours[0].closed = false
+    vm.contours[0].knots[0].incoming.x = -2.5
+    vm.contours[0].op = 2
+    vm.inverted = true
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    assert paths_put(mut d.layers.paths,"Test",move vm)
+    assert paths_command(mut d,PathCommand { op: "path.clippingPath.set", name: "Test", flatness: 1.125 })
+    let .Some(file) = psd_encode_layers(d.layers,0u32) else { assert false }
+    let .Some(stack) = psd_decode_layers(file) else { assert false }
+    let .Some(c) = Canvas.new(16,16) else { assert false }
+    assert stack.composite_checked(mut c,0u32)
+    let .Some(bytes) = tiff_encode_document(c,stack,TiffOptions { layered: true, zip: true, transparency: true }) else { assert false }
+    let .Some(t) = tiff_decode(bytes,true) else { assert false }
+    assert t.paths.items.len() == 2u64 && t.paths.flatness == 1.125f32
+    assert t.paths.items[0].geometry.inverted && !t.paths.items[0].geometry.contours[0].closed
+    assert t.paths.items[0].geometry.contours[0].op == 2 && t.paths.items[0].geometry.contours[0].knots[0].incoming.x == -2.5
+    let .Some(snap) = Snapshot.from_layers(t) else { assert false }
+    assert paths_manage(mut t.paths,PathCommand { op: "path.delete", name: "Test" })
+    assert snap.apply(mut t) && t.paths.clipping == "Test"
+    assert t.resize_canvas(18,18,1,1,0u32)
+    assert t.resize_image(36,36)
+    assert t.paths.items[0].geometry.contours[0].knots[0].incoming.x == -3.0
+    assert t.paths.items[0].raw.is_empty()
+}
+
+test "Path selection combines coverage, respects inversion and uses the layer fallback only for selection" {
+    let .Some(d) = Document.new(8,8,0xffabcdefu32) else { assert false }
+    assert vm_install(mut d,0,vm_test_rect())
+    assert paths_command(mut d,PathCommand { op: "path.subtractFromSelection" })
+    assert d.selection.mask[17] == 96u8
+    assert paths_command(mut d,PathCommand { op: "path.toSelection", antiAlias: false })
+    assert d.selection.mask[17] == 0u8 && d.selection.mask[18] == 255u8
+    assert !paths_command(mut d,PathCommand { op: "path.toSelection", subpaths: .Some([1u64]) })
+    assert !paths_command(mut d,PathCommand { op: "path.toSelection", feather: 1001.0 })
+    assert d.selection.mask[18] == 255u8
+    assert d.vector_command(ScriptCommand { op: "layer.vectorMask.edit", invert: true, feather: .Some(3.0) })
+    assert paths_command(mut d,PathCommand { op: "path.toSelection", name: "layer" })
+    assert d.selection.mask[17] == 159u8 && d.selection.mask[0] == 255u8
+}
+
+test "Path resources reject truncated records and impossible body sizes" {
+    let .Some(d) = Document.new(8,8,0u32) else { assert false }
+    assert paths_put(mut d.layers.paths,"XY",vm_test_rect())
+    let out = std.bytes.Bytes.with_capacity(100u64)
+    assert paths_write(mut out,d.layers)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    for n in 1u64..bytes.len() { assert paths_read(bytes[0u64..n],8,8).is_none() }
+    bytes[10] = 255u8
+    assert paths_read(bytes,8,8).is_none()
+}
+
+test "Path fills retain straight RGB, clip to partial selections, and honor transparency and locks" {
+    let .Some(d) = Document.new(8,8,0u32) else { assert false }
+    assert d.layers.add("Paint",0u32) == 1
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    let white = PathCommand { op: "path.fill", contents: "white", opacity: 50.0 }
+    assert paths_command(mut d,white)
+    assert d.layers.layers[1].canvas.pixels[27] == 0x80ffffffu32
+    assert d.layers.layers[1].canvas.pixels[17] == 0x30ffffffu32
+    d.selection.select_all()
+    d.selection.mask[27] = 128u8
+    d.selection.mask[17] = 0u8
+    assert paths_command(mut d,PathCommand { op: "path.fill", contents: "black", preserveTransparency: true })
+    assert d.layers.layers[1].canvas.pixels[27] == 0x807f7f7fu32
+    assert d.layers.layers[1].canvas.pixels[17] == 0x30ffffffu32
+    d.layers.layers[1].locked = true
+    assert !paths_command(mut d,white)
+}
+
+test "Path transforms move only selected anchors and controls, and reject degenerate quads" {
+    let .Some(d) = Document.new(8,8,0u32) else { assert false }
+    assert paths_put(mut d.layers.paths,"",vm_test_rect())
+    assert paths_command(mut d,PathCommand { op: "path.transform", anchors: .Some([[0u64,0u64]]), translateX: .Some(0.75), translateY: .Some(0.5) })
+    let a = d.layers.paths.items[0].geometry.contours[0].knots[0]
+    assert a.anchor.x == 2.0 && a.anchor.y == 3.0 && a.incoming == a.anchor && a.outgoing == a.anchor
+    assert d.layers.paths.items[0].geometry.contours[0].knots[1].anchor.x == 5.0
+    let json = r#"{"op":"path.transform","quad":[[0,1],[0,1],[0,1],[0,1]]}"#
+    let cmd = std.json.decode<PathCommand>(json) catch { std.json.Bad { .. } => { assert false } }
+    assert !paths_command(mut d,cmd)
+    assert d.layers.paths.items[0].geometry.contours[0].knots[0].anchor == a.anchor
+}
+
+test "Gaussian run integration agrees with a direct kernel on fractional and constant runs" {
+    let input: Vec<f32> = []
+    for i in 0u64..222u64 { input.push(if i%37u64 < 10u64 { 0.6f32 } else { (i%17u64).to_f32()/16.0f32 }) }
+    let blurred = input.clone()
+    paths_blur(mut blurred,37,6,3.5,11,false)
+    let sum = 0.0
+    for i in -11i32..=11i32 { sum += std.f64.exp(-(i*i).to_f64()/24.5) }
+    for p in 0i32..222i32 {
+        let expected = 0.0
+        for q in 0i32..222i32 {
+            let dx = p%37-q%37
+            let dy = p/37-q/37
+            if dx < -11 || dx > 11 { continue }
+            expected += std.f64.exp(-(dx*dx+dy*dy).to_f64()/24.5)*input[q.to_u64()].to_f64()
+        }
+        assert std.f64.abs(expected/(sum*sum)-blurred[p.to_u64()].to_f64()) < 0.000001
+    }
+}

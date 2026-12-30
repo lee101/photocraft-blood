@@ -1,0 +1,54 @@
+namespace openshopblood
+
+// Apply and From Transparency use PhotoCraft's read_rgba/write_rgba path.
+// Mask-only edits must not re-separate the stored inks.
+priv fn press_mask_recode(mut l: Layer) -> bool {
+    let .Some(display) = coated_table(true) else { return false }
+    let .Some(separate) = coated_table(false) else { return false }
+    let prev = 0u32
+    let out = 0u32
+    let rgb = 0u32
+    for k in 0u64..l.process.len() {
+        let p = l.process[k]
+        if k == 0u64 || prev != p {
+            prev = p
+            out = cmyk_pack(coated_inks(separate,coated_rgb(display,ramp_rgba(~p))))
+            rgb = coated_display(display,out)&0xffffffu32
+        }
+        l.process[k] = out
+        l.canvas.pixels[k] = (l.canvas.pixels[k]&0xff000000u32)|rgb
+    }
+    true
+}
+
+priv fn paint_layer_mask(mut d: Document,c: InkPaint,fg: u32,bg: u32) -> Option<str> {
+    let i = d.active_layer()
+    if i < 0 || mask_locked(d.layers,i) || quick_on(d.channels) || c.mode != "normal" || c.fill { return .None }
+    let j = i.to_u64()
+    if !d.layers.layers[j].has_mask || d.layers.layers[j].mask.pixels.len() != d.selection.mask.len() { return .None }
+    let color = paths_color(PathCommand { op: "path.fill",color: c.color.clone(),contents: c.contents.clone() },fg,bg)?
+    let reply = ""
+    if c.op == "edit.fill" {
+        let alpha = (color>>24).to_f32()/255.0f32
+        let w = (std.num.max(0.0,std.num.min(100.0,c.opacity ?? 100.0))/100.0).to_f32()*alpha
+        let rgb = ramp_rgba(color)
+        for k in 0u64..d.selection.mask.len() {
+            let weight = if d.selection.active { w*(d.selection.mask[k].to_f32()/255.0f32) } else { w }
+            let old = (d.layers.layers[j].mask.pixels[k]>>24).to_u8()
+            d.layers.layers[j].mask.pixels[k] = mask_color(ink_fill_sample(old,[rgb[0],rgb[1],rgb[2]],weight,false,.Normal,true))
+        }
+        let contents = c.contents
+        reply = "{\"contents\":\"$contents\"}"
+    } else {
+        let touched: Vec<u64> = []
+        let rgb = ramp_rgba(color)
+        let tone = if c.erase { 1.0f32 } else if c.op == "paint.pencil" {
+            if d.channels.gray || !d.channels.lab.is_empty() || !d.channels.cmyk.is_empty() { ink_gray(color,true) }
+            else { channel_gray(color,false,false) }
+        } else { openshopblood.palette_math.gray(rgb[0],rgb[1],rgb[2]) }
+        reply = ink_brush(mut d,c,-1,tone,color,0u32,mut touched,CmykBrush {},bg)?
+    }
+    mask_rebuild(mut d.layers.layers[j])
+    d.dirty = true
+    .Some(reply)
+}

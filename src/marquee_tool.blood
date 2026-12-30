@@ -1,0 +1,258 @@
+namespace openshopblood
+
+priv struct MarqueeTool {
+    line: i32 = 0,
+    mode: i32 = 0,
+    feather: i32 = 0,
+    aa: bool = true,
+    dragging: bool = false,
+    moving: bool = false,
+    operation: i32 = 0,
+}
+
+priv fn marquee_tool(s: AppState) -> bool {
+    s.tool == .SelectRect || s.tool == .SelectEllipse
+}
+
+priv fn marquee_kind(s: AppState) -> i32 {
+    if s.tool == .SelectEllipse { 1 } else { s.marquee.line }
+}
+
+priv fn marquee_choose(mut s: AppState,k: i32) {
+    s.tool = if k == 1 { .SelectEllipse } else { .SelectRect }
+    s.marquee.line = if k >= 2 { k } else { 0 }
+    s.status = "Drag to select or move an outline. Shift adds, Alt subtracts, both intersect."
+}
+
+priv fn marquee_mode(k: i32) -> str {
+    match k { 1 => "add",2 => "subtract",3 => "intersect",_ => "replace" }
+}
+
+priv fn marquee_options(s: AppState) needs { Sdl,std.Unsafe } {
+    let mode = if s.marquee.dragging { s.marquee.operation } else { s.marquee.mode }
+    for k in 0i32..4i32 {
+        let name = match k { 0 => "Rect",1 => "Ellipse",2 => "Row",_ => "Column" }
+        let x = 8+76*k
+        if k == marquee_kind(s) { sdl_fill_rect(s.renderer,x,28,74,20,0xff215689u32) }
+        sdl_draw_text(s.renderer,s.font,name,x+6,30,0xffeeeeeeu32)
+        if k == mode { sdl_fill_rect(s.renderer,x+320,28,74,20,0xff215689u32) }
+        sdl_draw_text(s.renderer,s.font,marquee_mode(k),x+323,30,0xffeeeeeeu32)
+    }
+    let aa = if s.marquee.aa { "On" } else { "Off" }
+    if s.tool == .SelectEllipse { sdl_draw_text(s.renderer,s.font,"A: Smooth $aa",650,30,0xff9bd8ffu32) }
+    sdl_draw_text(s.renderer,s.font,"[ Feather ${s.marquee.feather} px ]",782,30,0xff9bd8ffu32)
+}
+
+priv fn marquee_adjust(mut m: MarqueeTool,key: i32,shift: bool) {
+    if key == SDLK_a { m.aa = !m.aa; return }
+    let step = if shift { 10i32 } else { 1i32 }
+    m.feather = std.num.max(0,std.num.min(1000,m.feather+(if key == SDLK_LEFTBRACKET { -step } else { step })))
+}
+
+priv fn marquee_option_click(mut s: AppState,x: i32,mods: u16) {
+    if x >= 8 && x < 312 { marquee_choose(mut s,(x-8)/76) }
+    else if x >= 328 && x < 632 { s.marquee.mode = (x-328)/76 }
+    else if x >= 650 && x < 780 && s.tool == .SelectEllipse { s.marquee.aa = !s.marquee.aa }
+    else if x >= 780 && x < 942 {
+        marquee_adjust(mut s.marquee,if x < 860 { SDLK_LEFTBRACKET } else { SDLK_RIGHTBRACKET },(mods & KMOD_SHIFT) != 0u16)
+    }
+}
+
+priv fn marquee_record(mut s: AppState,move result: Selection,status: str) {
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { s.status = "Cannot save undo"; return }
+    before.selection = .Some(std.mem.replace(mut s.doc.selection,move result))
+    s.history.record(move before)
+    s.status = status.clone()
+}
+
+priv fn marquee_menu(mut s: AppState,row: i32) {
+    if row != 0 && !s.doc.selection.active { return }
+    let result = s.doc.selection.clone()
+    if row == 0 { result.select_all() }
+    else if row == 1 { result.deselect() }
+    else { result.invert() }
+    marquee_record(mut s,move result,if row == 0 { "Select Canvas" } else if row == 1 { "Deselect" } else { "Select Inverse" })
+}
+
+priv fn marquee_move(mut s: AppState,dx: i32,dy: i32) {
+    if !s.doc.selection.active || (dx == 0 && dy == 0) { return }
+    let m: [f64; 9] = [1.0,0.0,dx.to_f64(),0.0,1.0,dy.to_f64(),0.0,0.0,1.0]
+    let .Some(result) = outline_transform(s.doc.selection,m,1) else { s.status = "Cannot move selection"; return }
+    marquee_record(mut s,move result,"Move Selection")
+}
+
+priv fn marquee_down(mut s: AppState,x: i32,y: i32,mods: u16) {
+    let shift = (mods & KMOD_SHIFT) != 0u16
+    let alt = (mods & KMOD_ALT) != 0u16
+    let op = if shift && alt { 3 } else if shift { 1 } else if alt { 2 } else { s.marquee.mode }
+    if !s.doc.selection.active && (op == 2 || (op == 3 && marquee_kind(s) >= 2)) { op = 0 }
+    s.marquee.dragging = true
+    s.marquee.operation = op
+    s.marquee.moving = op == 0 && s.doc.selection.active && s.doc.selection.coverage(x,y) >= 128u8
+    s.shape_x0 = x
+    s.shape_y0 = y
+    s.shape_x1 = x
+    s.shape_y1 = y
+}
+
+priv fn marquee_command(s: AppState) -> MarqueeCommand {
+    let x = std.num.min(s.shape_x0,s.shape_x1)
+    let y = std.num.min(s.shape_y0,s.shape_y1)
+    let c = MarqueeCommand {
+        x,y,width: std.num.max(s.shape_x0,s.shape_x1)-x,height: std.num.max(s.shape_y0,s.shape_y1)-y,
+        mode: marquee_mode(s.marquee.operation),ellipse: s.tool == .SelectEllipse,
+        antiAlias: s.marquee.aa,feather: s.marquee.feather.to_f32(),
+    }
+    if marquee_kind(s) == 2 {
+        c.line = .Some("row")
+        c.x = 0
+        c.y = s.shape_y1
+        c.width = s.doc.width()
+        c.height = 1
+    } else if marquee_kind(s) == 3 {
+        c.line = .Some("column")
+        c.x = s.shape_x1
+        c.y = 0
+        c.width = 1
+        c.height = s.doc.height()
+    }
+    c
+}
+
+priv fn marquee_full_line(sel: Selection,kind: i32,x: i32,y: i32) -> bool {
+    if kind == 2 {
+        for i in 0..sel.width { if sel.coverage(i,y) < 128u8 { return false } }
+    } else if kind == 3 {
+        for j in 0..sel.height { if sel.coverage(x,j) < 128u8 { return false } }
+    }
+    true
+}
+
+priv fn marquee_drag(mut s: AppState,mx: i32,my: i32,finish: bool) {
+    let cv = s.layout.canvas
+    let pt = app_layout_screen_to_canvas_clamped(s.layout,mx,my)
+    s.shape_x1 = pt.0
+    s.shape_y1 = pt.1
+    if marquee_kind(s) < 2 {
+        s.shape_x1 = ((mx-cv.x).to_i64()*s.doc.width().to_i64()/cv.width.to_i64()).to_i32()
+        s.shape_y1 = ((my-cv.y).to_i64()*s.doc.height().to_i64()/cv.height.to_i64()).to_i32()
+    }
+    if !finish { return }
+    s.marquee.dragging = false
+    if s.marquee.moving {
+        if s.shape_x1 != s.shape_x0 || s.shape_y1 != s.shape_y0 {
+            marquee_move(mut s,s.shape_x1-s.shape_x0,s.shape_y1-s.shape_y0)
+            return
+        }
+        // A crossing selected pixel alone doesn't make the whole line selected.
+        if marquee_full_line(s.doc.selection,marquee_kind(s),s.shape_x0,s.shape_y0) {
+            marquee_menu(mut s,1)
+            return
+        }
+    }
+    let c = marquee_command(s)
+    let result = s.doc.selection.clone()
+    marquee_apply(mut result,c)
+    let status = if !result.active { "No pixels selected" }
+        else if c.ellipse && selection_weak(result) { "No pixels above 50 percent" }
+        else if marquee_kind(s) == 2 { "Single Row Marquee" }
+        else if marquee_kind(s) == 3 { "Single Column Marquee" }
+        else if c.ellipse { "Elliptical Marquee" } else { "Rectangular Marquee" }
+    marquee_record(mut s,move result,status)
+}
+
+priv fn marquee_preview(s: AppState) needs { Sdl,std.Unsafe } {
+    if s.marquee.moving {
+        selection_outline(s,s.shape_x1-s.shape_x0,s.shape_y1-s.shape_y0)
+        return
+    }
+    if s.marquee.operation != 0 { selection_outline(s,0,0) }
+    let c = marquee_command(s)
+    let a = app_layout_canvas_to_screen(s.layout,c.x,c.y)
+    let b = app_layout_canvas_to_screen(s.layout,c.x+c.width,c.y+c.height)
+    let w = std.num.max(1,b.0-a.0)
+    let h = std.num.max(1,b.1-a.1)
+    if !c.ellipse {
+        sdl_draw_rect(s.renderer,a.0-1,a.1-1,w+2,h+2,0xff111111u32)
+        sdl_draw_rect(s.renderer,a.0,a.1,w,h,0xffffffffu32)
+        return
+    }
+    let rx = w.to_f64()*0.5
+    let ry = h.to_f64()*0.5
+    let x = a.0+w
+    let y = a.1+h/2
+    for i in 1i32..=256i32 {
+        let theta = i.to_f64()*0.02454369260617026
+        let nx = a.0+(rx*(1.0+std.f64.cos(theta))).to_i32()
+        let ny = a.1+(ry*(1.0+std.f64.sin(theta))).to_i32()
+        let color = if i%2 == 0 { 255u8 } else { 0u8 }
+        let _ = Sdl.set_draw_color(s.renderer,color,color,color,255u8)
+        let _ = Sdl.render_draw_line(s.renderer,x,y,nx,ny)
+        x = nx
+        y = ny
+    }
+}
+
+priv fn test_ui_marquee(mut s: AppState) -> bool needs { Sdl,std.Unsafe,std.sys.Fs } {
+    let previous = s.tool
+    handle_key(mut s,SDLK_n,KMOD_CTRL | KMOD_SHIFT)
+    handle_key(mut s,SDLK_m,0u16)
+    let a = app_layout_canvas_to_screen(s.layout,80,90)
+    let b = app_layout_canvas_to_screen(s.layout,300,280)
+    let c = app_layout_canvas_to_screen(s.layout,560,370)
+    handle_mouse_down(mut s,b.0,b.1,0u16)
+    handle_mouse_move(mut s,a.0,a.1)
+    if !s.marquee.dragging || s.doc.selection.active { return false }
+    handle_mouse_up(mut s,a.0,a.1)
+    if !s.doc.selection.active || s.doc.selection.coverage(299,279) != 255u8 || s.doc.selection.coverage(300,280) != 0u8 { return false }
+    handle_key(mut s,SDLK_m,KMOD_SHIFT)
+    handle_key(mut s,SDLK_RIGHTBRACKET,0u16)
+    handle_mouse_down(mut s,b.0,a.1,KMOD_SHIFT)
+    handle_mouse_move(mut s,c.0,c.1)
+    render_frame(mut s)
+    if !capture_renderer_bmp(s,"test-artifacts/marquee.bmp") { return false }
+    handle_mouse_up(mut s,c.0,c.1)
+    if s.doc.selection.coverage(430,220) != 255u8 || s.doc.selection.coverage(100,100) != 255u8 || s.doc.selection.coverage(310,100) != 0u8 { return false }
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_move(mut s,a.0+50,a.1)
+    handle_key(mut s,SDLK_ESCAPE,0u16)
+    handle_mouse_up(mut s,a.0+50,a.1)
+    if s.doc.selection.coverage(100,100) != 255u8 { return false }
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_up(mut s,a.0+50,a.1)
+    if s.doc.selection.coverage(100,100) != 0u8 || s.doc.selection.coverage(130,100) != 255u8 { return false }
+    handle_key(mut s,SDLK_RIGHT,KMOD_SHIFT)
+    if s.doc.selection.coverage(130,100) != 0u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if s.doc.selection.coverage(130,100) != 255u8 { return false }
+    handle_key(mut s,SDLK_LEFTBRACKET,0u16)
+    handle_mouse_down(mut s,184,32,0u16)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_up(mut s,a.0,a.1)
+    if s.doc.selection.coverage(700,90) != 255u8 || s.doc.selection.coverage(700,91) != 0u8 { return false }
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_up(mut s,a.0,a.1)
+    if s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    handle_mouse_down(mut s,255,32,0u16)
+    handle_mouse_down(mut s,a.0,a.1,0u16)
+    handle_mouse_up(mut s,a.0,a.1)
+    if s.doc.selection.coverage(80,290) != 255u8 || s.doc.selection.coverage(700,90) != 0u8 { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    handle_mouse_down(mut s,a.0,a.1,KMOD_SHIFT | KMOD_ALT)
+    handle_mouse_up(mut s,a.0,a.1)
+    if s.doc.selection.coverage(80,90) != 255u8 || s.doc.selection.coverage(700,90) != 0u8 { return false }
+    handle_key(mut s,SDLK_i,KMOD_CTRL | KMOD_SHIFT)
+    if s.doc.selection.coverage(80,90) != 0u8 || s.doc.selection.coverage(700,90) != 255u8 { return false }
+    handle_key(mut s,SDLK_d,KMOD_CTRL)
+    if s.doc.selection.active { return false }
+    handle_key(mut s,SDLK_z,KMOD_CTRL)
+    if !s.doc.selection.active || s.doc.selection.coverage(80,90) != 0u8 { return false }
+    handle_key(mut s,SDLK_y,KMOD_CTRL)
+    if s.doc.selection.active { return false }
+    close_tab(mut s,true)
+    s.marquee = MarqueeTool {}
+    s.tool = previous
+    render_frame(mut s)
+    s.tabs.len() == 1u64 && !s.ui_failed
+}

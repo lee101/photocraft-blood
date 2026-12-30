@@ -1,0 +1,35 @@
+namespace openshopblood.type_bold_math
+
+pub fn spacing(v_size: f32, v_italic: bool) -> f32 {
+    if v_italic {
+        ((59.0 / 2048.0) * v_size)
+    } else {
+        ((55.0 / 2048.0) * v_size)
+    }
+}
+
+pub fn radius(v_size: f32) -> f32 {
+    let v_floor = if ((v_size / 40.0) < 0.45) {
+        (v_size / 40.0)
+    } else {
+        0.45
+    }
+    if ((v_size / 72.0) > v_floor) {
+        (v_size / 72.0)
+    } else {
+        v_floor
+    }
+}
+
+pub fn miter(v_r: f64, v_turn: f64, v_edge: f64, v_d: f64, v_length: f64) -> f64 {
+    let v_k = if ((v_r * v_turn) <= (v_edge * v_d)) {
+        (v_r / v_d)
+    } else {
+        (v_edge / v_turn)
+    }
+    if ((v_turn < 0.0) && (v_k > ((2.0 * v_r) / v_length))) {
+        ((2.0 * v_r) / v_length)
+    } else {
+        v_k
+    }
+}

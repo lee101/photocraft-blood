@@ -1,0 +1,330 @@
+namespace openshopblood
+
+// Compile parent IDs once per render. Index n denotes both the document
+// root and the end of a sibling chain. No per-pixel child lists or buffers.
+priv struct PressTree {
+    lights: Vec<Option<LtTone>> = [],
+    measuring: i32 = -1,
+    light_path: Vec<bool> = [],
+    spatial: bool = false,
+    first: Vec<u64> = [],
+    next: Vec<u64> = [],
+    color: bool = false,
+    split: bool = false,
+    rgb: bool = false,
+    bright_tables: Vec<Vec<f32>> = [],
+    transfer_rows: Vec<u64> = [],
+    transfer_values: Vec<f32> = [],
+    hue_tables: Vec<Vec<[f32; 3]>> = [],
+    vib_grids: Vec<VibGrid> = [],
+    photo_matrices: Vec<[f32; 9]> = [],
+    photo_decode: Vec<f32> = [],
+    selective_indices: Vec<u64> = [],
+    selective_bands: Vec<Vec<SelectiveBand>> = [],
+    balance_rows: Vec<u64> = [],
+    balance_curves: Vec<BalanceCurve> = [],
+    balance_bytes: Vec<f32> = [],
+    needs_ink_route: bool = false,
+    ink_steps: Vec<u64> = [],
+    visits: i32 = 0,
+}
+
+priv fn press_route(s: LayerStack,mut tree: PressTree,parent: u64,weight: i32) -> bool {
+    let n = s.layers.len()
+    let i = tree.first[parent]
+    while i < n {
+        let base = s.layers[i]
+        if base.node.clipped { return false }
+        // A clipped pass-through base renders its subtree twice. Bound
+        // nested replays before processing untrusted document pixels.
+        let child_weight = weight
+        if base.node.pass_through && tree.next[i] < n && s.layers[tree.next[i]].node.clipped { child_weight *= 2 }
+        let j = i
+        while j < n && (j == i || s.layers[j].node.clipped) {
+            tree.visits += weight
+            if tree.visits > 8*MAX_LAYERS { return false }
+            let l = s.layers[j]
+            if base.visible && l.visible {
+                if j != i && (!base.advanced.blend_clipped || base.node.pass_through || l.node.kind == .Group) { tree.split = true }
+                if l.node.kind == .Adjustment {
+                    press_setup(mut tree,l,n,j)
+                }
+                let mode = l.blend_mode
+                if mode == .DarkerColor || mode == .LighterColor || mode == .Hue || mode == .Saturation
+                    || mode == .Color || mode == .Luminosity { tree.color = true }
+                if l.node.kind == .Group && !press_route(s,mut tree,j,if i == j { child_weight } else { weight }) { return false }
+            }
+            j = tree.next[j]
+        }
+        i = j
+    }
+    true
+}
+
+priv fn press_tree(s: LayerStack) -> Option<PressTree> {
+    let nested = false
+    for l in s.layers {
+        if press_virtual(l) || l.node.rgb_adjust || l.node.parent_id != 0 { nested = true; break }
+    }
+    if !nested { return .Some(PressTree { color: press_color_stack(s) }) }
+    press_render_tree(s)
+}
+
+priv fn press_render_tree(s: LayerStack) -> Option<PressTree> {
+    let n = s.layers.len()
+    let tree = PressTree { first: Vec.filled(n+1u64,n), next: Vec.filled(n,n) }
+    for j in 0u64..n {
+        let i = n-j-1u64
+        let id = s.layers[i].node.parent_id
+        let parent = n
+        if id != 0 {
+            let index = mask_index(s,id)
+            if index < 0 || s.layers[index.to_u64()].node.kind != .Group || group_depth(s,i.to_i32()) > MAX_GROUP_DEPTH { return .None }
+            parent = index.to_u64()
+        }
+        tree.next[i] = tree.first[parent]
+        tree.first[parent] = i
+    }
+    if !press_route(s,mut tree,n,1) { return .None }
+    if tree.needs_ink_route {
+        if !tree.color && !tree.split && mixer_collect(s,mut tree,n,true) {
+            tree.color = false
+        } else {
+            tree.ink_steps = []
+            tree.color = true
+        }
+    }
+    if tree.color { tree.split = false }
+    .Some(move tree)
+}
+
+priv fn press_group(mut d: Document,name: str,wrap: bool,label: str,opacity: i32) -> i32 {
+    let active = d.active_layer()
+    if d.channels.cmyk.is_empty() || active < 0 || active >= d.layer_count() { return -1 }
+    let pass = label.is_empty() || label == "passThrough"
+    let mode = if pass { BlendMode.Normal } else if label == "dissolve" { BlendMode.Dissolve } else {
+        let .Some(blend) = paths_mode(label) else { return -1 }
+        blend
+    }
+    if !working_fill_mode(mode,true) { return -1 }
+    let flat = !press_stack(d.layers)
+    if (flat && !cmyk_valid(d)) || (!flat && !press_valid(d)) { return -1 }
+    if !stack_fits(d.layers,d.width(),d.height(),if flat { 2u64 } else { 1u64 }) { return -1 }
+    let a = active.to_u64()
+    let node = d.layers.layers[a].node
+    if group_depth(d.layers,active) >= MAX_GROUP_DEPTH || (wrap && mask_locked(d.layers,active)) { return -1 }
+    let last = active
+    if wrap && !node.clipped {
+        for i in (active+1)..d.layer_count() {
+            let member = d.layers.layers[i.to_u64()].node
+            if member.parent_id != node.parent_id { continue }
+            if !member.clipped { break }
+            if mask_locked(d.layers,i) { return -1 }
+            last = i
+        }
+    }
+    if wrap {
+        for i in 0..d.layer_count() {
+            if d.layers.layers[i.to_u64()].node.kind == .Group && ((i >= active && i <= last) || node_descendant(d.layers,i,active))
+                && group_depth(d.layers,i)+2 > MAX_GROUP_DEPTH { return -1 }
+        }
+    }
+    let title = name.clone()
+    if title.is_empty() {
+        for num in 1..=(d.layer_count()+1) {
+            title = "Group $num"
+            if !layer_name_exists(d.layers,title,-1) { break }
+        }
+    }
+    let index = d.layers.insert(last+1,title,0u32)
+    if index < 0 { return -1 }
+    if flat { d.layers.layers[0].process = d.channels.cmyk.clone() }
+    let j = index.to_u64()
+    d.layers.layers[j].node.kind = .Group
+    d.layers.layers[j].node.parent_id = node.parent_id
+    d.layers.layers[j].node.pass_through = pass
+    d.layers.layers[j].blend_mode = mode
+    d.layers.layers[j].opacity_percent = std.num.max(0,std.num.min(100,opacity))
+    d.layers.layers[j].process_alpha = true
+    if wrap {
+        d.layers.layers[a].node.clipped = false
+        for i in a..j {
+            if d.layers.layers[i].node.parent_id == node.parent_id { d.layers.layers[i].node.parent_id = d.layers.layers[j].node.id }
+        }
+    }
+    if !d.refresh_composite() { return -1 }
+    d.dirty = true
+    index
+}
+
+priv fn press_through(before: [f32; 5],after: [f32; 5],l: Layer,k: u64) -> [f32; 5] {
+    let amount = press_strength(l)
+    if amount == 1.0f32 && !l.has_mask { return after }
+    if l.has_mask && l.mask_enabled { amount *= mask_value(l,k) }
+    let wa = before[4]*(1.0f32-amount)
+    let wb = after[4]*amount
+    let alpha = wa+wb
+    if alpha <= 0.0f32 { return [0.0f32; 5] }
+    let out = [0.0f32,0.0f32,0.0f32,0.0f32,alpha]
+    for u in 0u64..4u64 { out[u] = openshopblood.press_math.group_mix(before[u],after[u],wa,wb,alpha) }
+    out
+}
+
+priv fn press_isolated(s: LayerStack,t: PressTree,i: u64,k: u64,display: [f32],separate: [f32]) -> [f32; 5] {
+    let l = s.layers[i]
+    if l.node.kind == .Group { return press_scope(s,t,i,k,[0.0f32; 5],display,separate) }
+    if t.rgb {
+        let v = ramp_rgba(l.canvas.pixels[k])
+        return [v[0],v[1],v[2],0.0f32,v[3]]
+    }
+    let v = press_content(l.process[k],t.color,t.split,display)
+    [v[0],v[1],v[2],v[3],(l.canvas.pixels[k]>>24).to_f32()/255.0f32]
+}
+
+priv fn press_scope(s: LayerStack,t: PressTree,parent: u64,k: u64,backdrop: [f32; 5],display: [f32],separate: [f32]) -> [f32; 5] {
+    let n = s.layers.len()
+    let i = t.first[parent]
+    let rgb = t.rgb || t.color || t.split
+    let out = backdrop
+    while i < n {
+        let first = i
+        let l = s.layers[first]
+        i = t.next[first]
+        while i < n && s.layers[i].node.clipped { i = t.next[i] }
+        if !l.visible { continue }
+        let adjusting = l.node.kind == .Adjustment
+        if !adjusting && press_opacity(l) == 0u8 { continue }
+        let j = t.next[first]
+        let before = out
+        let pass = l.node.pass_through && l.fill_alpha == 255u8
+        if t.measuring >= 0 {
+            if first.to_i32() == t.measuring { return out }
+            if t.light_path[first] {
+                let start = if pass { before } else { [0.0f32; 5] }
+                return press_scope(s,t,first,k,start,display,separate)
+            }
+        }
+        if pass {
+            out = press_through(before,press_scope(s,t,first,k,before,display,separate),l,k)
+            if j == i { continue }
+        }
+        let v = if adjusting { lt_adjust(out,l,t,first,k,display,separate) }
+            else { press_isolated(s,t,first,k,display,separate) }
+        if !adjusting && v[4] <= 0.0f32 {
+            if t.measuring >= 0 {
+                while j != i {
+                    if j.to_i32() == t.measuring { return v }
+                    j = t.next[j]
+                }
+            }
+            continue
+        }
+        let top = [v[0],v[1],v[2],v[3]]
+        let individual = !adjusting && !l.advanced.blend_clipped && j != i && !pass
+        let cover = v[4]
+        if individual {
+            out = press_composite_at(out,top,l,k,rgb,t.rgb,v[4])
+            if l.has_mask && l.mask_enabled { cover *= mask_value(l,k) }
+            cover *= press_strength(l)
+        }
+        while j != i {
+            let idx = j
+            j = t.next[j]
+            let clip = s.layers[idx]
+            if !clip.visible || clip.fill_alpha == 0u8 || press_strength(clip) <= 0.0f32 { continue }
+            if clip.node.kind == .Adjustment {
+                let under = if individual { out } else { [top[0],top[1],top[2],top[3],v[4]] }
+                if idx.to_i32() == t.measuring { return under }
+                let c = lt_adjust(under,clip,t,idx,k,display,separate)
+                let mixed = press_adjust_mix(under,[c[0],c[1],c[2],c[3]],clip,k,rgb,true)
+                if individual { out = press_clip_mix(out,mixed,cover) }
+                else {
+                    top = [mixed[0],mixed[1],mixed[2],mixed[3]]
+                }
+                continue
+            }
+            let c = press_isolated(s,t,idx,k,display,separate)
+            let ink = [c[0],c[1],c[2],c[3]]
+            if individual {
+                out = press_clip_mix(out,press_composite_at(out,ink,clip,k,true,t.rgb,c[4]),cover)
+            } else {
+                let mixed = press_composite_at([top[0],top[1],top[2],top[3],1.0f32],ink,clip,k,rgb,t.rgb,c[4])
+                top = [mixed[0],mixed[1],mixed[2],mixed[3]]
+            }
+        }
+        if pass {
+            let a = press_composite_at(before,[v[0],v[1],v[2],v[3]],l,k,true,t.rgb,v[4])
+            let b = press_composite_at(before,top,l,k,true,t.rgb,v[4])
+            if out[4] > 0.0f32 {
+                for u in 0u64..4u64 { out[u] = ramp_unit((out[u]*out[4]+(b[u]*b[4]-a[u]*a[4]))/out[4]) }
+            }
+        } else if adjusting { out = press_adjust_mix(out,top,l,k,rgb,false) }
+        else if !individual { out = press_composite_at(out,top,l,k,rgb,t.rgb,v[4]) }
+    }
+    out
+}
+
+priv fn press_group_strip(s: LayerStack,t: PressTree,start: u64,len: u64,mut band: Vec<[f32; 5]>,display: [f32],separate: [f32],reuse: bool) {
+    for i in 0u64..len {
+        let k = start+i
+        if reuse && !t.spatial && i > 0u64 && press_repeat(s,0u64,s.layers.len(),k) {
+            band[i] = band[i-1u64]
+            continue
+        }
+        if !t.ink_steps.is_empty() {
+            band[i] = mixer_native(s,t,k,display,separate)
+            continue
+        }
+        let out = press_scope(s,t,s.layers.len(),k,[0.0f32; 5],display,separate)
+        if t.split && out[4] > 0.0f32 {
+            for u in 0u64..4u64 { out[u] = ramp_unit(1.0f32-out[u]) }
+        }
+        band[i] = out
+    }
+}
+
+priv fn press_setup(mut tree: PressTree,l: Layer,n: u64,j: u64) {
+    let adj = l.node.adjustment
+    if adj.kind == .BrightnessContrast && l.node.kind == .Adjustment && !adj.bright.legacy {
+        if tree.bright_tables.is_empty() {
+            for _ in 0u64..n { tree.bright_tables.push([]) }
+        }
+        tree.bright_tables[j] = bright_table(adj.bright)
+    }
+    if adj.kind == .BlackWhite && !l.node.rgb_adjust { tree.color = true }
+    if adj.kind == .GradientMap {
+        if l.gradient_map.dither { tree.spatial = true }
+        if !l.node.rgb_adjust { tree.color = true }
+    }
+    if adj.kind == .HueSaturation {
+        if tree.hue_tables.is_empty() {
+            for _ in 0u64..n { tree.hue_tables.push([]) }
+        }
+        tree.hue_tables[j] = hs_table(adj.hs,l.node.rgb_adjust)
+        if !l.node.rgb_adjust {
+            if adj.hs.colorize { tree.color = true } else { tree.needs_ink_route = true }
+        }
+    }
+    if adj.kind == .Vibrance {
+        if tree.vib_grids.is_empty() {
+            for _ in 0u64..n { tree.vib_grids.push(VibGrid {}) }
+        }
+        tree.vib_grids[j] = vib_build(adj.vib,l.node.rgb_adjust)
+        if !l.node.rgb_adjust { tree.color = true }
+    }
+    if adj.kind == .PhotoFilter {
+        if tree.photo_matrices.is_empty() {
+            tree.photo_matrices = Vec.filled(n,[0.0f32; 9])
+        }
+        tree.photo_matrices[j] = photo_matrix(adj.photo)
+        if !l.node.rgb_adjust { tree.color = true }
+    }
+    if adj.kind == .SelectiveColor {
+        if tree.selective_indices.is_empty() { tree.selective_indices = Vec.filled(n,0u64) }
+        tree.selective_indices[j] = tree.selective_bands.len()
+        tree.selective_bands.push(selective_compile(adj.selective))
+        if !l.node.rgb_adjust { tree.color = true }
+    }
+    if adj.kind == .ColorBalance { balance_prepare(mut tree,n,j,adj.balance) }
+    if !l.node.rgb_adjust && (adj.kind == .BrightnessContrast || adj.kind == .ChannelMixer || adj.kind == .ColorBalance) { tree.needs_ink_route = true }
+}

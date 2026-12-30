@@ -1,0 +1,83 @@
+namespace openshopblood
+
+priv fn mix_edge_weight(s: Selection,x: i32,y: i32) -> f32 {
+    if !s.active { return 1.0f32 }
+    if s.outside is .Some(p) && x >= p.bounds.x0 && y >= p.bounds.y0 && x <= p.bounds.x1 && y <= p.bounds.y1 {
+        return p.data[((y-p.y)*p.stride+(x-p.x)).to_u64()].to_f32()/255.0f32
+    }
+    0.0f32
+}
+
+priv fn mix_spill_grow(mut s: LayerStack,j: u64,b: MaskBox) -> bool {
+    if !spill_fits(b) { return false }
+    let w = b.right-b.x
+    let h = b.bottom-b.y
+    let old = s.layers[j].spill
+    if w == old.w && h == old.h { return true }
+    let words = (w*h).to_u64()
+    let extra = (words+3u64)/4u64-(old.bytes.len()+3u64)/4u64
+    if !stack_fits_extra(s,s.width,s.height,0u64,extra) { return false }
+    let bytes = Vec.filled(words,s.layers[j].mask_default)
+    for y in 0i64..old.h {
+        let start = ((old.y+y-b.y)*w+old.x-b.x).to_u64()
+        let src = (y*old.w).to_u64()
+        for x in 0u64..old.w.to_u64() { bytes[start+x] = old.bytes[src+x] }
+    }
+    s.layers[j].spill = MaskSpill { x: b.x,y: b.y,w,h,bytes: move bytes }
+    true
+}
+
+// Off-canvas mask and raster deposits are editable PSD samples, not just pickup scratch.
+// Measure changed tile bounds first so a distant dab cannot force an unchecked allocation.
+priv fn mix_spill(mut d: Document,w: MixWork,restore: bool) -> bool {
+    if d.selection.active && d.selection.outside.is_none() { return true }
+    let j = w.layer
+    let press = w.fmt.press
+    let raster = w.fmt.plane == .Color
+    let old = d.layers.layers[j].spill
+    let b = MaskBox { x: old.x,y: old.y,right: old.x+old.w,bottom: old.y+old.h }
+    if raster {
+        // A first edge dab needs only the overhang, not a second canvas-sized raster.
+        b = if d.layers.layers[j].extent.pixels.is_empty() { MaskBox {} } else { d.layers.layers[j].extent.box }
+    }
+    let grow = false
+    let width = d.width()
+    let height = d.height()
+    for pass in 0..2 {
+        for tile in 0u64..w.origins.len() {
+            if !restore && !w.dirty[tile] { continue }
+            let o = w.origins[tile]
+            if o[0] >= 0 && o[1] >= 0 && o[0]+64 <= width && o[1]+64 <= height { continue }
+            for y in o[1]..(o[1]+64) {
+                let row = tile*4096u64+(y-o[1]).to_u64()*64u64
+                for x in o[0]..(o[0]+64) {
+                    if x >= 0 && y >= 0 && x < width && y < height { continue }
+                    let i = row+(x-o[0]).to_u64()
+                    let raw = if restore { w.original[i] } else { mix_output(w,i,mix_edge_weight(d.selection,x,y)) }
+                    let v = (raw[0]&255u32).to_u8()
+                    if pass == 0 {
+                        let changed = if press { raw[0] != 0xffffffffu32 || raw[1] != 0u32 } else if raster { raw[0] != 0u32 } else { v != d.layers.layers[j].mask_default }
+                        if changed {
+                            spill_include(mut b,x.to_i64(),y.to_i64())
+                            grow = true
+                        }
+                    } else if x.to_i64() >= b.x && x.to_i64() < b.right && y.to_i64() >= b.y && y.to_i64() < b.bottom {
+                        let k = ((y.to_i64()-b.y)*(b.right-b.x)+x.to_i64()-b.x).to_u64()
+                        if raster {
+                            d.layers.layers[j].extent.pixels[k] = raw[0]
+                            if press { d.layers.layers[j].extent.alpha[k] = raw[1].to_u8() }
+                        } else { d.layers.layers[j].spill.bytes[k] = v }
+                    }
+                }
+            }
+        }
+        if pass == 0 {
+            if raster {
+                if !grow && d.layers.layers[j].extent.pixels.is_empty() { return true }
+                if !raster_grow(mut d.layers,j,b,press) { return false }
+            } else if b.right == b.x { return true }
+            else if !mix_spill_grow(mut d.layers,j,b) { return false }
+        }
+    }
+    true
+}

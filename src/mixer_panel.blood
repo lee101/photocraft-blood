@@ -1,0 +1,161 @@
+namespace openshopblood
+
+priv struct MixPanel {
+    draft: AbrMixer = AbrMixer {},
+    paint: PaintSupply = PaintSupply {},
+    row: i32 = 0,
+    solid: bool = false,
+    preview: Vec<u32> = [],
+}
+
+priv fn mix_available(s: AppState) -> bool {
+    if s.tool != .Brush || s.brush_shape != .Round || s.doc.channels.joint >= 0 { return false }
+    dual_tool(s) || mask_target(s) || quick_on(s.doc.channels)
+        || (s.doc.channels.target >= 0 && (s.channel_panel.open || s.doc.channels.inks))
+}
+
+priv fn mix_active(s: AppState) -> bool {
+    s.pigment.active && mix_available(s)
+}
+
+priv fn mix_pick_ui(mut s: AppState,x: i32,y: i32) {
+    let fg = ramp_rgba(s.fg_rgb|0xff000000u32)
+    let m = s.pigment.settings
+    if s.pigment.solid {
+        if m.sampleAllLayers && !mix_layers_ok(s.doc) { s.status = "Cannot sample this layer stack"; return }
+        let .Some(p) = mix_average(s.doc,x,y,1,m.sampleAllLayers) else { return }
+        if p[3] <= 0.0f32 { s.status = "No paint under the pointer"; return }
+        p[3] = 1.0f32
+        mix_load(mut s.pigment.paint,p)
+        s.pigment.paint.color = .Some(fg)
+        s.pigment.paint.sampledOver = .Some(fg)
+        s.status = "Loaded solid color"
+        return
+    }
+    let c = InkPaint { op: "brush.mixer.sample",size: pen_diameter(s).to_f64(),hardness: s.brush_hardness.to_f64()/100.0,
+        seed: .Some(0u64),points: [[x.to_f64()+0.5,y.to_f64()+0.5]] }
+    if mask_target(s) { c.target = .Some(.Str { value: "mask" }) }
+    if !pen_settings(mut c,s) { return }
+    c.flow = 1.0
+    let .Some(g) = grain_prepare(c) else { return }
+    if s.pen.sample is .Some(source) { g.primary = tip_copy(c.brush,source) }
+    if (s.pen.overrides&32u32) == 0u32 && s.pen.paper is .Some(t) {
+        g.width = t.w.to_u64()
+        g.height = t.h.to_u64()
+        g.data = t.pixels.clone()
+    }
+    let .Some(before) = Snapshot.from_layers(s.doc.layers) else { return }
+    if mix_capture(s.doc,c,g,m,fg,true,mut s.pigment.paint).is_none() {
+        s.status = "Cannot sample: use a raster layer and a tip up to 1024 px"
+        return
+    }
+    if s.pigment.paint.reservoir.is_some() {
+        // PhotoCraft records a successful spatial load even though no pixels change.
+        s.history.record(move before)
+        s.status = "Loaded 64 x 64 paint sample"
+    } else { s.status = "Sample is transparent" }
+}
+
+priv fn mix_preview(mut panel: MixPanel,fg: u32) {
+    let .Some(d) = Document.new(416,68,0xffeae1d6u32) else { return }
+    for y in 0i32..68i32 {
+        for x in 0i32..416i32 {
+            if x%148 < 54 {
+                d.layers.layers[0].canvas.pixels[(y*416+x).to_u64()] = if x < 148 { 0xffdf7046u32 } else if x < 296 { 0xff2a75a6u32 } else { 0xff4a9673u32 }
+            }
+        }
+    }
+    let c = InkPaint { op: "paint.mixerBrush",size: 34.0,hardness: 0.68,points: [[21.5,34.5],[397.5,34.5]],seed: .Some(0u64) }
+    let .Some(run) = ink_placement(c,false) else { return }
+    let cache: Option<MixWork> = .None
+    let state = panel.paint.clone()
+    if mix_replay(mut d,c,BrushGrain {},run,panel.draft,ramp_rgba(fg|0xff000000u32),mut state,mut cache,false).is_some() {
+        panel.preview = std.mem.replace(mut d.layers.layers[0].canvas.pixels,[])
+    }
+}
+
+priv fn mix_adjust(v: f64,step: i32,low: i32) -> f64 {
+    std.num.max(low,std.num.min(100,abr_percent(v)+step)).to_f64()/100.0
+}
+
+priv fn mix_panel_key(mut s: AppState,key: i32,shift: bool) {
+    if key == SDLK_ESCAPE || key == SDLK_RETURN {
+        if key == SDLK_RETURN {
+            s.recolor = false
+            s.pigment.active = true
+            s.pigment.settings = s.mixer_panel.draft.clone()
+            s.pigment.paint = std.mem.replace(mut s.mixer_panel.paint,PaintSupply {})
+            s.pigment.solid = s.mixer_panel.solid
+            s.status = "Mixer Brush  |  Alt+click: sample  |  B: regular Brush"
+        }
+        s.mixer_panel = MixPanel {}
+        s.file_mode = .None
+        return
+    }
+    if key == SDLK_UP || key == SDLK_DOWN || key == SDLK_TAB {
+        s.mixer_panel.row = (s.mixer_panel.row+if key == SDLK_UP { 7 } else { 1 })%8
+        return
+    }
+    if key == SDLK_l {
+        let fg = ramp_rgba(s.fg_rgb|0xff000000u32)
+        mix_load(mut s.mixer_panel.paint,fg)
+        s.mixer_panel.paint.color = .Some(fg)
+    } else if key == SDLK_c {
+        s.mixer_panel.paint = PaintSupply { cleaned: true,color: .Some(ramp_rgba(s.fg_rgb|0xff000000u32)) }
+    } else if key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_SPACE {
+        let delta = (if key == SDLK_LEFT { -1i32 } else { 1i32 })*(if shift { 10i32 } else { 1i32 })
+        let m = s.mixer_panel.draft.clone()
+        match s.mixer_panel.row {
+            0 => m.wet = mix_adjust(m.wet,delta,0),
+            1 => m.load = mix_adjust(m.load,delta,1),
+            2 => m.mix = mix_adjust(m.mix,delta,0),
+            3 => m.flow = mix_adjust(m.flow,delta,1),
+            4 => m.sampleAllLayers = !m.sampleAllLayers,
+            5 => m.cleanAfterStroke = !m.cleanAfterStroke,
+            6 => m.loadAfterStroke = !m.loadAfterStroke,
+            _ => s.mixer_panel.solid = !s.mixer_panel.solid,
+        }
+        s.mixer_panel.draft = move m
+    } else { return }
+    mix_preview(mut s.mixer_panel,s.fg_rgb)
+}
+
+priv fn mix_panel_click(mut s: AppState,mx: i32,my: i32,shift: bool) {
+    let x = mx-s.layout.window_width/2+226
+    let y = my-s.layout.window_height/2+224
+    if x < 18 || x >= 434 { return }
+    if y >= 110 && y < 398 {
+        s.mixer_panel.row = (y-110)/36
+        if x < 62 { mix_panel_key(mut s,SDLK_LEFT,shift) }
+        else if x >= 390 || s.mixer_panel.row >= 4 { mix_panel_key(mut s,SDLK_RIGHT,shift) }
+    } else if y >= 404 && y < 435 {
+        let key = if x < 118 { SDLK_l } else if x < 222 { SDLK_c } else if x < 326 { SDLK_ESCAPE } else { SDLK_RETURN }
+        mix_panel_key(mut s,key,false)
+    }
+}
+
+priv fn mix_switch(on: bool) -> str { if on { "On" } else { "Off" } }
+
+priv fn mix_panel_draw(s: AppState) needs { Sdl,std.Unsafe } {
+    let x = s.layout.window_width/2-226
+    let y = s.layout.window_height/2-224
+    let m = s.mixer_panel.draft
+    sdl_fill_rect(s.renderer,x,y,452,448,0xff303038u32)
+    sdl_draw_rect(s.renderer,x,y,452,448,0xff60616au32)
+    let state = if s.mixer_panel.paint.spatial.is_some() { "Sample" } else if s.mixer_panel.paint.cleaned { "Clean" } else { "Color" }
+    sdl_draw_text(s.renderer,s.font,"Mixer Brush: $state     Arrows: adjust   Shift: 10%",x+18,y+11,0xfff6f6f9u32)
+    dab_picture(s,s.mixer_panel.preview,x+18,y+36,68)
+    let labels = ["Wet: ${abr_percent(m.wet)}%","Load: ${abr_percent(m.load)}%","Mix: ${abr_percent(m.mix)}%","Flow: ${abr_percent(m.flow)}%",
+        "Sample all layers: ${mix_switch(m.sampleAllLayers)}","Clean after stroke: ${mix_switch(m.cleanAfterStroke)}",
+        "Load after stroke: ${mix_switch(m.loadAfterStroke)}","Solid colors only: ${mix_switch(s.mixer_panel.solid)}"]
+    for i in 0i32..8i32 {
+        let top = y+110+36*i
+        shape_button(s,x+18,top,44,"<",false)
+        shape_button(s,x+66,top,320,labels[i.to_u64()],s.mixer_panel.row == i)
+        shape_button(s,x+390,top,44,">",false)
+    }
+    shape_button(s,x+18,y+404,96,"Load (L)",false)
+    shape_button(s,x+118,y+404,100,"Clean (C)",false)
+    shape_button(s,x+222,y+404,100,"Cancel",false)
+    shape_button(s,x+326,y+404,108,"Apply",true)
+}

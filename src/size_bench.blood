@@ -1,0 +1,61 @@
+namespace openshopblood
+
+priv fn size_benchmark() -> bool needs { std.sys.Stdio } {
+    let b = size_canvas(1024,768)
+    let .Some(p) = size_blank(b,0u32) else { return false }
+    for i in 0u64..p.pixels.len() { p.pixels[i] = ((i*2654435761u64)&0xffffffffu64).to_u32() }
+    let start = std.perf.now_ns()
+    let .Some(direct) = size_pass(p,b,1.5,1.5,.Nearest,1.5,false,0u32,false) else { return false }
+    let mid = std.perf.now_ns()
+    let .Some(packed) = size_nearest(p,b,1.5,1.5) else { return false }
+    let end = std.perf.now_ns()
+    if direct.pixels != packed.pixels { return false }
+    let a = fmt_f64_3((mid-start).to_f64()/1000000.0)
+    let c = fmt_f64_3((end-mid).to_f64()/1000000.0)
+    let msg = "Image Size, 1024x768 to 1536x1152 identical RGBA: nearest taps $a ms, packed $c ms\n"
+    let _ = try { std.sys.Stdio.write_out(msg)?; () } catch { std.sys.IoError { .. } => return false }
+    let strips = p.clone()
+    let full = p.clone()
+    let begin = std.perf.now_ns()
+    detail_sharpen(mut strips,1.2f32,1.27f32,1152u64)
+    let split = std.perf.now_ns()
+    detail_sharpen(mut full,1.2f32,1.27f32,1048576u64)
+    let stop = std.perf.now_ns()
+    if strips.pixels != full.pixels { return false }
+    let x = fmt_f64_3((split-begin).to_f64()/1000000.0)
+    let y = fmt_f64_3((stop-split).to_f64()/1000000.0)
+    let detail = "Image Size, 1024x768 Preserve Details sharpening identical RGBA: strips $x ms, in-place $y ms\n"
+    let _ = try { std.sys.Stdio.write_out(detail)?; () } catch { std.sys.IoError { .. } => return false }
+    let .Some(src) = Canvas.new(256,192) else { return false }
+    for k in 0u64..src.pixels.len() { src.pixels[k] = p.pixels[k] }
+    let .Some(out) = Canvas.new(512,384) else { return false }
+    let box = AppRect { x:0,y:0,width:512,height:384 }
+    let m = [0.5f64,0.0,0.0,0.0,0.5,0.0,0.0,0.0,1.0]
+    let t0 = std.perf.now_ns()
+    smart_affine(src,mut out,box,m,1.0,1.0,false)
+    let t1 = std.perf.now_ns()
+    let expected = out.pixels.clone()
+    let t2 = std.perf.now_ns()
+    smart_affine(src,mut out,box,m,1.0,1.0,true)
+    let t3 = std.perf.now_ns()
+    if expected != out.pixels { return false }
+    let cold = fmt_f64_3((t1-t0).to_f64()/1000000.0)
+    let cached = fmt_f64_3((t3-t2).to_f64()/1000000.0)
+    let report = "Image Size, 512x384 Smart Object identical RGBA: direct $cold ms, cached taps $cached ms\n"
+    let _ = try { std.sys.Stdio.write_out(report)?; () } catch { std.sys.IoError { .. } => return false }
+    out.clear(0u32)
+    let n0 = std.perf.now_ns()
+    smart_direct(src,mut out,box,box,m,0)
+    let n1 = std.perf.now_ns()
+    let nearest = out.pixels.clone()
+    out.clear(0u32)
+    let n2 = std.perf.now_ns()
+    smart_nearest_axis(src,mut out,box,m)
+    let n3 = std.perf.now_ns()
+    if nearest != out.pixels { return false }
+    let projected = fmt_f64_3((n1-n0).to_f64()/1000000.0)
+    let columns = fmt_f64_3((n3-n2).to_f64()/1000000.0)
+    let result = "Image Size, 512x384 Smart Nearest identical RGBA: projected $projected ms, cached columns $columns ms\n"
+    let _ = try { std.sys.Stdio.write_out(result)?; () } catch { std.sys.IoError { .. } => return false }
+    true
+}
